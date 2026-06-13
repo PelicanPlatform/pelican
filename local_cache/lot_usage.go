@@ -52,7 +52,7 @@ func aggregateUsageByLot(usage map[StorageUsageKey]int64, idToName map[Namespace
 // reads the per-(StorageID, bucket) byte counters (the bucket is the lot when
 // lot tracking is on), aggregates across storage directories, and writes the
 // absolute self usage for every lot known to the core — lots with no cached
-// bytes are reset to 0. Object-count usage is not yet synced.
+// bytes are reset to 0. Object counts are synced alongside the bytes.
 //
 // It is safe to call on demand (e.g. before an eviction pass) as well as on the
 // periodic schedule. A no-op when lot tracking is disabled.
@@ -65,6 +65,10 @@ func (pc *PersistentCache) syncLotUsage() error {
 	if err != nil {
 		return errors.Wrap(err, "reading cache usage for lot sync")
 	}
+	objCounts, err := pc.db.GetAllObjectCounts()
+	if err != nil {
+		return errors.Wrap(err, "reading cache object counts for lot sync")
+	}
 
 	// Reverse the persisted bucket mapping: bucket id -> lot name.
 	pc.namespaceMapMu.RLock()
@@ -74,7 +78,8 @@ func (pc *PersistentCache) syncLotUsage() error {
 	}
 	pc.namespaceMapMu.RUnlock()
 
-	perLot := aggregateUsageByLot(usage, idToName)
+	perLotBytes := aggregateUsageByLot(usage, idToName)
+	perLotObjects := aggregateUsageByLot(objCounts, idToName)
 
 	// Write absolute self usage for every lot, so lots with no cached bytes are
 	// reset to 0. Iterating the core's lots (rather than just the observed
@@ -85,8 +90,9 @@ func (pc *PersistentCache) syncLotUsage() error {
 		return errors.Wrap(err, "listing lots for usage sync")
 	}
 	for _, name := range names {
-		bytes := perLot[name]
-		if err := pc.lotMgr.UpdateLotUsage(core.UsageUpdate{LotName: name, SelfBytes: &bytes}, false, ""); err != nil {
+		bytes := perLotBytes[name]
+		objects := perLotObjects[name]
+		if err := pc.lotMgr.UpdateLotUsage(core.UsageUpdate{LotName: name, SelfBytes: &bytes, SelfObjects: &objects}, false, ""); err != nil {
 			log.Warnf("lot usage sync: failed to update lot %q: %v", name, err)
 		}
 	}
@@ -153,14 +159,17 @@ const defaultObjectCapTrimInterval = time.Minute
 
 // trimObjectCaps enforces lots' max_num_objects caps as a rolling window,
 // independent of disk pressure: for every lot with a finite object cap, it
-// counts the objects in the lot's accounting bucket (across storage
-// directories, including inline) and evicts the oldest excess so the lot is
-// brought back to its cap. This is the mechanism behind the monitoring lot's
-// bounded object count. A no-op when lot tracking is disabled.
+// reads the per-bucket object counts (O(buckets), not O(objects)), and evicts
+// the oldest excess so the lot is brought back to its cap. This is the
+// mechanism behind the monitoring lot's bounded object count. A no-op when lot
+// tracking is disabled.
 //
-// Object counts are read from the LRU index on demand (bounded per-lot prefix
-// scans) rather than maintained as a hot-path counter; core's self_objects is
-// not yet populated, so this enforcement is cache-side.
+// The counts follow every object created, removed or moved, but they are
+// adjusted after the change commits, so one can briefly be off. A lot whose
+// count says it is over its cap is therefore counted again in the LRU index,
+// which is what eviction removes from, and only the excess found there is
+// evicted: a count that is still high must never cost a lot objects it is
+// entitled to keep.
 func (pc *PersistentCache) trimObjectCaps() error {
 	if pc.lotMgr == nil {
 		return nil
@@ -168,6 +177,10 @@ func (pc *PersistentCache) trimObjectCaps() error {
 	names, err := pc.lotMgr.ListAllLots()
 	if err != nil {
 		return errors.Wrap(err, "listing lots for object-cap trim")
+	}
+	counts, err := pc.db.GetAllObjectCounts()
+	if err != nil {
+		return errors.Wrap(err, "reading object counts for trim")
 	}
 	rl := log.WithField("component", "lotObjTrim")
 
@@ -190,33 +203,45 @@ func (pc *PersistentCache) trimObjectCaps() error {
 			continue
 		}
 
-		counts := make(map[StorageID]int64, len(storageIDs))
 		var total int64
 		for _, sid := range storageIDs {
-			c, err := pc.db.CountLRUEntries(sid, bucket)
-			if err != nil {
-				rl.Warnf("object-cap trim: counting lot %q dir %d: %v", name, sid, err)
-				continue
-			}
-			counts[sid] = c
-			total += c
+			total += counts[StorageUsageKey{StorageID: sid, NamespaceID: bucket}]
 		}
 		if total <= objCap {
 			continue
 		}
 
-		excess := total - objCap
-		rl.WithFields(log.Fields{"lot": name, "objects": total, "cap": objCap, "evict": excess}).Debug("trimming object-capped lot")
+		// Confirm against the LRU index before evicting anything.
+		evictable := make(map[StorageID]int64, len(storageIDs))
+		var confirmed int64
+		recountFailed := false
+		for _, sid := range storageIDs {
+			n, err := pc.db.CountLRUEntries(sid, bucket)
+			if err != nil {
+				rl.Warnf("object-cap trim: counting lot %q dir %d: %v", name, sid, err)
+				recountFailed = true
+				break
+			}
+			evictable[sid] = n
+			confirmed += n
+		}
+		if recountFailed || confirmed <= objCap {
+			continue
+		}
+
+		excess := confirmed - objCap
+		rl.WithFields(log.Fields{"lot": name, "objects": confirmed, "cap": objCap, "evict": excess}).Debug("trimming object-capped lot")
 		for _, sid := range storageIDs {
 			if excess <= 0 {
 				break
 			}
-			if counts[sid] == 0 {
+			want := min(excess, evictable[sid])
+			if want <= 0 {
 				continue
 			}
 			// A cap limits how many objects the lot keeps, so the trim
 			// deletes rather than demoting to a cold target.
-			_, count, _, _, err := pc.eviction.evictFromNamespace(rl, sid, bucket, int(excess), 0, false)
+			_, count, _, _, err := pc.eviction.evictFromNamespace(rl, sid, bucket, int(want), 0, false)
 			if err != nil {
 				rl.Warnf("object-cap trim: evicting lot %q dir %d: %v", name, sid, err)
 				continue
