@@ -39,7 +39,22 @@ var (
 	ErrNotAuthorized = errors.New("lotman/core: caller not authorized for lot")
 	// ErrReclaimed is returned when a mutation targets an already-reclaimed lot.
 	ErrReclaimed = errors.New("lotman/core: lot is reclaimed")
+	// ErrChildrenDoNotFit is returned, together with ErrInvalidLot, when a
+	// change to a lot is valid in itself but its existing children no longer
+	// fit within it under the strict hierarchy (for example, a contraction
+	// below what they reserve). Removing those children resolves it; nothing
+	// else reported as ErrInvalidLot is resolved that way.
+	ErrChildrenDoNotFit = errors.New("lotman/core: the lot's children do not fit within it")
 )
+
+// childrenDoNotFit marks an axiom violation found while checking a lot's
+// children as ErrChildrenDoNotFit, keeping ErrInvalidLot in the chain.
+func childrenDoNotFit(err error) error {
+	if !errors.Is(err, ErrInvalidLot) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrChildrenDoNotFit, err)
+}
 
 // wrap annotates an error with context, preserving the chain for errors.Is/As.
 // Returns nil if err is nil.

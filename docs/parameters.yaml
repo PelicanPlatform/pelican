@@ -6405,8 +6405,8 @@ components: ["plugin"]
 ############################
 name: Lotman.LotHome
 description: |+
-  The prefix indicating where LotMan should store its lot database. Configured with path `<path>`, the database
-  will be stored at `<path>/.lot/lotman_cpp.sqlite`.
+  The directory where an XRootD (V1) cache with LotMan enabled keeps its lot database, the file `lots.sqlite`.
+  A persistent (V2) cache keeps its lots in its server database instead.
 type: filename
 root_default: /var/lib/lotman
 default: ${ConfigBase}
@@ -6417,8 +6417,7 @@ description: |+
   [Deprecated] `Lotman.DbLocation` is deprecated and will be removed in a future release. Please migrate to
   use `Lotman.LotHome` instead.
 
-  The prefix indicating where LotMan should store its lot database. For the provided path, the database
-  will be stored at <path>/.lot/lotman_cpp.sqlite.
+  The directory where an XRootD (V1) cache with LotMan enabled keeps its lot database, the file `lots.sqlite`.
 type: filename
 root_default: /var/lib/lotman
 default: ${ConfigBase}
