@@ -47,11 +47,61 @@ type lotEvictionPlanner interface {
 	// syncLotUsage pushes current cache usage into the lot store so the
 	// priority queries below reflect what the cache actually holds.
 	syncLotUsage() error
-	// priorityBuckets returns the accounting bucket ids to evict first within a
+	// priorityBuckets returns the accounting buckets to evict first within a
 	// storage directory, ordered past-deletion, past-expiration,
 	// over-opportunistic, then over-dedicated, restricted to lots with usage in
 	// that directory.
-	priorityBuckets(storageID StorageID) []NamespaceID
+	priorityBuckets(storageID StorageID) []lotEvictionTarget
+}
+
+// lotEvictionTarget is one bucket the eviction loop may drain, together with the
+// number of bytes it is allowed to take from it. maxBytes < 0 means unbounded:
+// the lot's lifetime is over (past deletion or expiration), so all of it is
+// reclaimable. A non-negative maxBytes is the lot's overage against the quota
+// that selected it -- draining past that would take bytes the lot is entitled
+// to keep, which for a dedicated quota is precisely the guarantee it represents.
+//
+// lotOverage is that overage for the lot as a whole (< 0 when unbounded), while
+// maxBytes is capped by what this one directory holds.  Directories are drained
+// concurrently, so an eviction pass shares lotOverage among them (see
+// lotEvictionBudgets); otherwise each would take up to the whole overage.
+type lotEvictionTarget struct {
+	bucket     NamespaceID
+	maxBytes   int64
+	lotOverage int64
+}
+
+// lotEvictionBudgets is what one eviction pass may still take from each lot
+// that is over a quota, shared by the directories it drains at once.
+type lotEvictionBudgets struct {
+	mu        sync.Mutex
+	remaining map[NamespaceID]int64
+}
+
+func newLotEvictionBudgets() *lotEvictionBudgets {
+	return &lotEvictionBudgets{remaining: make(map[NamespaceID]int64)}
+}
+
+// take reserves up to want bytes of the lot's overage and returns how many it
+// got.  The first directory to ask sets the lot's budget for the pass.
+func (b *lotEvictionBudgets) take(bucket NamespaceID, lotOverage, want int64) int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	left, ok := b.remaining[bucket]
+	if !ok {
+		left = lotOverage
+	}
+	got := min(want, max(left, 0))
+	b.remaining[bucket] = left - got
+	return got
+}
+
+// settle returns what a directory reserved but did not free, or charges what
+// it freed beyond its reservation (eviction may overshoot by one object).
+func (b *lotEvictionBudgets) settle(bucket NamespaceID, reserved, freed int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.remaining[bucket] += reserved - freed
 }
 
 // EvictionManager handles fairness-aware cache eviction.
@@ -486,6 +536,7 @@ func (em *EvictionManager) checkAndEvict() {
 	var totalEvictedObjects atomic.Int64
 	var totalSkipped atomic.Int64
 	var totalConflicts atomic.Int64
+	lotBudgets := newLotEvictionBudgets()
 
 	// Lot-aware eviction refreshes the lot store's usage view before planning so
 	// the priority queries are accurate -- but only if some directory actually
@@ -535,16 +586,33 @@ func (em *EvictionManager) checkAndEvict() {
 
 			// Tier 1: drain over-quota / expired lots first, in priority order.
 			if em.planner != nil {
-				for _, bucket := range em.planner.priorityBuckets(sid) {
+				for _, target := range em.planner.priorityBuckets(sid) {
 					dirUsage = usage()
 					if dirUsage <= 0 || dirUsage <= limits.lowWater {
 						break
 					}
-					overhead := dirUsage - limits.lowWater
-					bytes, count, skipped, conflicts, err := em.evictFromNamespace(rl, sid, bucket, 0, overhead, demote)
+					// Take the smaller of what the directory still needs and what
+					// this lot may give up. Without the second bound, one lot
+					// marginally over quota absorbs the directory's entire
+					// overhead -- evicting data inside its guaranteed reservation
+					// while lots that are grossly over theirs go untouched.
+					budget := dirUsage - limits.lowWater
+					if target.maxBytes >= 0 && target.maxBytes < budget {
+						budget = target.maxBytes
+					}
+					if target.lotOverage >= 0 {
+						budget = lotBudgets.take(target.bucket, target.lotOverage, budget)
+					}
+					if budget <= 0 {
+						continue
+					}
+					bytes, count, skipped, conflicts, err := em.evictFromNamespace(rl, sid, target.bucket, 0, budget, demote)
+					if target.lotOverage >= 0 {
+						lotBudgets.settle(target.bucket, budget, int64(bytes))
+					}
 					totalConflicts.Add(int64(conflicts))
 					if err != nil {
-						rl.WithFields(log.Fields{"storageID": sid, "namespaceID": bucket}).WithError(err).Warn("Error evicting priority lot")
+						rl.WithFields(log.Fields{"storageID": sid, "namespaceID": target.bucket}).WithError(err).Warn("Error evicting priority lot")
 						continue
 					}
 					totalEvictedBytes.Add(bytes)
