@@ -80,7 +80,7 @@ func TestColdTierOnMinio(t *testing.T) {
 	require.NotNil(t, meta.ColdCopy)
 	assert.NotEmpty(t, meta.ColdCopy.Remote.ETag, "S3 records an entity tag for the kept copy")
 
-	evicted, _, _, err := env.pc.storage.EvictByLRU(env.diskID, env.pc.getNamespaceID(path), 0, 0)
+	evicted, _, _, err := env.pc.storage.EvictByLRU(env.diskID, env.pc.getNamespaceID(t.Context(), path), 0, 0)
 	require.NoError(t, err)
 	require.Len(t, evicted, 1)
 	assert.Equal(t, env.tierID, evicted[0].demotedTo)

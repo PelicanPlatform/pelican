@@ -158,12 +158,12 @@ func TestDowngradeSchemaCache(t *testing.T) {
 	require.NoError(t, err)
 	lostMeta.ColdCopy.StorageID = goneTarget
 	require.NoError(t, pc.db.SetMetadata(lost, lostMeta))
-	nsID := pc.getNamespaceID(path)
+	nsID := pc.getNamespaceID(t.Context(), path)
 	require.NoError(t, pc.db.AddUsage(env.tierID, nsID, -size))
 	require.NoError(t, pc.db.AddUsage(goneTarget, nsID, size))
 	resident := env.putColdObject(t, "/test/cold/resident.bin", data)
 	local := InstanceHash(fmt.Sprintf("%064d", 7))
-	storeTestObject(t, env.ctx, pc.storage, local, data, env.diskID, pc.getNamespaceID(path))
+	storeTestObject(t, env.ctx, pc.storage, local, data, env.diskID, pc.getNamespaceID(t.Context(), path))
 	// Left over from a promotion that ended without its record being cleared.
 	require.NoError(t, pc.db.SetTierPromoteIntent(local))
 	require.Equal(t, 3*size, env.usage(t, env.tierID, path))
