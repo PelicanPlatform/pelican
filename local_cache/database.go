@@ -2060,6 +2060,9 @@ func (cdb *CacheDB) stopObjectCountMergeOps(match func(StorageUsageKey) bool) {
 // replacing whatever deltas were pending, as SetUsage does for bytes.  The
 // metadata scan uses it to correct drift.
 func (cdb *CacheDB) SetObjectCount(storageID StorageID, namespaceID NamespaceID, count int64) error {
+	if err := cdb.checkWritable(); err != nil {
+		return err
+	}
 	key := StorageUsageKey{StorageID: storageID, NamespaceID: namespaceID}
 	cdb.stopObjectCountMergeOps(func(k StorageUsageKey) bool { return k == key })
 	if count < 0 {
