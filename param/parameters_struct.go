@@ -179,9 +179,11 @@ type Config struct {
 		AuthorizationCodeLifetime time.Duration `mapstructure:"authorizationcodelifetime" yaml:"AuthorizationCodeLifetime"`
 		AuthorizationTemplates any `mapstructure:"authorizationtemplates" yaml:"AuthorizationTemplates"`
 		DeviceCodePollingInterval time.Duration `mapstructure:"devicecodepollinginterval" yaml:"DeviceCodePollingInterval"`
+		DisableExternalTokenExchange bool `mapstructure:"disableexternaltokenexchange" yaml:"DisableExternalTokenExchange"`
 		DisableGroupAutoCreation bool `mapstructure:"disablegroupautocreation" yaml:"DisableGroupAutoCreation"`
 		DynamicClientStaleTimeout time.Duration `mapstructure:"dynamicclientstaletimeout" yaml:"DynamicClientStaleTimeout"`
 		DynamicClientUnusedTimeout time.Duration `mapstructure:"dynamicclientunusedtimeout" yaml:"DynamicClientUnusedTimeout"`
+		ExternalIssuers any `mapstructure:"externalissuers" yaml:"ExternalIssuers"`
 		GroupFile string `mapstructure:"groupfile" yaml:"GroupFile"`
 		GroupFileRefreshInterval time.Duration `mapstructure:"groupfilerefreshinterval" yaml:"GroupFileRefreshInterval"`
 		GroupRequirements []string `mapstructure:"grouprequirements" yaml:"GroupRequirements"`
@@ -799,9 +801,11 @@ type configWithType struct {
 		AuthorizationCodeLifetime struct { Type string; Value time.Duration }
 		AuthorizationTemplates struct { Type string; Value any }
 		DeviceCodePollingInterval struct { Type string; Value time.Duration }
+		DisableExternalTokenExchange struct { Type string; Value bool }
 		DisableGroupAutoCreation struct { Type string; Value bool }
 		DynamicClientStaleTimeout struct { Type string; Value time.Duration }
 		DynamicClientUnusedTimeout struct { Type string; Value time.Duration }
+		ExternalIssuers struct { Type string; Value any }
 		GroupFile struct { Type string; Value string }
 		GroupFileRefreshInterval struct { Type string; Value time.Duration }
 		GroupRequirements struct { Type string; Value []string }

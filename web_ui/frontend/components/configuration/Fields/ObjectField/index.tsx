@@ -6,6 +6,7 @@ import IPMappingForm from './IPMappingForm';
 import CustomRegistrationFieldForm from './CustomRegistrationFieldForm';
 import OptionForm from './OptionForm';
 import ExportForm from './ExportForm';
+import ExternalIssuerForm from './ExternalIssuerForm';
 import LotForm from './LotForm';
 import PathForm from './PathForm';
 import AuthorizationTemplateForm from './AuthorizationTemplateForm';
@@ -22,6 +23,7 @@ export {
   OptionForm,
   CustomRegistrationFieldForm,
   ExportForm,
+  ExternalIssuerForm,
   LotForm,
   PathForm,
   PolicyDefinitionForm,

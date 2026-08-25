@@ -21,6 +21,11 @@ Example — create a token-exchange client:
   pelican-server origin issuer client create --server https://my-origin:8447 \
     --grant-types "urn:ietf:params:oauth:grant-type:token-exchange,refresh_token"
 
+The token-exchange grant by itself only permits exchanging tokens this server issued.
+To let a client also exchange tokens from the namespace's trusted external issuers
+(see "pelican-server origin issuer external-issuer list"), pass --allow-external-exchange.
+A public client cannot be allowed this.
+
 ```
 pelican-server origin issuer client create [flags]
 ```
@@ -28,9 +33,10 @@ pelican-server origin issuer client create [flags]
 ### Options
 
 ```
-      --grant-types string   Comma-separated list of grant types (required)
-  -h, --help                 help for create
-      --scopes string        Comma-separated list of scopes (optional; defaults to common WLCG scopes)
+      --allow-external-exchange   Bless this client to exchange tokens from the namespace's configured external issuers (all-or-none); default is local subject tokens only
+      --grant-types string        Comma-separated list of grant types (required)
+  -h, --help                      help for create
+      --scopes string             Comma-separated list of scopes (optional; defaults to common WLCG scopes)
 ```
 
 ### Options inherited from parent commands

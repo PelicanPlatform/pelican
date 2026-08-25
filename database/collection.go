@@ -116,6 +116,17 @@ const (
 	ACLSubjectAuthenticated ACLSubjectType = "authenticated"
 )
 
+// IsReservedACLGroupName reports whether `name` is reserved by the ACL layer
+// rather than an ordinary, admin-governed group name: a sentinel target such as
+// AllAuthenticatedUsersACLGroup (anything starting with `@`), or a personal
+// target naming one user (PersonalACLGroupPrefix). No real group may take such
+// a name, and group names arriving from outside the local group system, above
+// all an external issuer's token, must be rejected when they match, rather than
+// passed on as authority they could be mistaken for.
+func IsReservedACLGroupName(name string) bool {
+	return strings.HasPrefix(name, "@") || strings.HasPrefix(name, PersonalACLGroupPrefix)
+}
+
 var (
 	ScopeToRole map[token_scopes.TokenScope][]AclRole = map[token_scopes.TokenScope][]AclRole{
 		token_scopes.Collection_Read:   {AclRoleRead, AclRoleWrite, AclRoleOwner},
@@ -1094,6 +1105,13 @@ const (
 	// created_by column. Treat as "we don't know" — not as a security
 	// claim about the account.
 	CreatorUnknown = "unknown"
+	// CreatorExternalExchange marks accounts auto-created when a token from
+	// a trusted external issuer was exchanged for a local one. Like
+	// CreatorSelfEnrolled the user enrolled themselves by authenticating,
+	// but the authentication happened at a foreign IdP, so these are kept
+	// distinguishable: an operator who mistrusts an external issuer after
+	// the fact needs to be able to find everything it enrolled.
+	CreatorExternalExchange = "external-exchange"
 )
 
 // Creator bundles the audit fields recorded at every record-creation
@@ -2635,6 +2653,8 @@ func LookupOrBootstrapUserWithCreator(db *gorm.DB, sub, issuer, displayName stri
 	if len(usernameCandidates) == 0 {
 		return nil, errors.New("at least one username candidate is required")
 	}
+	// The display name comes from the IdP's claims, which can hold anything.
+	displayName = SanitizeDisplayName(displayName)
 
 	// Existing identity → reuse the user, only refresh the human label.
 	//
@@ -2727,6 +2747,39 @@ func LookupOrBootstrapUserWithCreator(db *gorm.DB, sub, issuer, displayName stri
 		}
 	}
 	return nil, errors.New("could not allocate a unique username after exhausting candidates")
+}
+
+// PreviewBootstrapUsername reports the username LookupOrBootstrapUser would
+// give a new identity with these candidates, without creating anything. When
+// every candidate is taken, the real call adds a random suffix; the preview
+// shows that as "-????", which no username may contain, so the preview never
+// names an existing account.
+func PreviewBootstrapUsername(db *gorm.DB, usernameCandidates []string) (string, error) {
+	base := ""
+	for _, c := range usernameCandidates {
+		candidate := SanitizeIdentifier(c)
+		if candidate == "" {
+			continue
+		}
+		if base == "" {
+			base = candidate
+		}
+		var taken int64
+		if err := db.Model(&User{}).Where("username = ?", candidate).Count(&taken).Error; err != nil {
+			return "", err
+		}
+		if taken == 0 {
+			return candidate, nil
+		}
+	}
+	if base == "" {
+		return "user-????", nil
+	}
+	const maxBase = 64 - 1 - 4
+	if len(base) > maxBase {
+		base = base[:maxBase]
+	}
+	return base + "-????", nil
 }
 
 // tryCreateUser is a small wrapper around CreateUser that also stamps the

@@ -228,6 +228,23 @@ func TestLookupOrBootstrapUserReturnVisitReusesAccountAndRefreshesDisplayName(t 
 	assert.Equal(t, "Alice Renamed", second.DisplayName)
 }
 
+// TestLookupOrBootstrapUserSanitizesDisplayName: an IdP's display name is
+// stored only in a form ValidateDisplayName accepts, at enrollment and when a
+// later sign-in refreshes it.
+func TestLookupOrBootstrapUserSanitizesDisplayName(t *testing.T) {
+	db := setupCollectionTestDB(t)
+
+	u, err := LookupOrBootstrapUser(db, "alice@idp", "https://idp.example", "Alice\n\x1b[31mAdmin", []string{"alice"})
+	require.NoError(t, err)
+	assert.Equal(t, "Alice[31mAdmin", u.DisplayName)
+
+	long := strings.Repeat("é", 100) // 200 bytes
+	u, err = LookupOrBootstrapUser(db, "alice@idp", "https://idp.example", long, []string{"alice"})
+	require.NoError(t, err)
+	assert.NoError(t, ValidateDisplayName(u.DisplayName))
+	assert.Equal(t, strings.Repeat("é", 64), u.DisplayName)
+}
+
 func TestLookupOrBootstrapUserSanitizesAndWalksOnCollision(t *testing.T) {
 	db := setupCollectionTestDB(t)
 	const oidcIssuer = "https://idp.example"
@@ -705,6 +722,31 @@ func TestDeleteUserIdentityAllowsUnlinkWhenAnotherRemains(t *testing.T) {
 	remaining, err := ListUserIdentities(db, alice.ID)
 	require.NoError(t, err)
 	assert.Len(t, remaining, 1)
+}
+
+// TestLookupOrBootstrapUserWithCreatorStampsCreator verifies that accounts
+// enrolled through a path other than web login stay identifiable afterwards —
+// an operator who later mistrusts an external issuer needs to be able to find
+// everything it brought in.
+func TestLookupOrBootstrapUserWithCreatorStampsCreator(t *testing.T) {
+	db := setupCollectionTestDB(t)
+
+	creator := Creator{
+		UserID:       CreatorExternalExchange,
+		AuthMethod:   AuthMethodBearerJWT,
+		AuthMethodID: "issuer-row-id",
+	}
+	user, err := LookupOrBootstrapUserWithCreator(db, "kc-sub", "https://kc.example.org", "Bob",
+		[]string{"bob"}, creator)
+	require.NoError(t, err)
+	assert.Equal(t, CreatorExternalExchange, user.CreatedBy)
+	assert.Equal(t, "issuer-row-id", user.CreatorAuthMethodID)
+
+	// A return visit resolves the same account and does not re-stamp it.
+	again, err := LookupOrBootstrapUser(db, "kc-sub", "https://kc.example.org", "Bob", []string{"bob"})
+	require.NoError(t, err)
+	assert.Equal(t, user.ID, again.ID)
+	assert.Equal(t, CreatorExternalExchange, again.CreatedBy)
 }
 
 // TestDeleteUserFreesIdentityForReEnrollment is the regression for the orphaned-

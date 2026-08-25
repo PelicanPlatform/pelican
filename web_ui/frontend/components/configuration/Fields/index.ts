@@ -55,7 +55,8 @@ export type ParameterValue =
   | Export[]
   | PolicyDefinition[]
   | StorageDir[]
-  | TieringTarget[];
+  | TieringTarget[]
+  | ExternalIssuerConfig[];
 
 export type ParameterValueRecord = { [key: string]: ParameterValue };
 
@@ -175,6 +176,44 @@ export interface TieringTarget {
   lowwatermarkpercentage: number;
   adoptexisting: boolean;
   cold: boolean;
+}
+
+// One Issuer.ExternalIssuers (or Origin.Exports[*].ExternalIssuers) entry.
+// Every field but the two that name the issuer is optional, because the
+// server's default for an omitted field is not always its zero value.
+export interface ExternalIssuerConfig {
+  name: string;
+  issuerurl: string;
+  jwksurl?: string;
+  enabled?: boolean;
+  requiredaudiences?: string[];
+  allowanyaudience?: boolean;
+  requiredscopes?: string[];
+  requiredclaims?: ExternalIssuerRequiredClaim[];
+  allowedalgorithms?: string[];
+  subjectclaim?: string;
+  usernameclaims?: string[];
+  usernameprefix?: string;
+  autoenroll?: boolean;
+  groupclaim?: string;
+  groupmode?: string;
+  groupprefix?: string;
+  allowflatgroups?: boolean;
+  groupallowpatterns?: string[];
+  includelocalgroups?: boolean;
+  groupmappings?: ExternalIssuerGroupMapping[];
+  allowrefresh?: boolean;
+  maxtokenlifetimeseconds?: number;
+}
+
+export interface ExternalIssuerRequiredClaim {
+  claim: string;
+  value: string;
+}
+
+export interface ExternalIssuerGroupMapping {
+  external: string;
+  local: string;
 }
 
 export interface Path {

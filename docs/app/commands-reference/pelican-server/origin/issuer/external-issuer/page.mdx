@@ -1,0 +1,49 @@
+---
+title: pelican server origin issuer external issuer
+---
+
+## pelican-server origin issuer external-issuer
+
+Inspect trusted external issuers for token exchange (read-only)
+
+### Synopsis
+
+Inspect the external OAuth2/OIDC issuers this origin's embedded issuer will accept
+as the subject_token of an RFC 8693 token exchange.
+
+Trusted external issuers are defined in configuration
+(Origin.Exports[*].ExternalIssuers or the global Issuer.ExternalIssuers), not
+here — they are trust anchors and belong under change control. This command
+lists what is configured and offers two diagnostics: probe (fetch the issuer's
+discovery document and keys now) and dry-run (evaluate a sample token through
+the real decision path without issuing anything).
+
+A client must additionally be blessed for external exchange with
+  pelican-server origin issuer client update --id &lt;client&gt; --allow-external-exchange
+
+### Options
+
+```
+  -h, --help               help for external-issuer
+      --namespace string   Federation namespace prefix for the issuer (e.g. /data/analysis) (required)
+      --server string      Web URL of the Pelican origin server (e.g. https://my-origin:8447)
+      --token string       Path to a file containing an admin token (optional; generated automatically if omitted)
+```
+
+### Options inherited from parent commands
+
+```
+      --config string       config file (default is $HOME/.config/pelican/pelican.yaml)
+  -d, --debug               Enable debug log messages
+  -f, --federation string   Pelican federation to utilize
+      --json                output results in JSON format
+  -L, --log string          Specified log output file
+      --version             Print the version and exit
+```
+
+### SEE ALSO
+
+* [pelican-server origin issuer](/commands-reference/pelican-server/origin/issuer/)	 - Manage the origin's embedded OIDC token issuer
+* [pelican-server origin issuer external-issuer dry-run](/commands-reference/pelican-server/origin/issuer/external-issuer/dry-run/)	 - Evaluate a sample subject token without issuing anything
+* [pelican-server origin issuer external-issuer list](/commands-reference/pelican-server/origin/issuer/external-issuer/list/)	 - List the trusted external issuers configured for this namespace
+* [pelican-server origin issuer external-issuer probe](/commands-reference/pelican-server/origin/issuer/external-issuer/probe/)	 - Fetch an external issuer's discovery document and JWKS now

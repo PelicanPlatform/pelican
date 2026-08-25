@@ -19,6 +19,7 @@
 package issuer
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -119,6 +120,33 @@ func TestLocalIssuerTokensCarryUserID(t *testing.T) {
 
 	t.Run("device-flow", func(t *testing.T) {
 		tok := validateWLCGToken(t, deviceFlowAccessToken(t, ts), provider)
+		claim, ok := tok.Get(userIDClaim)
+		assert.True(t, ok)
+		assert.Equal(t, testUserID, claim)
+	})
+
+	// The local issuer's URL is not the one its namespace would derive, so
+	// this also checks that its own tokens take the local exchange path.
+	t.Run("token-exchange", func(t *testing.T) {
+		grants := []string{"authorization_code", "refresh_token", tokenExchangeGrantType}
+		_, err := provider.Storage().UpdateClient(context.Background(), testClientID, ClientUpdate{GrantTypes: &grants})
+		require.NoError(t, err)
+
+		_, tokens := authCodeTokens(t, ts)
+		resp, err := ts.Client().PostForm(ts.URL+"/api/v1.0/issuer/ns/test/ns/token", url.Values{
+			"grant_type":    {tokenExchangeGrantType},
+			"subject_token": {tokens["access_token"].(string)},
+			"client_id":     {testClientID},
+			"client_secret": {testSecret},
+		})
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		var body map[string]interface{}
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+		require.Equal(t, http.StatusOK, resp.StatusCode, "%v", body)
+
+		tok := validateWLCGToken(t, body["access_token"].(string), provider)
+		assert.Equal(t, provider.Issuer(), tok.Issuer())
 		claim, ok := tok.Get(userIDClaim)
 		assert.True(t, ok)
 		assert.Equal(t, testUserID, claim)

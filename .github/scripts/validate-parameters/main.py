@@ -39,6 +39,7 @@ VERIFIED_OBJECT_STRUCTURES = [
     "Cache.TieringTargets",
     "GeoIPOverrides",
     "Issuer.AuthorizationTemplates",
+    "Issuer.ExternalIssuers",
     "Issuer.OIDCAuthenticationRequirements",
     "LocalCache.StorageDirs",
     "Origin.PStoreStorageDirs",

@@ -11,6 +11,8 @@ import {
   DurationField,
   Export,
   ExportForm,
+  ExternalIssuerConfig,
+  ExternalIssuerForm,
   GeoIPOverride,
   GeoIPOverrideForm,
   Institution,
@@ -202,6 +204,17 @@ const Field = ({
               value={value as Export[]}
               Form={ExportForm}
               keyGetter={(v) => v.federationprefix}
+            />
+          );
+        case 'ExternalIssuers':
+          return (
+            <ObjectField
+              focused={focused}
+              onChange={handleChange<ExternalIssuerConfig[]>}
+              name={name}
+              value={value as ExternalIssuerConfig[]}
+              Form={ExternalIssuerForm}
+              keyGetter={(v) => v.name}
             />
           );
         case 'PolicyDefinitions':
