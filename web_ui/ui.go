@@ -880,6 +880,10 @@ func registerCommonEndpoints(routerGroup *gin.RouterGroup) error {
 		userRouterGroup.GET("/:id/identities", handleListUserIdentities)
 		userRouterGroup.POST("/:id/identities", AdminAuthHandler, handleAddUserIdentity)
 		userRouterGroup.DELETE("/:id/identities/:identityId", AdminAuthHandler, handleDeleteUserIdentity)
+		// Adoption moves an EXISTING identity between accounts to fix a
+		// mis-enrollment; it hands the target's login to the identity's holder
+		// just as adding one does, so it is gated the same way.
+		userRouterGroup.POST("/:id/identities/adopt", AdminAuthHandler, handleAdoptUserIdentity)
 	}
 
 	// Self-service endpoints for any authenticated user. These never accept a

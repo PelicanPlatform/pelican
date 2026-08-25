@@ -1828,6 +1828,19 @@ definitions:
       updatedAt:
         type: string
         format: date-time
+  AdoptUserIdentityReq:
+    type: object
+    description: >-
+      The identity to move onto this user, taken from whichever account
+      currently holds it.
+    required:
+      - sub
+      - issuer
+    properties:
+      sub:
+        type: string
+      issuer:
+        type: string
   Me:
     description: >-
       The calling user's own record (returned by GET /me). Identical
@@ -8233,6 +8246,68 @@ paths:
             $ref: "#/definitions/ErrorModelV2"
         "404":
           description: Scope was not directly granted to this user
+          schema:
+            $ref: "#/definitions/ErrorModelV2"
+        "500":
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/ErrorModelV2"
+  /users/{id}/identities/adopt:
+    post:
+      tags:
+        - users
+      summary: Adopt an identity onto a user
+      description: >-
+        `Admin privilege Required`, as for adding or removing an identity:
+        moving an identity onto an account lets its holder sign in as that account.
+        Moves an existing `(sub, issuer)` identity onto this user, taking it
+        from whichever account currently holds it.
+
+
+        This is the correction path for a mis-enrollment — most often an account
+        that auto-enrolled from an external issuer when it should have been a
+        link to the person's existing account. It is a single-row update, not a
+        delete: the losing account keeps everything it owns.
+      consumes:
+        - application/json
+      produces:
+        - application/json
+      parameters:
+        - in: path
+          name: id
+          type: string
+          required: true
+          description: The user that should end up holding the identity
+        - in: body
+          name: body
+          required: true
+          schema:
+            $ref: "#/definitions/AdoptUserIdentityReq"
+      responses:
+        "200":
+          description: The moved identity
+          schema:
+            $ref: "#/definitions/UserIdentity"
+        "400":
+          description: The body is missing sub or issuer
+          schema:
+            $ref: "#/definitions/ErrorModelV2"
+        "404":
+          description: No such user, or no account holds that identity
+          schema:
+            $ref: "#/definitions/ErrorModelV2"
+        "401":
+          description: Authentication required
+          schema:
+            $ref: "#/definitions/ErrorModelV2"
+        "403":
+          description: The caller is not a system admin
+          schema:
+            $ref: "#/definitions/ErrorModelV2"
+        "409":
+          description: >-
+            The target user already has an identity at that issuer, or the move would
+            attach an identity to the built-in admin or take its internal identity away
           schema:
             $ref: "#/definitions/ErrorModelV2"
         "500":
