@@ -26,7 +26,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -255,7 +254,7 @@ var writeToOutBufPool = sync.Pool{
 // are uniformly distributed; XOR-ing with the block number produces a
 // collision probability of ~1/2^64 per pair — effectively zero.
 func ptCacheKey(h InstanceHash, block uint32) uint64 {
-	return binary.LittleEndian.Uint64([]byte(h)[:8]) ^ uint64(block)
+	return binary.LittleEndian.Uint64([]byte(h.hex[:8])) ^ uint64(block)
 }
 
 // chunkFileKey identifies a specific chunk file in the FD cache.
@@ -1101,26 +1100,19 @@ func (sm *StorageManager) invalidateObjectCaches(instanceHash InstanceHash, chun
 	}
 }
 
-// instanceHashPattern is the form of every instance hash the cache makes:
-// a SHA-256 digest in lowercase hex (see ParseInstanceHash).
-var instanceHashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
-
 // getObjectPathForDir returns the full path for an object in a specific
-// directory, or "" if the instance hash is not a well-formed one.
+// directory, or "" for the zero hash.
 //
-// Every instance hash is a digest the cache computed itself, so a malformed
-// one should never reach here; but the hash names the object's file, and a
-// path built from anything else -- a name with a separator or "..", say --
-// could reach outside the storage directory.  So it is checked where every
-// object path is made, and callers treat "" as a path that cannot be used.
+// The hash names the object's file, so a path built from anything but a
+// well-formed hash -- a name with a separator or "..", say -- could reach
+// outside the storage directory.  InstanceHash guarantees the form of every
+// non-zero hash; the zero one names no file, and callers treat "" as a path
+// that cannot be used.
 func (sm *StorageManager) getObjectPathForDir(storageID StorageID, instanceHash InstanceHash) string {
-	if !instanceHashPattern.MatchString(string(instanceHash)) {
+	if instanceHash.IsZero() {
 		return ""
 	}
 	rel := GetInstanceStoragePath(instanceHash)
-	if strings.Contains(rel, "..") {
-		return ""
-	}
 	dir, ok := sm.dirs[storageID]
 	if !ok {
 		// Fallback to first dir (should not happen in practice)

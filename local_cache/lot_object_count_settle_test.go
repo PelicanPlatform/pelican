@@ -20,7 +20,6 @@ package local_cache
 
 import (
 	"context"
-	"fmt"
 	"testing"
 
 	log "github.com/sirupsen/logrus"
@@ -151,7 +150,7 @@ func BenchmarkMetadataCreateDelete(b *testing.B) {
 			defer cdb.Close()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				hash := InstanceHash(fmt.Sprintf("%064x", i))
+				hash := testInstanceHash(i)
 				meta := &CacheMetadata{StorageID: 1, NamespaceID: NamespaceID(1 + i%8), ContentLength: 100}
 				if err := cdb.SetMetadata(hash, meta); err != nil {
 					b.Fatal(err)

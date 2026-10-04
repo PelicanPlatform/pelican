@@ -30,7 +30,7 @@ import (
 // that was already complete.
 func TestFinishedDownloadIsNotInProgress(t *testing.T) {
 	pc := &PersistentCache{activeDownloads: make(map[ObjectHash]*persistentDownload)}
-	const hash = ObjectHash("object")
+	hash := ComputeObjectHash([]byte("salt"), "pelican://example.com/object")
 	assert.False(t, pc.downloadInProgress(hash), "no download")
 
 	dl := &persistentDownload{completionDone: make(chan struct{})}

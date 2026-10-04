@@ -94,7 +94,7 @@ func requireVersion2Records(t *testing.T, baseDir string) map[string]string {
 		assert.NotContains(t, fields, "cold", "object %s still names a kept cold copy", hash)
 		var meta CacheMetadata
 		require.NoError(t, msgpack.Unmarshal([]byte(val), &meta))
-		if state, ok := records[string(StateKey(InstanceHash(hash)))]; ok && !meta.Completed.IsZero() {
+		if state, ok := records[string(StateKey(mustInstanceHash(hash)))]; ok && !meta.Completed.IsZero() {
 			blocks := roaring.New()
 			require.NoError(t, blocks.UnmarshalBinary([]byte(state)))
 			assert.Equal(t, uint64(CalculateBlockCount(meta.ContentLength)), blocks.GetCardinality(),
@@ -162,7 +162,7 @@ func TestDowngradeSchemaCache(t *testing.T) {
 	require.NoError(t, pc.db.AddUsage(env.tierID, nsID, -size))
 	require.NoError(t, pc.db.AddUsage(goneTarget, nsID, size))
 	resident := env.putColdObject(t, "/test/cold/resident.bin", data)
-	local := InstanceHash(fmt.Sprintf("%064d", 7))
+	local := testInstanceHash(7)
 	storeTestObject(t, env.ctx, pc.storage, local, data, env.diskID, pc.getNamespaceID(t.Context(), path))
 	// Left over from a promotion that ended without its record being cleared.
 	require.NoError(t, pc.db.SetTierPromoteIntent(local))
@@ -188,7 +188,7 @@ func TestDowngradeSchemaCache(t *testing.T) {
 	assert.NoFileExists(t, files[partial])
 	assert.NoFileExists(t, files[lost])
 	for key := range after {
-		assert.NotContains(t, key, string(lost), "a record of the removed object is left")
+		assert.NotContains(t, key, lost.String(), "a record of the removed object is left")
 	}
 	// The partly promoted object is on its cold target again, as eviction
 	// leaves it, and charged there only.
@@ -207,7 +207,7 @@ func TestDowngradeSchemaCache(t *testing.T) {
 	assert.Zero(t, decodeUsage([]byte(after[string(UsageKey(goneTarget, nsID))])))
 	for _, hash := range []InstanceHash{resident, local} {
 		for key, val := range before {
-			if strings.Contains(key, string(hash)) && !strings.HasPrefix(key, PrefixTierPromote) {
+			if strings.Contains(key, hash.String()) && !strings.HasPrefix(key, PrefixTierPromote) {
 				assert.Equal(t, val, after[key], "%s was rewritten", key)
 			}
 		}

@@ -181,7 +181,7 @@ func TestWriteBlocksIsFenced(t *testing.T) {
 // writers have left.
 func TestWriteFenceOrdersAWriteAgainstADeletion(t *testing.T) {
 	fs := newInstanceFences()
-	const h = InstanceHash("h")
+	h := namedInstanceHash("h")
 	before := fs.join(h)
 	release := fs.exclude(h)
 	release(true)
@@ -214,7 +214,7 @@ func TestWriteFenceOrdersAWriteAgainstADeletion(t *testing.T) {
 // hash may name a new one -- without fencing off the new instance's writers.
 func TestExcludeAsShutsOutOnlyTheWritersInstance(t *testing.T) {
 	fs := newInstanceFences()
-	const h = InstanceHash("h")
+	h := namedInstanceHash("h")
 	w := fs.join(h)
 	release := fs.excludeAs(w)
 	require.NotNil(t, release)
@@ -236,7 +236,7 @@ func TestExcludeAsShutsOutOnlyTheWritersInstance(t *testing.T) {
 // and drop it.  A deletion after the move ends both, also for a clone.
 func TestWriteFenceMoveEndsTheLocalLifeOnly(t *testing.T) {
 	fs := newInstanceFences()
-	const h = InstanceHash("h")
+	h := namedInstanceHash("h")
 	w := fs.join(h)
 	defer w.leave()
 	fs.excludeForMove(h)(false)
@@ -384,7 +384,7 @@ func TestMergeExistingMetadataMergesOnlyIntoARecord(t *testing.T) {
 	require.NoError(t, err)
 	assert.WithinDuration(t, now, meta.DataVerified, time.Second)
 
-	const absent = InstanceHash("absent")
+	absent := namedInstanceHash("absent")
 	found, err = env.db.MergeExistingMetadata(absent, &CacheMetadata{DataVerified: now})
 	require.NoError(t, err)
 	assert.False(t, found)
@@ -414,7 +414,7 @@ func TestNewBlockWriterMakesNoFileForADeletedObject(t *testing.T) {
 func TestAppendWriterWritesNothingIntoARefetch(t *testing.T) {
 	_, sm := newAppendTestStorage(t, 1)
 	sizeCode := BytesToChunkSizeCode(2 * 1024 * 1024)
-	hash := InstanceHash(randomHexForTest(t, 32))
+	hash := randomInstanceHash(t)
 	data := make([]byte, 4*BlockDataSize)
 	for i := range data {
 		data[i] = byte(i % 251)
@@ -452,7 +452,7 @@ func TestAppendWriterWritesNothingIntoARefetch(t *testing.T) {
 func TestAppendWriterFinalizesNothingOfARefetch(t *testing.T) {
 	_, sm := newAppendTestStorage(t, 1)
 	sizeCode := BytesToChunkSizeCode(2 * 1024 * 1024)
-	hash := InstanceHash(randomHexForTest(t, 32))
+	hash := randomInstanceHash(t)
 	data := make([]byte, 2*BlockDataSize)
 
 	w, err := sm.NewAppendWriter(t.Context(), hash, NamespaceID(1), sizeCode)
@@ -572,7 +572,7 @@ func TestAReaderCachesNoDescriptorOfADeletedFile(t *testing.T) {
 func TestAutoRepairClearsNothingOfARefetch(t *testing.T) {
 	env := newTornBlockEnv(t, tornObjectBlocks*BlockDataSize-17)
 	env.writeWhole(t)
-	_, err := NewChaosInjector(env.db, env.storage).CorruptBlock("", "", string(env.hash), 1, 0)
+	_, err := NewChaosInjector(env.db, env.storage).CorruptBlock("", "", env.hash.String(), 1, 0)
 	require.NoError(t, err)
 
 	rr, err := NewRangeReader(env.storage, env.hash, 0, -1, func(context.Context, uint32, uint32) error {
@@ -614,25 +614,29 @@ func TestAutoRepairClearsNothingOfARefetch(t *testing.T) {
 // TestObjectPathsOnlyFromWellFormedHashes checks that an object's path is
 // built only from a well-formed instance hash -- 64 lowercase hex digits,
 // as the cache computes them -- so that no other string can name a file,
-// let alone one outside the storage directory, and that creating an object
-// under any other hash fails.
+// let alone one outside the storage directory.  InstanceHash makes that a
+// type guarantee: no other string can become one, and the zero hash names
+// no file, so creating an object under it fails.
 func TestObjectPathsOnlyFromWellFormedHashes(t *testing.T) {
 	env := newTornBlockEnv(t, tornObjectBlocks*BlockDataSize-17)
-	good := InstanceHash(strings.Repeat("ab", 32))
+	good := mustInstanceHash(strings.Repeat("ab", 32))
 	assert.NotEmpty(t, env.storage.getObjectPathForDir(env.diskID(), good))
-	for _, bad := range []InstanceHash{
+	for _, bad := range []string{
 		"",
 		"../../../../etc/passwd",
-		InstanceHash("../" + strings.Repeat("a", 61)),
-		InstanceHash(strings.Repeat("a", 63)),
-		InstanceHash(strings.Repeat("A", 64)),
-		InstanceHash(strings.Repeat("a", 62) + "/x"),
+		"../" + strings.Repeat("a", 61),
+		strings.Repeat("a", 63),
+		strings.Repeat("A", 64),
+		strings.Repeat("a", 62) + "/x",
 	} {
-		require.Empty(t, env.storage.getObjectPathForDir(env.diskID(), bad), "%q", bad)
-		assert.Empty(t, env.storage.getChunkPath(env.diskID(), bad, 2), "%q", bad)
-		_, err := env.storage.InitDiskStorage(context.Background(), bad, 100, env.diskID(), 1)
+		_, err := ParseInstanceHash(bad)
 		assert.Error(t, err, "%q", bad)
 	}
+	var zero InstanceHash
+	require.Empty(t, env.storage.getObjectPathForDir(env.diskID(), zero))
+	assert.Empty(t, env.storage.getChunkPath(env.diskID(), zero, 2))
+	_, err := env.storage.InitDiskStorage(context.Background(), zero, 100, env.diskID(), 1)
+	assert.Error(t, err)
 }
 
 // TestCachingADescriptorReleasesTheOneItReplaces checks that caching a

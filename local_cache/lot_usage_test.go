@@ -21,7 +21,6 @@ package local_cache
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"testing"
 	"time"
@@ -234,7 +233,7 @@ func TestTrimObjectCapsEvicts(t *testing.T) {
 // found by the LRU walk.
 func instanceHashForTest(label string) InstanceHash {
 	sum := sha256.Sum256([]byte(label))
-	return InstanceHash(hex.EncodeToString(sum[:]))
+	return InstanceHashFromSHA256(sum)
 }
 
 // TestTrimObjectCapsZeroCapIsNoOp pins the guard that keeps a non-positive

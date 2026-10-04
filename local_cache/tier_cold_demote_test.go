@@ -20,7 +20,6 @@ package local_cache
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"testing"
 
@@ -41,8 +40,8 @@ func TestColdTierSkipsDemotionOfAnObjectReadSince(t *testing.T) {
 	env := newMemTierEnvWith(t, ctx, coldEnvConfig(),
 		EvictionDirConfig{MaxSize: 64 * 1024, HighWaterPercentage: 90, LowWaterPercentage: 50})
 	nsID := NamespaceID(1)
-	hashes := []InstanceHash{InstanceHash(fmt.Sprintf("%064d", 31)), InstanceHash(fmt.Sprintf("%064d", 32)),
-		InstanceHash(fmt.Sprintf("%064d", 33))}
+	hashes := []InstanceHash{testInstanceHash(31), testInstanceHash(32),
+		testInstanceHash(33)}
 	for _, h := range hashes {
 		storeLRUObject(t, ctx, env, h, coldTestData(20*1024), nsID)
 	}
@@ -73,8 +72,8 @@ func TestColdTierFullTargetMeansDeletion(t *testing.T) {
 	env := newMemTierEnvWith(t, ctx, cfg,
 		EvictionDirConfig{MaxSize: 64 * 1024, HighWaterPercentage: 90, LowWaterPercentage: 50})
 	nsID := NamespaceID(1)
-	hashes := []InstanceHash{InstanceHash(fmt.Sprintf("%064d", 41)), InstanceHash(fmt.Sprintf("%064d", 42)),
-		InstanceHash(fmt.Sprintf("%064d", 43))}
+	hashes := []InstanceHash{testInstanceHash(41), testInstanceHash(42),
+		testInstanceHash(43)}
 	for _, h := range hashes {
 		storeLRUObject(t, ctx, env, h, coldTestData(20*1024), nsID)
 	}
@@ -120,7 +119,7 @@ func TestColdTierDemotionFencesALocalWriter(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	env := newMemTierEnvWith(t, ctx, coldEnvConfig(), EvictionDirConfig{MaxSize: 1 << 30})
-	hash := InstanceHash(fmt.Sprintf("%064d", 51))
+	hash := testInstanceHash(51)
 	data := coldTestData(3*BlockDataSize + 100)
 	storeLRUObject(t, ctx, env, hash, data, 1)
 	// Just as the upload has read the object, blocks 0 and 1 are found
@@ -158,7 +157,7 @@ func TestColdTierDeferredReleaseKeepsTheFilesOfARefetch(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	env := newMemTierEnvWith(t, ctx, coldEnvConfig(), EvictionDirConfig{MaxSize: 1 << 30})
-	hash := InstanceHash(fmt.Sprintf("%064d", 52))
+	hash := testInstanceHash(52)
 	data := coldTestData(3*BlockDataSize + 100)
 	storeLRUObject(t, ctx, env, hash, data, 1)
 
@@ -207,8 +206,8 @@ func TestColdTierCreditsADemotionUntilItsLocalCopyIsReleased(t *testing.T) {
 	env := newMemTierEnvWith(t, ctx, coldEnvConfig(),
 		EvictionDirConfig{MaxSize: 64 * 1024, HighWaterPercentage: 70, LowWaterPercentage: 65})
 	nsID := NamespaceID(1)
-	hashes := []InstanceHash{InstanceHash(fmt.Sprintf("%064d", 81)), InstanceHash(fmt.Sprintf("%064d", 82)),
-		InstanceHash(fmt.Sprintf("%064d", 83))}
+	hashes := []InstanceHash{testInstanceHash(81), testInstanceHash(82),
+		testInstanceHash(83)}
 	for _, h := range hashes {
 		storeLRUObject(t, ctx, env, h, coldTestData(20*1024), nsID)
 	}
@@ -275,8 +274,8 @@ func TestColdTierRetriedPassQueuesNoSecondBatch(t *testing.T) {
 	defer cancel()
 	env := newMemTierEnvWith(t, ctx, coldEnvConfig(), EvictionDirConfig{MaxSize: 1 << 30})
 	nsID := NamespaceID(1)
-	small := InstanceHash(fmt.Sprintf("%064d", 91))
-	large := []InstanceHash{InstanceHash(fmt.Sprintf("%064d", 92)), InstanceHash(fmt.Sprintf("%064d", 93))}
+	small := testInstanceHash(91)
+	large := []InstanceHash{testInstanceHash(92), testInstanceHash(93)}
 	// The small object is deleted, so that the transaction writes something
 	// and can conflict.
 	storeLRUObject(t, ctx, env, small, coldTestData(500), nsID)
@@ -304,7 +303,7 @@ func TestEvictionThatDoesNotCommitRefundsNothing(t *testing.T) {
 	defer cancel()
 	env := newMemTierEnvWith(t, ctx, coldEnvConfig(), EvictionDirConfig{MaxSize: 1 << 30})
 	nsID := NamespaceID(1)
-	hash := InstanceHash(fmt.Sprintf("%064d", 94))
+	hash := testInstanceHash(94)
 	storeLRUObject(t, ctx, env, hash, coldTestData(20*1024), nsID)
 	before, err := env.db.GetUsage(env.diskID, nsID)
 	require.NoError(t, err)

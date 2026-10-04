@@ -20,7 +20,6 @@ package local_cache
 
 import (
 	"context"
-	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"net/url"
@@ -254,16 +253,17 @@ type tierInodeEntry struct {
 	hash [32]byte
 }
 
-// lookup returns the object whose file is id, or "" if the listing had none.
+// lookup returns the object whose file is id, or the zero hash if the
+// listing had none.
 func (x tierInodeIndex) lookup(id tierFileID) InstanceHash {
 	i := sort.Search(len(x), func(i int) bool {
 		e := x[i].id
 		return e.dev > id.dev || e.dev == id.dev && e.ino >= id.ino
 	})
 	if i < len(x) && x[i].id == id {
-		return InstanceHash(hex.EncodeToString(x[i].hash[:]))
+		return InstanceHashFromSHA256(x[i].hash)
 	}
-	return ""
+	return InstanceHash{}
 }
 
 // buildTierInodeIndex lists a target's objects tree.
@@ -272,14 +272,11 @@ func buildTierInodeIndex(ctx context.Context, target *tierTarget) (tierInodeInde
 	err := target.names.b.listObjects(ctx, func(key string, info fs.FileInfo) error {
 		hash := target.hashFromKey(key)
 		id, ok := tierFileIDOf(info)
-		if hash == "" || !ok {
+		if hash.IsZero() || !ok {
 			return nil // the identity or probe object, or a platform without inodes
 		}
-		e := tierInodeEntry{id: id}
-		if n, err := hex.Decode(e.hash[:], []byte(hash)); err != nil || n != len(e.hash) {
-			return nil
-		}
-		x = append(x, e)
+		digest, _ := hash.sha256() // cannot fail for a non-zero hash
+		x = append(x, tierInodeEntry{id: id, hash: digest})
 		return nil
 	})
 	if err != nil {
@@ -450,11 +447,11 @@ func (v *tierNameView) objectFile(hash InstanceHash, key string) (tierObjectFile
 }
 
 // ownerLocked returns the object whose file info is, as far as the running
-// sweep can tell, or "" -- always "" outside a sweep.
+// sweep can tell, or the zero hash -- always the zero hash outside a sweep.
 func (v *tierNameView) ownerLocked(info fs.FileInfo) InstanceHash {
 	id, ok := tierFileIDOf(info)
 	if !ok {
-		return ""
+		return InstanceHash{}
 	}
 	if hash, ok := v.linked[id]; ok {
 		return hash
@@ -646,7 +643,7 @@ func (sm *StorageManager) placeNameLocked(target *tierTarget, name string, obj t
 		if os.SameFile(info, obj.info) {
 			return false, nil
 		}
-		if owner := v.ownerLocked(info); owner != "" && owner != obj.hash &&
+		if owner := v.ownerLocked(info); !owner.IsZero() && owner != obj.hash &&
 			sm.judgeName(target, name, owner).verdict == linkKeep {
 			return false, errors.Errorf("%s already names another object", name)
 		}
@@ -726,13 +723,13 @@ type tierNameJudgement struct {
 }
 
 // judgeName decides whether linkPath, a link to the object hash, belongs in
-// the view, and if so what it is to the object.  hash is "" for a file that
-// is no known object's.
+// the view, and if so what it is to the object.  hash is the zero hash for a
+// file that is no known object's.
 func (sm *StorageManager) judgeName(target *tierTarget, linkPath string, hash InstanceHash) tierNameJudgement {
 	remove := tierNameJudgement{verdict: linkRemove}
 	undecided := tierNameJudgement{verdict: linkKeep}
 	v := target.names
-	if !v.enabled || hash == "" {
+	if !v.enabled || hash.IsZero() {
 		return remove
 	}
 	meta, err := sm.db.GetMetadata(hash)
@@ -800,18 +797,17 @@ var errTierNamesPageFull = errors.New("page full")
 type hashSet map[[32]byte]struct{}
 
 func (s hashSet) add(h InstanceHash) {
-	var k [32]byte
-	if n, err := hex.Decode(k[:], []byte(h)); err == nil && n == len(k) {
+	if k, ok := h.sha256(); ok {
 		s[k] = struct{}{}
 	}
 }
 
 func (s hashSet) has(h InstanceHash) bool {
-	var k [32]byte
-	if n, err := hex.Decode(k[:], []byte(h)); err != nil || n != len(k) {
+	k, ok := h.sha256()
+	if !ok {
 		return false
 	}
-	_, ok := s[k]
+	_, ok = s[k]
 	return ok
 }
 

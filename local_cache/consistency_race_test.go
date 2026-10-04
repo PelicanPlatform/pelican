@@ -53,7 +53,7 @@ func TestMetadataScanSparesAFileItsObjectMovedTo(t *testing.T) {
 	require.Len(t, ids, 2)
 	from, to := ids[0], ids[1]
 
-	hash := InstanceHash(fmt.Sprintf("%064d", 5))
+	hash := mustInstanceHash(fmt.Sprintf("%064d", 5))
 	require.NoError(t, db.SetMetadata(hash, &CacheMetadata{
 		ContentLength: 100,
 		NamespaceID:   1,
@@ -118,7 +118,7 @@ func oldFile(t *testing.T, path string) {
 // the last, and a repair completes the object again.
 func TestMetadataScanSparesTheFilesOfAYoungEntry(t *testing.T) {
 	ctx, db, storage, a, _ := scanEnv(t)
-	hash := InstanceHash(strings.Repeat("f", 64)) // the last entry in key order
+	hash := mustInstanceHash(strings.Repeat("f", 64)) // the last entry in key order
 	require.NoError(t, db.SetMetadata(hash, &CacheMetadata{
 		ContentLength: 100, NamespaceID: 1, StorageID: a, Completed: time.Now(),
 	}))
@@ -136,7 +136,7 @@ func TestMetadataScanSparesTheFilesOfAYoungEntry(t *testing.T) {
 // object's record expects in that directory.
 func TestMetadataScanKeepsTheChunksAnEntryExpects(t *testing.T) {
 	ctx, db, storage, a, b := scanEnv(t)
-	hash := InstanceHash(strings.Repeat("3", 64))
+	hash := mustInstanceHash(strings.Repeat("3", 64))
 	require.NoError(t, db.SetMetadata(hash, &CacheMetadata{
 		ContentLength:  3 << 20,
 		NamespaceID:    1,
@@ -167,7 +167,7 @@ func TestMetadataScanRemovesEveryChunkOfAnOrphan(t *testing.T) {
 	ctx, db, storage, a, b := scanEnv(t)
 
 	// No record at all: a base file and chunks 1 and 10 in A, chunk 2 in B.
-	orphan := InstanceHash(strings.Repeat("1", 64))
+	orphan := mustInstanceHash(strings.Repeat("1", 64))
 	orphanFiles := []string{
 		storage.getChunkPath(a, orphan, 0),
 		storage.getChunkPath(a, orphan, 1),
@@ -176,7 +176,7 @@ func TestMetadataScanRemovesEveryChunkOfAnOrphan(t *testing.T) {
 	}
 
 	// A record that puts both chunks in B, and a stale copy of both in A.
-	moved := InstanceHash(strings.Repeat("2", 64))
+	moved := mustInstanceHash(strings.Repeat("2", 64))
 	require.NoError(t, db.SetMetadata(moved, &CacheMetadata{
 		ContentLength:  3 << 20,
 		NamespaceID:    1,

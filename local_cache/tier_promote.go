@@ -282,7 +282,7 @@ func (pc *PersistentCache) finishPromotionForWholeRead(res *objectResolution, wh
 // returns its new metadata.  Concurrent callers for one object share one
 // promotion.
 func (p *tierPromoter) promote(hash InstanceHash, target *tierTarget, whole bool) (*CacheMetadata, error) {
-	v, err, _ := p.flips.Do(string(hash), func() (any, error) {
+	v, err, _ := p.flips.Do(hash.String(), func() (any, error) {
 		return p.flip(hash, target)
 	})
 	if err != nil {
