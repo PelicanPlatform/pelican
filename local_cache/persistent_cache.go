@@ -1099,13 +1099,20 @@ func (pc *PersistentCache) Close() error {
 		pc.tierUploader.Stop()
 	}
 
-	// 6. Stop the storage manager (TTL cache eviction goroutine) and close
+	// 6. Stop the eviction loop and wait for it: a pass deletes records
+	//    before files, and the files cannot be removed once the storage
+	//    manager has closed its directories.
+	if pc.eviction != nil {
+		pc.eviction.Stop()
+	}
+
+	// 7. Stop the storage manager (TTL cache eviction goroutine) and close
 	//    the tiering targets.
 	if pc.storage != nil {
 		pc.storage.Close()
 	}
 
-	// 7. Close database.
+	// 8. Close database.
 	if pc.db != nil {
 		if err := pc.db.Close(); err != nil {
 			log.Warnf("Error closing cache database: %v", err)
@@ -1214,13 +1221,12 @@ func (pc *PersistentCache) resolveObject(
 			return nil, errors.Wrap(err, "failed to check cache")
 		}
 		// An object whose storage no longer exists -- most plausibly one left
-		// behind by a bucket that has since been removed from the
-		// configuration -- is a miss, not something to look for on disk.  Its
-		// storage ID resolves to no directory, and treating it as a hit would
-		// send the read to an arbitrary one.
-		if meta != nil && !pc.storage.storageIsResolvable(meta.StorageID) {
-			log.Warnf("Cached object %s names storage %d, which is not configured; treating as a miss",
-				instanceHash, meta.StorageID)
+		// behind by a directory or bucket that has since been removed from
+		// the configuration, possibly holding only some of its chunks -- is
+		// a miss, not something to read: see objectIsResolvable.
+		if meta != nil && !pc.storage.objectIsResolvable(meta) {
+			log.Warnf("Cached object %s is stored (in whole or part) on storage that is not configured; treating as a miss",
+				instanceHash)
 			meta = nil
 		}
 	}

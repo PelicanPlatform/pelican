@@ -144,6 +144,11 @@ type EvictionManager struct {
 	rrIndex      atomic.Int64
 	rrLastUpdate atomic.Int64 // UnixMilli of last rebuild
 
+	// stopLoop and loopDone let Stop end the eviction loop and wait for
+	// it; both are set by Start.
+	stopLoop context.CancelFunc
+	loopDone chan struct{}
+
 	// Eviction control
 	evictMu         sync.Mutex
 	evicting        bool
@@ -278,9 +283,26 @@ func (em *EvictionManager) Start(ctx context.Context, egrp *errgroup.Group) {
 	// Initialize per-directory usage counters from database
 	em.recalculateDirUsage()
 
+	loopCtx, stop := context.WithCancel(ctx)
+	em.stopLoop = stop
+	em.loopDone = make(chan struct{})
 	egrp.Go(func() error {
-		return em.evictionLoop(ctx)
+		defer close(em.loopDone)
+		return em.evictionLoop(loopCtx)
 	})
+}
+
+// Stop ends the eviction loop and waits for it, including any pass it is in
+// the middle of.  The owner calls it before closing the storage manager: a
+// pass deletes an object's records before its files, so files removed after
+// the storage directories are closed would be left behind as orphans.  Safe
+// to call more than once, and without Start.
+func (em *EvictionManager) Stop() {
+	if em.stopLoop == nil {
+		return
+	}
+	em.stopLoop()
+	<-em.loopDone
 }
 
 // appendReclaimInterval is how often the janitor looks for objects left

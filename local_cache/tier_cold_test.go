@@ -164,7 +164,7 @@ func TestColdTierDemotesOnEviction(t *testing.T) {
 		}
 		assert.Equal(t, env.tierID, meta.StorageID, "object %d should be on the cold target", i)
 		require.NotNil(t, meta.Remote)
-		_, statErr := os.Stat(env.storage.getObjectPathForDir(env.diskID, h))
+		_, statErr := os.Stat(env.storage.chunkFilePath(env.diskID, h, 0))
 		assert.True(t, os.IsNotExist(statErr), "the local copy of a demoted object is released")
 
 		rc, err := env.target.openStream(ctx, h, 0, meta.Remote)
@@ -887,7 +887,7 @@ func TestColdTierNoPingPong(t *testing.T) {
 		assert.Equal(t, env.tierID, meta.StorageID, "eviction points the object back at its cold copy")
 		assert.Equal(t, before.Remote, meta.Remote)
 		assert.Nil(t, meta.ColdCopy)
-		_, statErr := os.Stat(env.pc.storage.getObjectPathForDir(env.diskID, hash))
+		_, statErr := os.Stat(env.pc.storage.chunkFilePath(env.diskID, hash, 0))
 		assert.True(t, os.IsNotExist(statErr), "the local copy is released")
 		assert.Zero(t, env.usage(t, env.diskID, path))
 		assert.Equal(t, fileSize, env.usage(t, env.tierID, path))
@@ -1048,7 +1048,7 @@ func TestColdTierDeclinesPromotionWhileTheOldCopyIsHeld(t *testing.T) {
 	hash := pc.db.InstanceHash("etag-"+path, pc.db.ObjectHash(pc.normalizePath(path)))
 	unpin := pc.storage.PinObject(hash) // a reader of the local copy
 	require.Equal(t, hash, env.putColdObject(t, path, data))
-	oldFile := pc.storage.getObjectPathForDir(env.diskID, hash)
+	oldFile := pc.storage.chunkFilePath(env.diskID, hash, 0)
 	held, err := os.ReadFile(oldFile)
 	require.NoError(t, err, "the old local copy waits for its reader")
 	intent, err := pc.db.GetTierUploadIntent(hash)
@@ -1420,7 +1420,7 @@ func TestColdTierQueuedFillAfterDemotionWritesNothing(t *testing.T) {
 	meta, err := env.pc.storage.GetMetadata(hash)
 	require.NoError(t, err)
 	assert.Equal(t, env.tierID, meta.StorageID)
-	_, statErr := os.Stat(env.pc.storage.getObjectPathForDir(env.diskID, hash))
+	_, statErr := os.Stat(env.pc.storage.chunkFilePath(env.diskID, hash, 0))
 	assert.True(t, os.IsNotExist(statErr), "no local file may be written for an object on the cold target")
 	assert.Zero(t, env.usage(t, env.diskID, path))
 

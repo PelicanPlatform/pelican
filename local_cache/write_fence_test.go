@@ -314,7 +314,7 @@ func raceRefetchAgainstFileDeletion(t *testing.T, env *tornBlockEnv, deleteObjec
 	meta, err := env.db.GetMetadata(env.hash)
 	require.NoError(t, err)
 	require.NotNil(t, meta, "the new instance's record")
-	_, err = os.Stat(env.storage.getObjectPathForDir(env.diskID(), env.hash))
+	_, err = os.Stat(env.storage.chunkFilePath(env.diskID(), env.hash, 0))
 	assert.NoError(t, err, "the new instance's file was deleted by the old instance's deletion")
 	assert.Zero(t, env.storage.fences.size())
 }
@@ -403,7 +403,7 @@ func TestNewBlockWriterMakesNoFileForADeletedObject(t *testing.T) {
 	}
 	_, err := env.storage.NewBlockWriter(env.hash, 0, nil, nil)
 	require.ErrorIs(t, err, errInstanceDeleted)
-	_, err = os.Stat(env.storage.getObjectPathForDir(env.diskID(), env.hash))
+	_, err = os.Stat(env.storage.chunkFilePath(env.diskID(), env.hash, 0))
 	assert.True(t, os.IsNotExist(err), "the deleted object's file was made again")
 	assert.Zero(t, env.storage.fences.size())
 }
@@ -620,7 +620,7 @@ func TestAutoRepairClearsNothingOfARefetch(t *testing.T) {
 func TestObjectPathsOnlyFromWellFormedHashes(t *testing.T) {
 	env := newTornBlockEnv(t, tornObjectBlocks*BlockDataSize-17)
 	good := mustInstanceHash(strings.Repeat("ab", 32))
-	assert.NotEmpty(t, env.storage.getObjectPathForDir(env.diskID(), good))
+	assert.NotEmpty(t, env.storage.chunkFilePath(env.diskID(), good, 0))
 	for _, bad := range []string{
 		"",
 		"../../../../etc/passwd",
@@ -633,10 +633,13 @@ func TestObjectPathsOnlyFromWellFormedHashes(t *testing.T) {
 		assert.Error(t, err, "%q", bad)
 	}
 	var zero InstanceHash
-	require.Empty(t, env.storage.getObjectPathForDir(env.diskID(), zero))
-	assert.Empty(t, env.storage.getChunkPath(env.diskID(), zero, 2))
+	require.Empty(t, env.storage.chunkFilePath(env.diskID(), zero, 0))
+	assert.Empty(t, env.storage.chunkFilePath(env.diskID(), zero, 2))
 	_, err := env.storage.InitDiskStorage(context.Background(), zero, 100, env.diskID(), 1)
 	assert.Error(t, err)
+	_, err = env.storage.statChunkFile(env.diskID(), zero, 0)
+	assert.Error(t, err)
+	assert.Error(t, env.storage.removeChunkFile(env.diskID(), zero, 0))
 }
 
 // TestCachingADescriptorReleasesTheOneItReplaces checks that caching a
@@ -648,7 +651,7 @@ func TestObjectPathsOnlyFromWellFormedHashes(t *testing.T) {
 func TestCachingADescriptorReleasesTheOneItReplaces(t *testing.T) {
 	env := newTornBlockEnv(t, tornObjectBlocks*BlockDataSize-17)
 	env.storage.fdCacheMaxSize = 1024
-	path := env.storage.getObjectPathForDir(env.diskID(), env.hash)
+	path := env.storage.chunkFilePath(env.diskID(), env.hash, 0)
 	key := chunkFileKey{instanceHash: env.hash, chunkIndex: 0}
 	open := func() *refCountedFile {
 		f, err := os.Open(path)
@@ -682,7 +685,7 @@ func TestCachingADescriptorReleasesTheOneItReplaces(t *testing.T) {
 func TestCloseClosesEveryCachedDescriptor(t *testing.T) {
 	env := newTornBlockEnv(t, tornObjectBlocks*BlockDataSize-17)
 	env.storage.fdCacheMaxSize = 1024
-	f, err := os.Open(env.storage.getObjectPathForDir(env.diskID(), env.hash))
+	f, err := os.Open(env.storage.chunkFilePath(env.diskID(), env.hash, 0))
 	require.NoError(t, err)
 	rc := newRefCountedFile(f)
 	env.storage.cacheFile(chunkFileKey{instanceHash: env.hash, chunkIndex: 0}, rc)

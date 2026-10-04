@@ -187,6 +187,7 @@ func TestTrimObjectCapsEvicts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("storage manager: %v", err)
 	}
+	t.Cleanup(sm.Close)
 
 	const bucket NamespaceID = 7
 	// Seed 9 real inline objects in the lot's bucket so the LRU index has
@@ -267,6 +268,7 @@ func TestTrimObjectCapsZeroCapIsNoOp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("storage manager: %v", err)
 	}
+	t.Cleanup(sm.Close)
 
 	const bucket NamespaceID = 7
 	for i := 0; i < 6; i++ {
@@ -634,6 +636,7 @@ func newObjectCapTestCache(t *testing.T, objCap int64) (*PersistentCache, *Cache
 	if err != nil {
 		t.Fatalf("storage manager: %v", err)
 	}
+	t.Cleanup(sm.Close)
 	return &PersistentCache{
 		db:           cdb,
 		lotMgr:       m,

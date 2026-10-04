@@ -170,7 +170,7 @@ func TestDowngradeSchemaCache(t *testing.T) {
 	require.Equal(t, 4*size, env.usage(t, env.diskID, path))
 	files := map[InstanceHash]string{}
 	for _, hash := range []InstanceHash{full, partial, lost, local} {
-		files[hash] = pc.storage.getObjectPathForDir(env.diskID, hash)
+		files[hash] = pc.storage.chunkFilePath(env.diskID, hash, 0)
 		require.FileExists(t, files[hash])
 	}
 	require.NoError(t, pc.Close())

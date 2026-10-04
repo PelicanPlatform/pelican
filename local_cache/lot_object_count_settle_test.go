@@ -92,6 +92,7 @@ func TestObjectCountsUnsettledAfterRunningWithoutLots(t *testing.T) {
 	egrp, _ := errgroup.WithContext(context.Background())
 	sm, err := NewStorageManager(cdb, []string{t.TempDir()}, 0, egrp)
 	require.NoError(t, err)
+	t.Cleanup(sm.Close)
 	pc := &PersistentCache{
 		db:           cdb,
 		lotMgr:       m,

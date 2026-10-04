@@ -169,7 +169,7 @@ func TestColdTierDeferredReleaseKeepsTheFilesOfARefetch(t *testing.T) {
 	require.NotNil(t, intent, "the release waits for the reader")
 	unpin()
 
-	path := env.storage.getObjectPathForDir(env.diskID, hash)
+	path := env.storage.chunkFilePath(env.diskID, hash, 0)
 	fired := false
 	env.uploader.beforeReleaseLocal = func(h InstanceHash) {
 		if fired {
