@@ -55,6 +55,13 @@ const (
 	tierChangeSeenByScan = "scan"
 )
 
+// Values of the "method" label on the demotion metrics: how an object left
+// local storage for a cold target.
+const (
+	// tierDemotedByUpload: the object was uploaded to the target.
+	tierDemotedByUpload = "upload"
+)
+
 // Values of the "kind" label on tierSweepRemovedTotal.
 const (
 	tierSweepRemovedRemoteObject = "remote_object"
@@ -182,6 +189,15 @@ var (
 		Help: "Links the tiering consistency sweep added to, or corrected in, a shared-filesystem target's names " +
 			"view because they were missing or out of date",
 	}, []string{"target"})
+	tierDemotionsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "pelican_cache_tiering_demotions_total",
+		Help: "Objects evicted from local storage to a cold tiering target instead of being deleted, by target and " +
+			"method: upload (the object was uploaded)",
+	}, []string{"target", "method"})
+	tierDemotedBytesTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "pelican_cache_tiering_demoted_bytes_total",
+		Help: "Size of the objects demoted from local storage to a cold tiering target, by target and method",
+	}, []string{"target", "method"})
 	tierSweepLastSuccess = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "pelican_cache_tiering_sweep_last_success_timestamp_seconds",
 		Help: "Unix timestamp when the tiering consistency sweep last completed for a target",
@@ -271,4 +287,14 @@ func (t *tierMetricsTransport) RoundTrip(req *http.Request) (*http.Response, err
 	tierTargetHTTPRequestsTotal.WithLabelValues(t.target, req.Method, code).Inc()
 	tierTargetHTTPDuration.WithLabelValues(t.target, req.Method).Observe(time.Since(start).Seconds())
 	return resp, err
+}
+
+// recordTierDemotion records one object demoted to a cold target.
+func recordTierDemotion(target *tierTarget, method string, size int64) {
+	if target == nil {
+		return
+	}
+	label := target.metricLabel()
+	tierDemotionsTotal.WithLabelValues(label, method).Inc()
+	tierDemotedBytesTotal.WithLabelValues(label, method).Add(float64(size))
 }

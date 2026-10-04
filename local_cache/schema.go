@@ -1164,6 +1164,10 @@ type TierTargetConfig struct {
 	// target another cache is still using would have each delete the
 	// other's objects.
 	AdoptExisting bool
+	// Cold marks a target that is larger but slower than local storage.
+	// Objects reach it only when eviction pushes them off local disk, and a
+	// read of one is never redirected: it is served through the cache.
+	Cold bool
 
 	// The remaining fields apply only to a shared-filesystem (file://)
 	// target, whose objects every user of that filesystem can read.
@@ -1380,6 +1384,18 @@ func ParseTierTargetsConfig() ([]TierTargetConfig, error) {
 			return nil, fmt.Errorf("%s[%d]: %w", param.Cache_TieringTargets.GetName(), i, err)
 		}
 	}
+	// Cold and ordinary targets give local storage opposite roles: an
+	// ordinary target receives every object as soon as it completes, which
+	// leaves local disk a staging area, while a cold target receives only
+	// what eviction pushes off local disk, which makes local disk the hot
+	// tier.  Run together, a promoted object would be shipped straight back
+	// out to the ordinary target, so a configuration has to pick one.
+	for i := 1; i < len(configs); i++ {
+		if configs[i].Cold != configs[0].Cold {
+			return nil, fmt.Errorf("%s: either every target is Cold or none is; %s and %s disagree",
+				param.Cache_TieringTargets.GetName(), configs[0].DisplayURL(), configs[i].DisplayURL())
+		}
+	}
 	return configs, nil
 }
 
@@ -1395,6 +1411,12 @@ func byteSizeHook(from, to reflect.Type, data any) (any, error) {
 // validate checks a decoded entry and fills in defaults.
 func (cfg *TierTargetConfig) validate() error {
 	cfg.Prefix = trimTierPrefix(cfg.Prefix)
+	if cfg.Cold && cfg.IsSharedFilesystem() {
+		// A shared-filesystem target exists so that local users can read
+		// its objects by path; a cold target's objects are read only
+		// through the cache and come and go with eviction.
+		return errors.New("Cold does not apply to a shared-filesystem (file://) target")
+	}
 	if cfg.WebDavUrl == "" && (cfg.TokenFile != "" || cfg.DisableMacaroons) {
 		// They would be silently ignored on an object-store target.
 		return errors.New("TokenFile and DisableMacaroons apply only to a WebDavUrl target")

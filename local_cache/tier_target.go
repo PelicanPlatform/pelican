@@ -132,6 +132,13 @@ func newTierTarget(ctx context.Context, cfg TierTargetConfig) (*tierTarget, erro
 	}
 	t := &tierTarget{cfg: cfg, backend: backend, names: names, shared: posix}
 	t.healthy.Store(true)
+	if cfg.Cold {
+		// Reads of a cold target's objects always go through the cache,
+		// which brings them back to local storage, so it is neither probed
+		// for the capability nor self-tested.
+		log.Infof("Cache tier target %s is cold; reads of its objects go through the cache", cfg.DisplayURL())
+		return t, nil
+	}
 	// With redirects disabled, no target redirects, so none is probed for
 	// the capability or, later, self-tested.
 	if param.Cache_TieringDisableRedirect.GetBool() {
