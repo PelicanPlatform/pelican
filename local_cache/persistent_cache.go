@@ -815,7 +815,13 @@ func NewPersistentCache(ctx context.Context, egrp *errgroup.Group, cfg Persisten
 			threshold = int64(parsed)
 		}
 		uploader := newTierUploader(db, storage, eviction, threshold)
-		storage.onObjectComplete = uploader.MaybeEnqueue
+		if uploader.cold {
+			// Cold targets take objects only when eviction pushes them
+			// off local storage.
+			eviction.demoter = uploader
+		} else {
+			storage.onObjectComplete = uploader.MaybeEnqueue
+		}
 		pc.tierUploader = uploader
 	}
 
@@ -2992,9 +2998,9 @@ func (w *decisionWriter) mergeDiskMetadata(meta *CacheMetadata) error {
 	return err
 }
 
-// writeFenced runs fn, a database write of the download's, through the
-// download's write fence, and reports whether it ran; see
-// writeFence.write.  A writer that never entered disk mode has no fence,
+// writeFenced runs fn, which records something of the object being downloaded
+// -- its checksums, its size -- through the download's write fence, and
+// reports whether it ran; see writeFence.writeRecord.  A writer that never entered disk mode has no fence,
 // and nothing on disk to fence, and runs fn.
 func (w *decisionWriter) writeFenced(fn func()) bool {
 	w.mu.Lock()
@@ -3004,7 +3010,7 @@ func (w *decisionWriter) writeFenced(fn func()) bool {
 		fn()
 		return true
 	}
-	return fence.write(fencedMetadata, fn)
+	return fence.writeRecord(fn)
 }
 
 // diskFence returns the download's membership of the write fence, or nil

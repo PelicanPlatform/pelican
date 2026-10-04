@@ -154,7 +154,7 @@ var (
 	cacheWriteFenceRefusalsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "pelican_cache_write_fence_refusals_total",
 		Help: "Writers refused by the write fence because the object instance they were writing had been deleted (evicted, purged, " +
-			"or dropped as bad), counted once per writer however many writes it makes, by the kind of its first refused write: " +
+			"or dropped as bad) or moved to a tiering target, counted once per writer however many writes it makes, by the kind of its first refused write: " +
 			"blocks, completion, file, or metadata",
 	}, []string{"kind"})
 	cacheDownloadHandOffFailuresTotal = promauto.NewCounter(prometheus.CounterOpts{
