@@ -3043,6 +3043,10 @@ description: |+
   An entry may also be written as a plain string (a directory path), shorthand for an
   entry with only Path set; the two forms can be mixed in one list.
   Keys are matched case-insensitively, and an unrecognized key is a configuration error.
+
+  Each directory's usage, limit and watermarks are exported as the
+  `pelican_cache_storage_used_bytes`, `pelican_cache_storage_limit_bytes` and
+  `pelican_cache_storage_{high,low}_watermark_bytes` Prometheus gauges.
 type: object
 default: none
 components: ["localcache"]
@@ -3671,6 +3675,11 @@ description: |+
   target's objects are currently served by redirect.  For cold targets they also count
   demotions and their bytes by method (an upload, or a return to a kept copy), promotions
   by result, and the bytes copied back to local storage.
+  How full each target is appears with the local storage directories in
+  `pelican_cache_storage_used_bytes`, `pelican_cache_storage_limit_bytes` and the
+  `pelican_cache_storage_{high,low}_watermark_bytes` gauges, labelled by `storage_id`,
+  `backend` (`posix` for a directory, `tier` for a tiering target, `cold` for a cold one) and
+  `path` (the directory, or the target's display URL).
 
   This setting only has effect when `${Cache.EnableV2}` is true; the cache logs a
   warning and ignores tiering targets otherwise.  It applies to the cache server only:
