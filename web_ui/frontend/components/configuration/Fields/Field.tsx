@@ -1,4 +1,5 @@
 import React, { useMemo } from 'react';
+import { Alert, Box } from '@mui/material';
 
 import {
   AuthorizationTemplate,
@@ -31,6 +32,7 @@ import {
   StringSliceField,
 } from '@/components/configuration';
 import { LoadingField } from '@/components/configuration/Fields/LoadingField';
+import { mixesColdAndOrdinary } from '@/components/configuration/Fields/ObjectField/TieringTargetForm';
 
 const Field = ({
   onChange,
@@ -229,14 +231,24 @@ const Field = ({
           );
         case 'TieringTargets':
           return (
-            <ObjectField
-              focused={focused}
-              onChange={handleChange<TieringTarget[]>}
-              name={name}
-              value={value as TieringTarget[]}
-              Form={TieringTargetForm}
-              keyGetter={(v) => v.providerurl || v.serviceurl + '/' + v.bucket}
-            />
+            <Box>
+              <ObjectField
+                focused={focused}
+                onChange={handleChange<TieringTarget[]>}
+                name={name}
+                value={value as TieringTarget[]}
+                Form={TieringTargetForm}
+                keyGetter={(v) =>
+                  v.providerurl || v.serviceurl + '/' + v.bucket
+                }
+              />
+              {mixesColdAndOrdinary((value as TieringTarget[]) || []) && (
+                <Alert severity={'error'} sx={{ mt: 1 }}>
+                  Either every tiering target is Cold or none is; the cache will
+                  not start with a mix.
+                </Alert>
+              )}
+            </Box>
           );
         default:
           console.error('Unknown type: ' + props.type);
