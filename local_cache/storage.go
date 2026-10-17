@@ -28,6 +28,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,6 +41,7 @@ import (
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/utils"
@@ -324,6 +326,10 @@ func (ct *chunkTracker) releaseAll() {
 type StorageManager struct {
 	db *CacheDB
 
+	// coldDrops makes concurrent drops of one cold copy share one; see
+	// dropColdCopy.
+	coldDrops singleflight.Group
+
 	// evictionRunning records whether the TTL caches' eviction loops were
 	// started, so Close knows whether there is anything to stop. Read-only
 	// managers never start them.
@@ -422,6 +428,13 @@ type StorageManager struct {
 	// uploader.  Populated by RegisterTierTargets during single-threaded
 	// init; read-only afterwards.
 	tierTargets map[StorageID]*tierTarget
+
+	// usageReleased, when non-nil, is told of bytes released from a storage
+	// target outside an eviction pass, so the eviction manager's in-memory
+	// estimate follows the database.  Set by NewEvictionManager.  (Delete
+	// does not report its refunds yet; the estimate catches up when it is
+	// next corrected from the database.)
+	usageReleased func(StorageID, int64)
 
 	// onObjectComplete, when non-nil, is invoked (on the completing
 	// goroutine) each time an object transitions to Completed.  Set during
@@ -973,6 +986,13 @@ func (sm *StorageManager) getDiskCrypto(instanceHash InstanceHash) (*diskCryptoE
 	}
 	if !meta.IsDisk() {
 		return nil, errors.New("object is not stored on disk")
+	}
+	// A non-chunked object lives in exactly the directory its StorageID
+	// names.  One that names a tiering target, or a directory this manager
+	// does not have, has no local file to read or write -- and
+	// getObjectPathForDir would quietly substitute another directory.
+	if !meta.IsChunked() && !sm.isLocalDir(meta.StorageID) {
+		return nil, errors.Errorf("object is not on local storage (storage %d)", meta.StorageID)
 	}
 
 	encMgr := sm.db.GetEncryptionManager()
@@ -1851,8 +1871,10 @@ func (sm *StorageManager) checkAndMarkComplete(instanceHash InstanceHash, meta *
 	if uint32(downloadedCount) != totalBlocks {
 		return false
 	}
-	completionMeta := &CacheMetadata{Completed: time.Now()}
-	if err := sm.db.MergeMetadata(instanceHash, completionMeta); err != nil {
+	// An object that already has a completion time -- one being repaired,
+	// or promoted back from a cold tiering target -- keeps it (see
+	// CacheDB.MarkCompleted).
+	if _, err := sm.db.MarkCompleted(instanceHash, time.Now()); err != nil {
 		log.Warnf("Failed to update completion time: %v", err)
 	}
 	return true
@@ -2372,10 +2394,79 @@ func (sm *StorageManager) deleteExcludedIf(instanceHash InstanceHash, release fu
 	return true, nil
 }
 
+// dropColdCopy forgets the copy a promoted object kept on cold target sid,
+// because that copy is gone or no longer the one the cache uploaded: whatever
+// is now under the object's key on the target is removed, since it is not the
+// cache's copy, and then the record is cleared and the target's charge
+// refunded.  The object itself stays local; any blocks it is still missing
+// come from the origin.  Reports whether there was such a copy to drop.
+//
+// The remote delete comes first, while the record still names the copy: an
+// object with a cold copy is never uploaded (see tierUploader.eligible), so
+// nothing new can be under that key yet.  Deleting after clearing the record
+// could instead remove a copy uploaded in between by a demotion of the now
+// ordinary local object.  Concurrent drops of one copy share one, so none of
+// them deletes after another has cleared the record.
+//
+// fence, when non-nil, is the membership of a writer of the object's local
+// life -- a copy from the cold copy that found it changed -- and the record
+// is cleared through it: nothing is dropped from a later local life.
+func (sm *StorageManager) dropColdCopy(instanceHash InstanceHash, sid StorageID, fence *writeFence) (bool, error) {
+	v, err, _ := sm.coldDrops.Do(string(instanceHash)+"/"+strconv.Itoa(int(sid)), func() (any, error) {
+		return sm.dropColdCopyOnce(instanceHash, sid, fence)
+	})
+	if err != nil {
+		return false, err
+	}
+	return v.(bool), nil
+}
+
+func (sm *StorageManager) dropColdCopyOnce(instanceHash InstanceHash, sid StorageID, fence *writeFence) (bool, error) {
+	current, err := sm.db.GetMetadata(instanceHash)
+	if err != nil {
+		return false, err
+	}
+	if current == nil || current.ColdCopy == nil || current.ColdCopy.StorageID != sid {
+		return false, nil
+	}
+	if target := sm.getTierTarget(sid); target != nil {
+		delCtx, delCancel := context.WithTimeout(context.Background(), tierSweepOpTimeout)
+		err := target.deleteObject(delCtx, instanceHash)
+		delCancel()
+		if err != nil {
+			log.Warnf("Failed to delete the dropped cold copy of %s from tiering target %d (consistency sweep will retry): %v",
+				instanceHash, sid, err)
+		}
+	}
+
+	var meta *CacheMetadata
+	var dropped bool
+	drop := func() { meta, dropped, err = sm.db.DropColdCopy(instanceHash, sid) }
+	if fence != nil {
+		fence.write(fencedMetadata, drop)
+	} else {
+		drop()
+	}
+	if err != nil || !dropped {
+		return false, err
+	}
+	// The record changed under the object's cached view of it.
+	sm.diskCrypto.Delete(instanceHash)
+	size := CalculateFileSize(meta.ContentLength)
+	if err := sm.db.AddUsage(sid, meta.NamespaceID, -size); err != nil {
+		log.Warnf("Failed to refund the cold copy of %s on storage %d: %v", instanceHash, sid, err)
+	}
+	if sm.usageReleased != nil {
+		sm.usageReleased(sid, size)
+	}
+	return true, nil
+}
+
 // deleteObjectData removes the bytes behind an object whose database records
-// are already gone: its in-memory state, and its files on local storage or its
-// object on the tiering target it lived on.  Every path that deletes an
-// object goes through here, so they cannot disagree about what that means.
+// are already gone (or, for a demotion, rewritten): its in-memory state, its
+// files on local storage or its object on the tiering target it lived on, and
+// any cold copy layout says it kept.  Every path that deletes an object goes
+// through here, so none of them can forget one of its copies.
 //
 // The caller holds the instance's fence exclusively (see instanceFences), and
 // the local part -- the in-memory state and the files -- is done at once,
@@ -2392,6 +2483,9 @@ func (sm *StorageManager) deleteObjectData(instanceHash InstanceHash, layout *Ca
 		remote = append(remote, layout.StorageID)
 	} else if layout.IsDisk() {
 		sm.deleteChunkFiles(instanceHash, layout.ContentLength, layout.StorageID, layout.ChunkSizeCode, layout.ChunkLocations)
+	}
+	if layout.ColdCopy != nil {
+		remote = append(remote, layout.ColdCopy.StorageID)
 	}
 	if len(remote) == 0 {
 		return nil
@@ -2491,6 +2585,10 @@ func (sm *StorageManager) deleteChunkFiles(instanceHash InstanceHash, contentLen
 // A spared object stays at the head of the index and is reconsidered on the
 // next pass, by which time its reader has usually finished.
 //
+// An object promoted from a cold tiering target that kept its copy there is
+// demoted back to that copy rather than deleted: that costs nothing but a
+// metadata write, and the cold target already has room for it.
+//
 // All DB mutations happen atomically; filesystem deletes follow afterward.
 // Returns the evicted objects, total bytes freed, and how many were spared.
 func (sm *StorageManager) EvictByLRU(storageID StorageID, namespaceID NamespaceID, maxObjects int, maxBytes int64) ([]evictedObject, uint64, int, error) {
@@ -2520,11 +2618,14 @@ func (sm *StorageManager) evictByLRU(storageID StorageID, namespaceID NamespaceI
 			releases[hash] = sm.fences.exclude(hash)
 		}
 	}
-	res, err := sm.db.EvictByLRU(storageID, namespaceID, maxObjects, maxBytes, &EvictOptions{
-		Skip:   sm.pins.isPinned,
-		Demote: demote,
-		Claim:  claim,
-	})
+	opts := &EvictOptions{Skip: sm.pins.isPinned, Demote: demote, Claim: claim}
+	if sm.coldTiering() {
+		// Only then can an object have a kept cold copy to be demoted to;
+		// leaving it unset otherwise spares the LRU walk a metadata read
+		// per candidate.
+		opts.ColdTarget = sm.isColdTarget
+	}
+	res, err := sm.db.EvictByLRU(storageID, namespaceID, maxObjects, maxBytes, opts)
 	if err != nil {
 		for _, release := range releases {
 			release(false)
@@ -2543,10 +2644,11 @@ func (sm *StorageManager) evictByLRU(storageID StorageID, namespaceID NamespaceI
 	for i := range res.Evicted {
 		obj := &res.Evicted[i]
 		layout := obj.layout()
-		// Use PerDirectoryBytes to compute the actual on-disk size freed
-		// -- this correctly handles lazily-allocated chunked objects where
-		// not all chunks may be allocated.
-		for _, bytes := range layout.PerDirectoryBytes() {
+		// Use ResidentBytes to compute the actual on-disk size freed --
+		// this correctly handles lazily-allocated chunked objects where
+		// not all chunks may be allocated.  A deleted object's cold copy is
+		// freed too, but not on the storage being evicted.
+		for _, bytes := range layout.ResidentBytes() {
 			totalFreed += uint64(bytes)
 		}
 		if del := sm.deleteObjectData(obj.instanceHash, layout); del != nil {
@@ -2555,6 +2657,9 @@ func (sm *StorageManager) evictByLRU(storageID StorageID, namespaceID NamespaceI
 		if release, held := releases[obj.instanceHash]; held {
 			release(true)
 			delete(releases, obj.instanceHash)
+		}
+		if obj.demotedTo != 0 {
+			recordTierDemotion(sm.getTierTarget(obj.demotedTo), tierDemotedToRetainedCopy, obj.contentLen)
 		}
 	}
 	for _, release := range releases {
@@ -2565,6 +2670,13 @@ func (sm *StorageManager) evictByLRU(storageID StorageID, namespaceID NamespaceI
 	}
 
 	return res, totalFreed, nil
+}
+
+// isLocalDir reports whether a storage ID names one of this manager's local
+// directories.
+func (sm *StorageManager) isLocalDir(id StorageID) bool {
+	_, ok := sm.dirs[id]
+	return ok
 }
 
 // isColdTarget reports whether a storage ID is a configured cold tiering
@@ -2985,8 +3097,10 @@ func (sm *StorageManager) NewBlockWriter(instanceHash InstanceHash, startBlock u
 // newBlockWriterIn is NewBlockWriter for a caller that joined the instance's
 // write fence itself, before it read what decided the writer's work -- a
 // fill or a reader's own fetch, which checks that the object is still the
-// one its fetcher was made for.  The writer takes the membership over and
-// leaves it when it closes, or here if it cannot be made.
+// one its fetcher was made for, or a copy from a promoted object's cold
+// copy, which checks that the object is still in the local life it copies
+// for.  The writer takes the membership over and leaves it when it closes,
+// or here if it cannot be made.
 func (sm *StorageManager) newBlockWriterIn(fence *writeFence, instanceHash InstanceHash, startBlock uint32, existingBitmap *roaring.Bitmap, onComplete func()) (bw *BlockWriter, err error) {
 	defer func() {
 		if err != nil {
@@ -3344,11 +3458,15 @@ func (bw *BlockWriter) completeIfWhole() {
 			return
 		}
 		completed = true
-		// Mark as completed via merge to avoid overwriting concurrent changes.
-		bw.meta.Completed = time.Now()
-		completionMeta := &CacheMetadata{Completed: bw.meta.Completed}
-		if err := bw.sm.db.MergeMetadata(bw.instanceHash, completionMeta); err != nil {
+		// Mark as completed in the record itself, not from this writer's
+		// copy of it, to avoid overwriting concurrent changes.  An object
+		// that already has a completion time -- one being repaired, or
+		// promoted back from a cold tiering target -- keeps it (see
+		// CacheDB.MarkCompleted).
+		if completedAt, err := bw.sm.db.MarkCompleted(bw.instanceHash, time.Now()); err != nil {
 			log.Warnf("Failed to update completion time: %v", err)
+		} else {
+			bw.meta.Completed = completedAt
 		}
 
 		// Remove the block-state bitmap now that the object is complete.
