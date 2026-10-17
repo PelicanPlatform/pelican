@@ -106,6 +106,11 @@ type TierObjectInfo struct {
 	ModTime time.Time `msgpack:"m,omitempty"`
 }
 
+// same reports whether i and o describe the same upload of an object.
+func (i TierObjectInfo) same(o TierObjectInfo) bool {
+	return i.Size == o.Size && i.ETag == o.ETag && i.Version == o.Version && i.ModTime.Equal(o.ModTime)
+}
+
 // ErrTierObjectChanged reports that a tiering target no longer holds the copy
 // of an object the cache uploaded -- it was overwritten or replaced.
 var ErrTierObjectChanged = errors.New("the tiering target no longer holds the copy of this object that was uploaded")

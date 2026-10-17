@@ -20,6 +20,7 @@ package local_cache
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/url"
 	"path"
@@ -408,6 +409,28 @@ func (t *tierTarget) reapStaleUploads(ctx context.Context, maxAge time.Duration)
 	return reaper.ReapStaleUploads(ctx, maxAge)
 }
 
+// tierStreamBlankRetries is how many bodies in a row a tier stream reopens
+// after they fail before producing a byte.  A body that makes progress before
+// failing is always reopened, as a mid-transfer network blip should cost one
+// re-issued request, not the whole proxied transfer.
+const tierStreamBlankRetries = 2
+
+// tierReadError is how a tier stream reports that the target did not deliver
+// the object: it could not be reached, failed every read, or no longer holds
+// the copy that was uploaded (changed).  Its message is generic, since it can
+// reach a client; the detail, which names the backing store, is logged.
+//
+// It says nothing against the bytes the stream did deliver: every request is
+// pinned to the recorded copy, so a copy found changed is found so before
+// any of its bytes are read.  A body that ends before the object's recorded
+// size is another matter, and is reported as a plain error.
+type tierReadError struct {
+	msg     string
+	changed bool
+}
+
+func (e *tierReadError) Error() string { return e.msg }
+
 // tierObjectStream adapts a lazily-opened backend read into an
 // io.ReadSeekCloser suitable for http.ServeContent.  ServeContent's access
 // pattern is a couple of Seeks (to learn the size / position) followed by a
@@ -423,6 +446,11 @@ type tierObjectStream struct {
 
 	body       io.ReadCloser
 	bodyOffset int64 // position the current body corresponds to
+	// bodyProgressed records whether the current body has produced any
+	// bytes.  blankFailures counts the bodies in a row that failed before
+	// producing anything; see tierStreamBlankRetries.
+	bodyProgressed bool
+	blankFailures  int
 
 	// onClose releases resources held for the lifetime of the stream -- for a
 	// stream serving a client, the reader pin that keeps eviction from
@@ -436,6 +464,12 @@ type tierObjectStream struct {
 	// onChanged is called, at most once, when the target reports that it
 	// no longer holds that copy -- the object was overwritten in the bucket.
 	onChanged func()
+	// confirm makes the stream ask the target about the copy when a request
+	// for it fails for any other reason, and report one that is missing, or
+	// that the target says is another, as changed.  It is set where onChanged
+	// lets the copy go and the object does without: otherwise every later
+	// read would try a copy that will never be there again.
+	confirm bool
 
 	// stopReadCtx undoes setReadContext; called by Close.
 	stopReadCtx func()
@@ -496,16 +530,32 @@ func (s *tierObjectStream) open() (io.ReadCloser, error) {
 		return body, nil
 	}
 	s.readFailed()
-	if errors.Is(err, ErrTierObjectChanged) {
+	if errors.Is(err, ErrTierObjectChanged) || s.copyGone() {
 		log.Warnf("Tiered object %s no longer matches the copy that was uploaded: %v", s.hash, err)
 		if s.onChanged != nil {
 			s.onChanged()
 			s.onChanged = nil
 		}
-		return nil, errors.Errorf("object %s changed on backing storage", s.hash)
+		return nil, &tierReadError{msg: fmt.Sprintf("object %s changed on backing storage", s.hash), changed: true}
 	}
 	log.Warnf("Failed to open a tier stream for %s: %v", s.hash, err)
-	return nil, errors.Errorf("failed to read object %s from backing storage", s.hash)
+	return nil, &tierReadError{msg: fmt.Sprintf("failed to read object %s from backing storage", s.hash)}
+}
+
+// copyGone asks the target, if the stream is to confirm failures (see
+// confirm), whether it no longer holds the recorded copy.  A target that does
+// not answer says nothing about the copy.
+func (s *tierObjectStream) copyGone() bool {
+	if !s.confirm || s.expect == nil || s.ctx.Err() != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, tierSweepOpTimeout)
+	defer cancel()
+	current, exists, err := s.target.objectInfo(ctx, s.hash)
+	if err != nil {
+		return false
+	}
+	return !exists || current.Size != s.expect.Size || (s.expect.ETag != "" && current.ETag != s.expect.ETag)
 }
 
 func (s *tierObjectStream) Read(p []byte) (int, error) {
@@ -523,12 +573,16 @@ func (s *tierObjectStream) Read(p []byte) (int, error) {
 		}
 		s.body = body
 		s.bodyOffset = s.position
+		s.bodyProgressed = false
 	}
 	n, err := s.body.Read(p)
 	s.position += int64(n)
 	s.bodyOffset = s.position
-	if s.served != nil && n > 0 {
-		s.served.Add(float64(n))
+	if n > 0 {
+		s.bodyProgressed = true
+		if s.served != nil {
+			s.served.Add(float64(n))
+		}
 	}
 	if err != nil && err != io.EOF && s.ctx.Err() != nil {
 		// The stream's reader has gone (or the cache is closing): nothing
@@ -542,10 +596,26 @@ func (s *tierObjectStream) Read(p []byte) (int, error) {
 		// is so the next Read reopens at the current position rather than
 		// reading on through a broken stream: a mid-transfer network blip
 		// should cost one re-issued request, not the whole proxied transfer.
-		log.Warnf("Tier stream for %s failed at offset %d; will reopen: %v", s.hash, s.position, err)
+		//
+		// Bodies that fail without producing anything are retried only a
+		// few times in a row: one can be a blip, but reopening without
+		// bound is how a target that accepts requests and fails every one
+		// would be retried forever.  Progress resets the count.
 		s.readFailed()
+		if s.bodyProgressed {
+			s.blankFailures = 0
+		} else {
+			s.blankFailures++
+		}
 		s.body.Close()
 		s.body = nil
+		if s.blankFailures > tierStreamBlankRetries {
+			// Generic, like open's: the detail names the backing store.
+			log.Warnf("Tier stream for %s failed at offset %d %d times in a row without reading anything; giving up: %v",
+				s.hash, s.position, s.blankFailures, err)
+			return n, &tierReadError{msg: fmt.Sprintf("failed to read object %s from backing storage", s.hash)}
+		}
+		log.Warnf("Tier stream for %s failed at offset %d; will reopen: %v", s.hash, s.position, err)
 		if n > 0 {
 			return n, nil
 		}
@@ -555,6 +625,7 @@ func (s *tierObjectStream) Read(p []byte) (int, error) {
 		}
 		s.body = body
 		s.bodyOffset = s.position
+		s.bodyProgressed = false
 		return 0, nil
 	}
 	if err == io.EOF && s.position < s.size {

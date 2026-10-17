@@ -19,6 +19,7 @@ While that fails, or while the Cache holds no usable macaroon, it reads the obje
 The `tiering-storage` health component and the `pelican_cache_tiering_redirect_capable` metric show which of the two a target is doing.
 
 Setting `DisableMacaroons: true` on a target makes the Cache never ask for macaroons, so its objects are always proxied.
+A [cold](/operating-a-federation/cache/cold-tiering) dCache target is never redirected to, so the Cache asks it for no macaroons either.
 
 ## Configuring the Cache
 
