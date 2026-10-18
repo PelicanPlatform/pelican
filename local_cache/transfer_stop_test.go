@@ -79,7 +79,8 @@ func TestDownloadStopKeepsBlocksOnlyForABenignCause(t *testing.T) {
 		"several attempts, all benign": attempts(reset, error_codes.NewTransferError(io.ErrUnexpectedEOF)),
 	}
 	for name, err := range keep {
-		assert.False(t, pc.adoptedTransferDataIsBad(env.hash, err), "%s: the whole blocks must be kept", name)
+		isBad, _ := pc.adoptedTransferDataIsBad(env.hash, err)
+		assert.False(t, isBad, "%s: the whole blocks must be kept", name)
 	}
 
 	bad := map[string]error{
@@ -92,13 +93,15 @@ func TestDownloadStopKeepsBlocksOnlyForABenignCause(t *testing.T) {
 		"benign then trailer error": attempts(reset, trailer("500: upstream failure")),
 	}
 	for name, err := range bad {
-		assert.True(t, pc.adoptedTransferDataIsBad(env.hash, err), "%s: the data must not be kept", name)
+		isBad, _ := pc.adoptedTransferDataIsBad(env.hash, err)
+		assert.True(t, isBad, "%s: the data must not be kept", name)
 	}
 
 	unsized := newTornBlockEnv(t, -1)
 	pc = &PersistentCache{storage: unsized.storage}
-	assert.True(t, pc.adoptedTransferDataIsBad(unsized.hash, errAdoptedTransferIdle),
-		"blocks of an object of unknown size cannot be placed, so they are not kept")
+	isBad, reason := pc.adoptedTransferDataIsBad(unsized.hash, errAdoptedTransferIdle)
+	assert.True(t, isBad, "blocks of an object of unknown size cannot be placed, so they are not kept")
+	assert.Equal(t, condemnUnknownSize, reason)
 }
 
 // TestFailedDownloadLeavesANewerVersionsMapping checks that dropping a
