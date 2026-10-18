@@ -644,6 +644,54 @@ func TestTrailerError(t *testing.T) {
 	assert.Equal(t, "Transfer", pe.ErrorType(), "Should be Transfer error type")
 	// Check the underlying error message
 	assert.Contains(t, pe.Unwrap().Error(), "download error after server response started: Unable to read test.txt; input/output error")
+	// The trailer's failure is typed, so a caller can tell it from others.
+	var statusErr *TransferStatusError
+	require.True(t, errors.As(err, &statusErr), "a trailer failure must be a TransferStatusError")
+	assert.Equal(t, 500, statusErr.Code)
+}
+
+// TestTrailerTimeoutError checks the trailer an upstream cache sends when it
+// timed out reading from its origin: it is a retryable timeout, and typed as
+// a failure the server reported, like any other trailer failure.
+func TestTrailerTimeoutError(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	ctx, _, _ := test_utils.TestContext(context.Background(), t)
+
+	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Trailer", "X-Transfer-Status")
+		w.Header().Set("X-Transfer-Status", "500: Unable to read test.txt; sTREAM ioctl timeout")
+
+		chunkedWriter := httputil.NewChunkedWriter(w)
+		defer chunkedWriter.Close()
+
+		_, err := chunkedWriter.Write([]byte("Test data"))
+		if err != nil {
+			t.Errorf("Error writing to chunked writer: %v", err)
+		}
+	}))
+	defer svr.Close()
+
+	transfers := generateTransferDetails(svr.URL, transferDetailsOptions{false, ""})
+	require.NotEmpty(t, transfers)
+
+	fname := filepath.Join(t.TempDir(), "test.txt")
+	writer, err := os.OpenFile(fname, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	require.NoError(t, err)
+	defer writer.Close()
+
+	_, _, _, _, _, err = downloadHTTP(ctx, nil, nil, transfers[0], fname, writer, 0, -1, -1, "", "", nil, nil)
+	require.Error(t, err)
+
+	var pe *error_codes.PelicanError
+	require.True(t, errors.As(err, &pe), "Error should be wrapped in PelicanError")
+	assert.Equal(t, "Transfer.TimedOut", pe.ErrorType())
+	assert.True(t, IsRetryable(err), "a cache's timeout reading from its origin must be retryable")
+	assert.ErrorIs(t, err, CacheTimedOutReadingFromOrigin)
+	assert.Equal(t, CacheTimedOutReadingFromOrigin.Error(), pe.Unwrap().Error())
+
+	var statusErr *TransferStatusError
+	require.True(t, errors.As(err, &statusErr), "a trailer failure must be a TransferStatusError")
+	assert.Equal(t, 500, statusErr.Code)
 }
 
 func TestUploadZeroLengthFile(t *testing.T) {
