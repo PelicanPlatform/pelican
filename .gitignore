@@ -7,7 +7,6 @@ local
 web_ui/frontend/app/api/docs/pelican-swagger.yaml
 .goreleaser.dev.yml
 .goreleaser.generated.yml
-.goreleaser.lotman.generated.yml
 .DS_Store
 .idea
 pelican.yaml
@@ -38,6 +37,13 @@ e2e_fed_tests.test
 # `go build ./lotman/cshared` drops its output here, named after the package
 # directory. The shared library is built via `make lotman-shared` instead.
 /lotman/cshared/cshared
+
+# `make lotman-package` builds the RPM in place (rpmbuild --build-in-place),
+# so the library, cgo's header and %check's test program land at the top.
+/libLotMan.so
+/libLotMan.h
+/lotman-abi-check
+/lotman-abi-check.cc
 
 # On-disk queue segments and their lock file, left in the package directory by
 # a test that opens its queue with a relative path.
