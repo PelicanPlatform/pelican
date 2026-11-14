@@ -30,7 +30,6 @@ import (
 
 	"github.com/pelicanplatform/pelican/client_agent"
 	"github.com/pelicanplatform/pelican/database"
-	"github.com/pelicanplatform/pelican/param"
 )
 
 // TestListTransferJobsStatusFilter verifies that the status filter applies
@@ -39,8 +38,7 @@ import (
 func TestListTransferJobsStatusFilter(t *testing.T) {
 	engine, db := setupTestEnvironment(t)
 	tok := generateTransferToken(t, "filter-user")
-	issuer := param.Server_ExternalWebUrl.GetString()
-	user, err := database.GetOrCreateUser(db, "filter-user", "filter-user", issuer, database.CreatorSelf())
+	user, err := database.GetOrCreateLocalUser(db, "filter-user", database.CreatorSelf())
 	require.NoError(t, err)
 
 	// Newest first: 15 failed jobs interleaved with 15 completed ones, plus a
