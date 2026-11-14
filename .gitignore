@@ -1,4 +1,8 @@
 dist/
+# The libLotMan packages the release workflow downloads for GoReleaser to
+# attach. Not under dist/, which `goreleaser --clean` wipes, and ignored so
+# that GoReleaser does not refuse the tree as dirty.
+/dist-lotman/
 README.dev.md
 docs/parameters.json
 docs/error_codes.json
