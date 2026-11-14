@@ -261,6 +261,11 @@ ENDRUN
 FROM almalinux:9.9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047 AS lotman-build
 ARG TARGETPLATFORM
 ARG TARGETARCH
+# The package's Release: the Pelican version, as rpm/pelican-lotman-release.sh
+# prints it. The packages Pelican publishes are built with it set (see
+# .github/workflows/build-lotman-rpm.yml); the copy installed into the images
+# is never upgraded in place, so it keeps the spec's placeholder.
+ARG LOTMAN_RELEASE=0
 
 COPY . /pelican-src
 WORKDIR /pelican-src
@@ -289,7 +294,8 @@ RUN --mount=type=cache,id=dnf-${TARGETPLATFORM},target=/var/cache/dnf,sharing=lo
   curl -fSL https://dl.google.com/go/${GO_TOOLCHAIN_VER}.linux-${TARGETARCH}.tar.gz | tar -xz -f - -C /usr/local
   export PATH="/usr/local/go/bin:${PATH}"
 
-  rpmbuild -bb --nodeps --build-in-place --define '_topdir /lotman-build' rpm/pelican-lotman.spec
+  rpmbuild -bb --nodeps --build-in-place --define '_topdir /lotman-build' \
+    --define "lotman_release ${LOTMAN_RELEASE}" rpm/pelican-lotman.spec
 ENDRUN
 
 #################################################################

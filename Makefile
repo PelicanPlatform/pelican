@@ -236,26 +236,40 @@ lotman-shared:
 # cross-compiled. images/Dockerfile's `lotman-build` stage runs the same
 # rpmbuild command on the target platform.
 LOTMAN_RPM_TOPDIR := $(abspath $(PELICAN_DIST_PATH)/rpmbuild)
-# The Pelican source release the package is built from. It only names the
-# tarball in the spec's Source0; the package's own version is the C ABI.
-LOTMAN_PELICAN_VERSION ?= $(patsubst v%,%,$(shell git describe --tags --always --dirty 2>/dev/null || echo 0.0.0))
+# Read the packaged version out of the spec rather than repeating it. It is the
+# C ABI the library implements, and it names both the package and the source
+# tarball, so the two cannot disagree.
+LOTMAN_ABI_VERSION := $(shell awk '/^%global lotman_abi /{print $$3}' rpm/pelican-lotman.spec)
+# The package's Release is the Pelican version it is built from; see the spec.
+LOTMAN_RELEASE ?= $(shell ./rpm/pelican-lotman-release.sh)
 
 .PHONY: lotman-package
 lotman-package:
-	@echo PACKAGE libLotMan
+	@echo PACKAGE libLotMan $(LOTMAN_ABI_VERSION)-$(LOTMAN_RELEASE)
 	@mkdir -p $(LOTMAN_RPM_TOPDIR)
-	rpmbuild -bb --nodeps --build-in-place --define "_topdir $(LOTMAN_RPM_TOPDIR)" rpm/pelican-lotman.spec
+	rpmbuild -bb --nodeps --build-in-place --define "_topdir $(LOTMAN_RPM_TOPDIR)" \
+		--define "lotman_release $(LOTMAN_RELEASE)" rpm/pelican-lotman.spec
 	@find $(LOTMAN_RPM_TOPDIR)/RPMS -name '*.rpm'
 
 # The source RPM, for distribution through OSG/Koji. Unlike the binary target
-# this builds from a tarball, so the spec needs the Pelican version that names
-# it.
+# this builds from a tarball, so one is cut from HEAD first. The tarball's
+# prefix has to match the spec's %setup, which is why both take their version
+# from the same place.
+#
+# A source RPM carries its spec but not the defines it was built with, so the
+# release is written into the spec it carries rather than passed with --define;
+# `rpmbuild --rebuild` on the result then reproduces the same release.
+LOTMAN_SRPM_SPEC := $(LOTMAN_RPM_TOPDIR)/SPECS/pelican-lotman.spec
+
 .PHONY: lotman-srpm
 lotman-srpm:
-	@echo SRPM libLotMan \(pelican $(LOTMAN_PELICAN_VERSION)\)
-	@mkdir -p $(LOTMAN_RPM_TOPDIR)/SOURCES
-	git archive --format=tar.gz --prefix=pelican-$(LOTMAN_PELICAN_VERSION)/ \
-		-o $(LOTMAN_RPM_TOPDIR)/SOURCES/pelican-$(LOTMAN_PELICAN_VERSION).tar.gz HEAD
-	rpmbuild -bs --define "_topdir $(LOTMAN_RPM_TOPDIR)" \
-		--define "pelican_version $(LOTMAN_PELICAN_VERSION)" rpm/pelican-lotman.spec
+	@echo SRPM libLotMan $(LOTMAN_ABI_VERSION)-$(LOTMAN_RELEASE)
+	@mkdir -p $(LOTMAN_RPM_TOPDIR)/SOURCES $(LOTMAN_RPM_TOPDIR)/SPECS
+	git archive --format=tar.gz --prefix=pelican-lotman-$(LOTMAN_ABI_VERSION)/ \
+		-o $(LOTMAN_RPM_TOPDIR)/SOURCES/pelican-lotman-$(LOTMAN_ABI_VERSION).tar.gz HEAD
+	sed 's/^%{!?lotman_release: %global lotman_release [^}]*}$$/%global lotman_release $(LOTMAN_RELEASE)/' \
+		rpm/pelican-lotman.spec > $(LOTMAN_SRPM_SPEC)
+	@# Fail rather than ship a source RPM that would rebuild as release 0.
+	grep -qxF '%global lotman_release $(LOTMAN_RELEASE)' $(LOTMAN_SRPM_SPEC)
+	rpmbuild -bs --define "_topdir $(LOTMAN_RPM_TOPDIR)" $(LOTMAN_SRPM_SPEC)
 	@find $(LOTMAN_RPM_TOPDIR)/SRPMS -name '*.rpm'
