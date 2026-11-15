@@ -387,6 +387,21 @@ func TestMergeMetadata(t *testing.T) {
 		assert.Equal(t, []string{"Accept-Encoding"}, got.VaryHeaders)
 	})
 
+	t.Run("LastWriterWinsZeroMaxAge", func(t *testing.T) {
+		hash := InstanceHash("merge_lww_zero_max_age")
+		var before, after CacheMetadata
+		before.SetCacheControl("max-age=300")
+		after.SetCacheControl("max-age=0")
+		require.NoError(t, db.SetMetadata(hash, &before))
+		require.NoError(t, db.MergeMetadata(hash, &after))
+
+		got, err := db.GetMetadata(hash)
+		require.NoError(t, err)
+		freshness, ok := got.GetCacheDirectives().Freshness()
+		assert.True(t, ok)
+		assert.Zero(t, freshness, "a max-age of 0 replaces the earlier max-age")
+	})
+
 	t.Run("LastWriterWinsZeroNoOverwrite", func(t *testing.T) {
 		hash := InstanceHash("merge_lww_zero")
 

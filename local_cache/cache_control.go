@@ -34,6 +34,9 @@ const (
 	ccPrivate        = cache_control.FlagPrivate
 	ccMustRevalidate = cache_control.FlagMustRevalidate
 	ccMaxAgeSet      = cache_control.FlagMaxAgeSet
+
+	// ccPersistedFlags are the bits CacheMetadata.CCFlags keeps.
+	ccPersistedFlags = ccNoStore | ccNoCache | ccPrivate | ccMustRevalidate | ccMaxAgeSet
 )
 
 // NoCacheGracePeriod is the minimum interval between revalidation attempts

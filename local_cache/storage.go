@@ -864,12 +864,21 @@ func (sm *StorageManager) getTierTarget(id StorageID) *tierTarget {
 	return sm.tierTargets[id]
 }
 
-// SuppressCacheMetrics stops the storage manager from updating the
-// pelican_cache_* metrics it would otherwise count (the write fence's
-// refusals), for a store that is not a cache's, such as pstore.  Call it
+// SuppressCacheMetrics stops the pelican_cache_* metrics from counting
+// anything done in the storage manager's store: the write fence's refusals,
+// and the fills, condemned objects and reads past a fill of the block
+// fetchers and range readers that write and read it.  It is for a store
+// that is not a cache's, such as pstore's or a SourcedCache's.  Call it
 // before the storage manager is used.
 func (sm *StorageManager) SuppressCacheMetrics() {
 	sm.fences.uncounted.Store(true)
+}
+
+// countsCacheMetrics reports whether work in the storage manager's store is
+// counted in the pelican_cache_* metrics (see SuppressCacheMetrics).  A
+// nil storage manager, such as a bare RangeReader's in a test, counts.
+func (sm *StorageManager) countsCacheMetrics() bool {
+	return sm == nil || !sm.fences.uncounted.Load()
 }
 
 // Close stops TTL cache eviction goroutines and releases cached resources,
