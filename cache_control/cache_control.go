@@ -149,7 +149,10 @@ func (d Directives) IsStaleFor(lastValidated time.Time, policy Policy, key strin
 		if policy.MaxFreshness > 0 && freshness > policy.MaxFreshness {
 			freshness = policy.MaxFreshness
 		}
-		return age > freshness
+		// Fresh only while its age is below its lifetime (RFC 9111, section
+		// 4.2).  A lifetime of 0 is never fresh, whatever the clock says:
+		// a coarse one reports an age of 0, and one set back less.
+		return freshness <= 0 || age >= freshness
 	}
 	if policy.DefaultMaxAge <= 0 {
 		return true

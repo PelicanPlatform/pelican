@@ -196,6 +196,9 @@ const (
 	StoreModeCache StoreMode = "cache"
 	// StoreModePStore marks a database owned by a pstore origin backend.
 	StoreModePStore StoreMode = "pstore"
+	// StoreModeSourcedCache marks a database owned by a SourcedCache, such
+	// as an origin's cache of its remote storage.
+	StoreModeSourcedCache StoreMode = "sourced-cache"
 )
 
 // StorageID identifies a storage location.  0 means inline (data in BadgerDB),
@@ -490,8 +493,8 @@ type CacheMetadata struct {
 	SourceURL     string   `msgpack:"url,omitempty"` // Original URL including federation
 
 	// Cache-Control directives (efficient packed representation)
-	CCFlags  uint8 `msgpack:"ccf,omitempty"`  // Bitset: 0x01=no-store, 0x02=no-cache, 0x04=private, 0x08=must-revalidate
-	CCMaxAge int32 `msgpack:"ccma,omitempty"` // Merged max-age/s-maxage freshness lifetime (seconds, 0 = not set, max of both if both specified)
+	CCFlags  uint8 `msgpack:"ccf,omitempty"`  // Bitset: 0x01=no-store, 0x02=no-cache, 0x04=private, 0x08=must-revalidate, 0x10=max-age given
+	CCMaxAge int32 `msgpack:"ccma,omitempty"` // Merged max-age/s-maxage freshness lifetime (seconds, 0 = not set unless CCFlags has 0x10, max of both if both specified)
 
 	// Storage fields.
 	// StorageID encodes both location type and directory identity:
@@ -655,11 +658,11 @@ func (m *CacheMetadata) SetCacheControl(header string) {
 	}
 	cd := ParseCacheControl(header)
 
-	// The storage flags use the same bit layout as CacheDirectives.flags,
-	// but only the lower 4 bits (the directive booleans).  ccMaxAgeSet
-	// (0x10) is not persisted in CCFlags because CCMaxAge > 0 already
-	// implies "set".
-	m.CCFlags = cd.Flags() & 0x0F
+	// The storage flags use the same bit layout as CacheDirectives.flags:
+	// the directive booleans and ccMaxAgeSet.  The latter is what tells
+	// max-age=0 ("revalidate on every use") from no max-age at all, which
+	// CCMaxAge alone cannot.
+	m.CCFlags = cd.Flags() & ccPersistedFlags
 
 	if cd.MaxAgeSet() {
 		age := cd.MaxAge()
@@ -671,11 +674,16 @@ func (m *CacheMetadata) SetCacheControl(header string) {
 
 // GetCacheDirectives returns the parsed cache directives
 func (m *CacheMetadata) GetCacheDirectives() CacheDirectives {
-	// Restore the boolean flags; a positive CCMaxAge implies ccMaxAgeSet,
-	// which is why that bit is not persisted separately.
+	// Restore the flags.  A positive CCMaxAge implies ccMaxAgeSet, which
+	// records written before that bit was persisted lack.
 	return CacheDirectives{
-		cache_control.FromFlags(m.CCFlags&0x0F, time.Duration(m.CCMaxAge)*time.Second),
+		cache_control.FromFlags(m.CCFlags&ccPersistedFlags, time.Duration(m.CCMaxAge)*time.Second),
 	}
+}
+
+// maxAgeSet reports whether the origin gave a max-age, 0 included.
+func (m *CacheMetadata) maxAgeSet() bool {
+	return m.CCMaxAge > 0 || m.CCFlags&ccMaxAgeSet != 0
 }
 
 // GetCacheControlHeader reconstructs the Cache-Control header string for HTTP responses.
@@ -700,7 +708,7 @@ func (m *CacheMetadata) GetCacheControlHeader() string {
 	if m.CCFlags&ccMustRevalidate != 0 {
 		parts = append(parts, "must-revalidate")
 	}
-	if m.CCMaxAge > 0 {
+	if m.maxAgeSet() {
 		parts = append(parts, fmt.Sprintf("max-age=%d", m.CCMaxAge))
 	}
 	return strings.Join(parts, ", ")
@@ -750,7 +758,7 @@ func (m *CacheMetadata) ComputeExpires() time.Time {
 	if base.IsZero() {
 		return time.Time{}
 	}
-	if m.CCMaxAge > 0 {
+	if m.maxAgeSet() {
 		return base.Add(time.Duration(m.CCMaxAge) * time.Second)
 	}
 	return base.Add(DefaultFreshness(base))

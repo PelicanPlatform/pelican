@@ -89,8 +89,10 @@ type instanceFences struct {
 	beforeCreate func(InstanceHash)
 
 	// uncounted stops refusals from being counted in
-	// pelican_cache_write_fence_refusals_total, for a storage manager that
-	// is not a cache's (see StorageManager.SuppressCacheMetrics).
+	// pelican_cache_write_fence_refusals_total, and the transfers into the
+	// store from being counted in the other pelican_cache_* metrics, for a
+	// storage manager that is not a cache's (see
+	// StorageManager.SuppressCacheMetrics).
 	uncounted atomic.Bool
 }
 

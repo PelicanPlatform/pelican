@@ -147,6 +147,15 @@ func TestFromFlagsRoundTrip(t *testing.T) {
 	assert.True(t, d.NoStore())
 }
 
+// max-age=0 is stale on every use, even by a clock that has not moved, or has
+// been set back, since the validation.
+func TestZeroMaxAgeIsNeverFresh(t *testing.T) {
+	policy := Policy{DefaultMaxAge: time.Hour}
+	validated := time.Now().Add(time.Minute)
+	assert.True(t, Parse("max-age=0").IsStaleFor(validated, policy, "/obj"))
+	assert.False(t, Parse("max-age=60").IsStaleFor(validated, policy, "/obj"))
+}
+
 // ShouldStore gates whether a response may be written to a shared cache at
 // all: no-store and private must never reach disk, while no-cache responses
 // are stored (they are merely revalidated before nearly every use).

@@ -804,7 +804,7 @@ func (cdb *CacheDB) SetMetadata(instanceHash InstanceHash, meta *CacheMetadata) 
 //     same Type, prefer the OriginVerified entry.
 //   - Last-writer-wins (ContentType, ContentLength, VaryHeaders, CCFlags,
 //     CCMaxAge): incoming replaces existing when the incoming value is non-zero /
-//     non-empty.
+//     non-empty, or, for CCMaxAge, when incoming CCFlags says max-age was set.
 //   - Set-once (ETag, SourceURL, DataKey, StorageID, NamespaceID): may transition
 //     from zero-value to a value, but changing a non-zero value to a different
 //     non-zero value returns an error.  ETag is set-once because it is part of
@@ -831,6 +831,33 @@ func (cdb *CacheDB) MergeExistingMetadata(instanceHash InstanceHash, incoming *C
 }
 
 func (cdb *CacheDB) mergeMetadata(instanceHash InstanceHash, incoming *CacheMetadata, create bool) (found bool, err error) {
+	return cdb.updateMetadata(instanceHash, create, func(existing *CacheMetadata) (*CacheMetadata, error) {
+		if existing == nil {
+			return incoming, nil
+		}
+		if err := mergeMetadataFields(existing, incoming); err != nil {
+			return nil, err
+		}
+		return existing, nil // existing was mutated in place
+	})
+}
+
+// UpdateExistingMetadata applies update to an object's record, if it exists,
+// in one transaction, and reports whether it did.  Unlike a merge, update
+// may set any field to any value -- clear a Cache-Control directive the
+// source no longer sends, say -- so it suits a caller that knows the
+// record's current state better than the merge rules can.
+func (cdb *CacheDB) UpdateExistingMetadata(instanceHash InstanceHash, update func(*CacheMetadata)) (bool, error) {
+	return cdb.updateMetadata(instanceHash, false, func(existing *CacheMetadata) (*CacheMetadata, error) {
+		update(existing)
+		return existing, nil
+	})
+}
+
+// updateMetadata replaces instanceHash's record with what update makes of it
+// (nil when there is none, which happens only with create), retrying on
+// transaction conflicts, and reports whether a record was written.
+func (cdb *CacheDB) updateMetadata(instanceHash InstanceHash, create bool, update func(existing *CacheMetadata) (*CacheMetadata, error)) (found bool, err error) {
 	if err := cdb.checkWritable(); err != nil {
 		return false, err
 	}
@@ -848,12 +875,9 @@ func (cdb *CacheDB) mergeMetadata(instanceHash InstanceHash, incoming *CacheMeta
 			}
 			found = true
 
-			merged := incoming
-			if existing != nil {
-				if err := mergeMetadataFields(existing, incoming); err != nil {
-					return err
-				}
-				merged = existing // existing was mutated in place
+			merged, err := update(existing)
+			if err != nil {
+				return err
 			}
 
 			data, err := msgpack.Marshal(merged)
@@ -918,7 +942,8 @@ func mergeMetadataFields(existing, incoming *CacheMetadata) error {
 	if incoming.CCFlags != 0 {
 		existing.CCFlags = incoming.CCFlags
 	}
-	if incoming.CCMaxAge != 0 {
+	if incoming.CCMaxAge != 0 || incoming.CCFlags&ccMaxAgeSet != 0 {
+		// A set max-age of 0 replaces an earlier max-age too.
 		existing.CCMaxAge = incoming.CCMaxAge
 	}
 
@@ -1063,13 +1088,21 @@ func (cdb *CacheDB) GetLatestETag(objectHash ObjectHash) (string, bool, error) {
 // prevents a slow download that finishes late from clobbering a newer
 // ETag written by a more recent request.
 func (cdb *CacheDB) SetLatestETag(objectHash ObjectHash, etag string, observedAt time.Time) error {
+	_, err := cdb.SetLatestETagIfNewer(objectHash, etag, observedAt)
+	return err
+}
+
+// SetLatestETagIfNewer is SetLatestETag, reporting whether it stored etag:
+// it does not when the stored entry was observed at observedAt or later.
+func (cdb *CacheDB) SetLatestETagIfNewer(objectHash ObjectHash, etag string, observedAt time.Time) (applied bool, err error) {
 	if err := cdb.checkWritable(); err != nil {
-		return err
+		return false, err
 	}
 	key := ETagKey(objectHash)
 	var previous string
-	err := cdb.db.Update(func(txn *badger.Txn) error {
+	err = cdb.db.Update(func(txn *badger.Txn) error {
 		previous = ""
+		applied = false
 		// Read-modify-write: only update if newer.
 		item, err := txn.Get(key)
 		if err == nil {
@@ -1087,12 +1120,13 @@ func (cdb *CacheDB) SetLatestETag(objectHash ObjectHash, etag string, observedAt
 		} else {
 			previous = etag // a first sighting replaces nothing
 		}
+		applied = true
 		return txn.Set(key, encodeETagEntry(etag, observedAt))
 	})
 	if err == nil && previous != etag && cdb.latestETagObserver != nil {
 		cdb.latestETagObserver(objectHash, previous, etag)
 	}
-	return err
+	return applied, err
 }
 
 // ObserveLatestETag registers fn to be called, after the write commits,
