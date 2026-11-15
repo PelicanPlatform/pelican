@@ -33,6 +33,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/pelicanplatform/pelican/local_cache"
 )
 
 // ---------------------------------------------------------------------------
@@ -1050,4 +1052,72 @@ func TestEnsureParentDirs_RequiresWebDAV(t *testing.T) {
 	err := fs.ensureParentDirs(ctx, "/a/b/file.txt")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "auto-mkdir requires WebDAV")
+}
+
+// A ranged read delivers bytes of the version asked for or none at all,
+// whatever the server makes of the condition and the range.
+func TestHTTPSReadVersionRange(t *testing.T) {
+	const content = "0123456789"
+	partial := func(etag string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if etag != "" {
+				w.Header().Set("ETag", etag)
+			}
+			w.Header().Set("Content-Range", "bytes 2-5/10")
+			w.WriteHeader(http.StatusPartialContent)
+			fmt.Fprint(w, content[2:6])
+		}
+	}
+	// conditional evaluates If-Match, but names no version in its answer.
+	conditional := func(current string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if match := r.Header.Get("If-Match"); match != "" && match != current {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			partial("")(w, r)
+		}
+	}
+	whole := func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, content) }
+	status := func(code int) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code) }
+	}
+
+	for _, tc := range []struct {
+		name       string
+		handler    http.HandlerFunc
+		etag       string
+		start, end int64
+		want       string
+		changed    bool // fails with ErrSourceVersionChanged
+		fails      bool // fails otherwise
+	}{
+		{name: "current version", handler: partial(`"e-1"`), etag: `"e-1"`, start: 2, end: 5, want: "2345"},
+		{name: "condition met", handler: conditional(`"e-1"`), etag: `"e-1"`, start: 2, end: 5, want: "2345"},
+		{name: "unquoted tag", handler: conditional(`"e-1"`), etag: `e-1`, start: 2, end: 5, want: "2345"},
+		{name: "condition not met", handler: conditional(`"e-2"`), etag: `"e-1"`, start: 2, end: 5, changed: true},
+		{name: "condition ignored", handler: partial(`"e-2"`), etag: `"e-1"`, start: 2, end: 5, changed: true},
+		{name: "object gone", handler: status(http.StatusNotFound), etag: `"e-1"`, start: 2, end: 5, changed: true},
+		{name: "server error", handler: status(http.StatusBadGateway), etag: `"e-1"`, start: 2, end: 5, fails: true},
+		{name: "range ignored", handler: whole, etag: `"e-1"`, start: 2, end: 5, fails: true},
+		{name: "range ignored, from the start", handler: whole, etag: `"e-1"`, start: 0, end: 3, want: "0123"},
+		{name: "another range", handler: partial(`"e-1"`), etag: `"e-1"`, start: 3, end: 5, fails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(tc.handler)
+			defer server.Close()
+			backend := newHTTPSBackend(HTTPSBackendOptions{ServiceURL: server.URL, TokenMode: HTTPSTokenNone})
+
+			var got bytes.Buffer
+			err := backend.fs.ReadVersionRange(t.Context(), "/obj", &got, tc.start, tc.end, tc.etag)
+			if tc.changed || tc.fails {
+				require.Error(t, err)
+				assert.Equal(t, tc.changed, errors.Is(err, local_cache.ErrSourceVersionChanged), err)
+				assert.Empty(t, got.Bytes())
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got.String())
+		})
+	}
 }
