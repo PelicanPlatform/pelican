@@ -1,0 +1,62 @@
+# Caching Remote Storage at an Origin
+
+An Origin that serves a remote storage provider reads every object from the provider each time it is requested.
+If the Origin runs outside the provider, each of those reads may be billed as egress.
+A **storage cache** keeps copies of the objects the Origin reads on its local disk, so that repeated reads are served from there.
+
+The storage cache works with the `s3v2`, `httpsv2` and `globusv2` storage types.
+Other storage types ignore it.
+
+## Enabling the Storage Cache
+
+Set [`Origin.StorageCacheLocation`](/parameters#Origin-StorageCacheLocation) to a directory on local disk:
+
+```yaml filename="pelican.yaml" copy
+Origin:
+  StorageType: "s3v2"
+  StorageCacheLocation: /var/cache/pelican-origin
+  StorageCacheSize: 500GB
+```
+
+The directory must be empty or hold an earlier storage cache, and must not be shared with anything else.
+The Origin does not start if it cannot open the cache there.
+
+The storage cache cannot be combined with [`Origin.HttpAuthTokenPassthrough`](/parameters#Origin-HttpAuthTokenPassthrough), where the provider authorizes each client's own token.
+The Origin refuses to start with both.
+
+## Sizing
+
+[`Origin.StorageCacheSize`](/parameters#Origin-StorageCacheSize) bounds how much the cache holds.
+When it is nearly full, the least recently read objects are evicted.
+Without a size, the cache may use all the space available on its filesystem.
+
+A partly read object counts with its full size, so a cache serving small ranges of large objects needs room for the whole objects.
+
+## When the Provider Is Asked
+
+While a copy is **fresh**, it is served without contacting the provider.
+Once it is stale, the Origin checks with the provider before serving it again, and fetches the object anew only if it changed.
+
+How long a copy is fresh depends on the `Cache-Control` the provider sends for the object:
+
+| `Cache-Control` | Effect |
+| --- | --- |
+| None | Fresh for [`Origin.StorageCacheDefaultMaxAge`](/parameters#Origin-StorageCacheDefaultMaxAge), 24 hours by default |
+| `max-age` or `s-maxage` | Fresh for that long, but never longer than `Origin.StorageCacheDefaultMaxAge` |
+| `max-age=0` | Checked with the provider on every read |
+| `no-cache` | Checked with the provider on every read, except within 5 seconds of the last check |
+| `no-store` or `private` | Not cached |
+
+For S3, `Cache-Control` is part of an object's metadata.
+For an HTTPS backend, it is a response header.
+
+Objects for which the provider reports no strong `ETag` are not cached.
+
+## Changes to Objects
+
+Objects written, deleted or renamed through the Origin change immediately for its readers.
+If the cache can no longer drop its copies, because its disk has failed for example, the Origin refuses the change.
+
+Objects changed in any other way are seen once their copies go stale.
+That includes changes made directly at the provider, through another Origin, or through another export whose storage prefix contains or lies within this one's.
+Lower `Origin.StorageCacheDefaultMaxAge` if that is too long, or set it to `0` to check with the provider on every read.
