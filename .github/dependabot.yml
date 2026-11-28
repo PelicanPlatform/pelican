@@ -81,6 +81,19 @@ updates:
         applies-to: version-updates
         patterns: ["*"]
 
+  # Keep the hash-pinned pre-commit that the Linter workflow installs
+  # from going stale. The file exists only on the default branch.
+  - package-ecosystem: "pip"
+    directory: "/.github/scripts/pre-commit"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      pre-commit-tool:
+        applies-to: version-updates
+        patterns: ["*"]
+
   # Keep the hooks in .pre-commit-config.yaml from going stale.
   - package-ecosystem: "pre-commit"
     directory: "/"
