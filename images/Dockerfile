@@ -114,8 +114,8 @@ ARG XROOTD_MULTIUSER_RELEASE=
 # The GitHub Actions workflows read the version from these lines
 # (see .github/scripts/goreleaser/goreleaser_version.sh).
 #################################################################
-FROM --platform=${BUILDPLATFORM} goreleaser/goreleaser:v2.20.2@sha256:5d30bb36091b1a6d275ef450be05ee9c0d8c8b22955efe53dfe0974dd583cdc2 AS goreleaser-build
-FROM goreleaser/goreleaser:v2.20.2@sha256:5d30bb36091b1a6d275ef450be05ee9c0d8c8b22955efe53dfe0974dd583cdc2 AS goreleaser-target
+FROM --platform=${BUILDPLATFORM} goreleaser/goreleaser:v2.20.3@sha256:3019e0e61c99808e42ce60c9cf77f7882685ffd2bd09d18ef6da8f9c9810e71c AS goreleaser-build
+FROM goreleaser/goreleaser:v2.20.3@sha256:3019e0e61c99808e42ce60c9cf77f7882685ffd2bd09d18ef6da8f9c9810e71c AS goreleaser-target
 
 #################################################################
 # Pelican Build Base
