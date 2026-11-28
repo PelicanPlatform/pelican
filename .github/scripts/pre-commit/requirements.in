@@ -1,0 +1,3 @@
+# The pre-commit the Linter workflow installs. requirements.txt is generated
+# from this file; see the comment at its top.
+pre-commit
