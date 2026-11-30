@@ -204,6 +204,10 @@ var errRegistrationNotFound = errors.New("registration not found in database")
 // caller's read and its write. Handlers map it to a 409.
 var errRegistrationModified = errors.New("registration modified since it was read")
 
+// errNotServerOwner reports that a new registration asked to join an existing
+// server, but cannot prove the ownership.
+var errNotServerOwner = errors.New("the existing server is not owned by the requester")
+
 // claimRegistration atomically binds an unowned registration to owner (a
 // Pelican user ID).
 func claimRegistration(id int, owner string) error {
@@ -647,7 +651,17 @@ func getRegistrationsByFilter(filterNs server_structs.Registration, pType prefix
 	return registrationsOut, nil
 }
 
+// AddRegistration saves a new registration and, for an origin or cache prefix,
+// its server and service rows.
 func AddRegistration(ns *server_structs.Registration) error {
+	return addRegistration(ns, false)
+}
+
+// addRegistration is AddRegistration with an optional ownership check. When
+// requireServerOwner is true, the registration may join an existing server only
+// if its owner (AdminMetadata.UserID) owns every registration already on that
+// server. Otherwise nothing is written and the error wraps errNotServerOwner.
+func addRegistration(ns *server_structs.Registration, requireServerOwner bool) error {
 	if ns.AdminMetadata.SiteName == "" {
 		return errors.New("Site Name is required")
 	}
@@ -749,6 +763,11 @@ func AddRegistration(ns *server_structs.Registration) error {
 				if !compareJwks(existingPubkeySet, inputPubkeySet) {
 					return errors.Errorf("A server with the name %q already exists. Please choose a different server name or prove you have ownership of this server.", ns.AdminMetadata.SiteName)
 				}
+				if requireServerOwner {
+					if err := checkServerOwner(tx, existingServer, ns.AdminMetadata.UserID); err != nil {
+						return err
+					}
+				}
 				if isOrigin {
 					existingServer.IsOrigin = true
 				}
@@ -775,6 +794,27 @@ func AddRegistration(ns *server_structs.Registration) error {
 
 		return nil
 	})
+}
+
+// checkServerOwner returns nil only if userID owns every service on server.
+func checkServerOwner(tx *gorm.DB, server server_structs.Server, userID string) error {
+	if userID == "" {
+		return errors.Wrapf(errNotServerOwner, "no user ID to compare with the owner of server %q", server.Name)
+	}
+	var services []server_structs.Service
+	if err := tx.Where("server_id = ?", server.ID).Preload("Registration").Find(&services).Error; err != nil {
+		return errors.Wrapf(err, "failed to get the registrations of server: %s", server.Name)
+	}
+	for _, service := range services {
+		owner := service.Registration.AdminMetadata.UserID
+		if owner == "" {
+			return errors.Wrapf(errNotServerOwner, "registration %s of server %q is unclaimed", service.Registration.Prefix, server.Name)
+		}
+		if owner != userID {
+			return errors.Wrapf(errNotServerOwner, "registration %s of server %q belongs to another user", service.Registration.Prefix, server.Name)
+		}
+	}
+	return nil
 }
 
 // updateServerLastSeen sets servers.last_seen = now (UTC). Called from getServerByPrefixHandler

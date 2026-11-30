@@ -1281,6 +1281,240 @@ func TestCreateNamespace(t *testing.T) {
 	})
 }
 
+// TestCreateNamespaceJoinServerNeedsOwner is a regression test for the
+// server-record takeover: a registration created through the web form may join
+// an existing server only if the caller owns every registration already on that
+// server. The server's public key, which the registry serves to anyone, proves
+// nothing.
+func TestCreateNamespaceJoinServerNeedsOwner(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	t.Cleanup(func() { server_utils.ResetTestState() })
+	_, cancel, egrp := test_utils.TestContext(context.Background(), t)
+	defer func() { require.NoError(t, egrp.Wait()) }()
+	defer cancel()
+
+	setupMockRegistryDB(t)
+	defer teardownMockRegistryDB(t)
+
+	mockInsts := []registrationFieldOption{{ID: "1000"}}
+	require.NoError(t, param.Registry_Institutions.Set(mockInsts))
+
+	newRouter := func(user, userId string) *gin.Engine {
+		router := gin.Default()
+		router.POST("/namespaces", func(ctx *gin.Context) {
+			ctx.Set("User", user)
+			ctx.Set("UserId", userId)
+			createUpdateNamespace(ctx, false)
+		})
+		return router
+	}
+	const mockUserID = "u-mock-id"
+	router := newRouter("mockUser", mockUserID)
+	adminRouter := newRouter("admin", "u-admin-id")
+
+	const serverSite = "existing-cache"
+	const joinPrefix = "/origins/joining.example"
+
+	// serverReg returns a registration of the existing server owned by owner
+	// (empty for one nobody has claimed yet).
+	serverReg := func(prefix, pubkey, owner string) server_structs.Registration {
+		return server_structs.Registration{
+			Prefix: prefix,
+			Pubkey: pubkey,
+			AdminMetadata: server_structs.AdminMetadata{
+				Institution: "1000",
+				UserID:      owner,
+				Status:      server_structs.RegApproved,
+				SiteName:    serverSite,
+			},
+		}
+	}
+
+	// seedServer registers a cache the way the cache itself would, then gives it
+	// to owner. It returns the cache's public JWKS and the ID of its server record.
+	seedServer := func(t *testing.T, owner string) (string, string) {
+		resetMockRegistryDB(t)
+		pubJWKS, err := test_utils.GenerateJWKS()
+		require.NoError(t, err)
+		reg := serverReg("/caches/"+serverSite, pubJWKS, owner)
+		require.NoError(t, AddRegistration(&reg))
+		server, err := getServerByName(serverSite)
+		require.NoError(t, err)
+		return pubJWKS, server.ID
+	}
+
+	// post asks to register joinPrefix under the existing server's site name with pubkey.
+	post := func(t *testing.T, router *gin.Engine, pubkey string) *httptest.ResponseRecorder {
+		reg := server_structs.Registration{
+			Prefix: joinPrefix,
+			Pubkey: pubkey,
+			AdminMetadata: server_structs.AdminMetadata{
+				Institution: "1000",
+				SiteName:    serverSite,
+				Description: "test description",
+			},
+		}
+		body, err := json.Marshal(reg)
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest("POST", "/namespaces", bytes.NewReader(body))
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	// serverState is what a refused request must leave as it was.
+	type serverState struct {
+		name     string
+		isOrigin bool
+		isCache  bool
+		regs     int
+	}
+	stateOf := func(t *testing.T, serverID string) serverState {
+		server, err := getServerByID(serverID)
+		require.NoError(t, err)
+		return serverState{server.Name, server.IsOrigin, server.IsCache, len(server.Registration)}
+	}
+	requireRefused := func(t *testing.T, w *httptest.ResponseRecorder, wantStatus int, serverID string, before serverState) string {
+		body, err := io.ReadAll(w.Result().Body)
+		require.NoError(t, err)
+		assert.Equal(t, wantStatus, w.Result().StatusCode)
+		assert.Equal(t, before, stateOf(t, serverID), "a refused request must not change the server")
+		exists, err := registrationExistsByPrefix(joinPrefix)
+		require.NoError(t, err)
+		assert.False(t, exists, "a refused request must write nothing")
+		return string(body)
+	}
+	requireJoined := func(t *testing.T, w *httptest.ResponseRecorder, serverID, wantOwner string) {
+		assert.Equal(t, http.StatusOK, w.Result().StatusCode)
+		server, err := getServerByID(serverID)
+		require.NoError(t, err)
+		assert.Equal(t, serverSite, server.Name)
+		assert.True(t, server.IsOrigin)
+		assert.True(t, server.IsCache)
+		require.Len(t, server.Registration, 2)
+		joined, err := getRegistrationByPrefix(joinPrefix)
+		require.NoError(t, err)
+		assert.Equal(t, wantOwner, joined.AdminMetadata.UserID)
+		assert.Equal(t, server_structs.RegPending, joined.AdminMetadata.Status)
+	}
+
+	// The reported attack: another user's server, its public key copied from the
+	// public server list.
+	t.Run("copied-public-key-of-another-users-server-returns-403", func(t *testing.T) {
+		serverJWKS, serverID := seedServer(t, "serverOwner")
+		before := stateOf(t, serverID)
+
+		w := post(t, router, serverJWKS)
+
+		body := requireRefused(t, w, http.StatusForbidden, serverID, before)
+		assert.Contains(t, body, "already exists")
+		assert.Contains(t, body, "do not own")
+	})
+
+	// A server that registered itself has no owner until someone claims it, and
+	// an empty owner matches nobody.
+	t.Run("unclaimed-server-returns-403", func(t *testing.T) {
+		serverJWKS, serverID := seedServer(t, "")
+		before := stateOf(t, serverID)
+
+		w := post(t, router, serverJWKS)
+
+		requireRefused(t, w, http.StatusForbidden, serverID, before)
+	})
+
+	// The legitimate flow: the owner adds an origin registration to a server
+	// already registered as a cache.
+	t.Run("owner-joins-own-server", func(t *testing.T) {
+		serverJWKS, serverID := seedServer(t, mockUserID)
+
+		w := post(t, router, serverJWKS)
+
+		requireJoined(t, w, serverID, mockUserID)
+	})
+
+	// Owning one registration is not owning the server: every registration on
+	// it has to belong to the caller.
+	for name, otherOwner := range map[string]string{"unclaimed": "", "another-users": "otherOwner"} {
+		t.Run("owner-of-one-registration-beside-"+name+"-returns-403", func(t *testing.T) {
+			serverJWKS, serverID := seedServer(t, mockUserID)
+			second := serverReg("/origins/"+serverSite, serverJWKS, otherOwner)
+			require.NoError(t, AddRegistration(&second))
+			before := stateOf(t, serverID)
+
+			w := post(t, router, serverJWKS)
+
+			requireRefused(t, w, http.StatusForbidden, serverID, before)
+		})
+	}
+
+	// Owning the server does not replace its key: a different public key under
+	// the same site name stays the name conflict it always was.
+	t.Run("owner-with-another-key-is-refused", func(t *testing.T) {
+		_, serverID := seedServer(t, mockUserID)
+		otherJWKS, err := test_utils.GenerateJWKS()
+		require.NoError(t, err)
+		before := stateOf(t, serverID)
+
+		w := post(t, router, otherJWKS)
+
+		body := requireRefused(t, w, http.StatusInternalServerError, serverID, before)
+		assert.Contains(t, body, "already exists")
+	})
+
+	// A registry admin can edit any registration already, so one may add a
+	// registration to a server owned by someone else or by nobody.
+	for name, owner := range map[string]string{"another-users": "serverOwner", "unclaimed": ""} {
+		t.Run("admin-joins-"+name+"-server", func(t *testing.T) {
+			serverJWKS, serverID := seedServer(t, owner)
+
+			w := post(t, adminRouter, serverJWKS)
+
+			requireJoined(t, w, serverID, "u-admin-id")
+		})
+	}
+
+	// The admin exemption covers the owner check only.
+	t.Run("admin-with-another-key-is-refused", func(t *testing.T) {
+		_, serverID := seedServer(t, "serverOwner")
+		otherJWKS, err := test_utils.GenerateJWKS()
+		require.NoError(t, err)
+		before := stateOf(t, serverID)
+
+		w := post(t, adminRouter, otherJWKS)
+
+		requireRefused(t, w, http.StatusInternalServerError, serverID, before)
+	})
+
+	// A site name no server holds yet has no owner to compare with.
+	t.Run("new-server-name-needs-no-owner", func(t *testing.T) {
+		resetMockRegistryDB(t)
+		pubJWKS, err := test_utils.GenerateJWKS()
+		require.NoError(t, err)
+		reg := server_structs.Registration{
+			Prefix: "/origins/new.example",
+			Pubkey: pubJWKS,
+			AdminMetadata: server_structs.AdminMetadata{
+				Institution: "1000",
+				SiteName:    "new-site",
+				Description: "test description",
+			},
+		}
+		body, err := json.Marshal(reg)
+		require.NoError(t, err)
+
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest("POST", "/namespaces", bytes.NewReader(body))
+		router.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusOK, w.Result().StatusCode)
+		server, err := getServerByName("new-site")
+		require.NoError(t, err)
+		assert.True(t, server.IsOrigin)
+		assert.False(t, server.IsCache)
+	})
+}
+
 func TestUpdateNamespaceHandler(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	server_utils.ResetTestState()
