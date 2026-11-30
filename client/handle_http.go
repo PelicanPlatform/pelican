@@ -670,9 +670,9 @@ func createAllChecksumHashes() (writers []io.Writer, types []ChecksumType) {
 	return
 }
 
-// checksumFallbacksSeen tracks which fallback checksum algorithms have
-// already produced a warning this process, so repeated fallbacks (one per
-// transfer in bulk workloads) log at debug level instead.
+// checksumFallbacksSeen tracks which user-requested checksum types have
+// already produced a "cannot be verified" warning in this process, so repeats
+// (one per transfer in bulk workloads) log at debug level instead.
 var checksumFallbacksSeen sync.Map
 
 // serviceDigests remembers, per object-server host, which digest algorithms
@@ -771,18 +771,28 @@ func verifyTransferChecksums(
 		clientChecksum, clientOk := clientChecksums[requestedType]
 		serverChecksum, serverOk := serverChecksums[requestedType]
 
-		// If not comparable due to missing from either side, warn just once
+		// If not comparable because one side lacks the checksum, warn just once
+		// and name the side that lacks it, so the user knows where to look.
 		if !clientOk || !serverOk {
+			var reason string
+			switch {
+			case !clientOk && !serverOk:
+				reason = "was not computed by the client and was not provided by the server"
+			case !clientOk:
+				reason = "was not computed by the client"
+			default:
+				reason = "was not provided by the server"
+			}
 			if _, seen := checksumFallbacksSeen.LoadOrStore(requestedType, struct{}{}); !seen {
 				log.WithFields(fields).Warnf(
-					"Requested checksum type %s is not provided by either server or client"+
-						" (subsequent missing on the same checksum type will be logged at debug level)",
-					HttpDigestFromChecksum(requestedType),
+					"Requested checksum type %s %s; it cannot be verified"+
+						" (later occurrences for this checksum type will be logged at debug level)",
+					HttpDigestFromChecksum(requestedType), reason,
 				)
 			} else {
 				log.WithFields(fields).Debugf(
-					"Requested checksum type %s is not provided by either server or client",
-					HttpDigestFromChecksum(requestedType),
+					"Requested checksum type %s %s; it cannot be verified",
+					HttpDigestFromChecksum(requestedType), reason,
 				)
 			}
 
@@ -4246,10 +4256,14 @@ func downloadObject(transfer *transferFile) (transferResults TransferResults, er
 				allServerProvided[serverChecksumInfo.Algorithm] = serverChecksumInfo.Value
 			}
 
-			// Populate ClientChecksums with the originally-requested types for backward compatibility
+			// requestedTypes holds only what the user asked for; it drives verification
+			// and the warnings about types that cannot be verified.
 			requestedTypes := transfer.requestedChecksums
-			transferResults.ClientChecksums = make([]ChecksumInfo, 0, len(requestedTypes))
-			for _, t := range requestedTypes {
+			// Populate ClientChecksums with the originally-requested types for backward
+			// compatibility, or with the default type if the user requested none.
+			reportedTypes := reportedChecksumTypes(requestedTypes)
+			transferResults.ClientChecksums = make([]ChecksumInfo, 0, len(reportedTypes))
+			for _, t := range reportedTypes {
 				if val, ok := allClientComputed[t]; ok {
 					transferResults.ClientChecksums = append(transferResults.ClientChecksums, ChecksumInfo{
 						Algorithm: t,
@@ -5897,8 +5911,11 @@ Loop:
 			allServerProvided[serverChecksumInfo.Algorithm] = serverChecksumInfo.Value
 		}
 
-		transferResult.ClientChecksums = make([]ChecksumInfo, 0, len(requestedTypes))
-		for _, t := range requestedTypes {
+		// Populate ClientChecksums with the originally-requested types for backward
+		// compatibility, or with the default type if the user requested none.
+		reportedTypes := reportedChecksumTypes(requestedTypes)
+		transferResult.ClientChecksums = make([]ChecksumInfo, 0, len(reportedTypes))
+		for _, t := range reportedTypes {
 			if val, ok := allClientComputed[t]; ok {
 				transferResult.ClientChecksums = append(transferResult.ClientChecksums, ChecksumInfo{
 					Algorithm: t,
@@ -5926,6 +5943,20 @@ Loop:
 	// Note: the top-level `err` (second return value) is only for cases where no
 	// transfers were attempted.  If we got here, it must be nil.
 	return transferResult, nil
+}
+
+// reportedChecksumTypes returns the checksum types to report back to the caller
+// in ClientChecksums: the types the user requested or, if the user requested
+// none, the default type.
+//
+// The default is the client's choice, not the user's. Do not pass the result to
+// verifyTransferChecksums as the requested types, or the user will be warned
+// about a checksum type they never asked for.
+func reportedChecksumTypes(userRequested []ChecksumType) []ChecksumType {
+	if len(userRequested) == 0 {
+		return []ChecksumType{AlgDefault}
+	}
+	return userRequested
 }
 
 // rankedChecksumTypes accepts a list of preferred checksum types, ranked from
