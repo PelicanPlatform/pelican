@@ -33,14 +33,14 @@ importers:
         specifier: ^8
         version: 8.29.2(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@emotion/styled@11.14.1(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@mui/material@7.3.11(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@emotion/styled@11.14.1(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@mui/system@7.3.11(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@emotion/styled@11.14.1(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react@19.2.8))(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
       '@pelicanplatform/components':
-        specifier: ^1.9.0
-        version: 1.9.0(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@emotion/styled@11.14.1(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@mui/material@7.3.11(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@emotion/styled@11.14.1(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+        specifier: ^1.9.12
+        version: 1.9.12(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@emotion/styled@11.14.1(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@mui/material@7.3.11(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@emotion/styled@11.14.1(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
       '@pelicanplatform/hooks':
-        specifier: ^1.9.0
-        version: 1.9.0(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+        specifier: ^1.9.9
+        version: 1.9.9(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
       '@pelicanplatform/web-client':
-        specifier: ^2.1.0
-        version: 2.1.0
+        specifier: ^2.1.5
+        version: 2.1.5
       '@sgratzl/chartjs-chart-boxplot':
         specifier: ^4.4.2
         version: 4.4.5(chart.js@4.5.1)
@@ -1487,8 +1487,8 @@ packages:
     resolution: {integrity: sha512-nn5ozdjYQpUCZlWGuxcJY/KpxkWQs4DcbMCmKojjyrYDEAGy4Ce19NN4v5MduafTwJlbKc99UA8YhSVqq9yPZA==}
     engines: {node: '>=12.4.0'}
 
-  '@pelicanplatform/components@1.9.0':
-    resolution: {integrity: sha512-B+hyhgCDj3Cinq6scMo2X0Tw2pwhzdzebDbQ2AM7NTvHM3z0x3IaaxTJ7lMWKU1gYRrZgaQT2AaLogNF9JDMJA==}
+  '@pelicanplatform/components@1.9.12':
+    resolution: {integrity: sha512-sL4N45dNKQLcpjDte6Wocon1HlQlN88gu8hizeZMyFY/3fxI3Ep6TRTxyEwFnDjO7d6reiplccYhsGUnFoF7/g==}
     peerDependencies:
       '@emotion/react': ^11.0.0
       '@emotion/styled': ^11.0.0
@@ -1496,14 +1496,14 @@ packages:
       react: ^17.0.0 || ^18.0.0 || ^19.0.0
       react-dom: ^17.0.0 || ^18.0.0 || ^19.0.0
 
-  '@pelicanplatform/hooks@1.9.0':
-    resolution: {integrity: sha512-vnVmj7QEypQOO7pIU8JwEF7izMiF/OwSAwHrKmK4L2LOh6lSf7/KjuY43x4g2m5v9iRe/BttmkyS+pLST6gPOQ==}
+  '@pelicanplatform/hooks@1.9.9':
+    resolution: {integrity: sha512-H1GRd5J4XN9npInZVlEjx5ljmY74429w+D+UweitbCzr8cWcF6tW96kQPMv0D5SctsLzskLrgogQ/pN1jbnnOA==}
     peerDependencies:
       react: ^17.0.0 || ^18.0.0 || ^19.0.0
       react-dom: ^17.0.0 || ^18.0.0 || ^19.0.0
 
-  '@pelicanplatform/web-client@2.1.0':
-    resolution: {integrity: sha512-tVvgOUcJ2y/flcH9LtBSjhaqjgk9ir9lS7J4JUyb49D7VTXJsEFde8oU3yhaVYKoFcIVhsozHtQWqv9ViDW4lQ==}
+  '@pelicanplatform/web-client@2.1.5':
+    resolution: {integrity: sha512-AskBi8Z8VK0Kcc4E8otI6HNyMm3rgymuoLn5Otg+fsZsUgVLysxk0g80G3X96uvlTOKAktuNkpRp7Yp6w0ngDg==}
 
   '@playwright/test@1.62.0':
     resolution: {integrity: sha512-9zOJ6ZQRAena31MpOH9VSzIz8Ou3YJ/wtY/eQm5T2uhfhG7/U3COrMS8xOtUrZrp9OgdmzEnIYODye3nY1VqzA==}
@@ -3785,6 +3785,7 @@ packages:
 
   node-abort-controller@3.1.1:
     resolution: {integrity: sha512-AGK2yQKIjRuqnc6VkX2Xj5d+QW8xZ87pa1UK6yA6ouUyuxfHuMP6umE5QK7UmTeOAymo+Zx1Fxiuw9rVx8taHQ==}
+    deprecated: This package is no longer needed on supported Node.js versions. Node.js 16+ includes AbortController and AbortSignal as built-in globals. All Node.js versions requiring this polyfill are end-of-life. Use the built-in globals instead.
 
   node-addon-api@8.9.0:
     resolution: {integrity: sha512-ekZMeaaIzSQTSpr7X2X3iJM7lTzgnx8ahAG9pJfT/7+14mlEM8ZYQ9cgCDvSSRbReFK0oHli3WrZdCiRsgAT9Q==}
@@ -6478,27 +6479,27 @@ snapshots:
 
   '@nolyfill/is-core-module@1.0.39': {}
 
-  '@pelicanplatform/components@1.9.0(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@emotion/styled@11.14.1(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@mui/material@7.3.11(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@emotion/styled@11.14.1(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)':
+  '@pelicanplatform/components@1.9.12(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@emotion/styled@11.14.1(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@mui/material@7.3.11(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@emotion/styled@11.14.1(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)':
     dependencies:
       '@emotion/react': 11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1)
       '@emotion/styled': 11.14.1(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1)
       '@mui/icons-material': 7.3.11(@mui/material@7.3.11(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@emotion/styled@11.14.1(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@types/react@19.2.17)(react@19.2.8)
       '@mui/material': 7.3.11(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@emotion/styled@11.14.1(@emotion/react@11.14.0(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react@19.2.8)(supports-color@8.1.1))(@types/react@19.2.17)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
-      '@pelicanplatform/hooks': 1.9.0(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
-      '@pelicanplatform/web-client': 2.1.0
+      '@pelicanplatform/hooks': 1.9.9(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      '@pelicanplatform/web-client': 2.1.5
       react: 19.2.8
       react-dom: 19.2.8(react@19.2.8)
       react-virtuoso: 4.18.11(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
     transitivePeerDependencies:
       - '@types/react'
 
-  '@pelicanplatform/hooks@1.9.0(react-dom@19.2.8(react@19.2.8))(react@19.2.8)':
+  '@pelicanplatform/hooks@1.9.9(react-dom@19.2.8(react@19.2.8))(react@19.2.8)':
     dependencies:
-      '@pelicanplatform/web-client': 2.1.0
+      '@pelicanplatform/web-client': 2.1.5
       react: 19.2.8
       react-dom: 19.2.8(react@19.2.8)
 
-  '@pelicanplatform/web-client@2.1.0': {}
+  '@pelicanplatform/web-client@2.1.5': {}
 
   '@playwright/test@1.62.0':
     dependencies:
