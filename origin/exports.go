@@ -11,6 +11,7 @@ import (
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
+	"github.com/pelicanplatform/pelican/web_ui"
 )
 
 type (
@@ -52,12 +53,38 @@ type (
 	}
 )
 
+// buildExportPrefixesRes assembles the public-info slice of exports.
+// With publicOnly set it keeps only the exports that allow public
+// reads, which is all an anonymous caller can browse.
+func buildExportPrefixesRes(exports []server_utils.OriginExport, publicOnly bool) exportPrefixesRes {
+	res := exportPrefixesRes{
+		Prefixes:  make([]string, 0, len(exports)),
+		Exports:   make([]publicExportInfo, 0, len(exports)),
+		OriginUrl: param.Origin_Url.GetString(),
+	}
+	for _, e := range exports {
+		if publicOnly && !e.Capabilities.PublicReads {
+			continue
+		}
+		res.Prefixes = append(res.Prefixes, e.FederationPrefix)
+		res.Exports = append(res.Exports, publicExportInfo{
+			FederationPrefix: e.FederationPrefix,
+			PublicRead:       e.Capabilities.PublicReads,
+		})
+	}
+	return res
+}
+
 // handleExportPrefixes returns the public-info slice of the origin's
-// exports (see exportPrefixesRes). Everything in it is already
-// advertised to the federation, so it is gated on AuthHandler alone
-// rather than AdminAuthHandler. It drives the collection-onboarding
-// form's prefix dropdown and the web object browser, both of which
-// non-admin users reach.
+// exports (see exportPrefixesRes). It drives the collection-onboarding
+// form's prefix dropdown and the web object browser.
+//
+// Everything in it is already advertised to the federation, so it is
+// not admin-gated, and it does not require a login either: an
+// anonymous caller gets only the exports that allow public reads, so
+// the object browser works without signing in on an origin that
+// serves public data. When there are none, an anonymous caller gets
+// 401, which tells the UI to send them to the login page.
 func handleExportPrefixes(ctx *gin.Context) {
 	exports, err := server_utils.GetOriginExports()
 	if err != nil {
@@ -68,17 +95,14 @@ func handleExportPrefixes(ctx *gin.Context) {
 		})
 		return
 	}
-	res := exportPrefixesRes{
-		Prefixes:  make([]string, 0, len(exports)),
-		Exports:   make([]publicExportInfo, 0, len(exports)),
-		OriginUrl: param.Origin_Url.GetString(),
-	}
-	for _, e := range exports {
-		res.Prefixes = append(res.Prefixes, e.FederationPrefix)
-		res.Exports = append(res.Exports, publicExportInfo{
-			FederationPrefix: e.FederationPrefix,
-			PublicRead:       e.Capabilities.PublicReads,
+	anonymous := !web_ui.IsAuthenticatedCaller(ctx)
+	res := buildExportPrefixesRes(exports, anonymous)
+	if anonymous && len(res.Exports) == 0 {
+		ctx.JSON(http.StatusUnauthorized, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "Authentication required: this origin has no publicly readable exports",
 		})
+		return
 	}
 	ctx.JSON(http.StatusOK, res)
 }
