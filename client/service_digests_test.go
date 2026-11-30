@@ -127,7 +127,7 @@ func TestChecksumFallbackWarningQuietUnrequested(t *testing.T) {
 	fallbackWarnings := func(entries []*logrus.Entry) (n int) {
 		for _, entry := range entries {
 			if entry.Level == logrus.WarnLevel &&
-				strings.Contains(entry.Message, "not provided by server") {
+				strings.Contains(entry.Message, "was not provided by the server") {
 				n++
 			}
 		}
@@ -138,7 +138,9 @@ func TestChecksumFallbackWarningQuietUnrequested(t *testing.T) {
 	// process-wide, so clear this server's entries before each case: neither
 	// assertion may pass merely because an earlier test primed them.
 	reset := func() {
-		checksumFallbacksSeen.Delete(AlgMD5)
+		// The warn-once memory is keyed by the requested type that could
+		// not be verified, which is CRC32C in the cases below.
+		checksumFallbacksSeen.Delete(AlgCRC32C)
 		serviceDigests.Delete(svrURL.Host)
 	}
 
