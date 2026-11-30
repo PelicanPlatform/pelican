@@ -21,7 +21,10 @@ import { test, expect, Page } from '@playwright/test';
 import { SidebarPage } from '../shared_pages/SidebarPage';
 import { mockWhoami } from '../mocks/api/v1.0/auth/whoami';
 import { mockServerInfo, ServerModule } from '../mocks/api/v1.0/servers';
-import { mockExports } from '../mocks/api/v1.0/origin_ui/exports';
+import {
+  mockAnonymousExportPrefixes,
+  mockExports,
+} from '../mocks/api/v1.0/origin_ui/exports';
 
 /**
  * Shared fixtures for the navigation tests.
@@ -82,11 +85,15 @@ export async function signIn(
 /** As above, for a caller who has not signed in at all. */
 export async function signedOut(
   page: Page,
-  { servers = ['origin'] }: { servers?: ServerModule[] } = {}
+  {
+    servers = ['origin'],
+    originPublicReads = false,
+  }: { servers?: ServerModule[]; originPublicReads?: boolean } = {}
 ) {
   await mockWhoami(page, { authenticated: false, role: '', scopes: [] });
   await mockServerInfo(page, { servers });
   await mockExports(page);
+  await mockAnonymousExportPrefixes(page, { publicReads: originPublicReads });
 }
 
 /**

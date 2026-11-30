@@ -19,6 +19,7 @@
 'use client';
 
 import { ReactNode, useMemo } from 'react';
+import useSWR from 'swr';
 import { Alert, Box, Skeleton } from '@mui/material';
 import {
   OriginClientBody,
@@ -28,10 +29,16 @@ import type { OriginNamespaceConfig } from '@pelicanplatform/hooks';
 
 import PelicanClientRegistrar from '@/components/PelicanClientRegistrar';
 import { OriginExportService } from '@/helpers/api/OriginExport';
-import useServiceSWR from '@/hooks/useServiceSWR';
+import { getUser } from '@/helpers/login';
 import { errorToString } from '@/helpers/util';
 
 interface OriginObjectBrowserProps {
+  /**
+   * Whether the client sends the caller to the issuer to sign in as soon as
+   * a namespace needs it. Off for anonymous visitors to an origin with public
+   * reads, who came to browse and should not be bounced to a login.
+   */
+  autoLogin?: boolean;
   /**
    * A panel shown beside the browser, given the origin's host for building
    * pelican:// URLs. It renders inside the client's context, so it can follow
@@ -41,8 +48,9 @@ interface OriginObjectBrowserProps {
 }
 
 /**
- * Loads the Origin's exports and data endpoint (from the non-admin
- * /origin_ui/exports/prefixes endpoint), then mounts the Origin-local client from
+ * Loads the Origin's exports and data endpoint (from
+ * /origin_ui/exports/prefixes, which needs no admin role and, for public-read
+ * exports, no login), then mounts the Origin-local client from
  * @pelicanplatform/components. The client brings its own namespace selector
  * and file browser, and keeps every request local to this Origin (no
  * director). The browser takes the room it has up to 800px, with the aside
@@ -54,18 +62,34 @@ interface OriginObjectBrowserProps {
  *                   login stays same-origin with the UI
  *   requireToken <- !export.publicRead
  *
+ * Both the exports and the client's tokens belong to whoever is signed in: the
+ * endpoint hands a caller who has not signed in only the public exports, and
+ * a token is only good for the session it came from. So the exports are
+ * cached per caller, and the client is remounted when the caller changes,
+ * signing in or out without a page load. On mount it renews any token it
+ * still holds (refreshOnMount), dropping one whose session has ended.
+ *
  * The client's login uses the page it is on as its OIDC redirect URI, so any
  * page that renders this component must also be listed in
  * webUIObjectBrowserPages (launchers/origin_serve.go), which registers those
  * pages with the embedded issuer. An unlisted page fails to sign in with a
  * redirect_uri mismatch.
  */
-const OriginObjectBrowser = ({ aside }: OriginObjectBrowserProps) => {
-  const { data, error } = useServiceSWR(
-    'Failed to load origin exports',
-    OriginExportService,
-    'getPrefixes',
-    []
+const OriginObjectBrowser = ({
+  autoLogin = true,
+  aside,
+}: OriginObjectBrowserProps) => {
+  // Who the exports and tokens belong to; undefined until /whoami answers.
+  const { data: user, error: userError } = useSWR('getUser', getUser);
+  const caller =
+    user === undefined && userError === undefined
+      ? undefined
+      : user?.authenticated
+        ? `user:${user.user_id ?? user.user ?? ''}`
+        : 'anonymous';
+  const { data, error } = useSWR(
+    caller ? ['OriginExport', 'getPrefixes', caller] : null,
+    () => OriginExportService.getPrefixes()
   );
 
   const namespaces: OriginNamespaceConfig[] | undefined = useMemo(() => {
@@ -118,6 +142,7 @@ const OriginObjectBrowser = ({ aside }: OriginObjectBrowserProps) => {
     <>
       <PelicanClientRegistrar />
       <OriginClientProvider
+        key={caller}
         originBaseUrl={originBaseUrl}
         originHost={originHost}
         namespaces={namespaces}
@@ -129,7 +154,7 @@ const OriginObjectBrowser = ({ aside }: OriginObjectBrowserProps) => {
           gap={3}
         >
           <Box flex={'1 1 0'} minWidth={0} maxWidth={800} width={'100%'}>
-            <OriginClientBody />
+            <OriginClientBody autoLogin={autoLogin} />
           </Box>
           {aside && (
             <Box flexShrink={0} width={{ xs: '100%', lg: 320 }}>
