@@ -18,11 +18,13 @@
 
 import { expect, Page, test } from '@playwright/test';
 
+import { mockWhoami } from '../mocks/api/v1.0/auth/whoami';
 import { SidebarPage } from '../shared_pages/SidebarPage';
 import {
   PERSONAS,
   registerSettingsAccessTests,
   signIn,
+  signedOut,
 } from '../shared_tests/navigationTests';
 
 const HOME = './view/origin/';
@@ -182,6 +184,123 @@ test.describe('Origin navigation', () => {
 
       await sidebar.expectOffers({ withheld: ['Administration'] });
       await sidebar.follow('Users', '/users/');
+    });
+  });
+
+  test.describe('signed-out caller', () => {
+    test('is offered the Object Browser when the origin has public reads @mocked', async ({
+      page,
+    }) => {
+      await signedOut(page, { servers, originPublicReads: true });
+      const sidebar = new SidebarPage(page);
+      await sidebar.goto('./view/origin/client/');
+
+      // The page admits them instead of redirecting to the login page, and
+      // the rail offers it while still hiding everything behind a login.
+      await expect(
+        page.getByRole('heading', { name: 'Object Browser' })
+      ).toBeVisible();
+      await sidebar.expectOffers({
+        offered: ['Object Browser'],
+        withheld: ['Collections', 'Groups'],
+      });
+    });
+
+    test('is sent to log in when the origin has no public reads @mocked', async ({
+      page,
+    }) => {
+      await signedOut(page, { servers });
+      await page.goto('./view/origin/client/');
+      await expect(page).toHaveURL(/\/login\//);
+    });
+
+    test('is sent to log in when the origin cannot be asked @mocked', async ({
+      page,
+    }) => {
+      // The question never gets an answer: the request fails outright, as
+      // on a dropped connection. The page must not wait on it forever.
+      await signedOut(page, { servers });
+      await page.route('**/api/v1.0/origin_ui/exports/prefixes', (route) =>
+        route.abort('failed')
+      );
+      await page.goto('./view/origin/client/');
+      await expect(page).toHaveURL(/\/login\//);
+    });
+  });
+
+  test.describe('Object Browser sign-out', () => {
+    test('drops the private exports when the caller logs out @mocked', async ({
+      page,
+      baseURL,
+    }) => {
+      // Signed in, the caller is handed a private export beside the public
+      // one; signed out, the origin hands them only the public one.
+      let signedIn = true;
+      await signIn(page, PERSONAS.user, { servers });
+      await page.route('**/api/v1.0/origin_ui/exports/prefixes', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            originUrl: '',
+            exports: [
+              ...(signedIn
+                ? [{ federationPrefix: '/private', publicRead: false }]
+                : []),
+              { federationPrefix: '/public', publicRead: true },
+            ],
+          }),
+        })
+      );
+      for (const [url, body] of [
+        ['**/api/v1.0/me', { id: 'e2e-user-id', username: 'e2e-user' }],
+        ['**/api/v1.0/origin_ui/collections', []],
+      ] as const) {
+        await page.route(url, (route) =>
+          route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify(body),
+          })
+        );
+      }
+      await page.route('**/api/v1.0/auth/logout', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: '{}',
+        })
+      );
+
+      // Open the public export, so the browser has no sign-in of its own to
+      // start; both exports are on offer.
+      await page.goto(
+        `./view/origin/client/?url=${encodeURIComponent(
+          `pelican://${new URL(baseURL!).host}/public`
+        )}`
+      );
+      await expect(page.getByRole('combobox')).toBeVisible();
+      await page.getByRole('combobox').click();
+      await expect(
+        page.getByRole('option', { name: '/private' })
+      ).toBeVisible();
+      await page.keyboard.press('Escape');
+
+      // Log out without leaving the page.
+      signedIn = false;
+      await mockWhoami(page, { authenticated: false, role: '', scopes: [] });
+      // The account control renders once per layout; use the one on screen.
+      await page.locator('#user-menu-button:visible').click();
+      await page.getByRole('menuitem', { name: 'Logout' }).click();
+
+      // The browser starts over for a visitor: the page stays (the origin
+      // has public data), but only the public export is left, so there is
+      // nothing to choose between.
+      await expect(
+        page.getByRole('heading', { name: 'Object Browser' })
+      ).toBeVisible();
+      await expect(page.getByText('Namespace: /public')).toBeVisible();
+      await expect(page.getByRole('combobox')).toHaveCount(0);
     });
   });
 

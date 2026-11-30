@@ -235,13 +235,16 @@ const NavigationConfig: NavigationConfiguration = {
         {
           // Any signed-in caller, matching the page: /origin/client/ needs
           // no role, and reads its exports from the non-admin
-          // /origin_ui/exports/prefixes. What a caller can then read or
-          // write is decided per object by the tokens the in-page client
-          // mints, not by this rail.
+          // /origin_ui/exports/prefixes. On an origin with a public-read
+          // export it needs no login either, so anonymous callers are
+          // offered it there. What a caller can then read or write is
+          // decided per object by the tokens the in-page client mints,
+          // not by this rail.
           title: 'Object Browser',
           href: '/origin/client/',
           icon: <FolderOpen />,
           requiresLogin: true,
+          publicWithOriginPublicReads: true,
         },
         {
           // The two collection views are the same list under different

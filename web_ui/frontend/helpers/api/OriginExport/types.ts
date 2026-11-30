@@ -18,7 +18,8 @@
 
 // Types for GET /api/v1.0/origin_ui/exports/prefixes (handleExportPrefixes
 // in origin/exports.go): the slice of the origin's exports that any
-// logged-in user may read. The admin-only /origin_ui/exports response is
+// caller may read. Signed-in callers get every export; anonymous callers
+// get only the public-read ones. The admin-only /origin_ui/exports response is
 // typed separately in components/DataExportTable.tsx.
 
 export interface PublicOriginExport {
