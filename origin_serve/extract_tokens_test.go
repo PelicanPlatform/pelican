@@ -283,7 +283,7 @@ func TestAuthMiddlewareAcceptsCacheForwardedAuthz(t *testing.T) {
 	require.NoError(t, InitAuthConfig(ctx, egrp, exports))
 
 	engine := gin.New()
-	engine.GET("/data/*path", authMiddleware(), func(c *gin.Context) {
+	engine.GET("/data/*path", authMiddleware("/data", "/data"), func(c *gin.Context) {
 		c.Status(http.StatusOK)
 	})
 

@@ -20,9 +20,11 @@ package origin_serve
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -30,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/webdav"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
@@ -338,7 +341,7 @@ func TestPathTraversal_HandleRequest(t *testing.T) {
 		name           string
 		requestPath    string // sent to the router
 		expectedFSPath string // what the spy filesystem should see ("" = not called)
-		expectAuthz401 bool   // true if auth middleware should block the request
+		expectRejected bool   // true if the request should be refused with a 400
 	}{
 		{
 			name:           "NormalPath",
@@ -356,12 +359,11 @@ func TestPathTraversal_HandleRequest(t *testing.T) {
 			expectedFSPath: "/c",
 		},
 		{
-			// When .. escapes the export prefix entirely, the auth
-			// middleware (which also path.Clean's) correctly blocks
-			// the request because the resolved path is outside /test.
+			// When .. escapes the export prefix entirely, the request
+			// names an object outside the export its route selected.
 			name:           "DotDotEscapesExport_blocked",
 			requestPath:    "/test/sub/../../etc/passwd",
-			expectAuthz401: true,
+			expectRejected: true,
 		},
 		{
 			name:           "DotOnly",
@@ -389,15 +391,251 @@ func TestPathTraversal_HandleRequest(t *testing.T) {
 			got := spy.lastPath
 			spy.mu.Unlock()
 
-			if tt.expectAuthz401 {
-				assert.Equal(t, http.StatusUnauthorized, w.Code,
-					"auth middleware should block paths that escape the export")
+			if tt.expectRejected {
+				assert.Equal(t, http.StatusBadRequest, w.Code,
+					"paths that escape the export should be refused")
 				assert.Empty(t, got, "filesystem should NOT be called for blocked requests")
 			} else {
 				assert.NotEmpty(t, got, "filesystem should have been called")
 				assert.Equal(t, tt.expectedFSPath, got,
 					"filesystem should receive the path.Clean'd path")
 			}
+		})
+	}
+}
+
+// TestPathTraversal_HandlerWithoutAuthMiddleware covers exportRequestHandler
+// mounted on a bare engine, which several backend tests do to exercise its
+// dispatch without standing up a federation. With no middleware to resolve
+// the path for it, the handler must resolve it by the same rule rather than
+// fail.
+func TestPathTraversal_HandlerWithoutAuthMiddleware(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	spy := &spyFileSystem{}
+	handler := &webdav.Handler{
+		FileSystem: spy,
+		LockSystem: webdav.NewMemLS(),
+		Prefix:     "/test",
+	}
+	engine := gin.New()
+	engine.Any("/test/*path", exportRequestHandler(&spyBackend{fs: spy}, handler, "/test", "/test"))
+
+	for _, tt := range []struct {
+		name    string
+		target  string
+		wantFS  string
+		rejects bool
+	}{
+		{name: "Plain", target: "/test/sub/x", wantFS: "/sub/x"},
+		{name: "DotDotInside", target: "/test/sub/../x", wantFS: "/x"},
+		{name: "EncodedDotDot", target: "/test/sub/%2e%2e/x", wantFS: "/x"},
+		{name: "LeavesAndReturns", target: "/test/../test/sub/x", wantFS: "/sub/x"},
+		{name: "LeavesExport", target: "/test/../other/x", rejects: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tt.target, nil))
+			if tt.rejects {
+				assert.Equal(t, http.StatusBadRequest, w.Code)
+				assert.Empty(t, spy.take())
+				return
+			}
+			assert.Equal(t, tt.wantFS, spy.take())
+		})
+	}
+}
+
+// TestResolveExportPath checks the single resolution that authorization and
+// serving share.
+func TestResolveExportPath(t *testing.T) {
+	const apiPrefix = server_structs.OriginDataRoutePrefix
+	tests := []struct {
+		name         string
+		urlPath      string
+		routePrefix  string
+		fedPrefix    string
+		wantOK       bool
+		wantRel      string
+		wantResource string
+	}{
+		{"Plain", "/a/x", "/a", "/a", true, "/x", "/a/x"},
+		{"ExportRoot", "/a", "/a", "/a", true, "/", "/a"},
+		{"ExportRootSlash", "/a/", "/a", "/a", true, "/", "/a"},
+		{"TrailingSlashDropped", "/a/dir/", "/a", "/a", true, "/dir", "/a/dir"},
+		{"DotDotInside", "/a/s/../x", "/a", "/a", true, "/x", "/a/x"},
+		{"DoubleSlash", "/a//s///x", "/a", "/a", true, "/s/x", "/a/s/x"},
+		{"LeavesAndReturns", "/a/../a/s/x", "/a", "/a", true, "/s/x", "/a/s/x"},
+		{"Colocated", apiPrefix + "/a/s/../x", apiPrefix + "/a", "/a", true, "/x", "/a/x"},
+		{"NestedPrefix", "/a/b/c/../x", "/a/b", "/a/b", true, "/x", "/a/b/x"},
+		{"IntoSibling", "/a/../b/x", "/a", "/a", false, "", ""},
+		{"IntoSiblingDeep", "/a/s/../../b/x", "/a", "/a", false, "", ""},
+		{"SiblingSharingStem", "/a/../ab/x", "/a", "/a", false, "", ""},
+		{"AboveRoot", "/a/../../../etc/passwd", "/a", "/a", false, "", ""},
+		{"ColocatedIntoSibling", apiPrefix + "/a/../b/x", apiPrefix + "/a", "/a", false, "", ""},
+		{"NestedIntoParent", "/a/b/../x", "/a/b", "/a/b", false, "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ep, ok := resolveExportPath(tt.urlPath, tt.routePrefix, tt.fedPrefix)
+			require.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.wantRel, ep.rel)
+			assert.Equal(t, tt.wantResource, ep.resource)
+		})
+	}
+}
+
+// twoExportEngine registers the real handlers for a token-protected export at
+// /protected and a publicly readable one at /public, each on its own spy
+// filesystem. The returned token grants every storage scope on /public only.
+func twoExportEngine(t *testing.T) (engine *gin.Engine, protected, public *spyFileSystem, publicToken string) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	server_utils.ResetTestState()
+	ResetHandlers()
+	t.Cleanup(func() {
+		ResetHandlers()
+		globalAuthConfig = nil
+		server_utils.ResetTestState()
+	})
+
+	protectedKey, publicKey := generateTestKey(t), generateTestKey(t)
+	publicIssuer := startTestIssuer(t, publicKey)
+
+	exports := []server_utils.OriginExport{
+		{
+			FederationPrefix: "/protected",
+			StoragePrefix:    "/s1",
+			IssuerUrls:       []string{startTestIssuer(t, protectedKey)},
+			Capabilities:     server_structs.Capabilities{Reads: true, Writes: true},
+		},
+		{
+			FederationPrefix: "/public",
+			StoragePrefix:    "/s2",
+			IssuerUrls:       []string{publicIssuer},
+			Capabilities:     server_structs.Capabilities{PublicReads: true, Reads: true, Writes: true},
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	require.NoError(t, InitAuthConfig(ctx, &errgroup.Group{}, exports))
+
+	protected, public = &spyFileSystem{}, &spyFileSystem{}
+	backends = map[string]server_utils.OriginBackend{
+		"/protected": &spyBackend{fs: protected},
+		"/public":    &spyBackend{fs: public},
+	}
+	webdavHandlers = map[string]*webdav.Handler{
+		"/protected": {FileSystem: protected, LockSystem: webdav.NewMemLS()},
+		"/public":    {FileSystem: public, LockSystem: webdav.NewMemLS()},
+	}
+	exportPrefixMap = map[string]string{"/protected": "/s1", "/public": "/s2"}
+
+	engine = gin.New()
+	require.NoError(t, RegisterHandlers(engine, false))
+
+	publicToken = createTestToken(t, publicKey, publicIssuer, "alice", nil,
+		"storage.read:/ storage.create:/ storage.modify:/", "https://wlcg.cern.ch/jwt/v1/any")
+	return engine, protected, public, publicToken
+}
+
+func (s *spyFileSystem) take() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	got := s.lastPath
+	s.lastPath = ""
+	return got
+}
+
+// TestPathTraversal_CrossExport sends requests that are routed to one export
+// but whose dot-segments resolve into another. Whatever the caller may do on
+// the export the path resolves to, the routed export's storage must not be
+// consulted.
+func TestPathTraversal_CrossExport(t *testing.T) {
+	engine, protected, public, publicToken := twoExportEngine(t)
+
+	do := func(method, target string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(method, target, nil)
+		// Valid for everything on /public, so each of these requests is
+		// one the origin would allow at the path it resolves to.
+		req.Header.Set("Authorization", "Bearer "+publicToken)
+		engine.ServeHTTP(w, req)
+		return w
+	}
+
+	// The token really does open /public for reads and writes; without
+	// that, a refusal below would prove nothing.
+	do(http.MethodGet, "/public/x")
+	require.Equal(t, "/x", public.take())
+	do(http.MethodPut, "/public/x")
+	require.Equal(t, "/x", public.take())
+	require.Equal(t, http.StatusUnauthorized, do(http.MethodGet, "/protected/x").Code)
+	require.Empty(t, protected.take())
+
+	targets := []string{
+		"/protected/../public/x",
+		"/protected/%2e%2e/public/x",
+		"/protected/..%2fpublic/x",
+		"/protected/a/../../public/x",
+		"/protected/./../public/x",
+		"/protected//../public/x",
+	}
+	methods := []string{
+		http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete,
+		"PROPFIND", "MKCOL",
+	}
+	for _, target := range targets {
+		for _, method := range methods {
+			t.Run(method+" "+target, func(t *testing.T) {
+				w := do(method, target)
+				assert.Equal(t, http.StatusBadRequest, w.Code)
+				assert.Empty(t, protected.take(), "protected storage must not be consulted")
+				assert.Empty(t, public.take(), "public storage must not be consulted")
+			})
+		}
+	}
+}
+
+// TestPathTraversal_ServedPathIsAuthorizedPath pins the invariant behind the
+// cross-export refusals: the path handed to storage is the authorized resource
+// with the federation prefix removed. Each shape is sent to the public export
+// to observe what is served, and to the protected one, whose 401 names the
+// resource it tried to authorize.
+func TestPathTraversal_ServedPathIsAuthorizedPath(t *testing.T) {
+	engine, protected, public, _ := twoExportEngine(t)
+
+	// EXPORT stands for the export the request is routed to.
+	shapes := []string{
+		"/EXPORT/x",
+		"/EXPORT/a/b/x",
+		"/EXPORT/a/../x",
+		"/EXPORT/a/./b//x",
+		"/EXPORT/a/%2e%2e/x",
+		"/EXPORT/../EXPORT/a/x",
+		"/EXPORT/a/../../EXPORT/x",
+		"/EXPORT/..%2fEXPORT/a/b/../x",
+	}
+	for _, shape := range shapes {
+		t.Run(shape, func(t *testing.T) {
+			target := func(export string) string {
+				return strings.ReplaceAll(shape, "EXPORT", export)
+			}
+
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target("public"), nil))
+			served := public.take()
+			require.NotEmpty(t, served, "public export should have been asked for the object")
+
+			w = httptest.NewRecorder()
+			engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target("protected"), nil))
+			require.Equal(t, http.StatusUnauthorized, w.Code)
+			require.Empty(t, protected.take())
+			var body struct {
+				Detail string `json:"detail"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			assert.Contains(t, body.Detail, " /protected"+served+";",
+				"the authorized resource must be the served path under the federation prefix")
 		})
 	}
 }

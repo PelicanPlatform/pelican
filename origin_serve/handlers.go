@@ -364,8 +364,41 @@ func getActionFromMethod(method string) token_scopes.TokenScope {
 	}
 }
 
-// authMiddleware handles token-based authorization
-func authMiddleware() gin.HandlerFunc {
+// exportPath is the one resolution of a request's URL against the export
+// whose route matched it. Authorization and serving both read it, so the
+// object a token is checked against is the object the backend is asked for.
+type exportPath struct {
+	// rel is the cleaned path below the export, always rooted at "/".
+	rel string
+	// resource is the federation path of rel, the form token scopes use.
+	resource string
+}
+
+type exportPathContextKey struct{}
+
+// resolveExportPath cleans urlPath and splits it against the export mounted at
+// routePrefix. It reports false when the dot-segments carry the path out of
+// that export: the route has already been chosen, so such a request names an
+// object this handler cannot serve.
+func resolveExportPath(urlPath, routePrefix, federationPrefix string) (exportPath, bool) {
+	cleaned := path.Clean("/" + urlPath)
+	cleanRoute := path.Clean("/" + routePrefix)
+	if !hasPathPrefix(cleaned, cleanRoute) {
+		return exportPath{}, false
+	}
+	rel := "/" + strings.TrimPrefix(strings.TrimPrefix(cleaned, cleanRoute), "/")
+	return exportPath{rel: rel, resource: path.Join("/", federationPrefix, rel)}, true
+}
+
+// exportPathFromContext returns the path authMiddleware resolved for ctx.
+func exportPathFromContext(ctx context.Context) (exportPath, bool) {
+	ep, ok := ctx.Value(exportPathContextKey{}).(exportPath)
+	return ep, ok
+}
+
+// authMiddleware handles token-based authorization for the export with the
+// given federation prefix, mounted at routePrefix.
+func authMiddleware(federationPrefix, routePrefix string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// Log the request, including the request ID if provided
 		reqLog := log.WithFields(log.Fields{
@@ -380,16 +413,22 @@ func authMiddleware() gin.HandlerFunc {
 
 		tokens := extractTokens(c.Request)
 		action := getActionFromMethod(c.Request.Method)
-		// Clean the request path to prevent path-traversal attacks
-		// via URL-encoded dot segments (e.g., %2e%2e). Gin and Go's
-		// net/http do NOT normalize these before reaching handlers.
-		resource := path.Clean(c.Request.URL.Path)
-		// Strip the /api/v1.0/origin/data prefix if present
-		// This happens when the director is co-located with the origin
-		// Token scopes are always for the federation prefix (e.g., /test/...),
-		// not the HTTP route prefix
-		const apiPrefix = server_structs.OriginDataRoutePrefix
-		resource = strings.TrimPrefix(resource, apiPrefix)
+		// Gin and Go's net/http do not normalize dot-segments (literal or
+		// %2e%2e) before routing, so resolve them here, once. Token scopes
+		// are written against the federation prefix, not the HTTP route
+		// prefix, which is why the resource is rebuilt from the former.
+		ep, ok := resolveExportPath(c.Request.URL.Path, routePrefix, federationPrefix)
+		if !ok {
+			reqLog.Warningf("Rejecting request whose path leaves the export at %s", routePrefix)
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+				"error":  "bad_request",
+				"detail": "request path resolves outside the export it addresses",
+			})
+			return
+		}
+		resource := ep.resource
+		c.Request = c.Request.WithContext(
+			context.WithValue(c.Request.Context(), exportPathContextKey{}, ep))
 		ac := GetAuthConfig()
 		if ac == nil {
 			reqLog.Error("Auth config not initialized")
@@ -1311,23 +1350,26 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 			return
 		}
 
-		// Get the path relative to the export (strip the federation prefix)
-		wildcardPath := c.Param("path")
-
-		// Clean the path to prevent traversal attacks via
-		// URL-encoded dot-dot sequences (%2e%2e). Without
-		// this, a request like /prefix/%2e%2e/secret reaches
-		// the backend with ".." intact, potentially escaping
-		// the storage root.
-		newPath := path.Clean(wildcardPath)
-		// path.Clean("") == "." and path.Clean("/") == "/"; collapse the
-		// degenerate "." back to "/" so the URL we hand the WebDAV
-		// handler stays well-formed.
-		if newPath == "." {
-			newPath = "/"
+		// Serve the path that was authorized, not a second reading of the
+		// URL: the raw wildcard still carries its dot-segments, and cleaning
+		// it here on its own can land on a different object.
+		ep, ok := exportPathFromContext(c.Request.Context())
+		if !ok {
+			// No authorizing middleware ran: this handler is also mounted on
+			// a bare engine to exercise its dispatch. Resolve with the same
+			// rule and the same prefixes, which is what authMiddleware would
+			// have put in the context.
+			if ep, ok = resolveExportPath(c.Request.URL.Path, routePrefix, federationPrefix); !ok {
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+					"error":  "bad_request",
+					"detail": "request path resolves outside the export it addresses",
+				})
+				return
+			}
 		}
+		newPath := ep.rel
 
-		// path.Clean also strips a trailing separator, which the WebDAV
+		// Cleaning strips a trailing separator, which the WebDAV
 		// handler does not care about but a directory URL does: the browser
 		// listing titles itself with this path and a client resolves relative
 		// links against it, so "/dir" and "/dir/" are not interchangeable.
@@ -1335,7 +1377,7 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 		// reintroduce traversal -- the dot-segments are already gone by here,
 		// and "/a/../b/" has become "/b/".
 		relPath := newPath
-		if newPath != "/" && strings.HasSuffix(wildcardPath, "/") {
+		if newPath != "/" && strings.HasSuffix(c.Request.URL.Path, "/") {
 			relPath += "/"
 		}
 
@@ -1551,7 +1593,7 @@ func RegisterHandlers(engine *gin.Engine, directorEnabled bool) error {
 		// Create a route group for this prefix
 		group := engine.Group(routePrefix)
 		group.Use(httpMetricsMiddleware())
-		group.Use(authMiddleware())
+		group.Use(authMiddleware(prefix, routePrefix))
 		group.Use(xrdMonitoringMiddleware())
 		group.Use(listingModeMiddleware())
 
