@@ -21,7 +21,6 @@ import { test } from '@playwright/test';
 import { SidebarPage } from '../shared_pages/SidebarPage';
 import {
   PERSONAS,
-  expectRefused,
   registerSettingsAccessTests,
   signIn,
 } from '../shared_tests/navigationTests';
@@ -34,10 +33,10 @@ const servers = ['origin' as const];
  *
  * The Origin has the most destinations of any module and the widest spread of
  * who may reach them, which makes it the module where the rail agreeing with
- * the pages matters most. Two entries here are regression tests for rows that
- * were offered to every signed-in caller and then refused them: the Object
- * Browser, whose page is an admin-only wall, and Metrics, whose data endpoint
- * demands the monitoring.query scope.
+ * the pages matters most. Metrics is a regression test for a row that was
+ * offered to every signed-in caller and then refused them, because its data
+ * endpoint demands the monitoring.query scope. The Object Browser is open to
+ * any signed-in caller, so it is offered to every persona that signs in.
  */
 test.describe('Origin navigation', () => {
   test.describe('admin', () => {
@@ -135,18 +134,11 @@ test.describe('Origin navigation', () => {
       await sidebar.goto(HOME);
 
       await sidebar.expectOffers({
-        offered: ['Dashboard', 'Collections', 'Groups'],
-        // Object Browser and Issuer are admin-only pages; Metrics needs
-        // monitoring.query; Users needs server.user_admin. Every one of
-        // these was offered to this caller before the rail was taught the
-        // page's own gate.
-        withheld: [
-          'Object Browser',
-          'Metrics',
-          'Issuer',
-          'Users',
-          'Administration',
-        ],
+        offered: ['Dashboard', 'Object Browser', 'Collections', 'Groups'],
+        // Issuer is an admin-only page; Metrics needs monitoring.query;
+        // Users needs server.user_admin. Every one of these was offered to
+        // this caller before the rail was taught the page's own gate.
+        withheld: ['Metrics', 'Issuer', 'Users', 'Administration'],
       });
     });
 
@@ -158,8 +150,12 @@ test.describe('Origin navigation', () => {
       await sidebar.follow('My Collections', '/origin/owned/');
     });
 
-    test('is refused the Object Browser by URL @mocked', async ({ page }) => {
-      await expectRefused(page, './view/origin/client/');
+    test('reaches the Object Browser from the rail @mocked', async ({
+      page,
+    }) => {
+      const sidebar = new SidebarPage(page);
+      await sidebar.goto(HOME);
+      await sidebar.follow('Object Browser', '/origin/client/');
     });
   });
 
@@ -171,9 +167,9 @@ test.describe('Origin navigation', () => {
 
       // The scope, not the admin role, is what /prometheus/query checks, so
       // a caller holding it must be offered the dashboards. Withholding the
-      // Object Browser in the same breath keeps this honest: the scope buys
-      // this one destination and nothing else.
-      await sidebar.expectOffers({ withheld: ['Object Browser'] });
+      // admin-only Issuer in the same breath keeps this honest: the scope
+      // buys this one destination and nothing else.
+      await sidebar.expectOffers({ withheld: ['Issuer'] });
       await sidebar.follow('Metrics', '/origin/metrics/');
     });
   });

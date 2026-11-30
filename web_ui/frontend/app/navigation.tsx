@@ -233,14 +233,15 @@ const NavigationConfig: NavigationConfiguration = {
       group: 'Data',
       items: [
         {
-          // Admin-only, matching the page: /origin/client/ wraps its whole
-          // body in AuthenticatedContent allowedRoles={['admin']}. Without
-          // this the rail offered every signed-in caller a link to a
-          // privileges wall.
+          // Any signed-in caller, matching the page: /origin/client/ needs
+          // no role, and reads its exports from the non-admin
+          // /origin_ui/exports/prefixes. What a caller can then read or
+          // write is decided per object by the tokens the in-page client
+          // mints, not by this rail.
           title: 'Object Browser',
           href: '/origin/client/',
           icon: <FolderOpen />,
-          allowedRoles: ['admin'],
+          requiresLogin: true,
         },
         {
           // The two collection views are the same list under different
