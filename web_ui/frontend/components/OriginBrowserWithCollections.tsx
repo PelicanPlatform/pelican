@@ -59,13 +59,31 @@ import { alertOnError } from '@/helpers/util';
 /** Collections shown per page; past this many the list paginates. */
 const PAGE_SIZE = 5;
 
+interface OriginBrowserWithCollectionsProps {
+  /**
+   * Show the caller's collections beside the browser. Off for a visitor who
+   * has not signed in, who has none.
+   */
+  showCollections?: boolean;
+  /** Passed to the browser; see OriginObjectBrowser. */
+  autoLogin?: boolean;
+}
+
 /**
  * The origin's object browser with the caller's collections beside it.
  * Picking a collection opens it in the browser.
  */
-const OriginBrowserWithCollections = () => (
+const OriginBrowserWithCollections = ({
+  showCollections = true,
+  autoLogin,
+}: OriginBrowserWithCollectionsProps) => (
   <OriginObjectBrowser
-    aside={(originHost) => <CollectionsPanel originHost={originHost} />}
+    autoLogin={autoLogin}
+    aside={
+      showCollections
+        ? (originHost) => <CollectionsPanel originHost={originHost} />
+        : undefined
+    }
   />
 );
 
