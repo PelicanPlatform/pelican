@@ -30,11 +30,12 @@ func RegisterOriginWebAPI(routerGroup *gin.RouterGroup) error {
 	routerGroup.GET("/exports", web_ui.AuthHandler, web_ui.AdminAuthHandler, handleExports)
 	// Public-info slice of /exports: prefixes, public-read
 	// flag and data URL, no storage/S3/Globus details, no editUrl
-	// tokens. Reachable by any authenticated caller — all of it is
-	// already advertised to the federation. Drives the
-	// collection-onboarding form's prefix dropdown and the object
-	// browser, both of which non-admins use.
-	routerGroup.GET("/exports/prefixes", web_ui.AuthHandler, handleExportPrefixes)
+	// tokens. All of it is already advertised to the federation, so
+	// it carries no auth middleware: signed-in callers get every
+	// export, anonymous callers only the public-read ones (see
+	// handleExportPrefixes). Drives the collection-onboarding form's
+	// prefix dropdown and the object browser.
+	routerGroup.GET("/exports/prefixes", handleExportPrefixes)
 
 	collectionAPIGroup := routerGroup.Group("/collections") // Path is /api/v1.0/origin_ui/collections
 	RegisterCollectionsAPI(collectionAPIGroup)
