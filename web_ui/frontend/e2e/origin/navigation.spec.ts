@@ -16,7 +16,7 @@
  *
  ***************************************************************/
 
-import { test } from '@playwright/test';
+import { expect, Page, test } from '@playwright/test';
 
 import { SidebarPage } from '../shared_pages/SidebarPage';
 import {
@@ -182,6 +182,185 @@ test.describe('Origin navigation', () => {
 
       await sidebar.expectOffers({ withheld: ['Administration'] });
       await sidebar.follow('Users', '/users/');
+    });
+  });
+
+  test.describe('non-admin home', () => {
+    /**
+     * Signs in a plain user who sees `collections`, then opens the home on an
+     * origin exporting `prefixes`.
+     */
+    const openHomeWith = async (
+      page: Page,
+      collections: Record<string, string>[],
+      prefixes = ['/public']
+    ) => {
+      await signIn(page, PERSONAS.user, { servers });
+      await page.route('**/api/v1.0/me', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ id: 'e2e-user-id', username: 'e2e-user' }),
+        })
+      );
+      // Public exports, so the browser opens without a sign-in. The
+      // collections sit inside the browser, so without one they are not shown.
+      await page.route('**/api/v1.0/origin_ui/exports/prefixes', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            originUrl: '',
+            exports: prefixes.map((federationPrefix) => ({
+              federationPrefix,
+              publicRead: true,
+            })),
+          }),
+        })
+      );
+      await page.route('**/api/v1.0/origin_ui/collections', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(collections),
+        })
+      );
+      await page.goto(HOME);
+    };
+    const cardNames = (page: Page) =>
+      page.locator('.MuiCard-root .MuiTypography-subtitle1');
+
+    test("shows the browser beside the caller's collections @mocked", async ({
+      page,
+    }) => {
+      await openHomeWith(page, [
+        {
+          id: 'c-shared',
+          name: 'Shared With Me',
+          description: '',
+          namespace: '/test/shared',
+          visibility: 'private',
+          owner: 'someone-else',
+          ownerId: 'other-id',
+        },
+        {
+          id: 'c-mine',
+          name: 'Mine',
+          description: 'My data',
+          namespace: '/test/mine',
+          visibility: 'public',
+          owner: 'e2e-user',
+          ownerId: 'e2e-user-id',
+        },
+      ]);
+
+      // Owned collections first, each with a way into the browser (the card
+      // itself and its Navigate button) and a pointer to its own page. Too
+      // few to paginate, so there is no search box.
+      await expect(cardNames(page)).toHaveText(['Mine', 'Shared With Me']);
+      await expect(page.getByRole('button', { name: /^Browse / })).toHaveCount(
+        2
+      );
+      await expect(page.getByRole('button', { name: 'Navigate' })).toHaveCount(
+        2
+      );
+      await expect(
+        page.getByRole('link', { name: 'Details' }).first()
+      ).toHaveAttribute('href', /\/origin\/collections\/edit\/\?id=c-mine/);
+      await expect(
+        page.getByRole('textbox', { name: 'Search collections' })
+      ).toHaveCount(0);
+    });
+
+    test('follows the browser and brings it back to a collection @mocked', async ({
+      page,
+    }) => {
+      const collection = (name: string) => ({
+        id: `c-${name}`,
+        name,
+        description: '',
+        namespace: `/public/${name}`,
+        visibility: 'public',
+        owner: 'someone-else',
+        ownerId: 'other-id',
+      });
+      // Two collections in one of two exports, so the browser has a namespace
+      // selector to move it elsewhere with.
+      await openHomeWith(
+        page,
+        [collection('alpha'), collection('bravo')],
+        ['/public', '/other']
+      );
+      const card = (name: string) =>
+        page.getByRole('button', { name: `Browse ${name}` });
+      const browsing = (path: string) =>
+        expect
+          .poll(() => new URL(page.url()).searchParams.get('url') ?? '')
+          .toMatch(new RegExp(`${path}$`));
+
+      await page.getByRole('button', { name: 'Navigate' }).first().click();
+      await browsing('/public/alpha');
+      await expect(card('alpha')).toHaveAttribute('aria-pressed', 'true');
+
+      // Moving the browser out of the collection by other means unmarks it.
+      await page.getByRole('combobox').click();
+      await page.getByRole('option', { name: '/other' }).click();
+      await browsing('/other');
+      await expect(card('alpha')).toHaveAttribute('aria-pressed', 'false');
+
+      // Picking the same collection again brings the browser back to it.
+      await page.getByRole('button', { name: 'Navigate' }).first().click();
+      await browsing('/public/alpha');
+      await expect(card('alpha')).toHaveAttribute('aria-pressed', 'true');
+
+      await card('bravo').click();
+      await browsing('/public/bravo');
+      await expect(card('bravo')).toHaveAttribute('aria-pressed', 'true');
+      await expect(card('alpha')).toHaveAttribute('aria-pressed', 'false');
+    });
+
+    test('pages through many collections and searches them @mocked', async ({
+      page,
+    }) => {
+      // Seven collections: more than one page of five.
+      await openHomeWith(
+        page,
+        ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf'].map(
+          (name) => ({
+            id: `c-${name}`,
+            name,
+            description: '',
+            namespace: `/test/projects/${name}`,
+            visibility: 'private',
+            owner: 'someone-else',
+            ownerId: 'other-id',
+          })
+        )
+      );
+
+      await expect(cardNames(page)).toHaveText([
+        'alpha',
+        'bravo',
+        'charlie',
+        'delta',
+        'echo',
+      ]);
+      await page.getByRole('button', { name: 'Go to page 2' }).click();
+      await expect(cardNames(page)).toHaveText(['foxtrot', 'golf']);
+
+      // Searching narrows the list and starts again from the first page.
+      await page
+        .getByRole('textbox', { name: 'Search collections' })
+        .fill('GOLF');
+      await expect(cardNames(page)).toHaveText(['golf']);
+      await expect(
+        page.getByRole('navigation', { name: 'pagination navigation' })
+      ).toHaveCount(0);
+
+      await page
+        .getByRole('textbox', { name: 'Search collections' })
+        .fill('nothing-like-this');
+      await expect(page.getByText(/No collections match/)).toBeVisible();
     });
   });
 
