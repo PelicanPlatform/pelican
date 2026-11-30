@@ -204,6 +204,31 @@ func TestCollectionsAPI(t *testing.T) {
 	err = database.ServerDatabase.AutoMigrate(&database.UserIdentity{})
 	require.NoError(t, err, "Failed to migrate DB for user identities table")
 
+	// Neither export allows public reads, so an anonymous caller has
+	// nothing to browse and is told to log in, while any signed-in
+	// caller (no admin scope) sees every export.
+	t.Run("export-prefixes-anonymous-without-public-exports", func(t *testing.T) {
+		req, err := http.NewRequest("GET", "/api/v1.0/origin_ui/exports/prefixes", nil)
+		require.NoError(t, err)
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, req)
+		assert.Equal(t, http.StatusUnauthorized, recorder.Code, recorder.Body.String())
+	})
+
+	t.Run("export-prefixes-signed-in-sees-all-exports", func(t *testing.T) {
+		req, err := http.NewRequest("GET", "/api/v1.0/origin_ui/exports/prefixes", nil)
+		require.NoError(t, err)
+		tok := generateToken(t, []token_scopes.TokenScope{token_scopes.WebUi_Access}, "prefixes-user")
+		req.AddCookie(&http.Cookie{Name: "login", Value: tok})
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, req)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+
+		var res exportPrefixesRes
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &res))
+		assert.Equal(t, []string{"/test1", "/test2"}, res.Prefixes)
+	})
+
 	t.Run("create-delete-collection", func(t *testing.T) {
 		createReq := CreateCollectionReq{
 			Name:        "test",
