@@ -19,6 +19,7 @@
 package registry
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -26,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/go-playground/validator/v10"
 	"github.com/jellydator/ttlcache/v3"
@@ -36,6 +38,7 @@ import (
 
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/database"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
@@ -189,6 +192,24 @@ func populateRegistrationFields(prefix string, data interface{}) []registrationF
 	return fields
 }
 
+// registryListNamespacesInput documents the query parameters of
+// GET /namespaces; the handler binds them with ctx.ShouldBindQuery.
+type registryListNamespacesInput struct {
+	PrefixType string `query:"prefixType" doc:"The type of the prefix to filter the results: origin, cache, or namespace. For origin and cache, it filters origin/cache server registrations respectively; for namespace, it filters namespace prefixes"`
+	Status     string `query:"status" doc:"The approval status of the registrations: Incomplete, Pending, Approved, Denied, or Unknown. Unknown matches registrations whose status is empty or unknown. For unauthenticated users, any status other than Approved results in a 403"`
+	Legacy     string `query:"legacy" doc:"Filter for legacy registrations, which only have the prefix and pubkey fields set. Its presence alone enables the filter, so the value may be omitted; a value that is not a boolean is rejected with a 400"`
+}
+
+var registryListNamespacesRoute = httpapi.Define[registryListNamespacesInput, httpapi.Response[[]NamespaceWOPubkey]](huma.Operation{
+	OperationID: "registryListNamespaces",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/registry_ui/namespaces",
+	Tags:        []string{httpapi.TagRegistryUI},
+	Summary:     "Return a list of all namespaces in the registry",
+	Description: "A public API to get all namespace registrations in the registry. Note that `pubkey` is not included in the return data.\n\n" +
+		"For unauthenticated users, it only returns approved registrations. For authenticated users, it returns registrations with any approval status.",
+}, httpapi.Errors(http.StatusBadRequest, http.StatusForbidden, http.StatusInternalServerError))
+
 // List all namespaces in the registry.
 // For authenticated users, it returns all namespaces.
 // For non-authenticated users, it returns namespaces with AdminMetadata.Status = Approved
@@ -196,24 +217,19 @@ func populateRegistrationFields(prefix string, data interface{}) []registrationF
 // Query against server_type, status
 //
 // GET /namespaces
-func listNamespaces(ctx *gin.Context) {
+func listNamespaces(reqCtx context.Context, _ *registryListNamespacesInput) (*httpapi.Response[[]NamespaceWOPubkey], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	// Directly call GetUser as we want this endpoint to also be able to serve unauthed users
 	user, _, _, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
 		log.Error("Failed to check user login status: ", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to check user login status"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to check user login status")
 	}
 	ctx.Set("User", user)
 	isAuthed := user != ""
 	queryParams := listNamespaceRequest{}
 	if err := ctx.ShouldBindQuery(&queryParams); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid query parameters"})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid query parameters")
 	}
 
 	if _, ok := ctx.GetQuery("legacy"); ok {
@@ -224,10 +240,7 @@ func listNamespaces(ctx *gin.Context) {
 
 	// For unauthed user with non-empty Status query != Approved, return 403
 	if !isAuthed && queryParams.Status != "" && queryParams.Status != server_structs.RegApproved.String() {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "You don't have permission to filter non-approved namespace registrations"})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "You don't have permission to filter non-approved namespace registrations")
 	}
 
 	// Filter ns by server type
@@ -235,10 +248,7 @@ func listNamespaces(ctx *gin.Context) {
 		queryParams.PrefixType != string(prefixForNamespace) &&
 		queryParams.PrefixType != string(prefixForOrigin) &&
 		queryParams.PrefixType != string(prefixForCache) {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Invalid prefix type: %s", queryParams.PrefixType)})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Invalid prefix type: %s", queryParams.PrefixType))
 	}
 
 	filterNs := server_structs.Registration{}
@@ -250,6 +260,8 @@ func listNamespaces(ctx *gin.Context) {
 			if server_structs.IsValidRegStatus(queryParams.Status) {
 				filterNs.AdminMetadata.Status = server_structs.RegistrationStatus(queryParams.Status)
 			} else {
+				// There is no return here, so the response below is written
+				// after this one (same status, two bodies). Kept as is.
 				ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
 					Status: server_structs.RespFailed,
 					Msg:    fmt.Sprintf("Invalid query parameters %s: status must be one of 'Incomplete', 'Pending', 'Approved', 'Denied', 'Unknown'", queryParams.Status)})
@@ -262,35 +274,42 @@ func listNamespaces(ctx *gin.Context) {
 	namespaces, err := getRegistrationsByFilter(filterNs, prefixType(queryParams.PrefixType), queryParams.Legacy)
 	if err != nil {
 		log.Error("Failed to get namespaces by prefix type: ", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Server encountered an error trying to list namespaces"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Server encountered an error trying to list namespaces")
 	}
 	nssWOPubkey := excludePubKey(namespaces)
-	ctx.JSON(http.StatusOK, nssWOPubkey)
+	return httpapi.OK(nssWOPubkey), nil
 }
+
+// registryListUserNamespacesInput documents the query parameters of
+// GET /namespaces/user; the handler binds them with ctx.ShouldBindQuery.
+type registryListUserNamespacesInput struct {
+	Status string `query:"status" doc:"The approval status of the registrations: Incomplete, Pending, Approved, Denied, or Unknown. Unknown matches registrations whose status is empty or unknown"`
+}
+
+var registryListUserNamespacesRoute = httpapi.Define[registryListUserNamespacesInput, httpapi.Response[[]server_structs.Registration]](huma.Operation{
+	OperationID: "registryListUserNamespaces",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/registry_ui/namespaces/user",
+	Tags:        []string{httpapi.TagRegistryUI},
+	Summary:     "Return a list of namespaces owned by the currently authenticated user",
+	Description: "Returns the registrations whose owner is the caller's Pelican user ID (or, for a session without one, the caller's username). Unlike the public listing, `pubkey` is included.",
+}, httpapi.AuthRequired(), httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
 
 // List namespaces for the currently authenticated user
 //
 // # Query against status
 //
 // GET /namespaces/user
-func listNamespacesForUser(ctx *gin.Context) {
+func listNamespacesForUser(reqCtx context.Context, _ *registryListUserNamespacesInput) (*httpapi.Response[[]server_structs.Registration], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	user := ctx.GetString("User")
 	userId := ctx.GetString("UserId")
 	if user == "" {
-		ctx.JSON(http.StatusUnauthorized, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "You need to login to perform this action"})
-		return
+		return nil, httpapi.Error(http.StatusUnauthorized, "You need to login to perform this action")
 	}
 	queryParams := listNamespacesForUserRequest{}
 	if err := ctx.ShouldBindQuery(&queryParams); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Invalid query parameters: %v", err)})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Invalid query parameters: %v", err))
 	}
 
 	filterNs := server_structs.Registration{AdminMetadata: server_structs.AdminMetadata{UserID: userId}}
@@ -303,6 +322,8 @@ func listNamespacesForUser(ctx *gin.Context) {
 		if server_structs.IsValidRegStatus(queryParams.Status) {
 			filterNs.AdminMetadata.Status = server_structs.RegistrationStatus(queryParams.Status)
 		} else {
+			// There is no return here, so the response below is written
+			// after this one (same status, two bodies). Kept as is.
 			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
 				Msg:    fmt.Sprintf("Invalid query parameters %s: status must be one of 'Incomplete', 'Pending', 'Approved', 'Denied', 'Unknown'", queryParams.Status)})
@@ -312,31 +333,32 @@ func listNamespacesForUser(ctx *gin.Context) {
 	namespaces, err := getRegistrationsByFilter(filterNs, "", false)
 	if err != nil {
 		log.Error("Error getting namespaces for user ID ", userId)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Error getting namespaces by user ID"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Error getting namespaces by user ID")
 	}
-	ctx.JSON(http.StatusOK, namespaces)
+	return httpapi.OK(namespaces), nil
 }
 
-func getNamespaceRegFields(ctx *gin.Context) {
+var registryGetRegistrationFieldsRoute = httpapi.Define[struct{}, httpapi.Response[[]registrationField]](huma.Operation{
+	OperationID: "registryGetRegistrationFields",
+	Method:      http.MethodOptions,
+	Path:        "/api/v1.0/registry_ui/namespaces",
+	Tags:        []string{httpapi.TagRegistryUI},
+	Summary:     "Return a list of fields available to register",
+	Description: "Describes the fields of a registration, for the web UI to render the registration form.",
+}, httpapi.AuthRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusInternalServerError))
+
+func getNamespaceRegFields(context.Context, *struct{}) (*httpapi.Response[[]registrationField], error) {
 	for idx, field := range registrationFields {
 		if field.OptionsUrl != "" {
 			options, err := getCachedOptions(field.OptionsUrl, ttlcache.DefaultTTL)
 			if err != nil {
 				log.Errorf("failed to get options from optionsUrl %s for key %s", field.OptionsUrl, field.Name)
-				ctx.JSON(http.StatusInternalServerError,
-					server_structs.SimpleApiResp{
-						Status: server_structs.RespFailed,
-						Msg:    fmt.Sprintf("failed to get options from optionsUrl %s for key %s", field.OptionsUrl, field.Name),
-					})
-				return
+				return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("failed to get options from optionsUrl %s for key %s", field.OptionsUrl, field.Name))
 			}
 			registrationFields[idx].Options = options
 		}
 	}
-	ctx.JSON(http.StatusOK, registrationFields)
+	return httpapi.OK(registrationFields), nil
 }
 
 // resolveRegistrationOwnership answers "does the caller user own this registration id?"
@@ -374,15 +396,17 @@ func applyOwnerEdits(stored server_structs.Registration, edited server_structs.R
 //
 // POST /namespaces
 // PUT /namespaces/:id
-func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
+//
+// It returns the success body for a create, nil for a successful update
+// (which sends no body), or an error to send. When a helper already wrote
+// the response through ctx, it returns (nil, nil) and ctx.Writer.Written()
+// is true.
+func createUpdateNamespace(ctx *gin.Context, isUpdate bool) (*server_structs.SimpleApiResp, error) {
 	accessToken := ctx.Query("access_token")
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
 		log.Error("Failed to get user groups: ", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user groups"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user groups")
 	}
 	identity := web_ui.UserIdentity{
 		Username: user,
@@ -394,10 +418,7 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 
 	id := 0 // namespace ID when doing update, will be populated later
 	if user == "" {
-		ctx.JSON(http.StatusUnauthorized, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "You need to login to perform this action"})
-		return
+		return nil, httpapi.Error(http.StatusUnauthorized, "You need to login to perform this action")
 	}
 	var existingNs *server_structs.Registration
 	if isUpdate {
@@ -406,32 +427,20 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 		id, err = strconv.Atoi(idStr)
 		if err != nil || id <= 0 {
 			// Handle the error if id is not a valid integer
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Invalid ID format. ID must a positive integer"})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, "Invalid ID format. ID must a positive integer")
 		}
 		existingNs, err = getRegistrationById(id)
 		if errors.Is(err, errRegistrationNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Can't update namespace: namespace not found"})
-			return
+			return nil, httpapi.Error(http.StatusNotFound, "Can't update namespace: namespace not found")
 		} else if err != nil {
 			log.Error("Failed to get namespace by ID: ", err)
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Error retrieving namespace"})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, "Error retrieving namespace")
 		}
 	}
 
 	ns := server_structs.Registration{}
 	if ctx.ShouldBindJSON(&ns) != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid create or update namespace request"})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid create or update namespace request")
 	}
 	if !isUpdate { // create
 		ns.AdminMetadata.UserID = userId
@@ -449,10 +458,7 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 	// Check that Prefix is a valid prefix
 	updated_prefix, err := validatePrefix(ns.Prefix)
 	if err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Validation for Prefix failed: %v", err)})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Validation for Prefix failed: %v", err))
 	}
 	ns.Prefix = updated_prefix
 
@@ -461,26 +467,17 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 		exists, err := registrationExistsByPrefix(ns.Prefix)
 		if err != nil {
 			log.Errorf("Failed to check if namespace already exists: %v", err)
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Server encountered an error checking if namespace already exists"})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, "Server encountered an error checking if namespace already exists")
 		}
 		if exists {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("The prefix %s is already registered", ns.Prefix)})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("The prefix %s is already registered", ns.Prefix))
 		}
 	}
 
 	// Check if pubKey is a valid JWK
 	pubkey, err := validateJwks(ns.Pubkey)
 	if err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Validation for Pubkey failed: %v", err)})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Validation for Pubkey failed: %v", err))
 	}
 
 	// Check if the parent or child path along the prefix has been registered
@@ -495,17 +492,11 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 		inTopo, topoNss, valErr, sysErr = validateKeyChaining(ns.Prefix, pubkey)
 		if valErr != nil {
 			log.Errorln("Bad prefix when validating key chaining", valErr)
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    valErr.Error()})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, valErr.Error())
 		}
 		if sysErr != nil {
 			log.Errorln("Validation for key chaining failed", sysErr)
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    sysErr.Error()})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, sysErr.Error())
 		}
 	}
 
@@ -513,30 +504,18 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 
 	if !validInst {
 		if err != nil {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Validation for Institution failed: %v", err)})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Validation for Institution failed: %v", err))
 		}
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Institution \"%s\" is not in the list of available institutions to register.", ns.AdminMetadata.Institution)})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Institution \"%s\" is not in the list of available institutions to register.", ns.AdminMetadata.Institution))
 	}
 
 	formatCustomFields(ns.CustomFields)
 
 	if validCF, err := validateCustomFields(ns.CustomFields); !validCF {
 		if !validCF && err != nil {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Validation failed: %v", err)})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Validation failed: %v", err))
 		} else if !validCF {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Invalid custom fields without a validation error returned"})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, "Invalid custom fields without a validation error returned")
 		}
 	}
 
@@ -554,31 +533,22 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 			for _, err := range validationErrs {
 				errMsg += err.Translate(config.GetEnTranslator()) + "\n"
 			}
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    errMsg,
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, errMsg)
 		}
 		if err := AddRegistration(&ns); err != nil {
 			log.Errorf("Failed to insert namespace with id %d. %v", ns.ID, err)
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("New registration failed. %s", err.Error())})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("New registration failed. %s", err.Error()))
 		}
 		if inTopo {
-			ctx.JSON(http.StatusOK,
-				server_structs.SimpleApiResp{
-					Status: server_structs.RespOK,
-					Msg:    fmt.Sprintf("Prefix %s successfully registered. Note that there is an existing superspace or subspace of the namespace in the OSDF topology: %s. The registry admin will review your request and approve your namespace if this is expected.", ns.Prefix, GetTopoPrefixString(topoNss)),
-				})
+			return &server_structs.SimpleApiResp{
+				Status: server_structs.RespOK,
+				Msg:    fmt.Sprintf("Prefix %s successfully registered. Note that there is an existing superspace or subspace of the namespace in the OSDF topology: %s. The registry admin will review your request and approve your namespace if this is expected.", ns.Prefix, GetTopoPrefixString(topoNss)),
+			}, nil
 		} else {
-			ctx.JSON(http.StatusOK,
-				server_structs.SimpleApiResp{
-					Status: server_structs.RespOK,
-					Msg:    fmt.Sprintf("Prefix %s successfully registered", ns.Prefix),
-				})
+			return &server_structs.SimpleApiResp{
+				Status: server_structs.RespOK,
+				Msg:    fmt.Sprintf("Prefix %s successfully registered", ns.Prefix),
+			}, nil
 		}
 	} else { // Update
 		existingStatus := existingNs.AdminMetadata.Status
@@ -597,16 +567,10 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 		if adminAssignedOwner != "" {
 			if err := validateRegistrationOwner(adminAssignedOwner); err != nil {
 				if errors.Is(err, errUnknownRegistrationOwner) {
-					ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-						Status: server_structs.RespFailed,
-						Msg:    fmt.Sprintf("Failed to assign the registration to a new owner: %v", err)})
-					return
+					return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Failed to assign the registration to a new owner: %v", err))
 				}
 				log.Errorf("Failed to assign new owner %q to registration %d: %v", adminAssignedOwner, ns.ID, err)
-				ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    "Failed to assign the registration to a new owner: new owner lookup failed"})
-				return
+				return nil, httpapi.Error(http.StatusInternalServerError, "Failed to assign the registration to a new owner: new owner lookup failed")
 			}
 			// New owner is in memory by now. Next, the required-field validation below
 			// sees the owner; the row is written once the rest of the request validates.
@@ -616,7 +580,7 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 		// Then check if the user has privilege to update
 		belongsTo, ok := resolveRegistrationOwnership(ctx, ns.ID, userId, isAdmin)
 		if !ok {
-			return
+			return nil, nil
 		}
 
 		if !isAdmin { // Not admin, need to check if the namespace belongs to the user
@@ -627,19 +591,13 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 				//  we allow them to do it so that admin can fill out the rest of the registration if the user_id is empty
 				if accessToken == "" {
 					log.Errorf("Access denied from user %s for namespace with id=%d", user, id)
-					ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-						Status: server_structs.RespFailed,
-						Msg:    "You do not have permissions to access this namespace registration. Check the id or if you own the namespace"})
-					return
+					return nil, httpapi.Error(http.StatusForbidden, "You do not have permissions to access this namespace registration. Check the id or if you own the namespace")
 				}
 			}
 			if existingNs.AdminMetadata.Status == server_structs.RegApproved {
 				if !belongsTo {
 					log.Errorf("User '%s' is trying to modify approved namespace registration with id=%d", user, ns.ID)
-					ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-						Status: server_structs.RespFailed,
-						Msg:    "You don't have permission to modify an approved registration. Please contact your federation administrator"})
-					return
+					return nil, httpapi.Error(http.StatusForbidden, "You don't have permission to modify an approved registration. Please contact your federation administrator")
 				}
 			}
 
@@ -652,40 +610,25 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 				// federation admin via the isAdmin path.
 				if existingNs.AdminMetadata.UserID != "" {
 					log.Errorf("Access denied: user %q attempted to modify namespace %q owned by %q via access token", user, existingNs.Prefix, existingNs.AdminMetadata.UserID)
-					ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-						Status: server_structs.RespFailed,
-						Msg:    "You do not have permission to modify a registration that already belongs to another user"})
-					return
+					return nil, httpapi.Error(http.StatusForbidden, "You do not have permission to modify a registration that already belongs to another user")
 				}
 
 				jwks, err := jwk.Parse([]byte(existingNs.Pubkey))
 				if err != nil {
 					log.Errorf("Error parsing the stored public key of the namespace %s with ID %d: %v", existingNs.Prefix, ns.ID, err)
-					ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-						Status: server_structs.RespFailed,
-						Msg:    "Error parsing the stored public key of the registration",
-					})
-					return
+					return nil, httpapi.Error(http.StatusInternalServerError, "Error parsing the stored public key of the registration")
 				}
 
 				scopeValidator := token_scopes.CreateScopeValidator([]token_scopes.TokenScope{token_scopes.Registry_EditRegistration}, false)
 				if _, err := token.VerifyWithKeyset(accessToken, jwks, jwt.WithValidator(scopeValidator)); err != nil {
 					log.Errorf("Failed to verify access token for namespace %q (ID %d) by user %q: %v", existingNs.Prefix, ns.ID, user, err)
-					ctx.JSON(http.StatusForbidden,
-						server_structs.SimpleApiResp{
-							Status: server_structs.RespFailed,
-							Msg:    "Invalid access token",
-						})
-					return
+					return nil, httpapi.Error(http.StatusForbidden, "Invalid access token")
 				}
 
 				// Proof of possession succeeded on an unowned registration: the
 				// key-holder claims it. The request-body user_id is ignored.
 				if userId == "" {
-					ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-						Status: server_structs.RespFailed,
-						Msg:    "Claiming a registration requires a session with a Pelican user ID; log in through the web interface"})
-					return
+					return nil, httpapi.Error(http.StatusForbidden, "Claiming a registration requires a session with a Pelican user ID; log in through the web interface")
 				}
 				// Bind ownership through the guarded claim primitive claimRegistration() before
 				// applying the field edits in updateRegistration(), because the latter deliberately
@@ -696,16 +639,10 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 					if errors.Is(err, errRegistrationAlreadyOwned) {
 						// Lost a race with a concurrent claim of the same registration
 						log.Errorf("User %q (ID %q) lost a concurrent claim of namespace %q (ID %d)", user, userId, existingNs.Prefix, ns.ID)
-						ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-							Status: server_structs.RespFailed,
-							Msg:    "You do not have permission to modify a registration that already belongs to another user"})
-						return
+						return nil, httpapi.Error(http.StatusForbidden, "You do not have permission to modify a registration that already belongs to another user")
 					}
 					log.Errorf("Failed to claim registration %d for user %q (ID %q): %v", ns.ID, user, userId, err)
-					ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-						Status: server_structs.RespFailed,
-						Msg:    "Failed to claim the registration"})
-					return
+					return nil, httpapi.Error(http.StatusInternalServerError, "Failed to claim the registration")
 				}
 				// In-memory only, so the required-field validation below sees
 				// the owner claimRegistration just recorded.
@@ -715,10 +652,7 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 				existingNs, err = getRegistrationById(ns.ID)
 				if err != nil {
 					log.Errorf("Failed to re-read registration %d after claim: %v", ns.ID, err)
-					ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-						Status: server_structs.RespFailed,
-						Msg:    "Error retrieving namespace"})
-					return
+					return nil, httpapi.Error(http.StatusInternalServerError, "Error retrieving namespace")
 				}
 			}
 		}
@@ -738,11 +672,7 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 				totalErr += 1
 			}
 			if totalErr > 0 {
-				ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    errMsg,
-				})
-				return
+				return nil, httpapi.Error(http.StatusBadRequest, errMsg)
 			}
 		}
 
@@ -751,36 +681,24 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 			// owner goes through its own primitive first.
 			if err := assignRegistrationOwner(ns.ID, adminAssignedOwner); err != nil {
 				log.Errorf("Failed to assign owner %q to registration %d: %v", adminAssignedOwner, ns.ID, err)
-				ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    "Failed to assign the registration owner"})
-				return
+				return nil, httpapi.Error(http.StatusInternalServerError, "Failed to assign the registration owner")
 			}
 			// The owner write advanced the row's UpdatedAt; re-read so the
 			// write below checks against the row as it is now.
 			existingNs, err = getRegistrationById(ns.ID)
 			if err != nil {
 				log.Errorf("Failed to re-read registration %d after assigning its owner: %v", ns.ID, err)
-				ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    "Error retrieving namespace"})
-				return
+				return nil, httpapi.Error(http.StatusInternalServerError, "Error retrieving namespace")
 			}
 		}
 
 		// If the user has privilege to update, go ahead
 		if err := updateRegistration(&ns, ownerEditOfApproved, existingNs.AdminMetadata.UpdatedAt); err != nil {
 			if errors.Is(err, errRegistrationModified) {
-				ctx.JSON(http.StatusConflict, server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    "The registration changed while your request was being processed. Reload it and try again"})
-				return
+				return nil, httpapi.Error(http.StatusConflict, "The registration changed while your request was being processed. Reload it and try again")
 			}
 			log.Errorf("Failed to update namespace with id %d. %v", ns.ID, err)
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Fail to update namespace"})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, "Fail to update namespace")
 		}
 
 		// A fully-valid submission moves an auto-registered (Incomplete)
@@ -795,53 +713,113 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 			if verr := config.GetValidate().Struct(ns); verr == nil {
 				if serr := updateRegistrationStatusById(ns.ID, server_structs.RegPending, ""); serr != nil {
 					log.Errorf("Failed to promote registration %d from %s to Pending: %v", ns.ID, existingStatus, serr)
-					ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-						Status: server_structs.RespFailed,
-						Msg:    "Registration was updated but could not be submitted for review"})
-					return
+					return nil, httpapi.Error(http.StatusInternalServerError, "Registration was updated but could not be submitted for review")
 				}
 			}
 		}
 	}
+	return nil, nil
+}
+
+// registryRegistrationIDInput is the path of the /namespaces/{id} routes.
+type registryRegistrationIDInput struct {
+	ID string `path:"id" doc:"The registration ID, a positive integer"`
+}
+
+// registryRegistrationAccessTokenInput adds the optional access token that
+// lets the holder of a registration's key act on an unowned registration.
+type registryRegistrationAccessTokenInput struct {
+	ID          string `path:"id" doc:"The registration ID, a positive integer"`
+	AccessToken string `query:"access_token" doc:"A token minted by the registered server, signed by the private key matching the registration's public key, with the registry.edit_registration scope. It lets a user who does not own the registration act on it"`
+}
+
+var registryCreateNamespaceRoute = httpapi.Define[struct{}, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "registryCreateNamespace",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/registry_ui/namespaces",
+	Tags:        []string{httpapi.TagRegistryUI},
+	Summary:     "Create a new namespace registration",
+	Description: "The new registration is owned by the caller and starts as `Pending`, whatever status the request carries. " +
+		"If the registry runs in OSDF mode, `msg` notes an existing superspace or subspace of the prefix in the OSDF topology. " +
+		"Requests must carry the `X-CSRF-Token` header obtained from `GET /api/v1.0/auth/whoami`.",
+}, httpapi.AuthRequired(),
+	httpapi.RequestBody[server_structs.Registration](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusInternalServerError))
+
+func createNamespace(reqCtx context.Context, _ *struct{}) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	res, err := createUpdateNamespace(httpapi.GinContext(reqCtx), false)
+	if err != nil || res == nil {
+		return nil, err
+	}
+	return httpapi.OK(*res), nil
+}
+
+var registryUpdateNamespaceRoute = httpapi.Define[registryRegistrationAccessTokenInput, struct{}](huma.Operation{
+	OperationID:   "registryUpdateNamespace",
+	Method:        http.MethodPut,
+	Path:          "/api/v1.0/registry_ui/namespaces/{id}",
+	Tags:          []string{httpapi.TagRegistryUI},
+	Summary:       "Update the namespace registration by `id`",
+	DefaultStatus: http.StatusOK,
+	Description: "A registry admin can update any field of any registration, and may set or change its owner (`admin_metadata.user_id`).\n\n" +
+		"Non-admin users can update only registrations they own. For a registration with `admin_metadata.status == Approved`, " +
+		"only `admin_metadata.description`, `admin_metadata.institution`, and `admin_metadata.security_contact_user_id` are updated; " +
+		"the other fields keep their stored values.\n\n" +
+		"A user who does not own an unowned registration may update it, and thereby claim it, by presenting an `access_token` signed by the registration's key.\n\n" +
+		"A fully valid update of an `Incomplete` or `Denied` registration resubmits it as `Pending`. " +
+		"A successful update sends an empty 200 response. " +
+		"Requests must carry the `X-CSRF-Token` header obtained from `GET /api/v1.0/auth/whoami`.",
+}, httpapi.AuthRequired(),
+	httpapi.RequestBody[server_structs.Registration](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusInternalServerError))
+
+func updateNamespace(reqCtx context.Context, _ *registryRegistrationAccessTokenInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
+	if _, err := createUpdateNamespace(ctx, true); err != nil {
+		return nil, err
+	}
+	if ctx.Writer.Written() {
+		return nil, nil
+	}
+	return &struct{}{}, nil
 }
 
 // Get one namespace by id.
 // Admin can see any namespace detail while non-admin can only see his/her namespace
 //
 // GET /namesapces/:id
-func getNamespace(ctx *gin.Context) {
+var registryGetNamespaceRoute = httpapi.Define[registryRegistrationAccessTokenInput, httpapi.Response[*server_structs.Registration]](huma.Operation{
+	OperationID: "registryGetNamespace",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/registry_ui/namespaces/{id}",
+	Tags:        []string{httpapi.TagRegistryUI},
+	Summary:     "Return the namespace registration by `id`",
+	Description: "A registry admin can get any registration. Other users can get only registrations they own, " +
+		"unless they present an `access_token` signed by the registration's key; otherwise the response is 403.",
+}, httpapi.AuthRequired(), httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+func getNamespace(reqCtx context.Context, _ *registryRegistrationAccessTokenInput) (*httpapi.Response[*server_structs.Registration], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
 		log.Error("Failed to get user groups: ", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user groups"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user groups")
 	}
 	idStr := ctx.Param("id")
 	accessToken := ctx.Query("access_token")
 	id, err := strconv.Atoi(idStr)
 	if err != nil || id <= 0 {
 		// Handle the error if id is not a valid integer
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid ID format. ID must a non-zero integer"})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid ID format. ID must a non-zero integer")
 	}
 	exists, err := registrationExistsById(id)
 	if err != nil {
 		log.Error("Error checking if namespace exists: ", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Error checking if namespace exists"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Error checking if namespace exists")
 	}
 	if !exists {
 		log.Errorf("Namespace not found for id: %d", id)
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Namespace not found"})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Namespace not found")
 	}
 
 	identity := web_ui.UserIdentity{
@@ -853,7 +831,7 @@ func getNamespace(ctx *gin.Context) {
 	isAdmin, _ := web_ui.CheckAdmin(identity)
 	belongsTo, ok := resolveRegistrationOwnership(ctx, id, userId, isAdmin)
 	if !ok {
-		return
+		return nil, nil
 	}
 
 	// A non-owner can't view the registration unless they present an access
@@ -861,19 +839,13 @@ func getNamespace(ctx *gin.Context) {
 	// which lets the key holder fill out the rest of an unowned registration.
 	if !isAdmin && !belongsTo && accessToken == "" {
 		log.Errorf("Access denied from user %s for namespace with id=%d", user, id)
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "You do not have permissions to access this namespace registration. Check the id or if you own the namespace"})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "You do not have permissions to access this namespace registration. Check the id or if you own the namespace")
 	}
 
 	ns, err := getRegistrationById(id)
 	if err != nil {
 		log.Error("Error getting namespace: ", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Error getting namespace"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Error getting namespace")
 	}
 
 	// If non-admin user accesses a namespace with user_id != user but with access_token
@@ -881,26 +853,17 @@ func getNamespace(ctx *gin.Context) {
 		jwks, err := jwk.Parse([]byte(ns.Pubkey))
 		if err != nil {
 			log.Errorf("Error parsing the public key of the namespace %s with ID %d: %v", ns.Prefix, ns.ID, err)
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Error parsing the public key of the namespace %s with ID %d: %v", ns.Prefix, ns.ID, err),
-			})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Error parsing the public key of the namespace %s with ID %d: %v", ns.Prefix, ns.ID, err))
 		}
 
 		scopeValidator := token_scopes.CreateScopeValidator([]token_scopes.TokenScope{token_scopes.Registry_EditRegistration}, false)
 		if _, err := token.VerifyWithKeyset(accessToken, jwks, jwt.WithValidator(scopeValidator)); err != nil {
 			log.Errorf("Failed to verify access token for namespace %q (ID %d) by user %q: %v", ns.Prefix, ns.ID, user, err)
-			ctx.JSON(http.StatusForbidden,
-				server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    fmt.Sprint("Invalid access token: ", err),
-				})
-			return
+			return nil, httpapi.Error(http.StatusForbidden, fmt.Sprint("Invalid access token: ", err))
 		}
 	}
 
-	ctx.JSON(http.StatusOK, ns)
+	return httpapi.OK(ns), nil
 }
 
 // Claim an unowned registration: after verifying the access token minted by
@@ -910,71 +873,64 @@ func getNamespace(ctx *gin.Context) {
 // registration the caller already owns succeeds idempotently.
 //
 // POST /namespaces/:id/claim?access_token=<token>
-func claimNamespace(ctx *gin.Context) {
+var registryClaimNamespaceRoute = httpapi.Define[registryRegistrationAccessTokenInput, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "registryClaimNamespace",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/registry_ui/namespaces/{id}/claim",
+	Tags:        []string{httpapi.TagRegistryUI},
+	Summary:     "Claim an unowned namespace registration for the logged-in user",
+	Description: "Binds an unowned (auto-registered) registration to the logged-in user. " +
+		"The `access_token` query parameter is required: it must be minted by the registered server and is verified against " +
+		"the registration's stored public key with scope `registry.edit_registration`; " +
+		"possession of a token signed by the registration's private key proves the caller operates the registered server.\n\n" +
+		"The recorded owner is the caller's stable Pelican user ID; a session without one " +
+		"(e.g. the CLI admin token) cannot take ownership and receives 403.\n\n" +
+		"Re-claiming a registration the caller already owns succeeds idempotently. A " +
+		"registration owned by another user returns 409; ownership can then only be " +
+		"transferred by the current owner or a federation administrator.",
+}, httpapi.AuthRequired(), httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusInternalServerError))
+
+func claimNamespace(reqCtx context.Context, _ *registryRegistrationAccessTokenInput) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	accessToken := ctx.Query("access_token")
 	user, userId, _, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
 		log.Error("Failed to get user groups: ", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user groups"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user groups")
 	}
 	if user == "" {
-		ctx.JSON(http.StatusUnauthorized, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "You need to login to perform this action"})
-		return
+		return nil, httpapi.Error(http.StatusUnauthorized, "You need to login to perform this action")
 	}
 	// The owner is recorded as the immutable Pelican user ID; a session
 	// without one (e.g. the CLI admin token) cannot take ownership.
 	if userId == "" {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Claiming a registration requires a session with a Pelican user ID; log in through the web interface"})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "Claiming a registration requires a session with a Pelican user ID; log in through the web interface")
 	}
 	idStr := ctx.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil || id <= 0 {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid ID format. ID must a positive integer"})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid ID format. ID must a positive integer")
 	}
 	if accessToken == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "An access_token generated by the registered server is required to claim a registration"})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "An access_token generated by the registered server is required to claim a registration")
 	}
 	ns, err := getRegistrationById(id)
 	if err != nil {
 		if errors.Is(err, errRegistrationNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Namespace not found"})
-			return
+			return nil, httpapi.Error(http.StatusNotFound, "Namespace not found")
 		}
 		log.Error("Error getting namespace: ", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Error getting namespace"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Error getting namespace")
 	}
 	if ns.AdminMetadata.UserID != "" {
 		if ns.AdminMetadata.UserID == userId {
 			// Idempotent: the caller already owns this registration
-			ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
+			return httpapi.OK(server_structs.SimpleApiResp{
 				Status: server_structs.RespOK,
 				Msg:    "success",
-			})
-			return
+			}), nil
 		}
-		ctx.JSON(http.StatusConflict, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "This registration has already been claimed. Contact the current owner or a federation administrator to transfer it"})
-		return
+		return nil, httpapi.Error(http.StatusConflict, "This registration has already been claimed. Contact the current owner or a federation administrator to transfer it")
 	}
 
 	// Possession of a token signed by the registration's private key is the
@@ -982,42 +938,27 @@ func claimNamespace(ctx *gin.Context) {
 	jwks, err := jwk.Parse([]byte(ns.Pubkey))
 	if err != nil {
 		log.Errorf("Error parsing the public key of the namespace %s with ID %d: %v", ns.Prefix, ns.ID, err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Error parsing the public key of the namespace %s with ID %d: %v", ns.Prefix, ns.ID, err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Error parsing the public key of the namespace %s with ID %d: %v", ns.Prefix, ns.ID, err))
 	}
 	scopeValidator := token_scopes.CreateScopeValidator([]token_scopes.TokenScope{token_scopes.Registry_EditRegistration}, false)
 	if _, err := token.VerifyWithKeyset(accessToken, jwks, jwt.WithValidator(scopeValidator)); err != nil {
 		log.Errorf("Failed to verify access token to claim namespace %q (ID %d) by user %q: %v", ns.Prefix, ns.ID, user, err)
-		ctx.JSON(http.StatusForbidden,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprint("Invalid access token: ", err),
-			})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, fmt.Sprint("Invalid access token: ", err))
 	}
 
 	if err := claimRegistration(id, userId); err != nil {
 		if errors.Is(err, errRegistrationAlreadyOwned) {
 			// Lost a race with a concurrent claim between the pre-check
 			// above and the guarded write.
-			ctx.JSON(http.StatusConflict, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "This registration has already been claimed. Contact the current owner or a federation administrator to transfer it"})
-			return
+			return nil, httpapi.Error(http.StatusConflict, "This registration has already been claimed. Contact the current owner or a federation administrator to transfer it")
 		}
 		log.Errorf("Failed to set the owner of registration %d to %s: %v", id, userId, err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to claim the registration"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to claim the registration")
 	}
-	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
+	return httpapi.OK(server_structs.SimpleApiResp{
 		Status: server_structs.RespOK,
 		Msg:    "success",
-	})
+	}), nil
 }
 
 // createRegistrationOwnershipInviteReq is the body for
@@ -1025,17 +966,17 @@ func claimNamespace(ctx *gin.Context) {
 // string; absent or empty defaults to 7 days. The link is always
 // single-use — ownership transfer is a one-shot operation.
 type createRegistrationOwnershipInviteReq struct {
-	ExpiresIn string `json:"expiresIn,omitempty"`
+	ExpiresIn string `json:"expiresIn,omitempty" doc:"How long the invite stays redeemable, as a Go duration string. Defaults to 168h (7 days); must be positive and at most 720h (30 days)" example:"168h"`
 }
 
 // createRegistrationOwnershipInviteRes mirrors the collection-ownership
 // invite response shape so the frontend's link displayer can consume it
 // without a kind-specific adapter.
 type createRegistrationOwnershipInviteRes struct {
-	ID          string    `json:"id"`
-	InviteToken string    `json:"inviteToken"`
-	ExpiresAt   time.Time `json:"expiresAt"`
-	IsSingleUse bool      `json:"isSingleUse"`
+	ID          string    `json:"id" doc:"The invite link ID"`
+	InviteToken string    `json:"inviteToken" doc:"The plaintext invite token. It is shown only in this response"`
+	ExpiresAt   time.Time `json:"expiresAt" doc:"When the invite expires"`
+	IsSingleUse bool      `json:"isSingleUse" doc:"Always true: an ownership transfer is a one-shot operation"`
 }
 
 // maxOwnershipInviteExpiry caps how long an ownership-transfer invite stays
@@ -1047,42 +988,46 @@ const maxOwnershipInviteExpiry = 30 * 24 * time.Hour
 // owner or a registry admin may mint one.
 //
 // POST /namespaces/:id/ownership-invites
-func createRegistrationOwnershipInvite(ctx *gin.Context) {
+var registryCreateOwnershipInviteRoute = httpapi.Define[registryRegistrationIDInput, httpapi.Response[createRegistrationOwnershipInviteRes]](huma.Operation{
+	OperationID:   "registryCreateOwnershipInvite",
+	Method:        http.MethodPost,
+	Path:          "/api/v1.0/registry_ui/namespaces/{id}/ownership-invites",
+	Tags:          []string{httpapi.TagRegistryUI},
+	Summary:       "Mint a single-use ownership-transfer invite for a registration",
+	DefaultStatus: http.StatusCreated,
+	Description: "Mints a single-use invite link that, when redeemed by an authenticated user, transfers ownership of " +
+		"the registration (the Pelican user ID recorded in its admin metadata) to the redeemer. Issued only to the registration's " +
+		"current owner or to a registry admin; admins can mint these to rescue registrations whose stored owner is a legacy value " +
+		"(CILogon sub URL, pre-7.28 login name) no session can match.\n\n" +
+		"Single-use is forced server-side. Default expiration is 7 days; supply `expiresIn` to override. " +
+		"Any change of the registration's owner (a claim or a redeemed transfer) revokes its other outstanding transfer invites. " +
+		"The request body is optional; it is read only when the request has a non-zero Content-Length.",
+}, httpapi.AuthRequired(),
+	httpapi.RequestBody[createRegistrationOwnershipInviteReq](false),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+func createRegistrationOwnershipInvite(reqCtx context.Context, _ *registryRegistrationIDInput) (*httpapi.Response[createRegistrationOwnershipInviteRes], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
 		log.Error("Failed to get user groups: ", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user groups"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user groups")
 	}
 	if user == "" {
-		ctx.JSON(http.StatusUnauthorized, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "You need to login to perform this action"})
-		return
+		return nil, httpapi.Error(http.StatusUnauthorized, "You need to login to perform this action")
 	}
 	idStr := ctx.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil || id <= 0 {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid ID format. ID must a positive integer"})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid ID format. ID must a positive integer")
 	}
 	exists, err := registrationExistsById(id)
 	if err != nil {
 		log.Error("Error checking if namespace exists: ", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Error checking if namespace exists"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Error checking if namespace exists")
 	}
 	if !exists {
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Namespace not found"})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Namespace not found")
 	}
 
 	identity := web_ui.UserIdentity{
@@ -1094,38 +1039,26 @@ func createRegistrationOwnershipInvite(ctx *gin.Context) {
 	isAdmin, _ := web_ui.CheckAdmin(identity)
 	belongsTo, ok := resolveRegistrationOwnership(ctx, id, userId, isAdmin)
 	if !ok {
-		return
+		return nil, nil
 	}
 	if !isAdmin && !belongsTo {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Only the owner of a registration or an admin can transfer its ownership"})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "Only the owner of a registration or an admin can transfer its ownership")
 	}
 
 	req := createRegistrationOwnershipInviteReq{}
 	if ctx.Request.ContentLength > 0 {
 		if err := ctx.ShouldBindJSON(&req); err != nil {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Invalid request body: " + err.Error()})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, "Invalid request body: "+err.Error())
 		}
 	}
 	expiry := 7 * 24 * time.Hour
 	if req.ExpiresIn != "" {
 		d, parseErr := time.ParseDuration(req.ExpiresIn)
 		if parseErr != nil {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Invalid expiresIn (Go duration): %v", parseErr)})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Invalid expiresIn (Go duration): %v", parseErr))
 		}
 		if d <= 0 || d > maxOwnershipInviteExpiry {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "expiresIn must be positive and at most 720h (30 days)"})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, "expiresIn must be positive and at most 720h (30 days)")
 		}
 		expiry = d
 	}
@@ -1140,91 +1073,102 @@ func createRegistrationOwnershipInvite(ctx *gin.Context) {
 	)
 	if err != nil {
 		log.Errorf("Failed to mint ownership invite for registration %d: %v", id, err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to mint ownership invite"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to mint ownership invite")
 	}
-	ctx.JSON(http.StatusCreated, createRegistrationOwnershipInviteRes{
+	return httpapi.OK(createRegistrationOwnershipInviteRes{
 		ID:          link.ID,
 		InviteToken: plaintext,
 		ExpiresAt:   link.ExpiresAt,
 		IsSingleUse: link.IsSingleUse,
-	})
+	}), nil
 }
 
-func updateNamespaceStatus(ctx *gin.Context, status server_structs.RegistrationStatus) {
+var registryApproveNamespaceRoute = httpapi.Define[registryRegistrationIDInput, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "registryApproveNamespace",
+	Method:      http.MethodPatch,
+	Path:        "/api/v1.0/registry_ui/namespaces/{id}/approve",
+	Tags:        []string{httpapi.TagRegistryUI},
+	Summary:     "Update namespace registration status to `Approved`",
+	Description: "Requests must carry the `X-CSRF-Token` header obtained from `GET /api/v1.0/auth/whoami`.",
+}, httpapi.AdminRequired(), httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+func approveNamespace(reqCtx context.Context, _ *registryRegistrationIDInput) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	return updateNamespaceStatus(httpapi.GinContext(reqCtx), server_structs.RegApproved)
+}
+
+var registryDenyNamespaceRoute = httpapi.Define[registryRegistrationIDInput, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "registryDenyNamespace",
+	Method:      http.MethodPatch,
+	Path:        "/api/v1.0/registry_ui/namespaces/{id}/deny",
+	Tags:        []string{httpapi.TagRegistryUI},
+	Summary:     "Update namespace registration status to `Denied`",
+	Description: "Requests must carry the `X-CSRF-Token` header obtained from `GET /api/v1.0/auth/whoami`.",
+}, httpapi.AdminRequired(), httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+func denyNamespace(reqCtx context.Context, _ *registryRegistrationIDInput) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	return updateNamespaceStatus(httpapi.GinContext(reqCtx), server_structs.RegDenied)
+}
+
+func updateNamespaceStatus(ctx *gin.Context, status server_structs.RegistrationStatus) (*httpapi.Response[server_structs.SimpleApiResp], error) {
 	user := ctx.GetString("User")
 	idStr := ctx.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil || id <= 0 {
 		// Handle the error if id is not a valid integer
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid ID format. ID must a non-zero integer"})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid ID format. ID must a non-zero integer")
 	}
 	exists, err := registrationExistsById(id)
 	if err != nil {
 		log.Error("Error checking if namespace exists: ", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Error checking if namespace exists"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Error checking if namespace exists")
 	}
 	if !exists {
 		log.Errorf("Namespace not found for id: %d", id)
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Namespace not found"})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Namespace not found")
 	}
 
 	if err = updateRegistrationStatusById(id, status, user); err != nil {
 		log.Error("Error updating namespace status by ID:", id, " to status:", status)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to update namespace"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to update namespace")
 	}
-	ctx.JSON(http.StatusOK,
-		server_structs.SimpleApiResp{
-			Status: server_structs.RespOK,
-			Msg:    "success",
-		})
+	return httpapi.OK(server_structs.SimpleApiResp{
+		Status: server_structs.RespOK,
+		Msg:    "success",
+	}), nil
 }
 
-func getNamespaceJWKS(ctx *gin.Context) {
+var registryGetNamespacePubkeyRoute = httpapi.Define[registryRegistrationIDInput, httpapi.Response[jwksDocument]](huma.Operation{
+	OperationID: "registryGetNamespacePubkey",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/registry_ui/namespaces/{id}/pubkey",
+	Tags:        []string{httpapi.TagRegistryUI},
+	Summary:     "Return the public key of the registration, in JWK Set format",
+	Description: "Returns the registration's public keys as a downloadable JWK Set attachment " +
+		"(`Content-Disposition: attachment; filename=public-key-server-<id>.jwks`). " +
+		"Refer to https://datatracker.ietf.org/doc/html/rfc7517#section-5 for the format of a JWK Set. " +
+		"Stored keys that cannot be published are skipped; if none can, the response is a 500.",
+}, httpapi.Errors(http.StatusBadRequest, http.StatusNotFound, http.StatusInternalServerError))
+
+func getNamespaceJWKS(reqCtx context.Context, _ *registryRegistrationIDInput) (*httpapi.Response[jwksDocument], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	idStr := ctx.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil || id <= 0 {
 		// Handle the error if id is not a valid integer
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid ID format. ID must a non-zero integer"})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid ID format. ID must a non-zero integer")
 	}
 	found, err := registrationExistsById(id)
 	if err != nil {
 		log.Errorf("Failed to check if namespace exists with id %d. %v", id, err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprint("Error checking id:", err)})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprint("Error checking id:", err))
 	}
 	if !found {
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Namespace not found"})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Namespace not found")
 	}
 	jwks, err := getRegistrationJwksById(id)
 	if err != nil {
 		log.Errorf("Failed to get namespace jwks by id %d. %v", id, err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprint("Error getting jwks by id:", err)})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprint("Error getting jwks by id:", err))
 	}
 	// This is a human-facing UI download, so name the attachment; sanitize
 	// best-effort so one malformed stored key does not fail the download. If
@@ -1233,131 +1177,155 @@ func getNamespaceJWKS(ctx *gin.Context) {
 	pub, err := publicJWKSForServing(jwks)
 	if err != nil {
 		log.Errorf("Refusing to serve JWKS for namespace id %d: %v", id, err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "server has no publishable keys for this namespace"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "server has no publishable keys for this namespace")
 	}
+	// The key set is written through Gin, with its attachment headers.
 	server_utils.WriteJWKS(ctx, pub, fmt.Sprintf("public-key-server-%v.jwks", id))
+	return nil, nil
 }
 
-func deleteNamespace(ctx *gin.Context) {
+var registryDeleteNamespaceRoute = httpapi.Define[registryRegistrationIDInput, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "registryDeleteNamespace",
+	Method:      http.MethodDelete,
+	Path:        "/api/v1.0/registry_ui/namespaces/{id}",
+	Tags:        []string{httpapi.TagRegistryUI},
+	Summary:     "Delete a namespace registration by ID",
+	Description: "Requests must carry the `X-CSRF-Token` header obtained from `GET /api/v1.0/auth/whoami`. " +
+		"If the deletion fails, the 500 error body is followed in the same response by the success body.",
+}, httpapi.AdminRequired(), httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+func deleteNamespace(reqCtx context.Context, _ *registryRegistrationIDInput) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	idStr := ctx.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil || id <= 0 {
 		// Handle the error if id is not a valid integer
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid ID format. ID must a non-zero integer"})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid ID format. ID must a non-zero integer")
 	}
 	exists, err := registrationExistsById(id)
 	if err != nil {
 		log.Error("Error checking if namespace exists: ", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Error checking if namespace exists"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Error checking if namespace exists")
 	}
 	if !exists {
 		log.Errorf("Namespace not found for id: %d", id)
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Namespace not found"})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Namespace not found")
 	}
 	err = deleteRegistrationByID(id)
 	if err != nil {
 		log.Errorf("Error deleting the namespace: %v", err)
+		// There is no return here, so the success body below is written
+		// after this one, with the 500 status. Kept as is.
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Error deleting the namespace"})
 	}
-	ctx.JSON(http.StatusOK,
-		server_structs.SimpleApiResp{
-			Status: server_structs.RespOK,
-			Msg:    "success",
-		})
+	return httpapi.OK(server_structs.SimpleApiResp{
+		Status: server_structs.RespOK,
+		Msg:    "success",
+	}), nil
 }
 
-func listServersHandler(ctx *gin.Context) {
+var registryListServersRoute = httpapi.Define[struct{}, httpapi.Response[[]server_structs.ServerRegistration]](huma.Operation{
+	OperationID: "registryListServers",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/registry_ui/servers",
+	Tags:        []string{httpapi.TagRegistryUI},
+	Summary:     "Return a list of all registered servers in the registry",
+	Description: "Public API to get all registered servers (origins and caches) in the registry.",
+}, httpapi.Errors(http.StatusInternalServerError))
+
+func listServersHandler(context.Context, *struct{}) (*httpapi.Response[[]server_structs.ServerRegistration], error) {
 	servers, err := listServers()
 	if err != nil {
 		log.Error(err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to list servers"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to list servers")
 	}
-	ctx.JSON(http.StatusOK, servers)
+	return httpapi.OK(servers), nil
 }
 
-func getServerHandler(ctx *gin.Context) {
+// registryServerIDInput is the path of the /servers/{id} routes.
+type registryServerIDInput struct {
+	ID string `path:"id" doc:"The server ID"`
+}
+
+var registryGetServerRoute = httpapi.Define[registryServerIDInput, httpapi.Response[*server_structs.ServerRegistration]](huma.Operation{
+	OperationID: "registryGetServer",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/registry_ui/servers/{id}",
+	Tags:        []string{httpapi.TagRegistryUI},
+	Summary:     "Return a specific server by ID",
+	Description: "Get detailed information about a specific registered server by its ID.",
+}, httpapi.Errors(http.StatusBadRequest, http.StatusNotFound, http.StatusInternalServerError))
+
+func getServerHandler(reqCtx context.Context, _ *registryServerIDInput) (*httpapi.Response[*server_structs.ServerRegistration], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	serverID := ctx.Param("id")
 	if serverID == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid server ID. ID cannot be empty"})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid server ID. ID cannot be empty")
 	}
 
 	server, err := getServerByID(serverID)
 	if err != nil {
 		log.Error(err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get server"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get server")
 	}
 
 	// Check if server was found (empty ID indicates not found)
 	if server.ID == "" {
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Server not found"})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Server not found")
 	}
 
-	ctx.JSON(http.StatusOK, server)
+	return httpapi.OK(server), nil
 }
 
-func deleteServerHandler(ctx *gin.Context) {
+var registryDeleteServerRoute = httpapi.Define[registryServerIDInput, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "registryDeleteServer",
+	Method:      http.MethodDelete,
+	Path:        "/api/v1.0/registry_ui/servers/{id}",
+	Tags:        []string{httpapi.TagRegistryUI},
+	Summary:     "Delete a server registration by ID",
+	Description: "Delete a specific server registration from the registry. " +
+		"Requests must carry the `X-CSRF-Token` header obtained from `GET /api/v1.0/auth/whoami`.",
+}, httpapi.AdminRequired(), httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
+
+func deleteServerHandler(reqCtx context.Context, _ *registryServerIDInput) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	serverID := ctx.Param("id")
 	if serverID == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid server ID. ID cannot be empty"})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid server ID. ID cannot be empty")
 	}
 
 	err := deleteServerByID(serverID)
 	if err != nil {
 		log.Errorf("Error deleting the server: %v", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Error deleting the server: " + err.Error()})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Error deleting the server: "+err.Error())
 	}
-	ctx.JSON(http.StatusOK,
-		server_structs.SimpleApiResp{
-			Status: server_structs.RespOK,
-			Msg:    "success",
-		})
+	return httpapi.OK(server_structs.SimpleApiResp{
+		Status: server_structs.RespOK,
+		Msg:    "success",
+	}), nil
 }
 
-func listInstitutions(ctx *gin.Context) {
+var registryListInstitutionsRoute = httpapi.Define[struct{}, httpapi.Response[[]registrationFieldOption]](huma.Operation{
+	OperationID: "registryListInstitutions",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/registry_ui/institutions",
+	Tags:        []string{httpapi.TagRegistryUI},
+	Summary:     "Return the institutions available to select for a registration",
+	Description: "Returns `Registry.Institutions` when it is configured, otherwise the (cached) list fetched from `Registry.InstitutionsUrl`. " +
+		"If neither is configured, or reading them fails, the response is a 500.",
+}, httpapi.AuthRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusInternalServerError))
+
+func listInstitutions(context.Context, *struct{}) (*httpapi.Response[[]registrationFieldOption], error) {
 	institutions := []registrationFieldOption{}
 	if err := param.Registry_Institutions.Unmarshal(&institutions); err != nil {
 		log.Error("Fail to read server configuration of institutions", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Fail to read server configuration of institutions"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Fail to read server configuration of institutions")
 	}
 
 	if len(institutions) != 0 {
-		ctx.JSON(http.StatusOK, institutions)
-		return
+		return httpapi.OK(institutions), nil
 	}
 
 	instUrl := param.Registry_InstitutionsUrl.GetString()
@@ -1367,32 +1335,31 @@ func listInstitutions(ctx *gin.Context) {
 		institutions, err := getCachedOptions(instUrl, instUrlTTL)
 		if err != nil {
 			log.Error(err)
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    err.Error(),
-			})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, err.Error())
 		}
-		ctx.JSON(http.StatusOK, institutions)
+		return httpapi.OK(institutions), nil
 	} else {
 		log.Error("Server didn't configure Registry.Institutions and Registry.InstitutionsUrl")
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Server didn't configure Registry.Institutions and Registry.InstitutionsUrl",
-		})
+		return nil, httpapi.Error(http.StatusInternalServerError, "Server didn't configure Registry.Institutions and Registry.InstitutionsUrl")
 	}
 }
 
-func listTopologyNamespaces(ctx *gin.Context) {
+var registryListTopologyNamespacesRoute = httpapi.Define[struct{}, httpapi.Response[[]*Topology]](huma.Operation{
+	OperationID: "registryListTopologyNamespaces",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/registry_ui/topology",
+	Tags:        []string{httpapi.TagRegistryUI},
+	Summary:     "Return the namespaces from the OSDF namespace topology",
+	Description: "The list is only populated when the registry runs in OSDF mode; otherwise it is empty.",
+}, httpapi.Errors(http.StatusInternalServerError))
+
+func listTopologyNamespaces(context.Context, *struct{}) (*httpapi.Response[[]*Topology], error) {
 	nss, err := getTopologyNamespaces()
 	if err != nil {
 		log.Errorf("failed to get all namespaces from the topology: %v", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get namespaces from topology"})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get namespaces from topology")
 	}
-	ctx.JSON(http.StatusOK, nss)
+	return httpapi.OK(nss), nil
 }
 
 // Define Gin APIs for registry Web UI. All endpoints are user-facing
@@ -1408,40 +1375,32 @@ func RegisterRegistryWebAPI(router *gin.RouterGroup) error {
 	registryWebAPI.Use(csrfHandler)
 	// Follow RESTful schema
 	{
-		registryWebAPI.GET("/namespaces", listNamespaces)
-		registryWebAPI.OPTIONS("/namespaces", web_ui.AuthHandler, getNamespaceRegFields)
-		registryWebAPI.POST("/namespaces", web_ui.AuthHandler, func(ctx *gin.Context) {
-			createUpdateNamespace(ctx, false)
-		})
+		registryListNamespacesRoute.Mount(registryWebAPI, listNamespaces)
+		registryGetRegistrationFieldsRoute.Mount(registryWebAPI, getNamespaceRegFields, web_ui.AuthHandler)
+		registryCreateNamespaceRoute.Mount(registryWebAPI, createNamespace, web_ui.AuthHandler)
 
-		registryWebAPI.GET("/namespaces/user", web_ui.AuthHandler, listNamespacesForUser)
+		registryListUserNamespacesRoute.Mount(registryWebAPI, listNamespacesForUser, web_ui.AuthHandler)
 
-		registryWebAPI.GET("/namespaces/:id", web_ui.AuthHandler, getNamespace)
-		registryWebAPI.PUT("/namespaces/:id", web_ui.AuthHandler, func(ctx *gin.Context) {
-			createUpdateNamespace(ctx, true)
-		})
-		registryWebAPI.DELETE("/namespaces/:id", web_ui.AuthHandler, web_ui.AdminAuthHandler, deleteNamespace)
-		registryWebAPI.GET("/namespaces/:id/pubkey", getNamespaceJWKS)
-		registryWebAPI.POST("/namespaces/:id/claim", web_ui.AuthHandler, claimNamespace)
-		registryWebAPI.POST("/namespaces/:id/ownership-invites", web_ui.AuthHandler, createRegistrationOwnershipInvite)
-		registryWebAPI.PATCH("/namespaces/:id/approve", web_ui.AuthHandler, web_ui.AdminAuthHandler, func(ctx *gin.Context) {
-			updateNamespaceStatus(ctx, server_structs.RegApproved)
-		})
-		registryWebAPI.PATCH("/namespaces/:id/deny", web_ui.AuthHandler, web_ui.AdminAuthHandler, func(ctx *gin.Context) {
-			updateNamespaceStatus(ctx, server_structs.RegDenied)
-		})
+		registryGetNamespaceRoute.Mount(registryWebAPI, getNamespace, web_ui.AuthHandler)
+		registryUpdateNamespaceRoute.Mount(registryWebAPI, updateNamespace, web_ui.AuthHandler)
+		registryDeleteNamespaceRoute.Mount(registryWebAPI, deleteNamespace, web_ui.AuthHandler, web_ui.AdminAuthHandler)
+		registryGetNamespacePubkeyRoute.Mount(registryWebAPI, getNamespaceJWKS)
+		registryClaimNamespaceRoute.Mount(registryWebAPI, claimNamespace, web_ui.AuthHandler)
+		registryCreateOwnershipInviteRoute.Mount(registryWebAPI, createRegistrationOwnershipInvite, web_ui.AuthHandler)
+		registryApproveNamespaceRoute.Mount(registryWebAPI, approveNamespace, web_ui.AuthHandler, web_ui.AdminAuthHandler)
+		registryDenyNamespaceRoute.Mount(registryWebAPI, denyNamespace, web_ui.AuthHandler, web_ui.AdminAuthHandler)
 	}
 	{
-		registryWebAPI.GET("/servers", listServersHandler)
-		registryWebAPI.GET("/servers/:id", getServerHandler)
-		registryWebAPI.DELETE("/servers/:id", web_ui.AuthHandler, web_ui.AdminAuthHandler, deleteServerHandler)
+		registryListServersRoute.Mount(registryWebAPI, listServersHandler)
+		registryGetServerRoute.Mount(registryWebAPI, getServerHandler)
+		registryDeleteServerRoute.Mount(registryWebAPI, deleteServerHandler, web_ui.AuthHandler, web_ui.AdminAuthHandler)
 		// If you want to CREATE/PUT a server, just use the namespaces endpoint
 	}
 	{
-		registryWebAPI.GET("/topology", listTopologyNamespaces)
+		registryListTopologyNamespacesRoute.Mount(registryWebAPI, listTopologyNamespaces)
 	}
 	{
-		registryWebAPI.GET("/institutions", web_ui.AuthHandler, listInstitutions)
+		registryListInstitutionsRoute.Mount(registryWebAPI, listInstitutions, web_ui.AuthHandler)
 	}
 	return nil
 }

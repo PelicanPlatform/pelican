@@ -25,9 +25,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/jellydator/ttlcache/v3"
@@ -170,6 +172,21 @@ func (meta objectMetadata) String() string {
 		meta.ContentLength,
 		meta.Checksum,
 	)
+}
+
+// objectMetadataJSON has the JSON shape that objectMetadata.MarshalJSON
+// produces; it describes objectMetadata in the OpenAPI document.
+type objectMetadataJSON struct {
+	URL           string `json:"url" doc:"The URL of the object at the server"`
+	Checksum      string `json:"checksum" doc:"The object's checksum, when the server reported one"`
+	ContentLength int    `json:"contentLength" doc:"The object's size in bytes"`
+	CacheAge      int    `json:"cacheAge" doc:"The server's Age header in seconds; -1 when it sent none"`
+}
+
+// Schema implements huma.SchemaProvider, because MarshalJSON writes the URL
+// as a string.
+func (objectMetadata) Schema(r huma.Registry) *huma.Schema {
+	return r.Schema(reflect.TypeFor[objectMetadataJSON](), true, "")
 }
 
 func (m *objectMetadata) MarshalJSON() ([]byte, error) {

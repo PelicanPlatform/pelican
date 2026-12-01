@@ -85,7 +85,7 @@ func TestListServersHandler(t *testing.T) {
 	// Set up Gin router
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.GET("/servers", listServersHandler)
+	router.GET("/servers", registryListServersRoute.GinHandler(listServersHandler))
 
 	t.Run("SuccessfulListServers", func(t *testing.T) {
 		req, _ := http.NewRequest("GET", "/servers", nil)
@@ -144,7 +144,7 @@ func TestGetServerHandler(t *testing.T) {
 	// Set up Gin router
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.GET("/servers/:id", getServerHandler)
+	router.GET("/servers/:id", registryGetServerRoute.GinHandler(getServerHandler))
 
 	t.Run("SuccessfulGetServer", func(t *testing.T) {
 		req, _ := http.NewRequest("GET", "/servers/"+server.ID, nil)
@@ -198,7 +198,7 @@ func TestServerAPIResponseFormats(t *testing.T) {
 	// Set up Gin router
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.GET("/servers", listServersHandler)
+	router.GET("/servers", registryListServersRoute.GinHandler(listServersHandler))
 
 	t.Run("JSONResponseStructure", func(t *testing.T) {
 		req, _ := http.NewRequest("GET", "/servers", nil)
@@ -269,7 +269,7 @@ func TestServerEndpointValidation(t *testing.T) {
 	// Set up Gin router
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.GET("/servers/:id", getServerHandler)
+	router.GET("/servers/:id", registryGetServerRoute.GinHandler(getServerHandler))
 
 	t.Run("InvalidServerIDFormat", func(t *testing.T) {
 		// Test with various server ID formats - they will all be treated as valid format
@@ -311,8 +311,8 @@ func TestServerAPIErrorHandling(t *testing.T) {
 	// Set up Gin router
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.GET("/servers", listServersHandler)
-	router.GET("/servers/:id", getServerHandler)
+	router.GET("/servers", registryListServersRoute.GinHandler(listServersHandler))
+	router.GET("/servers/:id", registryGetServerRoute.GinHandler(getServerHandler))
 
 	t.Run("DatabaseConnectionError", func(t *testing.T) {
 		// Close the database connection to simulate error
@@ -346,7 +346,7 @@ func TestServerIntegrationWithNamespaceOperations(t *testing.T) {
 	// Set up Gin router
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.GET("/servers", listServersHandler)
+	router.GET("/servers", registryListServersRoute.GinHandler(listServersHandler))
 
 	t.Run("ServerCreatedWhenNamespaceAdded", func(t *testing.T) {
 		// Check initial server count
@@ -485,7 +485,7 @@ func TestDeleteServerHandler_RemovesDowntimes(t *testing.T) {
 
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.DELETE("/servers/:id", deleteServerHandler)
+	router.DELETE("/servers/:id", registryDeleteServerRoute.GinHandler(deleteServerHandler))
 
 	w := httptest.NewRecorder()
 	req, _ := http.NewRequest("DELETE", "/servers/"+server.ID, nil)

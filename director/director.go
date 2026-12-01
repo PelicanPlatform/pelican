@@ -31,6 +31,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
 	"github.com/google/uuid"
@@ -42,6 +43,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/pelican_url"
@@ -60,8 +62,16 @@ type (
 	// Prometheus HTTP discovery endpoint struct, used by director
 	// to dynamically return available origin/cache servers for Prometheus to scrape
 	PromDiscoveryItem struct {
-		Targets []string          `json:"targets"`
-		Labels  map[string]string `json:"labels"`
+		Targets []string          `json:"targets" doc:"The host:port of the server's web interface"`
+		Labels  map[string]string `json:"labels" doc:"Labels describing the server: server_type, server_name, server_auth_url, server_url, server_web_url, server_lat and server_long"`
+	}
+
+	// advertiseApprovalError is the body of the 403 a server advertisement
+	// gets when its registration is not approved. It replaces a map, so the
+	// fields are in JSON key order.
+	advertiseApprovalError struct {
+		ApprovalError bool   `json:"approval_error" doc:"Always true: distinguishes a missing approval from other rejections"`
+		Error         string `json:"error" doc:"What was not approved, and where to get help"`
 	}
 
 	// Util struct to keep track of director-based health tests it created
@@ -1145,26 +1155,58 @@ func downtimeNameAuthorized(ctx context.Context, adName string, registryPrefix s
 	return true
 }
 
-func registerServerAd(engineCtx context.Context, ctx *gin.Context, sType server_structs.ServerType) {
+const directorRegisterServerDescription = "The body is the server's advertisement; the `Authorization: Bearer` token must be an advertise token " +
+	"for the server's registry prefix (and, for an origin, for each advertised namespace), issued with a key registered at the federation registry.\n\n" +
+	"A registration that is not approved by a federation administrator is rejected with a 403 whose body has `approval_error: true`. " +
+	"If the advertised broker URL cannot be parsed, a 400 error body is written and the request then fails with a server error."
+
+var directorRegisterOriginRoute = httpapi.Define[struct{}, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "directorRegisterOrigin",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/director/registerOrigin",
+	Tags:        []string{httpapi.TagDirector},
+	Summary:     "Advertise an origin to the director",
+	Description: directorRegisterServerDescription,
+}, httpapi.RequestBody[server_structs.OriginAdvertise](true),
+	httpapi.ResponseBody[advertiseApprovalError](http.StatusForbidden, "The token is missing or invalid, or the origin or one of its namespaces is not approved"),
+	httpapi.Errors(http.StatusBadRequest, http.StatusInternalServerError))
+
+var directorRegisterCacheRoute = httpapi.Define[struct{}, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "directorRegisterCache",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/director/registerCache",
+	Tags:        []string{httpapi.TagDirector},
+	Summary:     "Advertise a cache to the director",
+	Description: directorRegisterServerDescription + "\n\n" +
+		"The advertised namespaces are filtered to the prefixes the registry allows the cache to serve. " +
+		"If the director has not yet fetched those from the registry, the response is a 503 with `Retry-After: 1`.",
+}, httpapi.RequestBody[server_structs.OriginAdvertise](true),
+	httpapi.ResponseBody[advertiseApprovalError](http.StatusForbidden, "The token is missing or invalid, or the cache is not approved"),
+	httpapi.Errors(http.StatusBadRequest, http.StatusInternalServerError, http.StatusServiceUnavailable))
+
+// registerServerAdHandler returns the typed handler of the registerOrigin or
+// registerCache route.
+func registerServerAdHandler(engineCtx context.Context, sType server_structs.ServerType) httpapi.Handler[struct{}, httpapi.Response[server_structs.SimpleApiResp]] {
+	return func(reqCtx context.Context, _ *struct{}) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+		return registerServerAd(engineCtx, httpapi.GinContext(reqCtx), sType)
+	}
+}
+
+// registerServerAd handles a server advertisement. On success,
+// finishRegisterServeAd writes the response through ctx and it returns
+// (nil, nil).
+func registerServerAd(engineCtx context.Context, ctx *gin.Context, sType server_structs.ServerType) (*httpapi.Response[server_structs.SimpleApiResp], error) {
 	ctx.Set("serverType", sType.String())
 	tokens, present := ctx.Request.Header["Authorization"]
 	if !present || len(tokens) == 0 {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Bearer token not present in the 'Authorization' header",
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "Bearer token not present in the 'Authorization' header")
 	}
 
 	reqVer, service, _ := extractVersionAndService(ctx)
 	err := validateVersionCompat(reqVer, service)
 	if err != nil {
 		log.Warningf("A version incompatibility was encountered while registering %s and no response was served: %v", sType, err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Incompatible versions detected: " + fmt.Sprintf("%v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Incompatible versions detected: "+fmt.Sprintf("%v", err))
 	}
 
 	// Check if the allowed prefixes for caches data from the registry
@@ -1189,22 +1231,14 @@ func registerServerAd(engineCtx context.Context, ctx *gin.Context, sType server_
 			// cycle -- so this is correct HTTP for other clients rather than
 			// something that shortens the retry today.
 			ctx.Header("Retry-After", "1")
-			ctx.JSON(http.StatusServiceUnavailable, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "The Director has not yet fetched this cache's allowed prefixes from the Registry; please retry shortly.",
-			})
-			return
+			return nil, httpapi.Error(http.StatusServiceUnavailable, "The Director has not yet fetched this cache's allowed prefixes from the Registry; please retry shortly.")
 		}
 
 		// If the allowed prefix for caches data is stale (older than 15 minutes),
 		// fail the server registration.
 		if time.Since(time.Unix(allowedPrefixesForCachesLastSetTimestamp.Load(), 0)) >= 15*time.Minute {
 			log.Error("Allowed prefixes for caches data is outdated, rejecting cache server ad.")
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Something is wrong with the director or registry. The Director is unable to fetch required information about this cache's allowed prefixes from the Registry.",
-			})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, "Something is wrong with the director or registry. The Director is unable to fetch required information about this cache's allowed prefixes from the Registry.")
 		}
 	}
 
@@ -1212,11 +1246,7 @@ func registerServerAd(engineCtx context.Context, ctx *gin.Context, sType server_
 	err = ctx.ShouldBindBodyWith(&ad, binding.JSON)
 	if err != nil {
 		log.Debugf("Failed to parse %s registration from service %q at %s: %v", sType, service, ctx.RemoteIP(), err)
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("invalid %s registration: %v", sType, err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("invalid %s registration: %v", sType, err))
 	}
 
 	// Check every namespace path to strip the trailing slash
@@ -1231,11 +1261,7 @@ func registerServerAd(engineCtx context.Context, ctx *gin.Context, sType server_
 		parsedURL, err := url.Parse(ad.DataURL)
 		if err != nil {
 			log.Debugln("Failed to parse data URL for cache:", err)
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Invalid Cache URL %s (config parameter: Cache.Url): %s", ad.DataURL, err.Error()),
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Invalid Cache URL %s (config parameter: Cache.Url): %s", ad.DataURL, err.Error()))
 		}
 		cacheHostname := parsedURL.Hostname()
 
@@ -1298,15 +1324,11 @@ func registerServerAd(engineCtx context.Context, ctx *gin.Context, sType server_
 		// itself and reports its registry prefix in the ad; without the prefix the
 		// advertise token cannot be verified.
 		log.Warningf("Rejecting %s advertisement from %q: no registry prefix present in the ad", sType.String(), ad.Name)
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("%s advertisement rejected: no registry prefix present in the ad. Ensure the server runs a supported Pelican version and is registered at the federation registry", sType.String()),
-		})
 		// This rejection happens before the advertise token is verified, so ad.Name
 		// is unauthenticated and attacker-controllable. Record it under a fixed label
 		// to avoid unbounded Prometheus label cardinality from bogus advertisements.
 		metrics.PelicanDirectorRejectedAdvertisements.With(prometheus.Labels{"hostname": "unverified"}).Inc()
-		return
+		return nil, httpapi.Error(http.StatusForbidden, fmt.Sprintf("%s advertisement rejected: no registry prefix present in the ad. Ensure the server runs a supported Pelican version and is registered at the federation registry", sType.String()))
 	}
 
 	// The advertise token only proves the caller holds an approved key for the
@@ -1322,14 +1344,10 @@ func registerServerAd(engineCtx context.Context, ctx *gin.Context, sType server_
 	}
 	if !prefixTypeOK {
 		log.Warningf("Rejecting %s advertisement from %q: registry prefix %q is not a %s server prefix", sType.String(), ad.Name, registryPrefix, sType.String())
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("%s advertisement rejected: registry prefix %q is not a valid %s registration prefix", sType.String(), registryPrefix, sType.String()),
-		})
 		// Reached before the advertise token is verified, so ad.Name is
 		// unauthenticated; use a fixed label to bound Prometheus cardinality.
 		metrics.PelicanDirectorRejectedAdvertisements.With(prometheus.Labels{"hostname": "unverified"}).Inc()
-		return
+		return nil, httpapi.Error(http.StatusForbidden, fmt.Sprintf("%s advertisement rejected: registry prefix %q is not a valid %s registration prefix", sType.String(), registryPrefix, sType.String()))
 	}
 
 	approvalErrMsg := "You may find more information on " + param.Server_ExternalWebUrl.GetString()
@@ -1346,27 +1364,18 @@ func registerServerAd(engineCtx context.Context, ctx *gin.Context, sType server_
 	if err != nil {
 		if err == adminApprovalErr {
 			log.Warningf("Failed to verify token. %s %q was not approved", sType.String(), ad.Name)
-			ctx.JSON(http.StatusForbidden, gin.H{"approval_error": true, "error": fmt.Sprintf("%s %q was not approved by an administrator. %s", sType.String(), ad.Name, approvalErrMsg)})
 			metrics.PelicanDirectorRejectedAdvertisements.With(prometheus.Labels{"hostname": ad.Name}).Inc()
-			return
+			return nil, httpapi.ErrorWithBody(http.StatusForbidden, advertiseApprovalError{ApprovalError: true, Error: fmt.Sprintf("%s %q was not approved by an administrator. %s", sType.String(), ad.Name, approvalErrMsg)})
 		} else {
 			log.Warningf("Failed to verify advertise token for %s %q (prefix %q): %v", sType.String(), ad.Name, registryPrefix, err)
-			ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Authorization token verification failed %v", err),
-			})
 			metrics.PelicanDirectorRejectedAdvertisements.With(prometheus.Labels{"hostname": ad.Name}).Inc()
-			return
+			return nil, httpapi.Error(http.StatusForbidden, fmt.Sprintf("Authorization token verification failed %v", err))
 		}
 	}
 	if !ok {
 		log.Warningf("%s %v advertised without valid token scope\n", sType, ad.Name)
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Authorization token verification failed. Token missing required scope",
-		})
 		metrics.PelicanDirectorRejectedAdvertisements.With(prometheus.Labels{"hostname": ad.Name}).Inc()
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "Authorization token verification failed. Token missing required scope")
 	}
 
 	// For origin, also verify namespace registrations
@@ -1378,28 +1387,19 @@ func registerServerAd(engineCtx context.Context, ctx *gin.Context, sType server_
 			if err != nil {
 				if err == adminApprovalErr {
 					log.Warningf("Failed to verify advertise token. Namespace %q requires administrator approval", namespace.Path)
-					ctx.JSON(http.StatusForbidden, gin.H{"approval_error": true, "error": fmt.Sprintf("The namespace %q was not approved by an administrator. %s", namespace.Path, approvalErrMsg)})
 					metrics.PelicanDirectorRejectedAdvertisements.With(prometheus.Labels{"hostname": ad.Name}).Inc()
-					return
+					return nil, httpapi.ErrorWithBody(http.StatusForbidden, advertiseApprovalError{ApprovalError: true, Error: fmt.Sprintf("The namespace %q was not approved by an administrator. %s", namespace.Path, approvalErrMsg)})
 				} else {
 					log.Warningf("Failed to verify advertise token for namespace %q from %s %q: %v", namespace.Path, sType.String(), ad.Name, err)
-					ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-						Status: server_structs.RespFailed,
-						Msg:    fmt.Sprintf("Authorization token verification failed: %v", err),
-					})
 					metrics.PelicanDirectorRejectedAdvertisements.With(prometheus.Labels{"hostname": ad.Name}).Inc()
-					return
+					return nil, httpapi.Error(http.StatusForbidden, fmt.Sprintf("Authorization token verification failed: %v", err))
 				}
 			}
 			if !ok {
 				log.Warningf("%s %v advertised to namespace %v without valid token scope\n",
 					sType, ad.Name, namespace.Path)
-				ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    "Authorization token verification failed. Token missing required scope",
-				})
 				metrics.PelicanDirectorRejectedAdvertisements.With(prometheus.Labels{"hostname": ad.Name}).Inc()
-				return
+				return nil, httpapi.Error(http.StatusForbidden, "Authorization token verification failed. Token missing required scope")
 			}
 		}
 	}
@@ -1484,7 +1484,10 @@ func registerServerAd(engineCtx context.Context, ctx *gin.Context, sType server_
 	}
 	ad.Now = time.Time{}
 
+	// finishRegisterServeAd writes the response through ctx; it is shared
+	// with registerDirectorAd, which writes a second body after it.
 	finishRegisterServeAd(engineCtx, ctx, &ad, sType)
+	return nil, nil
 }
 
 // Finish registering the provided service ad (cache or origin) after authorization was completed.
@@ -1592,7 +1595,20 @@ func serverAdMetricMiddleware(ctx *gin.Context) {
 
 // Return a list of registered origins and caches in Prometheus HTTP SD format
 // for director's Prometheus service discovery
-func discoverOriginCache(ctx *gin.Context) {
+var directorDiscoverServersRoute = httpapi.Define[struct{}, httpapi.Response[[]PromDiscoveryItem]](huma.Operation{
+	OperationID: "directorDiscoverServers",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/director/discoverServers",
+	Tags:        []string{httpapi.TagDirector},
+	Summary:     "List the federation's servers for Prometheus service discovery",
+	Description: "Returns the origins and caches known to the director (except topology servers, which have no web URL) in the " +
+		"[Prometheus HTTP service discovery](https://prometheus.io/docs/prometheus/latest/http_sd/) format. " +
+		"Requires an `Authorization: Bearer` token with the `pelican.director_service_discovery` scope, issued by this server, " +
+		"by the federation, or as an API token; a failed check is answered with the status the verification produced.",
+}, httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden))
+
+func discoverOriginCache(reqCtx context.Context, _ *struct{}) (*httpapi.Response[[]PromDiscoveryItem], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer, token.FederationIssuer},
@@ -1602,11 +1618,7 @@ func discoverOriginCache(ctx *gin.Context) {
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
 		log.Warningf("Cannot verify token for accessing director's service discovery: %v", err)
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	promDiscoveryRes := make([]PromDiscoveryItem, 0)
@@ -1635,21 +1647,42 @@ func discoverOriginCache(ctx *gin.Context) {
 			},
 		})
 	}
-	ctx.JSON(200, promDiscoveryRes)
+	return httpapi.OK(promDiscoveryRes), nil
 }
 
 // listNamespacesV1Deprecated keeps the removed V1 namespace-listing path plumbed so it
 // returns a deprecation notice instead of a 404, and so no future handler is accidentally
 // bound to it. The V1 ad format is gone; this endpoint serves no data.
-func listNamespacesV1Deprecated(ctx *gin.Context) {
+var directorListNamespacesV1Route = httpapi.Define[struct{}, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID:   "directorListNamespacesV1",
+	Method:        http.MethodGet,
+	Path:          "/api/v1.0/director/listNamespaces",
+	Tags:          []string{httpapi.TagDirector},
+	Summary:       "Removed: list namespaces (V1)",
+	Description:   "No longer returns data. Always answers with status 299, a `Warning` header and an error body pointing to `GET /api/v2.0/director/listNamespaces`.",
+	DefaultStatus: 299,
+	Deprecated:    true,
+}, httpapi.ResponseBody[server_structs.SimpleApiResp](299, "Deprecated: the endpoint no longer returns data"))
+
+func listNamespacesV1Deprecated(reqCtx context.Context, _ *struct{}) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	ctx.Header("Warning", `299 - "Deprecated API: use GET /api/v2.0/director/listNamespaces"`)
-	ctx.JSON(299, server_structs.SimpleApiResp{
+	return httpapi.OK(server_structs.SimpleApiResp{
 		Status: server_structs.RespFailed,
 		Msg:    "the GET /api/v1.0/director/listNamespaces endpoint is deprecated and no longer returns data; use GET /api/v2.0/director/listNamespaces",
-	})
+	}), nil
 }
 
-func listNamespacesV2(ctx *gin.Context) {
+var directorListNamespacesV2Route = httpapi.Define[struct{}, httpapi.Response[[]server_structs.NamespaceAd]](huma.Operation{
+	OperationID: "directorListNamespacesV2",
+	Method:      http.MethodGet,
+	Path:        "/api/v2.0/director/listNamespaces",
+	Tags:        []string{httpapi.TagDirector},
+	Summary:     "List the namespaces advertised to the director",
+	Description: "Returns the namespace advertisements of all origins, plus the director's monitoring namespace.",
+})
+
+func listNamespacesV2(context.Context, *struct{}) (*httpapi.Response[[]server_structs.NamespaceAd], error) {
 	namespacesAds := listNamespacesFromOrigins()
 	namespacesAds = append(namespacesAds, server_structs.NamespaceAd{
 		Caps: server_structs.Capabilities{
@@ -1658,39 +1691,41 @@ func listNamespacesV2(ctx *gin.Context) {
 		},
 		Path: server_utils.MonitoringBaseNs,
 	})
-	ctx.JSON(http.StatusOK, namespacesAds)
+	return httpapi.OK(namespacesAds), nil
 }
 
-func getPrefixByPath(ctx *gin.Context) {
+// directorPrefixByPathInput is the path of GET /namespaces/prefix/{path}.
+type directorPrefixByPathInput struct {
+	Path string `path:"path" doc:"The path to an object or directory to get the namespace prefix for"`
+}
+
+var directorGetPrefixByPathRoute = httpapi.Define[directorPrefixByPathInput, httpapi.Response[server_structs.GetPrefixByPathRes]](huma.Operation{
+	OperationID: "directorGetPrefixByPath",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/director/namespaces/prefix/{path}",
+	Tags:        []string{httpapi.TagDirector},
+	Summary:     "Get the longest matched namespace prefix of a path",
+}, httpapi.Wildcard("path"), httpapi.Errors(http.StatusBadRequest, http.StatusNotFound))
+
+func getPrefixByPath(reqCtx context.Context, _ *directorPrefixByPathInput) (*httpapi.Response[server_structs.GetPrefixByPathRes], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	pathParam := ctx.Param("path")
 	if pathParam == "" || pathParam == "/" {
-		ctx.AbortWithStatusJSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Bad request. Path is empty or '/' ",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Bad request. Path is empty or '/' ")
 	}
 
 	oAds, _ := getAdsForPath(pathParam)
 	if len(oAds) == 0 {
-		ctx.AbortWithStatusJSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "No server is currently advertising the path",
-		})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "No server is currently advertising the path")
 	}
 	ns := oAds[0].NamespaceAd
 	// If originNs.Path is an empty value, then the namespace is not found
 	if ns.Path == "" {
-		ctx.AbortWithStatusJSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Namespace prefix not found for " + pathParam,
-		})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Namespace prefix not found for "+pathParam)
 	}
 
 	res := server_structs.GetPrefixByPathRes{Prefix: ns.Path}
-	ctx.JSON(http.StatusOK, res)
+	return httpapi.OK(res), nil
 }
 
 // Given a request for a health test file, validate the incoming path, the file extension and the timestamp.
@@ -1884,13 +1919,13 @@ func RegisterDirectorAPI(ctx context.Context, router *gin.RouterGroup) {
 		directorAPIV1.Handle("COPY", "/origin/*any", corsHeadersMiddleware, redirectToOrigin)
 
 		// Other API endpoints
-		directorAPIV1.GET("/directors", listDirectors)
-		directorAPIV1.POST("/registerDirector", serverAdMetricMiddleware, func(gctx *gin.Context) { registerDirectorAd(ctx, egrp, gctx) })
-		directorAPIV1.POST("/registerOrigin", serverAdMetricMiddleware, func(gctx *gin.Context) { registerServerAd(ctx, gctx, server_structs.OriginType) })
-		directorAPIV1.POST("/registerCache", serverAdMetricMiddleware, func(gctx *gin.Context) { registerServerAd(ctx, gctx, server_structs.CacheType) })
-		directorAPIV1.GET("/getFedToken", getFedToken)
-		directorAPIV1.GET("/listNamespaces", listNamespacesV1Deprecated)
-		directorAPIV1.GET("/namespaces/prefix/*path", getPrefixByPath)
+		directorListDirectorsRoute.Mount(directorAPIV1, listDirectors)
+		directorRegisterDirectorRoute.Mount(directorAPIV1, registerDirectorAdHandler(ctx, egrp), serverAdMetricMiddleware)
+		directorRegisterOriginRoute.Mount(directorAPIV1, registerServerAdHandler(ctx, server_structs.OriginType), serverAdMetricMiddleware)
+		directorRegisterCacheRoute.Mount(directorAPIV1, registerServerAdHandler(ctx, server_structs.CacheType), serverAdMetricMiddleware)
+		directorGetFedTokenRoute.Mount(directorAPIV1, getFedToken)
+		directorListNamespacesV1Route.Mount(directorAPIV1, listNamespacesV1Deprecated)
+		directorGetPrefixByPathRoute.Mount(directorAPIV1, getPrefixByPath)
 		directorAPIV1.GET("/healthTest/*path", getHealthTestFile)
 		directorAPIV1.HEAD("/healthTest/*path", getHealthTestFile)
 		directorAPIV1.Handle("PROPFIND", "/healthTest/*path", getHealthTestFile)
@@ -1898,12 +1933,12 @@ func RegisterDirectorAPI(ctx context.Context, router *gin.RouterGroup) {
 		// In the foreseeable feature, director will scrape all servers in Pelican ecosystem (including registry)
 		// so that director can be our point of contact for collecting system-level metrics.
 		// Rename the endpoint to reflect such plan.
-		directorAPIV1.GET("/discoverServers", discoverOriginCache)
+		directorDiscoverServersRoute.Mount(directorAPIV1, discoverOriginCache)
 
 	}
 
 	directorAPIV2 := router.Group("/api/v2.0/director", web_ui.ServerHeaderMiddleware)
 	{
-		directorAPIV2.GET("/listNamespaces", listNamespacesV2)
+		directorListNamespacesV2Route.Mount(directorAPIV2, listNamespacesV2)
 	}
 }

@@ -31,6 +31,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
 	"github.com/jellydator/ttlcache/v3"
@@ -38,6 +39,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
@@ -87,11 +89,11 @@ type (
 	// ad itself.  Having the director ad helps detect forwarding
 	// loops -- we can break early if we detect we're talking to ourself!
 	forwardAd struct {
-		DirectorAd *server_structs.DirectorAd      `json:"director-ad"`
-		AdType     string                          `json:"ad-type"`
-		Now        time.Time                       `json:"now"`
-		ServiceAd  *server_structs.OriginAdvertise `json:"service-ad,omitempty"`
-		SeenBy     []string                        `json:"seen-by,omitempty"`
+		DirectorAd *server_structs.DirectorAd      `json:"director-ad" doc:"The director's own advertisement, when ad-type is Director"`
+		AdType     string                          `json:"ad-type" doc:"The kind of advertisement: Director, Origin or Cache"`
+		Now        time.Time                       `json:"now" doc:"When the sender sent the ad; used to correct clock skew"`
+		ServiceAd  *server_structs.OriginAdvertise `json:"service-ad,omitempty" doc:"The forwarded origin or cache advertisement, when ad-type is Origin or Cache"`
+		SeenBy     []string                        `json:"seen-by,omitempty" doc:"The directors that have already processed this ad"`
 	}
 )
 
@@ -139,8 +141,16 @@ func CorrectTimeSkew(sentAt, sentExpiry, receivedAt time.Time) time.Time {
 	return sentExpiry
 }
 
+var directorListDirectorsRoute = httpapi.Define[struct{}, httpapi.Response[[]server_structs.DirectorAd]](huma.Operation{
+	OperationID: "directorListDirectors",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/director/directors",
+	Tags:        []string{httpapi.TagDirector},
+	Summary:     "List the directors known to this director",
+})
+
 // List all the directors known to this instance
-func listDirectors(ctx *gin.Context) {
+func listDirectors(context.Context, *struct{}) (*httpapi.Response[[]server_structs.DirectorAd], error) {
 	ads := make([]server_structs.DirectorAd, 0, directorAds.Len())
 	func() {
 		directorAdMutex.RLock()
@@ -161,11 +171,33 @@ func listDirectors(ctx *gin.Context) {
 			}
 		}
 	}()
-	ctx.JSON(http.StatusOK, ads)
+	return httpapi.OK(ads), nil
+}
+
+var directorRegisterDirectorRoute = httpapi.Define[struct{}, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "directorRegisterDirector",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/director/registerDirector",
+	Tags:        []string{httpapi.TagDirector},
+	Summary:     "Receive an advertisement forwarded by another director",
+	Description: "Directors of a federation forward their own advertisements, and the origin and cache advertisements they receive, to each other. " +
+		"Requires an `Authorization: Bearer` token issued by the federation with the `pelican.director_advertise` scope; " +
+		"a failed check is answered with the status the verification produced.\n\n" +
+		"For a forwarded origin or cache advertisement, the response of registering it (as for `registerOrigin`/`registerCache`) is written first " +
+		"and the `Ad OK` body follows it in the same response. If the body cannot be parsed, the response is a 400 with no body.",
+}, httpapi.RequestBody[forwardAd](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
+
+// registerDirectorAdHandler returns the typed handler of the registerDirector
+// route.
+func registerDirectorAdHandler(appCtx context.Context, egrp *errgroup.Group) httpapi.Handler[struct{}, httpapi.Response[server_structs.SimpleApiResp]] {
+	return func(reqCtx context.Context, _ *struct{}) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+		return registerDirectorAd(appCtx, egrp, httpapi.GinContext(reqCtx))
+	}
 }
 
 // Handle API call that registers the director ad from a remote client
-func registerDirectorAd(appCtx context.Context, egrp *errgroup.Group, ctx *gin.Context) {
+func registerDirectorAd(appCtx context.Context, egrp *errgroup.Group, ctx *gin.Context) (*httpapi.Response[server_structs.SimpleApiResp], error) {
 	status, ok, err := token.Verify(ctx, token.AuthOption{
 		Sources: []token.TokenSource{token.Header},
 		Issuers: []token.TokenIssuer{token.FederationIssuer},
@@ -173,17 +205,14 @@ func registerDirectorAd(appCtx context.Context, egrp *errgroup.Group, ctx *gin.C
 	})
 	if !ok || err != nil {
 		log.Warningf("Failed to verify director advertise token from %s: %v", ctx.ClientIP(), err)
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprint("Failed to verify the token: ", err),
-		})
-		return
+		return nil, httpapi.Error(status, fmt.Sprint("Failed to verify the token: ", err))
 	}
 
 	fAd := forwardAd{}
 	if err = ctx.MustBindWith(&fAd, binding.JSON); err != nil {
+		// MustBindWith has already sent a bodyless 400.
 		log.Errorln("Failed to bind JSON:", err)
-		return
+		return nil, nil
 	}
 	directorAd := fAd.DirectorAd
 
@@ -207,35 +236,29 @@ func registerDirectorAd(appCtx context.Context, egrp *errgroup.Group, ctx *gin.C
 	} else if fAd.AdType == server_structs.CacheType.String() || fAd.AdType == server_structs.OriginType.String() {
 		if fAd.ServiceAd == nil {
 			log.Debugln("Received registration of type", fAd.AdType, "with missing service ad")
-			ctx.AbortWithStatusJSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Bad request. Service ad is missing in forward request",
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, "Bad request. Service ad is missing in forward request")
 		}
 		sType := server_structs.CacheType
 		if fAd.AdType == server_structs.OriginType.String() {
 			sType = server_structs.OriginType
 		}
+		// finishRegisterServeAd writes its response through ctx, and the
+		// "Ad OK" body below is written after it. Kept as is.
 		finishRegisterServeAd(appCtx, ctx, fAd.ServiceAd, sType)
 		if ctx.IsAborted() {
-			return
+			return nil, nil
 		}
 
 		forwardServiceAd(appCtx, fAd.ServiceAd, sType, fAd.SeenBy)
 
 	} else {
 		log.Debugln("Received registration of unrecognized type", fAd.AdType)
-		ctx.AbortWithStatusJSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Bad request. Invalid ad type for forwarding",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Bad request. Invalid ad type for forwarding")
 	}
-	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
+	return httpapi.OK(server_structs.SimpleApiResp{
 		Status: server_structs.RespOK,
 		Msg:    "Ad OK",
-	})
+	}), nil
 }
 
 // Given an ad received from a remote service (e.g., a cache or origin),

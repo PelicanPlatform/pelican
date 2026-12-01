@@ -34,6 +34,7 @@ package httpapi
 import (
 	"encoding/json"
 	"io"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync"
@@ -75,6 +76,25 @@ var typeAliases = map[reflect.Type]reflect.Type{
 	reflect.TypeFor[gorm.DeletedAt](): reflect.TypeFor[*time.Time](),
 	// APIError marshals as the SimpleApiResp it embeds.
 	reflect.TypeFor[APIError](): reflect.TypeFor[server_structs.SimpleApiResp](),
+	// Huma describes url.URL as a URI string, but url.URL has no JSON
+	// marshaler, so encoding/json writes it as an object of its fields.
+	reflect.TypeFor[url.URL](): reflect.TypeFor[urlObject](),
+}
+
+// urlObject has the JSON shape encoding/json gives a url.URL (its fields,
+// in declaration order).
+type urlObject struct {
+	Scheme      string    `json:"Scheme"`
+	Opaque      string    `json:"Opaque"`
+	User        *struct{} `json:"User" doc:"An empty object when the URL has user info (its fields are unexported), otherwise null"`
+	Host        string    `json:"Host"`
+	Path        string    `json:"Path"`
+	Fragment    string    `json:"Fragment"`
+	RawQuery    string    `json:"RawQuery"`
+	RawPath     string    `json:"RawPath"`
+	RawFragment string    `json:"RawFragment"`
+	ForceQuery  bool      `json:"ForceQuery"`
+	OmitHost    bool      `json:"OmitHost"`
 }
 
 // schemaNamer names component schemas after their Go type, as Huma does by

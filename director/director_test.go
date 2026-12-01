@@ -255,7 +255,7 @@ func TestDirectorRegistration(t *testing.T) {
 	}
 
 	setupRequest := func(c *gin.Context, r *gin.Engine, bodyByte []byte, token string, stype server_structs.ServerType) {
-		r.POST("/", func(gctx *gin.Context) { registerServerAd(ctx, gctx, stype) })
+		r.POST("/", directorRegisterOriginRoute.GinHandler(registerServerAdHandler(ctx, stype)))
 		c.Request, _ = http.NewRequest(http.MethodPost, "/", bytes.NewBuffer(bodyByte))
 		c.Request.Header.Set("Authorization", "Bearer "+token)
 		c.Request.Header.Set("Content-Type", "application/json")
@@ -1647,7 +1647,7 @@ func TestDiscoverOriginCache(t *testing.T) {
 	}
 
 	r := gin.Default()
-	r.GET("/test", discoverOriginCache)
+	r.GET("/test", directorDiscoverServersRoute.GinHandler(discoverOriginCache))
 
 	t.Run("no-token-should-give-403", func(t *testing.T) {
 		req, err := http.NewRequest(http.MethodGet, "/test", nil)
@@ -2729,7 +2729,7 @@ func TestNilOrEmptyServerDowntimes(t *testing.T) {
 	c, r := gin.CreateTestContext(w)
 
 	engineCtx := context.Background()
-	r.POST("/", func(gctx *gin.Context) { registerServerAd(engineCtx, gctx, server_structs.OriginType) })
+	r.POST("/", directorRegisterOriginRoute.GinHandler(registerServerAdHandler(engineCtx, server_structs.OriginType)))
 
 	now := time.Now().UTC().UnixMilli()
 

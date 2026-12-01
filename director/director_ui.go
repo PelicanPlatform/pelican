@@ -19,13 +19,16 @@
 package director
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	log "github.com/sirupsen/logrus"
 
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/utils"
@@ -116,10 +119,29 @@ type (
 	}
 
 	supportContactRes struct {
-		Email string `json:"email"`
-		Url   string `json:"url"`
+		Email string `json:"email" doc:"The federation's support contact email (Director.SupportContactEmail); may be empty"`
+		Url   string `json:"url" doc:"The federation's support contact URL (Director.SupportContactUrl); may be empty"`
+	}
+
+	// directorServerNameInput is the path of the /servers/{name} routes.
+	directorServerNameInput struct {
+		Name string `path:"name" doc:"The name of the server"`
 	}
 )
+
+var directorListServersRoute = httpapi.Define[directorListServersInput, httpapi.Response[[]listServerResponse]](huma.Operation{
+	OperationID: "directorListServers",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/director_ui/servers",
+	Tags:        []string{httpapi.TagDirectorUI},
+	Summary:     "Get a list of storage servers advertised to the director",
+}, httpapi.Errors(http.StatusBadRequest))
+
+// directorListServersInput documents the query of GET /servers; the
+// handler binds it with ctx.ShouldBindQuery.
+type directorListServersInput struct {
+	ServerType string `query:"server_type" doc:"The server type to filter the list by: origin or cache (case-insensitive). Lists both when empty"`
+}
 
 func (req listServerRequest) ToInternalServerType() server_structs.ServerType {
 	if req.ServerType == strings.ToLower(server_structs.CacheType.String()) {
@@ -131,23 +153,16 @@ func (req listServerRequest) ToInternalServerType() server_structs.ServerType {
 	return server_structs.ServerType(0)
 }
 
-func listServers(ctx *gin.Context) {
+func listServers(reqCtx context.Context, _ *directorListServersInput) (*httpapi.Response[[]listServerResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	queryParams := listServerRequest{}
 	if ctx.ShouldBindQuery(&queryParams) != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid query parameters",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid query parameters")
 	}
 	var servers []*server_structs.Advertisement
 	if queryParams.ServerType != "" {
 		if !strings.EqualFold(queryParams.ServerType, server_structs.OriginType.String()) && !strings.EqualFold(queryParams.ServerType, server_structs.CacheType.String()) {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Invalid server type",
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, "Invalid server type")
 		}
 		servers = listAdvertisement([]server_structs.ServerType{server_structs.ServerType(queryParams.ToInternalServerType())})
 	} else {
@@ -161,7 +176,7 @@ func listServers(ctx *gin.Context) {
 		listRes := serverResponseToListServerResponse(res)
 		resList = append(resList, listRes)
 	}
-	ctx.JSON(http.StatusOK, resList)
+	return httpapi.OK(resList), nil
 }
 
 // Convert NamespaceAd to namespaceResponse
@@ -290,51 +305,54 @@ func getServer(serverName string) *server_structs.Advertisement {
 	return nil
 }
 
+var directorGetServerRoute = httpapi.Define[directorServerNameInput, httpapi.Response[serverResponse]](huma.Operation{
+	OperationID: "directorGetServer",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/director_ui/servers/{name}",
+	Tags:        []string{httpapi.TagDirectorUI},
+	Summary:     "Get details of a specific server",
+}, httpapi.Errors(http.StatusBadRequest, http.StatusNotFound))
+
 // API wrapper around getServer to return a serverResponse
-func getServerHandler(ctx *gin.Context) {
+func getServerHandler(reqCtx context.Context, _ *directorServerNameInput) (*httpapi.Response[serverResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	serverName := ctx.Param("name")
 	if serverName == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Server name is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Server name is required")
 	}
 	server := getServer(serverName)
 	if server == nil {
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Server not found",
-		})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Server not found")
 	}
 	serverResponse := advertisementToServerResponse(server)
-	ctx.JSON(http.StatusOK, serverResponse)
+	return httpapi.OK(serverResponse), nil
 }
 
+var directorListServerNamespacesRoute = httpapi.Define[directorServerNameInput, httpapi.Response[[]server_structs.NamespaceAdResponse]](huma.Operation{
+	OperationID: "directorListServerNamespaces",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/director_ui/servers/{name}/namespaces",
+	Tags:        []string{httpapi.TagDirectorUI},
+	Summary:     "Get a list of namespaces for a specific server",
+	Description: "The body is `null`, not an empty list, when the server advertises no namespaces.",
+}, httpapi.Errors(http.StatusBadRequest, http.StatusNotFound))
+
 // Get all namespaces for a server
-func listServerNamespaces(ctx *gin.Context) {
+func listServerNamespaces(reqCtx context.Context, _ *directorServerNameInput) (*httpapi.Response[[]server_structs.NamespaceAdResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	serverName := ctx.Param("name")
 	if serverName == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Server name is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Server name is required")
 	}
 	server := getServer(serverName)
 	if server == nil {
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Server not found",
-		})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Server not found")
 	}
 	var nsRes []server_structs.NamespaceAdResponse
 	for _, n := range server.NamespaceAds {
 		nsRes = append(nsRes, namespaceAdToResponse(&n))
 	}
-	ctx.JSON(http.StatusOK, nsRes)
+	return httpapi.OK(nsRes), nil
 }
 
 // Get list of all namespaces as a response
@@ -365,29 +383,70 @@ func listNamespaceResponses() []server_structs.NamespaceAdMappedResponse {
 	return utils.MapToSlice(namespaceMap)
 }
 
+var directorListNamespacesRoute = httpapi.Define[struct{}, httpapi.Response[[]server_structs.NamespaceAdMappedResponse]](huma.Operation{
+	OperationID: "directorListNamespaces",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/director_ui/namespaces",
+	Tags:        []string{httpapi.TagDirectorUI},
+	Summary:     "Get a list of namespaces advertised to the director",
+	Description: "Each namespace lists the names of the origins and caches that advertise it.",
+})
+
 // Get list of all namespaces
-func listNamespacesHandler(ctx *gin.Context) {
-	ctx.JSON(http.StatusOK, listNamespaceResponses())
+func listNamespacesHandler(context.Context, *struct{}) (*httpapi.Response[[]server_structs.NamespaceAdMappedResponse], error) {
+	return httpapi.OK(listNamespaceResponses()), nil
 }
 
+// directorStatInput documents the parameters of the origin stat query; the
+// handler reads the path from the request URL and binds the query with
+// ctx.ShouldBindQuery.
+type directorStatInput struct {
+	Path         string `path:"path" doc:"The path of the object to query for, e.g. /foo/bar/barz.txt"`
+	MinResponses string `query:"min_responses" doc:"An integer: the minimum number of successful origin responses required"`
+	MaxResponses string `query:"max_responses" doc:"An integer: the maximum number of successful origin responses to wait for"`
+}
+
+const directorStatDescription = "To stat protected origins, pass a valid bearer token in the `Authorization` header; " +
+	"it is forwarded to the origins. You need to obtain the token from one of the origins willing to serve the object first.\n\n" +
+	"The 200, and the 400 and 404 that the stat query itself reports, carry the query result; other errors carry the standard error body. " +
+	"When the origins for the path cannot be determined, an error body (404, 405, 429 or 500) is written and the query still runs, " +
+	"so its result follows in the same response."
+
+var directorStatOriginsRoute = httpapi.Define[directorStatInput, httpapi.StatusResponse[queryResult]](huma.Operation{
+	OperationID: "directorStatOrigins",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/director_ui/servers/origins/stat/{path}",
+	Tags:        []string{httpapi.TagDirectorUI},
+	Summary:     "Get a list of origins willing to serve an object",
+	Description: directorStatDescription,
+}, httpapi.Wildcard("path"), httpapi.AuthRequired(),
+	httpapi.ResponseBody[queryResult](http.StatusBadRequest, "The stat query reported a parameter error"),
+	httpapi.ResponseBody[queryResult](http.StatusNotFound, "No origin has the object, or none matches its prefix"),
+	httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusTooManyRequests, http.StatusInternalServerError))
+
+var directorStatOriginsHeadRoute = httpapi.Define[directorStatInput, httpapi.StatusResponse[queryResult]](huma.Operation{
+	OperationID: "directorStatOriginsHead",
+	Method:      http.MethodHead,
+	Path:        "/api/v1.0/director_ui/servers/origins/stat/{path}",
+	Tags:        []string{httpapi.TagDirectorUI},
+	Summary:     "Get a list of origins willing to serve an object (headers only)",
+	Description: "Same as the GET, without the response body.",
+}, httpapi.Wildcard("path"), httpapi.AuthRequired(),
+	httpapi.ResponseBody[queryResult](http.StatusBadRequest, "The stat query reported a parameter error"),
+	httpapi.ResponseBody[queryResult](http.StatusNotFound, "No origin has the object, or none matches its prefix"),
+	httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusTooManyRequests, http.StatusInternalServerError))
+
 // Issue a stat query to origins for an object and return which origins serve the object
-func queryOrigins(ctx *gin.Context) {
+func queryOrigins(reqCtx context.Context, _ *directorStatInput) (*httpapi.StatusResponse[queryResult], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	requestId := getRequestID(ctx)
 	path := getObjectPathFromRequest(ctx)
 	if path == "" || strings.HasSuffix(path, "/") {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Path should not be empty or ended with slash '/': Request ID: " + requestId.String(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Path should not be empty or ended with slash '/': Request ID: "+requestId.String())
 	}
 	queryParams := statRequest{}
 	if ctx.ShouldBindQuery(&queryParams) != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid query parameters: Request ID: " + requestId.String(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid query parameters: Request ID: "+requestId.String())
 	}
 	token := ""
 	authHeader := ctx.Request.Header.Get("Authorization")
@@ -397,6 +456,8 @@ func queryOrigins(ctx *gin.Context) {
 
 	oAds, _, err := getSortedAds(ctx, requestId)
 	if err != nil {
+		// These errors are written through Gin and the handler goes on, so
+		// the query result below is written after them. Kept as is.
 		switch err.(type) {
 		case noOriginsForNsErr:
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
@@ -442,19 +503,16 @@ func queryOrigins(ctx *gin.Context) {
 		withOriginAds(origins),
 	)
 	if qr.Status == querySuccessful {
-		ctx.JSON(http.StatusOK, qr)
-		return
+		return &httpapi.StatusResponse[queryResult]{Status: http.StatusOK, Body: qr}, nil
 	} else if qr.Status != queryFailed {
 		log.Errorf("Unknown stat call status: %#v", qr)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Server error with stat call. Unknown stat call status: " + string(qr.Status),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Server error with stat call. Unknown stat call status: "+string(qr.Status))
 	}
 	// This is the case where qr.Status == queryFailed
 	if qr.ErrorType == "" {
 		log.Errorf("A failed stat call doesn't contain error: %#v", qr)
+		// There is no return here, so the error for the unknown error type
+		// below is written after this one. Kept as is.
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Server error with stat call. A failed stat call doesn't contain error.",
@@ -462,86 +520,111 @@ func queryOrigins(ctx *gin.Context) {
 	}
 	switch qr.ErrorType {
 	case queryNoPrefixMatchErr:
-		ctx.JSON(http.StatusNotFound, qr)
-		return
+		return &httpapi.StatusResponse[queryResult]{Status: http.StatusNotFound, Body: qr}, nil
 	case queryParameterErr:
-		ctx.JSON(http.StatusBadRequest, qr)
-		return
+		return &httpapi.StatusResponse[queryResult]{Status: http.StatusBadRequest, Body: qr}, nil
 	case queryInsufficientResErr:
 		if len(qr.Objects) == 0 {
-			ctx.JSON(http.StatusNotFound, qr)
-			return
+			return &httpapi.StatusResponse[queryResult]{Status: http.StatusNotFound, Body: qr}, nil
 		}
-		ctx.JSON(http.StatusOK, qr)
-		return
+		return &httpapi.StatusResponse[queryResult]{Status: http.StatusOK, Body: qr}, nil
 	default:
 		errMsg := fmt.Sprintf("Unknown error type %q from the stat call with path: %s, min responses: %d, max responses: %d.", qr.ErrorType, path, queryParams.MinResponses, queryParams.MaxResponses)
 		log.Error(errMsg)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    errMsg,
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, errMsg)
 	}
 }
 
+var directorGetContactRoute = httpapi.Define[struct{}, httpapi.Response[supportContactRes]](huma.Operation{
+	OperationID: "directorGetContact",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/director_ui/contact",
+	Tags:        []string{httpapi.TagDirectorUI},
+	Summary:     "Get the support contact information of the federation the director serves",
+	Description: "Either or both of `email` and `url` may be empty strings.",
+})
+
 // Endpoint for director support contact information
-func handleDirectorContact(ctx *gin.Context) {
+func handleDirectorContact(context.Context, *struct{}) (*httpapi.Response[supportContactRes], error) {
 	email := param.Director_SupportContactEmail.GetString()
 	url := param.Director_SupportContactUrl.GetString()
 
-	ctx.JSON(http.StatusOK, supportContactRes{Email: email, Url: url})
+	return httpapi.OK(supportContactRes{Email: email, Url: url}), nil
 }
+
+const directorDowntimesDescription = "Retrieves downtime information aggregated from the registry (set by federation administrators), " +
+	"the servers themselves (self-declared), and the topology. " +
+	"This data is retrieved from in-memory structures in the Director that periodically pull from other services."
+
+var directorListDowntimesRoute = httpapi.Define[struct{}, httpapi.Response[[]server_structs.Downtime]](huma.Operation{
+	OperationID: "directorListDowntimes",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/director_ui/downtimes",
+	Tags:        []string{httpapi.TagDirectorUI},
+	Summary:     "List downtime entries for all servers",
+	Description: directorDowntimesDescription,
+}, httpapi.Errors(http.StatusNotFound))
 
 // List in-memory downtimes for all servers.
 // Aggregate downtimes from registry, topology and origin/cache servers.
-func listDowntimeDetails(ctx *gin.Context) {
+func listDowntimeDetails(context.Context, *struct{}) (*httpapi.Response[[]server_structs.Downtime], error) {
 	downtimes, err := getCachedDowntimes("")
 	if err != nil {
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Server not found: " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Server not found: "+err.Error())
 	}
-	ctx.JSON(http.StatusOK, downtimes)
+	return httpapi.OK(downtimes), nil
 }
+
+var directorGetServerDowntimesRoute = httpapi.Define[directorServerNameInput, httpapi.Response[[]server_structs.Downtime]](huma.Operation{
+	OperationID: "directorGetServerDowntimes",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/director_ui/servers/{name}/downtimes",
+	Tags:        []string{httpapi.TagDirectorUI},
+	Summary:     "List downtime entries for a specific server",
+	Description: directorDowntimesDescription,
+}, httpapi.Errors(http.StatusNotFound))
 
 // Get in-memory downtimes for a specific server.
 // Aggregate downtimes from registry, topology and origin/cache servers.
-func getDowntimeDetails(ctx *gin.Context) {
+func getDowntimeDetails(reqCtx context.Context, _ *directorServerNameInput) (*httpapi.Response[[]server_structs.Downtime], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	serverName := ctx.Param("name")
 	downtimes, err := getCachedDowntimes(serverName)
 	if err != nil {
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Server not found: " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Server not found: "+err.Error())
 	}
-	ctx.JSON(http.StatusOK, downtimes)
+	return httpapi.OK(downtimes), nil
 }
+
+var directorGetFederationDiscrepancyRoute = httpapi.Define[struct{}, httpapi.Response[MetadataDiscrepancy]](huma.Operation{
+	OperationID: "directorGetFederationDiscrepancy",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/director_ui/federation/discrepancy",
+	Tags:        []string{httpapi.TagDirectorUI},
+	Summary:     "Get the federation metadata discrepancy status",
+	Description: "Compares the federation metadata the Director serves with what the federation's Discovery URL serves.",
+}, httpapi.AdminRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden))
 
 // Get the current federation metadata discrepancy status.
 // This compares what the Director serves vs what the Discovery URL serves.
-func getFederationDiscrepancy(ctx *gin.Context) {
+func getFederationDiscrepancy(context.Context, *struct{}) (*httpapi.Response[MetadataDiscrepancy], error) {
 	discrepancy := GetMetadataDiscrepancy()
-	ctx.JSON(http.StatusOK, discrepancy)
+	return httpapi.OK(discrepancy), nil
 }
 
 func RegisterDirectorWebAPI(router *gin.RouterGroup) {
 	directorWebAPI := router.Group("/api/v1.0/director_ui")
 	// Follow RESTful schema
 	{
-		directorWebAPI.GET("/servers", listServers)
-		directorWebAPI.GET("/servers/:name", getServerHandler)
-		directorWebAPI.GET("/servers/:name/namespaces", listServerNamespaces)
-		directorWebAPI.GET("/servers/:name/downtimes", getDowntimeDetails)
-		directorWebAPI.GET("/servers/origins/stat/*path", web_ui.AuthHandler, queryOrigins)
-		directorWebAPI.HEAD("/servers/origins/stat/*path", web_ui.AuthHandler, queryOrigins)
-		directorWebAPI.GET("/namespaces", listNamespacesHandler)
-		directorWebAPI.GET("/contact", handleDirectorContact)
-		directorWebAPI.GET("/downtimes", listDowntimeDetails)
-		directorWebAPI.GET("/federation/discrepancy", web_ui.AuthHandler, web_ui.AdminAuthHandler, getFederationDiscrepancy)
+		directorListServersRoute.Mount(directorWebAPI, listServers)
+		directorGetServerRoute.Mount(directorWebAPI, getServerHandler)
+		directorListServerNamespacesRoute.Mount(directorWebAPI, listServerNamespaces)
+		directorGetServerDowntimesRoute.Mount(directorWebAPI, getDowntimeDetails)
+		directorStatOriginsRoute.Mount(directorWebAPI, queryOrigins, web_ui.AuthHandler)
+		directorStatOriginsHeadRoute.Mount(directorWebAPI, queryOrigins, web_ui.AuthHandler)
+		directorListNamespacesRoute.Mount(directorWebAPI, listNamespacesHandler)
+		directorGetContactRoute.Mount(directorWebAPI, handleDirectorContact)
+		directorListDowntimesRoute.Mount(directorWebAPI, listDowntimeDetails)
+		directorGetFederationDiscrepancyRoute.Mount(directorWebAPI, getFederationDiscrepancy, web_ui.AuthHandler, web_ui.AdminAuthHandler)
 	}
 }
