@@ -37,19 +37,20 @@ package web_ui
 // embedded default).
 
 import (
+	"context"
 	_ "embed"
 	"errors"
 	"net/http"
 	"os"
 	"strings"
 
-	"github.com/gin-gonic/gin"
+	"github.com/danielgtaylor/huma/v2"
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/database"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
-	"github.com/pelicanplatform/pelican/server_structs"
 )
 
 //go:embed resources/default_aup.md
@@ -76,17 +77,17 @@ const (
 // content (Markdown), the version hash, the source the content came
 // from, and the optional last-updated / canonical-link footer fields.
 type AUPDocumentResp struct {
-	Content      string    `json:"content"`
-	Version      string    `json:"version"`
-	Source       AUPSource `json:"source"`
-	LastUpdated  string    `json:"lastUpdated,omitempty"`
-	CanonicalURL string    `json:"canonicalUrl,omitempty"`
+	Content      string    `json:"content" doc:"The AUP text, in Markdown"`
+	Version      string    `json:"version" doc:"The AUP version: the first 16 hex characters of the SHA-256 of the content" example:"3f2a9c1b7d4e5f60"`
+	Source       AUPSource `json:"source" doc:"Where the content came from: db (edited in the web UI), operator (the file at Server.AUPFile) or default (shipped with Pelican)" enum:"db,operator,default"`
+	LastUpdated  string    `json:"lastUpdated,omitempty" doc:"Human-readable last-updated label for the footer"`
+	CanonicalURL string    `json:"canonicalUrl,omitempty" doc:"Server.AUPCanonicalURL, a link to the authoritative copy of the policy"`
 	// Editable indicates that the active copy is operator-managed
 	// in-DB (Source == AUPSourceDB) — the Settings UI uses this to
 	// decide whether to show "you are editing the active version" vs
 	// "you are about to override the embedded/file default with a
 	// fresh DB copy."
-	Editable bool `json:"editable"`
+	Editable bool `json:"editable" doc:"True when the served copy is the active operator-edited copy stored in the database"`
 }
 
 // resolveAUP returns the active AUP, or (nil, nil) when AUPs are
@@ -171,6 +172,35 @@ func CurrentAUPVersion() (path string, version string, err error) {
 	return param.Server_AUPFile.GetString(), doc.Version, nil
 }
 
+// AUPVersionInput selects an AUP version.
+type AUPVersionInput struct {
+	Version string `path:"version" doc:"The AUP version: the first 16 hex characters of the SHA-256 of the AUP content"`
+}
+
+var getAUPRoute = httpapi.Define[struct{}, httpapi.Response[AUPDocumentResp]](huma.Operation{
+	OperationID: "getAUP",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/aup",
+	Tags:        []string{httpapi.TagAUP},
+	Summary:     "Read the active Acceptable Use Policy",
+	Description: "Public (no authentication). Returns the active AUP: the operator-edited copy stored in the database " +
+		"if one exists, otherwise the file at `Server.AUPFile`, otherwise the Pelican-shipped default. " +
+		"Returns 404 when the operator has disabled the AUP (`Server.AUPFile = \"none\"`).",
+}, httpapi.Errors(http.StatusNotFound, http.StatusInternalServerError))
+
+var getAUPVersionRoute = httpapi.Define[AUPVersionInput, httpapi.Response[AUPDocumentResp]](huma.Operation{
+	OperationID: "getAUPVersion",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/aup/{version}",
+	Tags:        []string{httpapi.TagAUP},
+	Summary:     "Read a specific AUP version",
+	Description: "Public (no authentication). When `version` matches the active AUP, returns the active AUP. " +
+		"Otherwise returns the stored copy of that version from the database history (with `source` `db` and " +
+		"`editable` false), so users can audit exactly what they signed. " +
+		"Returns 404 when the version is neither active nor stored, or when the AUP is disabled; operators wanting " +
+		"a long-term external archive should publish past texts at `Server.AUPCanonicalURL`.",
+}, httpapi.Errors(http.StatusNotFound, http.StatusInternalServerError))
+
 // handleGetAUP serves the active AUP. Public (no auth) by design: the
 // AUP must be readable BEFORE login so a prospective user can decide
 // whether to accept it before signing up. The endpoint also accepts an
@@ -179,82 +209,86 @@ func CurrentAUPVersion() (path string, version string, err error) {
 // doesn't match, the handler tries to resolve it as a historical row
 // in aup_documents (so users can audit the exact text they signed)
 // and falls back to 404 when that misses too.
-func handleGetAUP(ctx *gin.Context) {
+func handleGetAUP(context.Context, *struct{}) (*httpapi.Response[AUPDocumentResp], error) {
+	return getAUP("")
+}
+
+// handleGetAUPVersion serves the versioned form, GET /aup/:version.
+func handleGetAUPVersion(_ context.Context, in *AUPVersionInput) (*httpapi.Response[AUPDocumentResp], error) {
+	return getAUP(in.Version)
+}
+
+// getAUP implements handleGetAUP and handleGetAUPVersion; requested is the
+// version path parameter, empty for the bare /aup path.
+func getAUP(requested string) (*httpapi.Response[AUPDocumentResp], error) {
 	doc, err := resolveAUP()
 	if err != nil {
 		log.Warnf("Failed to read configured AUP file: %v", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to read AUP file",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to read AUP file")
 	}
 	if doc == nil {
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "No AUP is configured on this server",
-		})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "No AUP is configured on this server")
 	}
 
 	// Versioned URL form. The bare /aup path serves the active doc;
 	// /aup/:version returns the active doc when its hash matches, or
 	// looks up the historical row by version for older signed copies.
-	if requested := ctx.Param("version"); requested != "" {
+	if requested != "" {
 		if requested != doc.Version {
 			if database.ServerDatabase != nil {
 				if histDoc, histErr := database.GetAUPDocumentByVersion(database.ServerDatabase, requested); histErr == nil {
-					ctx.JSON(http.StatusOK, AUPDocumentResp{
+					return httpapi.OK(AUPDocumentResp{
 						Content:      histDoc.Content,
 						Version:      histDoc.Version,
 						Source:       AUPSourceDB,
 						LastUpdated:  histDoc.LastUpdatedLabel,
 						CanonicalURL: strings.TrimSpace(param.Server_AUPCanonicalURL.GetString()),
 						Editable:     false,
-					})
-					return
+					}), nil
 				}
 			}
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "That AUP version is not available on this server. The current version is " + doc.Version + ".",
-			})
-			return
+			return nil, httpapi.Error(http.StatusNotFound, "That AUP version is not available on this server. The current version is "+doc.Version+".")
 		}
 	}
 
-	ctx.JSON(http.StatusOK, doc)
+	return httpapi.OK(*doc), nil
 }
 
 // updateAUPReq is the body for PUT /aup — admin-only AUP edit.
 type updateAUPReq struct {
 	// Content is the full Markdown body of the new AUP. Required.
-	Content string `json:"content"`
+	Content string `json:"content" doc:"The full Markdown body of the new AUP; must not be blank"`
 	// LastUpdated is the human-readable date the operator wants
 	// rendered in the footer. Optional; empty falls back to the
 	// row's CreatedAt.
-	LastUpdated string `json:"lastUpdated"`
+	LastUpdated string `json:"lastUpdated" required:"false" doc:"Optional human-readable last-updated label for the rendered footer"`
 }
+
+var updateAUPRoute = httpapi.Define[struct{}, httpapi.Response[AUPDocumentResp]](huma.Operation{
+	OperationID: "updateAUP",
+	Method:      http.MethodPut,
+	Path:        "/api/v1.0/aup",
+	Tags:        []string{httpapi.TagAUP},
+	Summary:     "Save a new AUP version and make it active",
+	Description: "System administrators only. Stores the supplied Markdown as a new version in the database and " +
+		"makes it the active AUP. Earlier versions are kept, so users can still look up the exact text they signed. " +
+		"Every user's recorded acceptance is invalidated, so every user must accept the new AUP. " +
+		"The caller does not need to have accepted the current AUP.",
+}, httpapi.AdminRequired(), httpapi.RequestBody[updateAUPReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
 
 // handleUpdateAUP saves a new AUP version and flips it to active.
 // Admin-only (route is gated by AdminAuthHandler upstream). The
 // resulting row's version hash is what gets compared against
 // users.aup_version, so this rotation forces every user to re-accept.
-func handleUpdateAUP(ctx *gin.Context) {
+func handleUpdateAUP(reqCtx context.Context, _ *struct{}) (*httpapi.Response[AUPDocumentResp], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	var req updateAUPReq
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid request body",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid request body")
 	}
 	if strings.TrimSpace(req.Content) == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "AUP content is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "AUP content is required")
 	}
 
 	authMethod, authMethodID := captureAuthMethod(ctx)
@@ -265,11 +299,7 @@ func handleUpdateAUP(ctx *gin.Context) {
 	}
 	doc, err := database.SaveActiveAUPDocument(database.ServerDatabase, req.Content, strings.TrimSpace(req.LastUpdated), creator)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to save AUP: " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to save AUP: "+err.Error())
 	}
 
 	// Echo back the resolved view (same shape handleGetAUP returns)
@@ -282,20 +312,27 @@ func handleUpdateAUP(ctx *gin.Context) {
 		CanonicalURL: strings.TrimSpace(param.Server_AUPCanonicalURL.GetString()),
 		Editable:     true,
 	}
-	ctx.JSON(http.StatusOK, resp)
+	return httpapi.OK(resp), nil
 }
+
+var listAUPVersionsRoute = httpapi.Define[struct{}, httpapi.Response[[]database.AUPDocument]](huma.Operation{
+	OperationID: "listAUPVersions",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/aup/versions",
+	Tags:        []string{httpapi.TagAUP},
+	Summary:     "List every stored AUP version",
+	Description: "System administrators only. Returns every AUP version stored in the database, newest first " +
+		"(`null` when none has been stored). " +
+		"AUPs served from `Server.AUPFile` or the shipped default are not listed.",
+}, httpapi.AdminRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
 
 // handleListAUPVersions returns the full version history. Useful for
 // the admin UI and for incident-response work where you need to know
 // what users actually signed.
-func handleListAUPVersions(ctx *gin.Context) {
+func handleListAUPVersions(context.Context, *struct{}) (*httpapi.Response[[]database.AUPDocument], error) {
 	docs, err := database.ListAUPDocuments(database.ServerDatabase)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to list AUP versions",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to list AUP versions")
 	}
-	ctx.JSON(http.StatusOK, docs)
+	return httpapi.OK(docs), nil
 }

@@ -28,6 +28,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/pkg/errors"
@@ -35,7 +36,9 @@ import (
 
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/database"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/pelican_url"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/token"
@@ -44,17 +47,20 @@ import (
 )
 
 type (
+	// DowntimeInput is the request body of the downtime create and update
+	// routes. Every field is optional (required:"false" is documentation
+	// only; the body is decoded by the handler).
 	DowntimeInput struct {
-		CreatedBy   string                  `json:"createdBy"`  // Person who created this downtime
-		UpdatedBy   string                  `json:"updatedBy"`  // Person who last updated this downtime
-		ServerName  string                  `json:"serverName"` // Empty for Origin/Cache input; Not empty for Registry input
-		ServerID    string                  `json:"serverId"`
-		Source      string                  `json:"source"` // Automatically set by the server; should only be set by input during testing
-		Class       server_structs.Class    `json:"class"`
-		Description string                  `json:"description"`
-		Severity    server_structs.Severity `json:"severity"`
-		StartTime   int64                   `json:"startTime"` // Epoch UTC in seconds
-		EndTime     int64                   `json:"endTime"`   // Epoch UTC in seconds
+		CreatedBy   string                  `json:"createdBy" required:"false" doc:"Ignored on create (the caller is recorded); on update, replaces the stored value when non-empty"` // Person who created this downtime
+		UpdatedBy   string                  `json:"updatedBy" required:"false" doc:"Ignored; the caller is recorded"`                                                                 // Person who last updated this downtime
+		ServerName  string                  `json:"serverName" required:"false" doc:"The server's name. On an Origin or Cache, defaults to this server; ignored on update"`           // Empty for Origin/Cache input; Not empty for Registry input
+		ServerID    string                  `json:"serverId" required:"false" doc:"The server's ID. On an Origin or Cache, defaults to this server; ignored on update"`
+		Source      string                  `json:"source" required:"false" doc:"The Pelican service that set the downtime (registry, origin or cache); set by the server when empty"` // Automatically set by the server; should only be set by input during testing
+		Class       server_structs.Class    `json:"class" required:"false" doc:"SCHEDULED or UNSCHEDULED"`
+		Description string                  `json:"description" required:"false" doc:"Free-text description"`
+		Severity    server_structs.Severity `json:"severity" required:"false" doc:"One of: Outage (completely inaccessible), Severe (most services down), Intermittent Outage (may be up for some of the time), No Significant Outage Expected (you shouldn't notice)"`
+		StartTime   int64                   `json:"startTime" required:"false" doc:"Start of the downtime, in milliseconds since the Unix epoch (UTC)"`                                          // Epoch UTC in seconds
+		EndTime     int64                   `json:"endTime" required:"false" doc:"End of the downtime, in milliseconds since the Unix epoch (UTC); -1 for no end. Must not be before startTime"` // Epoch UTC in seconds
 	}
 )
 
@@ -141,20 +147,66 @@ func validateDowntimeInput(downtimeInput DowntimeInput) error {
 	return nil
 }
 
-func HandleCreateDowntime(ctx *gin.Context) {
+// downtimeMutationNote describes who may call the downtime-mutating routes.
+const downtimeMutationNote = "Allowed for a server administrator (login cookie), or for a registered Origin/Cache server " +
+	"presenting a bearer token issued by itself with the `pelican.downtime_create`, `pelican.downtime_modify` or " +
+	"`pelican.downtime_delete` scope (for POST, PUT and DELETE respectively); Origins and Caches use this to mirror " +
+	"their downtimes to the Registry.\n\n" +
+	"At the Registry, a downtime authored by an Origin or Cache may be changed only by that server, and a " +
+	"Registry-authored downtime only by an administrator; other callers get 403. " +
+	"On an Origin or Cache, a successful change is also mirrored to the Registry on a best-effort basis."
+
+// DowntimeIDInput identifies a downtime by its UUID.
+type DowntimeIDInput struct {
+	UUID string `path:"uuid" doc:"The downtime's UUID"`
+}
+
+var createDowntimeRoute = httpapi.Define[struct{}, httpapi.Response[server_structs.Downtime]](huma.Operation{
+	OperationID: "createDowntime",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/downtime",
+	Tags:        []string{httpapi.TagDowntime},
+	Summary:     "Create a downtime",
+	Description: "On an Origin or Cache, creates a downtime for this server; the server's name and ID are filled in when " +
+		"not given. On the Registry, creates a downtime for any server in the federation. " +
+		"The new downtime gets a fresh UUID.\n\n" +
+		"`startTime` and `endTime` are milliseconds since the Unix epoch (UTC); `endTime` may be -1 for a downtime with no end. " +
+		"`class` is `SCHEDULED` or `UNSCHEDULED`. " +
+		"`source` is normally set by the server to the service that created the downtime.\n\n" + downtimeMutationNote,
+}, httpapi.AdminRequired(), httpapi.RequestBody[DowntimeInput](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
+
+var createDowntimeWithIDRoute = httpapi.Define[DowntimeIDInput, httpapi.Response[server_structs.Downtime]](huma.Operation{
+	OperationID: "createDowntimeWithId",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/downtime/{uuid}",
+	Tags:        []string{httpapi.TagDowntime},
+	Summary:     "Create a downtime with a given UUID",
+	Description: "Like `POST /api/v1.0/downtime`, but the downtime gets the UUID in the path. " +
+		"Origins and Caches use this to mirror a downtime to the Registry under the same UUID. " +
+		"If a downtime with that UUID already exists, it is overwritten (subject to the same ownership checks as an update).\n\n" +
+		downtimeMutationNote,
+}, httpapi.AdminRequired(), httpapi.RequestBody[DowntimeInput](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
+
+// HandleCreateDowntimeWithID serves createDowntimeWithIDRoute.
+func HandleCreateDowntimeWithID(reqCtx context.Context, _ *DowntimeIDInput) (*httpapi.Response[server_structs.Downtime], error) {
+	return HandleCreateDowntime(reqCtx, nil)
+}
+
+// HandleCreateDowntime serves createDowntimeRoute and, through
+// HandleCreateDowntimeWithID, createDowntimeWithIDRoute, whose UUID it reads
+// with ctx.Param.
+func HandleCreateDowntime(reqCtx context.Context, _ *struct{}) (*httpapi.Response[server_structs.Downtime], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	var downtimeInput DowntimeInput
 	if err := ctx.ShouldBindJSON(&downtimeInput); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "Invalid downtime request payload"})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid downtime request payload")
 	}
 
 	id, err := uuid.NewV7()
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to create new UUID for new entry in downtimes table",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to create new UUID for new entry in downtimes table")
 	}
 	idStr := id.String()
 	if ctx.Param("uuid") != "" {
@@ -162,8 +214,7 @@ func HandleCreateDowntime(ctx *gin.Context) {
 	}
 
 	if err = validateDowntimeInput(downtimeInput); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: err.Error()})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, err.Error())
 	}
 
 	user, _, _, err := GetUserGroups(ctx)
@@ -179,11 +230,7 @@ func HandleCreateDowntime(ctx *gin.Context) {
 	if downtimeInput.Source == "" {
 		downtimeInput.Source, err = getDowntimeSource()
 		if err != nil {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    err.Error(),
-			})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, err.Error())
 		}
 	}
 
@@ -212,11 +259,7 @@ func HandleCreateDowntime(ctx *gin.Context) {
 	if config.ValidateServerType([]server_structs.ServerType{server_structs.RegistryType}) &&
 		ctx.GetString("AuthMethod") == "registered-server-token" {
 		if strings.EqualFold(downtimeInput.Source, server_structs.RegistryType.String()) {
-			ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "A registered Origin/Cache server may not create a Registry-authored downtime",
-			})
-			return
+			return nil, httpapi.Error(http.StatusForbidden, "A registered Origin/Cache server may not create a Registry-authored downtime")
 		}
 		downtimeInput.ServerID = ctx.GetString("TokenSubject")
 		// Resolve the display name from the registration DB by the authenticated
@@ -256,18 +299,14 @@ func HandleCreateDowntime(ctx *gin.Context) {
 			log.Debugf("Downtime already exists: %v; syncing metadata", downtime)
 			existing, getErr := database.GetDowntimeByUUID(idStr)
 			if getErr != nil {
-				ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    "Failed to load existing downtime with UUID " + idStr + " during create: " + getErr.Error(),
-				})
-				return
+				return nil, httpapi.Error(http.StatusInternalServerError, "Failed to load existing downtime with UUID "+idStr+" during create: "+getErr.Error())
 			}
 
 			// This branch overwrites an existing record, so a POST to an existing
 			// UUID is an update in disguise. Enforce the same per-record ownership
 			// check as the update path against the STORED record before overwriting.
-			if denyIfUnauthorizedDowntimeMutation(ctx, existing, "update") {
-				return
+			if err := downtimeMutationError(ctx, existing, "update"); err != nil {
+				return nil, err
 			}
 
 			existing.CreatedBy = downtime.CreatedBy
@@ -285,27 +324,35 @@ func HandleCreateDowntime(ctx *gin.Context) {
 			existing.EndTime = downtime.EndTime
 
 			if updateErr := database.UpdateDowntime(idStr, existing); updateErr != nil {
-				ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    "Failed to update existing downtime with UUID " + idStr + " during create: " + updateErr.Error(),
-				})
-				return
+				return nil, httpapi.Error(http.StatusInternalServerError, "Failed to update existing downtime with UUID "+idStr+" during create: "+updateErr.Error())
 			}
 			downtime = *existing
 		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Failed to create downtime with UUID " + idStr + ": " + err.Error(),
-			})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, "Failed to create downtime with UUID "+idStr+": "+err.Error())
 		}
 	}
-	ctx.JSON(http.StatusOK, downtime)
+	return httpapi.OK(downtime), nil
 }
 
-func HandleGetDowntime(ctx *gin.Context) {
-	status := ctx.Query("status")
-	source := strings.ToLower(ctx.Query("source")) // Which Pelican service set the downtime
+// ListDowntimesInput filters the downtime listing.
+type ListDowntimesInput struct {
+	Status string `query:"status" doc:"Which downtimes to return: all for every downtime; anything else (default) for active and future downtimes only"`
+	Source string `query:"source" doc:"Only return downtimes set by this Pelican service (registry, origin or cache; case-insensitive). Empty for all sources."`
+}
+
+var listDowntimesRoute = httpapi.Define[ListDowntimesInput, httpapi.Response[[]server_structs.Downtime]](huma.Operation{
+	OperationID: "listDowntimes",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/downtime",
+	Tags:        []string{httpapi.TagDowntime},
+	Summary:     "List downtimes",
+	Description: "Public. On an Origin or Cache, lists the downtimes this server has set; on the Registry, the downtimes " +
+		"of the whole federation. The result is `null` when there are none.",
+}, httpapi.Errors(http.StatusNotFound))
+
+func HandleGetDowntime(_ context.Context, in *ListDowntimesInput) (*httpapi.Response[[]server_structs.Downtime], error) {
+	status := in.Status
+	source := strings.ToLower(in.Source) // Which Pelican service set the downtime
 	var downtimes []server_structs.Downtime
 	var err error
 
@@ -318,54 +365,65 @@ func HandleGetDowntime(ctx *gin.Context) {
 	}
 
 	if err != nil {
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "Failed to get active downtime: " + err.Error()})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Failed to get active downtime: "+err.Error())
 	}
-	ctx.JSON(http.StatusOK, downtimes)
+	return httpapi.OK(downtimes), nil
 }
 
-func HandleGetDowntimeByUUID(ctx *gin.Context) {
-	uuid := ctx.Param("uuid")
+var getDowntimeRoute = httpapi.Define[DowntimeIDInput, httpapi.Response[*server_structs.Downtime]](huma.Operation{
+	OperationID: "getDowntime",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/downtime/{uuid}",
+	Tags:        []string{httpapi.TagDowntime},
+	Summary:     "Get a downtime by UUID",
+	Description: "Public.",
+}, httpapi.Errors(http.StatusNotFound))
+
+func HandleGetDowntimeByUUID(_ context.Context, in *DowntimeIDInput) (*httpapi.Response[*server_structs.Downtime], error) {
+	uuid := in.UUID
 	downtime, err := database.GetDowntimeByUUID(uuid)
 	if err != nil {
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get downtime by UUID " + uuid + ": " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Failed to get downtime by UUID "+uuid+": "+err.Error())
 	}
-	ctx.JSON(http.StatusOK, downtime)
+	return httpapi.OK(downtime), nil
 }
 
-func HandleUpdateDowntime(ctx *gin.Context) {
-	uuid := ctx.Param("uuid")
+var updateDowntimeRoute = httpapi.Define[DowntimeIDInput, httpapi.Response[server_structs.Downtime]](huma.Operation{
+	OperationID: "updateDowntime",
+	Method:      http.MethodPut,
+	Path:        "/api/v1.0/downtime/{uuid}",
+	Tags:        []string{httpapi.TagDowntime},
+	Summary:     "Update a downtime",
+	Description: "Partial update: only the fields given with a non-zero value replace the stored ones " +
+		"(`createdBy`, `class`, `description`, `severity`, `startTime`, `endTime`). " +
+		"The server name and ID cannot be changed. `updatedBy` is set to the caller.\n\n" + downtimeMutationNote,
+}, httpapi.AdminRequired(), httpapi.RequestBody[DowntimeInput](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+func HandleUpdateDowntime(reqCtx context.Context, in *DowntimeIDInput) (*httpapi.Response[server_structs.Downtime], error) {
+	ctx := httpapi.GinContext(reqCtx)
+	uuid := in.UUID
 	var downtimeInput DowntimeInput
 	if err := ctx.ShouldBindJSON(&downtimeInput); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "Invalid request payload"})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid request payload")
 	}
 
 	if err := validateDowntimeInput(downtimeInput); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: err.Error()})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, err.Error())
 	}
 
 	// Retrieve existing downtime record from the database
 	existingDowntime, err := database.GetDowntimeByUUID(uuid)
 	if err != nil {
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Downtime record not found",
-		})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Downtime record not found")
 	}
 
 	// DowntimeAuthHandler only authenticates the caller (a federation admin or
 	// some registered server); it does not check who owns this downtime record.
 	// Enforce ownership here — otherwise any registered server could modify
 	// downtimes it does not own, including Registry-authored ones.
-	if denyIfUnauthorizedDowntimeMutation(ctx, existingDowntime, "update") {
-		return
+	if err := downtimeMutationError(ctx, existingDowntime, "update"); err != nil {
+		return nil, err
 	}
 
 	user, _, _, err := GetUserGroups(ctx)
@@ -407,13 +465,9 @@ func HandleUpdateDowntime(ctx *gin.Context) {
 	}
 
 	if err := database.UpdateDowntime(uuid, &updatedDowntime); err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to update downtime with UUID " + uuid + ": " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to update downtime with UUID "+uuid+": "+err.Error())
 	}
-	ctx.JSON(http.StatusOK, updatedDowntime)
+	return httpapi.OK(updatedDowntime), nil
 }
 
 // downtimeMutationAuthorized decides whether a caller may update or delete a
@@ -481,10 +535,11 @@ func downtimeSourceOwnedLocally(downtimeSource string) bool {
 	return config.ValidateServerType([]server_structs.ServerType{src})
 }
 
-// denyIfUnauthorizedDowntimeMutation enforces per-record ownership for a downtime
-// mutation. If the caller is not allowed it logs the denial, writes a 403, and
-// returns true; otherwise it returns false and the caller proceeds.
-func denyIfUnauthorizedDowntimeMutation(ctx *gin.Context, dt *server_structs.Downtime, action string) bool {
+// downtimeMutationError enforces per-record ownership for a downtime
+// mutation. If the caller is not allowed it logs the denial and returns a 403
+// error for the handler to return; otherwise it returns nil and the caller
+// proceeds.
+func downtimeMutationError(ctx *gin.Context, dt *server_structs.Downtime, action string) error {
 	atRegistry := config.ValidateServerType([]server_structs.ServerType{server_structs.RegistryType})
 	authMethod := ctx.GetString("AuthMethod")
 	tokenSubject := ctx.GetString("TokenSubject")
@@ -503,39 +558,38 @@ func denyIfUnauthorizedDowntimeMutation(ctx *gin.Context, dt *server_structs.Dow
 		// another tenant's downtime, or a rejected mirror push).
 		log.Warningf("Denied downtime %s at the Registry: uuid=%q source=%q serverID=%q authMethod=%q tokenSubject=%q clientIP=%q",
 			action, dt.UUID, dt.Source, dt.ServerID, authMethod, tokenSubject, ctx.ClientIP())
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    msg,
-		})
-		return true
+		return httpapi.Error(http.StatusForbidden, msg)
 	}
-	return false
+	return nil
 }
 
-func HandleDeleteDowntime(ctx *gin.Context) {
-	uuid := ctx.Param("uuid")
+var deleteDowntimeRoute = httpapi.Define[DowntimeIDInput, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "deleteDowntime",
+	Method:      http.MethodDelete,
+	Path:        "/api/v1.0/downtime/{uuid}",
+	Tags:        []string{httpapi.TagDowntime},
+	Summary:     "Delete a downtime",
+	Description: downtimeMutationNote,
+}, httpapi.AdminRequired(),
+	httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+func HandleDeleteDowntime(reqCtx context.Context, in *DowntimeIDInput) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	ctx := httpapi.GinContext(reqCtx)
+	uuid := in.UUID
 	existingDowntime, err := database.GetDowntimeByUUID(uuid)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Downtime record not found for delete: UUID " + uuid,
-			})
-		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Failed to query downtime for delete by UUID " + uuid + ": " + err.Error(),
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "Downtime record not found for delete: UUID "+uuid)
 		}
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to query downtime for delete by UUID "+uuid+": "+err.Error())
 	}
 
 	// DowntimeAuthHandler only authenticates the caller (a federation admin or
 	// some registered server); it does not check who owns this downtime record.
 	// Enforce ownership here — otherwise any registered server could delete
 	// another server's downtime.
-	if denyIfUnauthorizedDowntimeMutation(ctx, existingDowntime, "delete") {
-		return
+	if err := downtimeMutationError(ctx, existingDowntime, "delete"); err != nil {
+		return nil, err
 	}
 
 	// Mirror deletion to the Registry so the central DB removes the downtime as well.
@@ -545,14 +599,21 @@ func HandleDeleteDowntime(ctx *gin.Context) {
 	}
 
 	if err := database.DeleteDowntime(uuid); err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to delete downtime with UUID " + uuid + ": " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to delete downtime with UUID "+uuid+": "+err.Error())
 	}
-	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{Status: server_structs.RespOK, Msg: "Downtime deleted successfully"})
+	return httpapi.OK(server_structs.SimpleApiResp{Status: server_structs.RespOK, Msg: "Downtime deleted successfully"}), nil
 }
+
+var federationInfoRoute = httpapi.Define[struct{}, httpapi.Response[pelican_url.FederationDiscovery]](huma.Operation{
+	OperationID: "getFederationInfo",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/federation",
+	Tags:        []string{httpapi.TagCommon},
+	Summary:     "Get the federation's discovery information",
+	Description: "Returns the resolved federation discovery information (director, registry, broker and JWKS URLs) " +
+		"for any logged-in user. These values are public: directors publish them at " +
+		"`/.well-known/pelican-configuration`.",
+}, httpapi.AuthRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
 
 // HandleGetFederationInfo returns the resolved federation discovery info
 // (director, registry, JWK URLs, etc.) for any authenticated user. These
@@ -560,69 +621,66 @@ func HandleDeleteDowntime(ctx *gin.Context) {
 // which prevents non-admin users from rendering basic federation links on
 // the dashboard. The values are not sensitive: directors publish them at
 // /.well-known/pelican-configuration for anonymous client discovery.
-func HandleGetFederationInfo(ctx *gin.Context) {
+func HandleGetFederationInfo(reqCtx context.Context, _ *struct{}) (*httpapi.Response[pelican_url.FederationDiscovery], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	fedInfo, err := config.GetFederation(ctx)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to resolve federation info: " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to resolve federation info: "+err.Error())
 	}
-	ctx.JSON(http.StatusOK, fedInfo)
+	return httpapi.OK(fedInfo), nil
 }
+
+var serverLocalMetadataRoute = httpapi.Define[struct{}, httpapi.Response[server_structs.ServerLocalMetadata]](huma.Operation{
+	OperationID: "getServerLocalMetadata",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/server/localMetadata",
+	Tags:        []string{httpapi.TagCommon},
+	Summary:     "Retrieve the current local server metadata",
+	Description: "Available only on Origin and Cache servers. " +
+		"Returns the most recent server metadata entry (name, ID and type) cached locally after syncing with the Registry.",
+}, httpapi.AuthRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
 
 // HandleGetServerLocalMetadata returns the most recent locally cached server metadata
 // entry (just the current name/type) for Origins/Caches.
-func HandleGetServerLocalMetadata(ctx *gin.Context) {
+func HandleGetServerLocalMetadata(context.Context, *struct{}) (*httpapi.Response[server_structs.ServerLocalMetadata], error) {
 	if !config.ValidateServerType([]server_structs.ServerType{server_structs.OriginType, server_structs.CacheType}) {
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Server metadata is not available on this server type",
-		})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Server metadata is not available on this server type")
 	}
 
 	entry, err := database.GetServerLocalMetadata()
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "No server metadata recorded yet",
-			})
-			return
+			return nil, httpapi.Error(http.StatusNotFound, "No server metadata recorded yet")
 		}
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to fetch server metadata: " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to fetch server metadata: "+err.Error())
 	}
 
-	ctx.JSON(http.StatusOK, entry)
+	return httpapi.OK(entry), nil
 }
 
+var serverLocalMetadataHistoryRoute = httpapi.Define[struct{}, httpapi.Response[[]server_structs.ServerLocalMetadata]](huma.Operation{
+	OperationID: "getServerLocalMetadataHistory",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/server/localMetadata/history",
+	Tags:        []string{httpapi.TagCommon},
+	Summary:     "Retrieve local server metadata history",
+	Description: "Available only on Origin and Cache servers. " +
+		"Returns the list of server metadata entries cached locally after syncing with the Registry.",
+}, httpapi.AdminRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
 // HandleGetServerLocalMetadataHistory returns the locally cached server metadata history for Origins/Caches.
-func HandleGetServerLocalMetadataHistory(ctx *gin.Context) {
+func HandleGetServerLocalMetadataHistory(context.Context, *struct{}) (*httpapi.Response[[]server_structs.ServerLocalMetadata], error) {
 	// Ensure we only serve this endpoint for Origin/Cache instances.
 	if !config.ValidateServerType([]server_structs.ServerType{server_structs.OriginType, server_structs.CacheType}) {
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Server metadata history is not available on this server type",
-		})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Server metadata history is not available on this server type")
 	}
 
 	entries, err := database.GetServerLocalMetadataHistory()
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to fetch server metadata history: " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to fetch server metadata history: "+err.Error())
 	}
 
-	ctx.JSON(http.StatusOK, entries)
+	return httpapi.OK(entries), nil
 }
 
 // mirrorDowntimeToRegistry forwards a downtime CRUD to the Registry, if the

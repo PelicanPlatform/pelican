@@ -51,11 +51,11 @@ func setupRouter() *gin.Engine {
 
 	originDowntimeAPI := r.Group("/api/v1.0/downtime")
 	{
-		originDowntimeAPI.POST("", HandleCreateDowntime)
-		originDowntimeAPI.GET("", HandleGetDowntime)
-		originDowntimeAPI.GET("/:uuid", HandleGetDowntimeByUUID)
-		originDowntimeAPI.PUT("/:uuid", HandleUpdateDowntime)
-		originDowntimeAPI.DELETE("/:uuid", HandleDeleteDowntime)
+		createDowntimeRoute.Mount(originDowntimeAPI, HandleCreateDowntime)
+		listDowntimesRoute.Mount(originDowntimeAPI, HandleGetDowntime)
+		getDowntimeRoute.Mount(originDowntimeAPI, HandleGetDowntimeByUUID)
+		updateDowntimeRoute.Mount(originDowntimeAPI, HandleUpdateDowntime)
+		deleteDowntimeRoute.Mount(originDowntimeAPI, HandleDeleteDowntime)
 	}
 	return r
 }
@@ -370,8 +370,8 @@ func TestDowntimeRegistryCreateOwnership(t *testing.T) {
 			c.Set("TokenSubject", subject)
 			c.Next()
 		})
-		r.POST("/api/v1.0/downtime", HandleCreateDowntime)
-		r.POST("/api/v1.0/downtime/:uuid", HandleCreateDowntime)
+		createDowntimeRoute.Mount(r, HandleCreateDowntime)
+		createDowntimeWithIDRoute.Mount(r, HandleCreateDowntimeWithID)
 		return r
 	}
 

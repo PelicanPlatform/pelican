@@ -19,15 +19,17 @@
 package web_ui
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"time"
 
-	"github.com/gin-gonic/gin"
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
 	log "github.com/sirupsen/logrus"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/logging"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
@@ -36,9 +38,9 @@ import (
 type (
 	// SetLogLevelRequest represents a request to temporarily change log level
 	SetLogLevelRequest struct {
-		Level         string `json:"level" binding:"required"`          // Log level (e.g., "debug", "info", "warn", "error")
-		Duration      int    `json:"duration" binding:"required,min=1"` // Duration in seconds
-		ParameterName string `json:"parameterName"`                     // Parameter name like "Logging.Level" or "Logging.Origin.Xrootd"
+		Level         string `json:"level" binding:"required" doc:"The log level to set (trace, debug, info, warn, warning, error, fatal or panic)" example:"debug"`       // Log level (e.g., "debug", "info", "warn", "error")
+		Duration      int    `json:"duration" binding:"required,min=1" doc:"How long the change lasts, in seconds; at least 1 and at most 86400 (24 hours)" example:"300"` // Duration in seconds
+		ParameterName string `json:"parameterName" required:"false" doc:"The logging parameter to change; defaults to Logging.Level" example:"Logging.Origin.Xrootd"`      // Parameter name like "Logging.Level" or "Logging.Origin.Xrootd"
 	}
 
 	// LogLevelChangeResponse represents a log level change with its metadata
@@ -68,25 +70,31 @@ type (
 	}
 )
 
+var setLogLevelRoute = httpapi.Define[struct{}, httpapi.Response[LogLevelChangeResponse]](huma.Operation{
+	OperationID: "setLogLevel",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/logging/level",
+	Tags:        []string{httpapi.TagCommon},
+	Summary:     "Temporarily change a log level",
+	Description: "Temporarily changes the server's log level, or that of another logging parameter, for the given duration; " +
+		"the level reverts automatically when it expires.\n\n" +
+		"Changing an XRootD logging parameter restarts XRootD after its drain period (`Xrootd.ShutdownTimeout`); " +
+		"the duration must then be longer than the drain period, and the response sets `requiresRestart` and `effectiveAt`.",
+}, httpapi.AdminRequired(), httpapi.RequestBody[SetLogLevelRequest](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
+
 // HandleSetLogLevel handles POST requests to temporarily change log level
-func HandleSetLogLevel(ctx *gin.Context) {
+func HandleSetLogLevel(reqCtx context.Context, _ *struct{}) (*httpapi.Response[LogLevelChangeResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	var req SetLogLevelRequest
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid request: " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid request: "+err.Error())
 	}
 
 	// Parse and validate the log level
 	level, err := log.ParseLevel(req.Level)
 	if err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid log level: " + req.Level,
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid log level: "+req.Level)
 	}
 
 	parameterName := req.ParameterName
@@ -97,11 +105,7 @@ func HandleSetLogLevel(ctx *gin.Context) {
 	// Limit duration to a reasonable maximum (e.g., 24 hours)
 	maxDuration := 24 * 60 * 60 // 24 hours in seconds
 	if req.Duration > maxDuration {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Duration exceeds maximum allowed (24 hours)",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Duration exceeds maximum allowed (24 hours)")
 	}
 
 	// Generate a unique ID for this change
@@ -111,11 +115,7 @@ func HandleSetLogLevel(ctx *gin.Context) {
 	duration := time.Duration(req.Duration) * time.Second
 	manager := logging.GetLogLevelManager()
 	if !manager.HasParameter(parameterName) {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Unsupported parameter for log level change",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Unsupported parameter for log level change")
 	}
 
 	// XRootD logging parameters require a full daemon restart, which includes a graceful
@@ -133,23 +133,15 @@ func HandleSetLogLevel(ctx *gin.Context) {
 	if requiresRestart {
 		drainPeriod := param.Xrootd_ShutdownTimeout.GetDuration()
 		if duration <= drainPeriod {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg: fmt.Sprintf(
-					"XRootD logging parameters require a restart with a %s drain period. "+
-						"The requested duration (%s) must be longer than %s.",
-					drainPeriod, duration, drainPeriod),
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf(
+				"XRootD logging parameters require a restart with a %s drain period. "+
+					"The requested duration (%s) must be longer than %s.",
+				drainPeriod, duration, drainPeriod))
 		}
 	}
 
 	if err := manager.AddChange(changeID, parameterName, level, duration); err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to apply log level change: " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to apply log level change: "+err.Error())
 	}
 
 	endTime := time.Now().Add(duration)
@@ -176,11 +168,21 @@ func HandleSetLogLevel(ctx *gin.Context) {
 		"user":      ctx.GetString("User"),
 	}).Info("Temporary log level change requested")
 
-	ctx.JSON(http.StatusOK, response)
+	return httpapi.OK(response), nil
 }
 
+var getLogLevelRoute = httpapi.Define[struct{}, httpapi.Response[LogLevelStatusResponse]](huma.Operation{
+	OperationID: "getLogLevel",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/logging/level",
+	Tags:        []string{httpapi.TagCommon},
+	Summary:     "Get current log level status",
+	Description: "Returns the current and configured (base) global log level, every active temporary change, " +
+		"and the current and base level of each logging parameter that can be changed.",
+}, httpapi.AdminRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden))
+
 // HandleGetLogLevel handles GET requests to retrieve current log level status
-func HandleGetLogLevel(ctx *gin.Context) {
+func HandleGetLogLevel(context.Context, *struct{}) (*httpapi.Response[LogLevelStatusResponse], error) {
 	manager := logging.GetLogLevelManager()
 	activeChanges := manager.GetActiveChanges()
 	parameterSnapshot := manager.GetParameterSnapshot()
@@ -223,18 +225,29 @@ func HandleGetLogLevel(ctx *gin.Context) {
 		Parameters:    parameters,
 	}
 
-	ctx.JSON(http.StatusOK, response)
+	return httpapi.OK(response), nil
 }
 
+// LogLevelChangeInput identifies a temporary log level change.
+type LogLevelChangeInput struct {
+	ChangeID string `path:"changeId" doc:"The ID of the log level change, as returned when it was made"`
+}
+
+var deleteLogLevelRoute = httpapi.Define[LogLevelChangeInput, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "deleteLogLevelChange",
+	Method:      http.MethodDelete,
+	Path:        "/api/v1.0/logging/level/{changeId}",
+	Tags:        []string{httpapi.TagCommon},
+	Summary:     "Remove a temporary log level change",
+	Description: "Removes a temporary log level change before it expires.",
+}, httpapi.AdminRequired(), httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound))
+
 // HandleDeleteLogLevel handles DELETE requests to remove a temporary log level change
-func HandleDeleteLogLevel(ctx *gin.Context) {
-	changeID := ctx.Param("changeId")
+func HandleDeleteLogLevel(reqCtx context.Context, in *LogLevelChangeInput) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	ctx := httpapi.GinContext(reqCtx)
+	changeID := in.ChangeID
 	if changeID == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Change ID is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Change ID is required")
 	}
 
 	manager := logging.GetLogLevelManager()
@@ -249,11 +262,7 @@ func HandleDeleteLogLevel(ctx *gin.Context) {
 	}
 
 	if !found {
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Change ID not found",
-		})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "Change ID not found")
 	}
 
 	manager.RemoveChange(changeID)
@@ -263,8 +272,8 @@ func HandleDeleteLogLevel(ctx *gin.Context) {
 		"user":      ctx.GetString("User"),
 	}).Info("Temporary log level change removed")
 
-	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
+	return httpapi.OK(server_structs.SimpleApiResp{
 		Status: server_structs.RespOK,
 		Msg:    "Log level change removed successfully",
-	})
+	}), nil
 }

@@ -1316,7 +1316,7 @@ func TestLogoutAPI(t *testing.T) {
 func TestListOIDCEnabledServersHandler(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	router := gin.New()
-	router.GET("/oauth", listOIDCEnabledServersHandler)
+	router.GET("/oauth", listOIDCEnabledServersRoute.GinHandler(listOIDCEnabledServersHandler))
 	t.Cleanup(func() {
 		server_utils.ResetTestState()
 	})

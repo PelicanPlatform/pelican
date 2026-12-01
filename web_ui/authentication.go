@@ -29,6 +29,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/csrf"
 	"github.com/lestrrat-go/jwx/v2/jwt"
@@ -41,6 +42,7 @@ import (
 
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/database"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/token"
@@ -50,22 +52,22 @@ import (
 type (
 	UserRole string
 	Login    struct {
-		User     string `form:"user"`
-		Password string `form:"password"`
+		User     string `form:"user" json:"user" doc:"The username"`
+		Password string `form:"password" json:"password" doc:"The password"`
 	}
 
 	InitLogin struct {
-		Code string `form:"code"`
+		Code string `form:"code" json:"code" doc:"The 6-digit one-time activation code printed by the server" example:"123456"`
 	}
 
 	PasswordReset struct {
-		Password string `form:"password"`
+		Password string `form:"password" json:"password" doc:"The new password"`
 	}
 
 	WhoAmIRes struct {
-		Authenticated bool     `json:"authenticated"`
-		Role          UserRole `json:"role"`
-		User          string   `json:"user"`
+		Authenticated bool     `json:"authenticated" doc:"Whether the caller is logged in; when false, every other field is empty"`
+		Role          UserRole `json:"role" doc:"admin for a server administrator, user otherwise; empty when not authenticated"`
+		User          string   `json:"user" doc:"The caller's username"`
 		// UserId is the stable Pelican user ID from the user database.
 		// Surfaced so the frontend can match records (e.g. registry
 		// registration ownership) that reference users by ID rather
@@ -90,7 +92,7 @@ type (
 	}
 
 	OIDCEnabledServerRes struct {
-		ODICEnabledServers []string `json:"oidc_enabled_servers"`
+		ODICEnabledServers []string `json:"oidc_enabled_servers" doc:"The server types (registry, origin, cache, director) whose OIDC login is enabled"`
 	}
 )
 
@@ -1119,6 +1121,37 @@ func DowntimeAuthHandler(ctx *gin.Context) {
 
 }
 
+// loginBodyNote says which encodings the login request bodies accept.
+const loginBodyNote = "The body may be JSON or form-encoded (`application/x-www-form-urlencoded` or `multipart/form-data`)."
+
+// LoginInput holds the query parameters of POST /auth/login.
+type LoginInput struct {
+	NextURL string `query:"nextUrl" doc:"A URL the client should go to after logging in; echoed back as nextUrl in the response"`
+}
+
+// LoginResponse is the success body of POST /auth/login.
+type LoginResponse struct {
+	// Fields are in JSON key order, matching the map this replaced.
+	Msg     string                          `json:"msg" example:"success"`
+	NextURL string                          `json:"nextUrl,omitempty" doc:"The nextUrl query parameter, when one was given"`
+	Status  server_structs.SimpleRespStatus `json:"status" example:"success"`
+}
+
+var loginRoute = httpapi.Define[LoginInput, httpapi.Response[LoginResponse]](huma.Operation{
+	OperationID: "login",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/auth/login",
+	Tags:        []string{httpapi.TagAuth},
+	Summary:     "Log in to the web UI with a username and password",
+	Description: "Verifies the password against the local user database, falling back to the htpasswd file at " +
+		"`Server.UIPasswordFile`, and on success sets the `login` cookie. " + loginBodyNote + "\n\n" +
+		"When the password file has not been set up yet and the server is waiting for its one-time activation code, " +
+		"the request is redirected (307) to `POST /api/v1.0/auth/initLogin`. " +
+		"Requests are rate-limited per client (`Server.UILoginRateLimit`).",
+}, httpapi.RequestBody[Login](true),
+	httpapi.ResponseBody[httpapi.NoBody](http.StatusTemporaryRedirect, "Activation is pending; redirect to /api/v1.0/auth/initLogin"),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusTooManyRequests, http.StatusInternalServerError))
+
 // Handle regular username/password based login.
 //
 // Login order:
@@ -1128,34 +1161,20 @@ func DowntimeAuthHandler(ctx *gin.Context) {
 //  2. Otherwise fall back to the htpasswd file. The htpasswd path is used to
 //     bootstrap the built-in "admin" account before any DB password is set
 //     and to remain compatible with installations that already have one.
-func loginHandler(ctx *gin.Context) {
+func loginHandler(reqCtx context.Context, in *LoginInput) (*httpapi.Response[LoginResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	htDB := authDB.Load()
 	externalUrl := param.Server_ExternalWebUrl.GetString()
 
 	login := Login{}
 	if ctx.ShouldBind(&login) != nil {
-		ctx.JSON(400,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Missing user/password in form data",
-			})
-		return
+		return nil, httpapi.Error(400, "Missing user/password in form data")
 	}
 	if strings.TrimSpace(login.User) == "" {
-		ctx.JSON(400,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "User is required",
-			})
-		return
+		return nil, httpapi.Error(400, "User is required")
 	}
 	if strings.TrimSpace(login.Password) == "" {
-		ctx.JSON(400,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Password is required",
-			})
-		return
+		return nil, httpapi.Error(400, "Password is required")
 	}
 
 	var userRecord *database.User
@@ -1167,12 +1186,7 @@ func loginHandler(ctx *gin.Context) {
 			userRecord = dbUser
 		} else if !errors.Is(dbErr, database.ErrInvalidPassword) {
 			log.Errorf("Local password verification failed for user %s: %s", login.User, dbErr)
-			ctx.JSON(http.StatusInternalServerError,
-				server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    "Failed to verify credentials",
-				})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, "Failed to verify credentials")
 		}
 	}
 
@@ -1188,22 +1202,12 @@ func loginHandler(ctx *gin.Context) {
 				initUrl := ctx.Request.URL
 				initUrl.Path = newPath
 				ctx.Redirect(307, initUrl.String())
-				return
+				return nil, nil
 			}
-			ctx.JSON(401,
-				server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    "Password and user didn't match",
-				})
-			return
+			return nil, httpapi.Error(401, "Password and user didn't match")
 		}
 		if !htDB.Match(login.User, login.Password) {
-			ctx.JSON(401,
-				server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    "Password and user didn't match",
-				})
-			return
+			return nil, httpapi.Error(401, "Password and user didn't match")
 		}
 		// htpasswd verified — load or create the corresponding User row.
 		// First htpasswd login for a new account counts as self-enrollment
@@ -1213,12 +1217,7 @@ func loginHandler(ctx *gin.Context) {
 		userRecord, err = database.GetOrCreateUser(database.ServerDatabase, login.User, login.User, externalUrl, database.CreatorSelf())
 		if err != nil {
 			log.Errorf("Failed to get or create user %s: %s", login.User, err)
-			ctx.JSON(http.StatusInternalServerError,
-				server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    "Failed to create user session",
-				})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, "Failed to create user session")
 		}
 	}
 
@@ -1240,64 +1239,58 @@ func loginHandler(ctx *gin.Context) {
 	// Return nextUrl in the response so clients can redirect after login.
 	// The frontend login page sends nextUrl when it wants the user redirected
 	// back to a specific page (e.g. the device code verification page).
-	nextUrl := ctx.Query("nextUrl")
-	resp := gin.H{
-		"status": server_structs.RespOK,
-		"msg":    "success",
+	resp := LoginResponse{
+		Status:  server_structs.RespOK,
+		Msg:     "success",
+		NextURL: in.NextURL,
 	}
-	if nextUrl != "" {
-		resp["nextUrl"] = nextUrl
+	if ctx.Writer.Written() {
+		// setLoginCookie failed and already wrote a 500; this body is
+		// appended after it, as it always has been.
+		ctx.JSON(http.StatusOK, resp)
+		return nil, nil
 	}
-	ctx.JSON(http.StatusOK, resp)
+	return httpapi.OK(resp), nil
 }
 
+var initLoginRoute = httpapi.Define[struct{}, struct{}](huma.Operation{
+	OperationID: "initLogin",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/auth/initLogin",
+	Tags:        []string{httpapi.TagAuth},
+	Summary:     "Log in with the one-time activation code to initialize the web UI",
+	Description: "Logs in as the built-in `admin` user with the activation code the server prints at start-up " +
+		"(the current or the previous code), setting the `login` cookie; the client then sets the admin password " +
+		"with `POST /api/v1.0/auth/resetLogin`. " + loginBodyNote + "\n\n" +
+		"Not available once the password file exists or when `Server.UIAdminUsers` or `Server.AdminGroups` is configured. " +
+		"A successful response has no body.",
+	DefaultStatus: http.StatusOK,
+}, httpapi.RequestBody[InitLogin](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusInternalServerError))
+
 // Handle initial code-based login for admin
-func initLoginHandler(ctx *gin.Context) {
+func initLoginHandler(reqCtx context.Context, _ *struct{}) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	if hasConfiguredAdmins() {
-		ctx.JSON(http.StatusBadRequest,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Code-based login is not available",
-			})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Code-based login is not available")
 	}
 	db := authDB.Load()
 	if db != nil {
-		ctx.JSON(400,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Authentication is already initialized",
-			})
-		return
+		return nil, httpapi.Error(400, "Authentication is already initialized")
 	}
 	curCode := currentCode.Load()
 	if curCode == nil {
-		ctx.JSON(400,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Code-based login is not available",
-			})
-		return
+		return nil, httpapi.Error(400, "Code-based login is not available")
 	}
 	prevCode := previousCode.Load()
 
 	code := InitLogin{}
 	if ctx.ShouldBind(&code) != nil {
-		ctx.JSON(400,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Login code not provided",
-			})
-		return
+		return nil, httpapi.Error(400, "Login code not provided")
 	}
 
 	if code.Code != *curCode && (prevCode == nil || code.Code != *prevCode) {
-		ctx.JSON(401,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Invalid login code",
-			})
-		return
+		return nil, httpapi.Error(401, "Invalid login code")
 	}
 
 	// Resolved after the admin's user record exists, below: the
@@ -1311,12 +1304,7 @@ func initLoginHandler(ctx *gin.Context) {
 	userRecord, err := database.GetOrCreateUser(database.ServerDatabase, "admin", "admin", externalUrl, database.CreatorSelf())
 	if err != nil {
 		log.Errorf("Failed to get or create admin user: %s", err)
-		ctx.JSON(http.StatusInternalServerError,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Failed to create admin session",
-			})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to create admin session")
 	}
 	groups, consulted, err := GroupsForLogin(userRecord)
 	if err != nil {
@@ -1327,59 +1315,99 @@ func initLoginHandler(ctx *gin.Context) {
 		RecordAssertedGroups(database.ConfiguredGroupSource(), userRecord.ID, userRecord.Username, groups)
 	}
 
+	// On success the response is an empty 200, which Gin writes when
+	// the handler returns; on failure setLoginCookie has written a 500.
 	setLoginCookie(ctx, userRecord, groups)
+	return nil, nil
 }
 
+var resetLoginRoute = httpapi.Define[struct{}, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "resetLogin",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/auth/resetLogin",
+	Tags:        []string{httpapi.TagAuth},
+	Summary:     "Set the caller's password in the web UI password file",
+	Description: "Writes the caller's new password to the htpasswd file at `Server.UIPasswordFile`, creating the file " +
+		"if needed; this is how the admin password is set after `POST /api/v1.0/auth/initLogin`. " + loginBodyNote,
+}, httpapi.AdminRequired(), httpapi.RequestBody[PasswordReset](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
+
 // Handle reset password
-func resetLoginHandler(ctx *gin.Context) {
+func resetLoginHandler(reqCtx context.Context, _ *struct{}) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	passwordReset := PasswordReset{}
 	if ctx.ShouldBind(&passwordReset) != nil {
-		ctx.JSON(400,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Invalid password reset request",
-			})
-		return
+		return nil, httpapi.Error(400, "Invalid password reset request")
 	}
 
 	user := ctx.GetString("User")
 
+	var resErr error
+	resp := httpapi.OK(server_structs.SimpleApiResp{
+		Status: server_structs.RespOK,
+		Msg:    "success",
+	})
 	if err := WritePasswordEntry(user, passwordReset.Password); err != nil {
 		log.Errorf("Password reset for user %s failed: %s", user, err)
-		ctx.JSON(500,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Failed to reset password",
-			})
+		resp, resErr = nil, httpapi.Error(500, "Failed to reset password")
 	} else {
 		log.Infof("Password reset for user %s was successful", user)
-		ctx.JSON(http.StatusOK,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespOK,
-				Msg:    "success",
-			})
 	}
 	if err := configureAuthDB(); err != nil {
 		log.Errorln("Error in reloading authDB:", err)
 	}
+	return resp, resErr
 }
 
-func logoutHandler(ctx *gin.Context) {
+var logoutRoute = httpapi.Define[struct{}, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "logout",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/auth/logout",
+	Tags:        []string{httpapi.TagAuth},
+	Summary:     "Log out of the web UI",
+	Description: "Clears the `login` cookie.",
+}, httpapi.AuthRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden))
+
+func logoutHandler(reqCtx context.Context, _ *struct{}) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	ctx.SetCookie("login", "", -1, "/", ctx.Request.URL.Host, true, true)
 	ctx.Set("User", "")
-	ctx.JSON(http.StatusOK,
-		server_structs.SimpleApiResp{
-			Status: server_structs.RespOK,
-			Msg:    "success",
-		})
+	return httpapi.OK(server_structs.SimpleApiResp{
+		Status: server_structs.RespOK,
+		Msg:    "success",
+	}), nil
 }
 
+var whoamiRoute = httpapi.Define[struct{}, httpapi.Response[WhoAmIRes]](huma.Operation{
+	OperationID: "whoami",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/auth/whoami",
+	Tags:        []string{httpapi.TagAuth},
+	Summary:     "Return the caller's authentication status",
+	Description: "Public. Always returns 200; `authenticated` is false when the caller is not logged in. " +
+		"For a logged-in caller, also returns the role, effective user-grantable scopes, and whether the caller " +
+		"must accept a new AUP version, and sets the `X-CSRF-Token` response header.",
+	Responses: map[string]*huma.Response{
+		"200": {
+			Description: "OK",
+			Headers: map[string]*huma.Header{
+				"X-CSRF-Token": {
+					Description: "Set only for a logged-in caller. The CSRF token to send back as the `X-CSRF-Token` " +
+						"request header on state-changing requests to routes that check it.",
+					Schema: &huma.Schema{Type: huma.TypeString},
+				},
+			},
+		},
+	},
+})
+
 // Returns the authentication status of the current user, including user id and role
-func whoamiHandler(ctx *gin.Context) {
+func whoamiHandler(reqCtx context.Context, _ *struct{}) (*httpapi.Response[WhoAmIRes], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	res := WhoAmIRes{}
 	if user, userId, groups, err := GetUserGroups(ctx); err != nil || user == "" {
 		res.Authenticated = false
-		ctx.JSON(http.StatusOK, res)
+		return httpapi.OK(res), nil
 	} else {
 		res.Authenticated = true
 		res.User = user
@@ -1433,11 +1461,44 @@ func whoamiHandler(ctx *gin.Context) {
 			}
 		}
 
-		ctx.JSON(http.StatusOK, res)
+		return httpapi.OK(res), nil
 	}
 }
 
-func listOIDCEnabledServersHandler(ctx *gin.Context) {
+// LoginInitializedResponse reports whether the web UI password file exists.
+type LoginInitializedResponse struct {
+	Initialized bool `json:"initialized" doc:"True once the password file at Server.UIPasswordFile has been loaded"`
+}
+
+var loginInitializedRoute = httpapi.Define[struct{}, httpapi.Response[LoginInitializedResponse]](huma.Operation{
+	OperationID: "getLoginInitialized",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/auth/loginInitialized",
+	Tags:        []string{httpapi.TagAuth},
+	Summary:     "Return the status of web UI initialization",
+	Description: "Public. The web UI is initialized once the admin has used the one-time activation code to set a " +
+		"password, creating the password file. " +
+		"`initialized` reports only on the password file: it is false on a server whose admins log in " +
+		"exclusively through OIDC or local user accounts.",
+})
+
+func loginInitializedHandler(context.Context, *struct{}) (*httpapi.Response[LoginInitializedResponse], error) {
+	db := authDB.Load()
+	return httpapi.OK(LoginInitializedResponse{Initialized: db != nil}), nil
+}
+
+var listOIDCEnabledServersRoute = httpapi.Define[struct{}, httpapi.Response[OIDCEnabledServerRes]](huma.Operation{
+	OperationID: "listOIDCEnabledServers",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/auth/oauth",
+	Tags:        []string{httpapi.TagAuth},
+	Summary:     "List servers with OAuth2/OIDC login enabled",
+	Description: "Public. Each server type is included when its `<Type>.EnableOIDC` parameter is true " +
+		"(`Registry.EnableOIDC`, `Origin.EnableOIDC`, `Cache.EnableOIDC`, `Director.EnableOIDC`), in that order. " +
+		"The list may be empty.",
+})
+
+func listOIDCEnabledServersHandler(context.Context, *struct{}) (*httpapi.Response[OIDCEnabledServerRes], error) {
 	// All four module types are gated by their own EnableOIDC flag,
 	// including the registry. Registry historically forced OIDC on
 	// regardless of config; per the user/group design contract that's
@@ -1456,7 +1517,7 @@ func listOIDCEnabledServersHandler(ctx *gin.Context) {
 	if param.Director_EnableOIDC.GetBool() {
 		res.ODICEnabledServers = append(res.ODICEnabledServers, strings.ToLower(server_structs.DirectorType.String()))
 	}
-	ctx.JSON(http.StatusOK, res)
+	return httpapi.OK(res), nil
 }
 
 // Configure the authentication endpoints for the server web UI
@@ -1478,22 +1539,15 @@ func RegisterAuthEndpoints(ctx context.Context, routerGroup *gin.RouterGroup, eg
 	limit := param.Server_UILoginRateLimit.GetInt()
 	loginRateMiddleware := loginRateLimitMiddleware(limit)
 
-	routerGroup.POST("/login", loginRateMiddleware, loginHandler)
-	routerGroup.POST("/logout", AuthHandler, logoutHandler)
-	routerGroup.POST("/initLogin", ReadOnlyMiddleware, initLoginHandler)
-	routerGroup.POST("/resetLogin", ReadOnlyMiddleware, AuthHandler, AdminAuthHandler, resetLoginHandler)
+	loginRoute.Mount(routerGroup, loginHandler, loginRateMiddleware)
+	logoutRoute.Mount(routerGroup, logoutHandler, AuthHandler)
+	initLoginRoute.Mount(routerGroup, initLoginHandler, ReadOnlyMiddleware)
+	resetLoginRoute.Mount(routerGroup, resetLoginHandler, ReadOnlyMiddleware, AuthHandler, AdminAuthHandler)
 	// Pass csrfhanlder only to the whoami route to generate CSRF token
 	// while leaving other routes free of CSRF check (we might want to do it some time in the future)
-	routerGroup.GET("/whoami", csrfHandler, whoamiHandler)
-	routerGroup.GET("/loginInitialized", func(ctx *gin.Context) {
-		db := authDB.Load()
-		if db == nil {
-			ctx.JSON(200, gin.H{"initialized": false})
-		} else {
-			ctx.JSON(200, gin.H{"initialized": true})
-		}
-	})
-	routerGroup.GET("/oauth", listOIDCEnabledServersHandler)
+	whoamiRoute.Mount(routerGroup, whoamiHandler, csrfHandler)
+	loginInitializedRoute.Mount(routerGroup, loginInitializedHandler)
+	listOIDCEnabledServersRoute.Mount(routerGroup, listOIDCEnabledServersHandler)
 
 	egrp.Go(func() error { return periodicAuthDBReload(ctx) })
 
