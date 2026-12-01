@@ -19,14 +19,18 @@
 package issuer
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/ory/fosite"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/pelicanplatform/pelican/httpapi"
 )
 
 // ---- Request / Response types for the admin client API ----
@@ -79,6 +83,115 @@ var allowedGrantTypes = map[string]bool{
 	"urn:ietf:params:oauth:grant-type:token-exchange": true,
 }
 
+// ---- HTTP contract ----
+//
+// The admin API is served by a single wildcard route per method
+// (RegisterAdminRoutes -> handleAdminDispatch), so the operations below are
+// documentation only: they are never mounted. handleAdminDispatch invokes
+// their handlers through the prebuilt Gin adapters, so the documented types
+// are the ones actually returned.
+
+// AdminErrorResponse is the OAuth-style error body of the admin client API.
+type AdminErrorResponse struct {
+	// Fields are in JSON key order, matching the maps this replaced.
+	Error            string `json:"error" doc:"Error code" example:"not_found"`
+	ErrorDescription string `json:"error_description,omitempty" doc:"Human-readable description; absent on some internal errors"`
+}
+
+// adminError returns an error that sends AdminErrorResponse with the given
+// status; an empty description is omitted from the body.
+func adminError(status int, code, description string) error {
+	return httpapi.ErrorWithBody(status, AdminErrorResponse{Error: code, ErrorDescription: description})
+}
+
+type issuerAdminNamespaceInput struct {
+	Namespace string `path:"namespace" doc:"The issuer's federation namespace, without its leading slash (it may itself contain slashes, e.g. data/analysis)"`
+}
+
+type issuerAdminClientInput struct {
+	Namespace string `path:"namespace" doc:"The issuer's federation namespace, without its leading slash (it may itself contain slashes, e.g. data/analysis)"`
+	ID        string `path:"id" doc:"The client ID"`
+}
+
+const issuerAdminPath = "/api/v1.0/issuer/admin/ns/{namespace}/clients"
+
+// issuerAdminOptions documents the admin access control and the error
+// statuses (each with an AdminErrorResponse body) of an admin operation.
+// Unknown namespaces and sub-paths are answered with 404 by the dispatcher.
+func issuerAdminOptions(statuses ...int) []httpapi.Option {
+	opts := []httpapi.Option{
+		httpapi.AdminRequired(),
+		httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden),
+	}
+	for _, status := range append(statuses, http.StatusNotFound, http.StatusInternalServerError) {
+		opts = append(opts, httpapi.ResponseBody[AdminErrorResponse](status, http.StatusText(status)))
+	}
+	return opts
+}
+
+var issuerAdminListClientsRoute = httpapi.Define[issuerAdminNamespaceInput, httpapi.Response[[]ClientDetail]](huma.Operation{
+	OperationID: "issuerAdminListClients",
+	Method:      http.MethodGet,
+	Path:        issuerAdminPath,
+	Tags:        []string{httpapi.TagIssuerAdmin},
+	Summary:     "List issuer clients",
+	Description: "Returns every OIDC client registered with the namespace's embedded issuer, " +
+		"including dynamically registered ones (see `dynamically_registered`).",
+}, issuerAdminOptions()...)
+
+var issuerAdminCreateClientRoute = httpapi.Define[issuerAdminNamespaceInput, httpapi.Response[AdminCreateClientResponse]](huma.Operation{
+	OperationID: "issuerAdminCreateClient",
+	Method:      http.MethodPost,
+	Path:        issuerAdminPath,
+	Tags:        []string{httpapi.TagIssuerAdmin},
+	Summary:     "Create issuer client",
+	Description: "Creates a new OIDC client with the specified grant types and scopes. " +
+		"Scopes default to `openid offline_access wlcg storage.read:/ storage.modify:/ storage.create:/`, and response types " +
+		"to `code` when `authorization_code` is among the grant types. " +
+		"The response includes the client secret (empty for public clients), which is only shown at creation time; " +
+		"`created_at` is always empty in this response.",
+	DefaultStatus: http.StatusCreated,
+}, append(issuerAdminOptions(http.StatusBadRequest), httpapi.RequestBody[AdminCreateClientRequest](true))...)
+
+var issuerAdminGetClientRoute = httpapi.Define[issuerAdminClientInput, httpapi.Response[*ClientDetail]](huma.Operation{
+	OperationID: "issuerAdminGetClient",
+	Method:      http.MethodGet,
+	Path:        issuerAdminPath + "/{id}",
+	Tags:        []string{httpapi.TagIssuerAdmin},
+	Summary:     "Get issuer client",
+	Description: "Returns details for a single OIDC client by ID.",
+}, issuerAdminOptions()...)
+
+var issuerAdminUpdateClientRoute = httpapi.Define[issuerAdminClientInput, httpapi.Response[*ClientDetail]](huma.Operation{
+	OperationID: "issuerAdminUpdateClient",
+	Method:      http.MethodPut,
+	Path:        issuerAdminPath + "/{id}",
+	Tags:        []string{httpapi.TagIssuerAdmin},
+	Summary:     "Update issuer client",
+	Description: "Updates the configuration of an existing OIDC client. " +
+		"Only fields that are present in the request body are changed; omitted fields are left unchanged.",
+}, append(issuerAdminOptions(http.StatusBadRequest), httpapi.RequestBody[AdminUpdateClientRequest](true))...)
+
+var issuerAdminDeleteClientRoute = httpapi.Define[issuerAdminClientInput, struct{}](huma.Operation{
+	OperationID:   "issuerAdminDeleteClient",
+	Method:        http.MethodDelete,
+	Path:          issuerAdminPath + "/{id}",
+	Tags:          []string{httpapi.TagIssuerAdmin},
+	Summary:       "Delete issuer client",
+	Description:   "Deletes an OIDC client by ID.",
+	DefaultStatus: http.StatusNoContent,
+}, issuerAdminOptions()...)
+
+// Gin adapters for the typed admin handlers, built once and invoked by
+// handleAdminDispatch.
+var (
+	adminListClientsHandler  = issuerAdminListClientsRoute.GinHandler(handleAdminListClients)
+	adminCreateClientHandler = issuerAdminCreateClientRoute.GinHandler(handleAdminCreateClient)
+	adminGetClientHandler    = issuerAdminGetClientRoute.GinHandler(handleAdminGetClient)
+	adminUpdateClientHandler = issuerAdminUpdateClientRoute.GinHandler(handleAdminUpdateClient)
+	adminDeleteClientHandler = issuerAdminDeleteClientRoute.GinHandler(handleAdminDeleteClient)
+)
+
 // ---- Handlers ----
 
 // handleAdminListClients returns all non-dynamic clients.
@@ -90,16 +203,15 @@ var allowedGrantTypes = map[string]bool{
 //	@Success      200  {array}  AdminClientResponse
 //	@Failure      500  {object} object  "server_error"
 //	@Router       /issuer/admin/clients [get]
-func handleAdminListClients(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		clients, err := provider.Storage().ListClients(ctx)
-		if err != nil {
-			log.WithError(err).Warn("Embedded issuer admin: failed to list clients")
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error", "error_description": "Failed to list clients"})
-			return
-		}
-		ctx.JSON(http.StatusOK, clients)
+func handleAdminListClients(reqCtx context.Context, _ *issuerAdminNamespaceInput) (*httpapi.Response[[]ClientDetail], error) {
+	ctx := httpapi.GinContext(reqCtx)
+	provider := GetProvider(ctx)
+	clients, err := provider.Storage().ListClients(ctx)
+	if err != nil {
+		log.WithError(err).Warn("Embedded issuer admin: failed to list clients")
+		return nil, adminError(http.StatusInternalServerError, "server_error", "Failed to list clients")
 	}
+	return httpapi.OK(clients), nil
 }
 
 // handleAdminGetClient returns details for a single client.
@@ -113,21 +225,19 @@ func handleAdminListClients(provider *OIDCProvider) gin.HandlerFunc {
 //	@Failure      404  {object}  object  "not_found"
 //	@Failure      500  {object}  object  "server_error"
 //	@Router       /issuer/admin/clients/{id} [get]
-func handleAdminGetClient(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		clientID := ctx.Param("id")
-		detail, err := provider.Storage().GetClientDetail(ctx, clientID)
-		if err != nil {
-			if err == fosite.ErrNotFound {
-				ctx.JSON(http.StatusNotFound, gin.H{"error": "not_found", "error_description": "Client not found"})
-				return
-			}
-			log.WithError(err).Warn("Embedded issuer admin: failed to get client")
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error", "error_description": "Failed to get client"})
-			return
+func handleAdminGetClient(reqCtx context.Context, _ *issuerAdminClientInput) (*httpapi.Response[*ClientDetail], error) {
+	ctx := httpapi.GinContext(reqCtx)
+	provider := GetProvider(ctx)
+	clientID := ctx.Param("id")
+	detail, err := provider.Storage().GetClientDetail(ctx, clientID)
+	if err != nil {
+		if err == fosite.ErrNotFound {
+			return nil, adminError(http.StatusNotFound, "not_found", "Client not found")
 		}
-		ctx.JSON(http.StatusOK, detail)
+		log.WithError(err).Warn("Embedded issuer admin: failed to get client")
+		return nil, adminError(http.StatusInternalServerError, "server_error", "Failed to get client")
 	}
+	return httpapi.OK(detail), nil
 }
 
 // handleAdminCreateClient creates a new administrator-managed client.
@@ -142,100 +252,90 @@ func handleAdminGetClient(provider *OIDCProvider) gin.HandlerFunc {
 //	@Failure      400   {object}  object  "invalid_request"
 //	@Failure      500   {object}  object  "server_error"
 //	@Router       /issuer/admin/clients [post]
-func handleAdminCreateClient(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		var req AdminCreateClientRequest
-		if err := ctx.ShouldBindJSON(&req); err != nil {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request", "error_description": "Invalid JSON body"})
-			return
-		}
+func handleAdminCreateClient(reqCtx context.Context, _ *issuerAdminNamespaceInput) (*httpapi.Response[AdminCreateClientResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
+	provider := GetProvider(ctx)
+	var req AdminCreateClientRequest
+	if err := ctx.ShouldBindJSON(&req); err != nil {
+		return nil, adminError(http.StatusBadRequest, "invalid_request", "Invalid JSON body")
+	}
 
-		// Validate grant types
-		if len(req.GrantTypes) == 0 {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request", "error_description": "At least one grant_type is required"})
-			return
+	// Validate grant types
+	if len(req.GrantTypes) == 0 {
+		return nil, adminError(http.StatusBadRequest, "invalid_request", "At least one grant_type is required")
+	}
+	for _, gt := range req.GrantTypes {
+		if !allowedGrantTypes[gt] {
+			return nil, adminError(http.StatusBadRequest, "invalid_request", "Unsupported grant_type: "+gt)
 		}
+	}
+
+	// Default scopes if none provided
+	if len(req.Scopes) == 0 {
+		req.Scopes = []string{"openid", "offline_access", "wlcg", "storage.read:/", "storage.modify:/", "storage.create:/"}
+	}
+
+	// Default response types
+	if len(req.ResponseTypes) == 0 {
+		// Only add "code" if authorization_code is among the grant types.
 		for _, gt := range req.GrantTypes {
-			if !allowedGrantTypes[gt] {
-				ctx.JSON(http.StatusBadRequest, gin.H{
-					"error":             "invalid_request",
-					"error_description": "Unsupported grant_type: " + gt,
-				})
-				return
+			if gt == "authorization_code" {
+				req.ResponseTypes = []string{"code"}
+				break
 			}
 		}
+	}
 
-		// Default scopes if none provided
-		if len(req.Scopes) == 0 {
-			req.Scopes = []string{"openid", "offline_access", "wlcg", "storage.read:/", "storage.modify:/", "storage.create:/"}
-		}
+	// Generate credentials
+	clientID, err := generateSecureToken(16)
+	if err != nil {
+		return nil, adminError(http.StatusInternalServerError, "server_error", "")
+	}
 
-		// Default response types
-		if len(req.ResponseTypes) == 0 {
-			// Only add "code" if authorization_code is among the grant types.
-			for _, gt := range req.GrantTypes {
-				if gt == "authorization_code" {
-					req.ResponseTypes = []string{"code"}
-					break
-				}
-			}
-		}
-
-		// Generate credentials
-		clientID, err := generateSecureToken(16)
+	var clientSecret string
+	var hashedSecret []byte
+	if !req.Public {
+		clientSecret, err = generateSecureToken(32)
 		if err != nil {
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
-			return
+			return nil, adminError(http.StatusInternalServerError, "server_error", "")
 		}
-
-		var clientSecret string
-		var hashedSecret []byte
-		if !req.Public {
-			clientSecret, err = generateSecureToken(32)
-			if err != nil {
-				ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
-				return
-			}
-			hashedSecret, err = bcrypt.GenerateFromPassword([]byte(clientSecret), bcrypt.DefaultCost)
-			if err != nil {
-				ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
-				return
-			}
+		hashedSecret, err = bcrypt.GenerateFromPassword([]byte(clientSecret), bcrypt.DefaultCost)
+		if err != nil {
+			return nil, adminError(http.StatusInternalServerError, "server_error", "")
 		}
+	}
 
-		client := &fosite.DefaultClient{
-			ID:            clientID,
-			Secret:        hashedSecret,
+	client := &fosite.DefaultClient{
+		ID:            clientID,
+		Secret:        hashedSecret,
+		RedirectURIs:  req.RedirectURIs,
+		GrantTypes:    req.GrantTypes,
+		ResponseTypes: req.ResponseTypes,
+		Scopes:        req.Scopes,
+		Audience:      fosite.Arguments{WLCGAudienceAny},
+		Public:        req.Public,
+	}
+
+	if err := provider.Storage().CreateClient(ctx, client); err != nil {
+		log.WithError(err).Warn("Embedded issuer admin: failed to create client")
+		return nil, adminError(http.StatusInternalServerError, "server_error", "Failed to create client")
+	}
+
+	log.Infof("Embedded issuer admin: created client %s with grant_types=%v", clientID, req.GrantTypes)
+
+	resp := AdminCreateClientResponse{
+		AdminClientResponse: AdminClientResponse{
+			ClientID:      clientID,
 			RedirectURIs:  req.RedirectURIs,
 			GrantTypes:    req.GrantTypes,
 			ResponseTypes: req.ResponseTypes,
 			Scopes:        req.Scopes,
-			Audience:      fosite.Arguments{WLCGAudienceAny},
 			Public:        req.Public,
-		}
-
-		if err := provider.Storage().CreateClient(ctx, client); err != nil {
-			log.WithError(err).Warn("Embedded issuer admin: failed to create client")
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error", "error_description": "Failed to create client"})
-			return
-		}
-
-		log.Infof("Embedded issuer admin: created client %s with grant_types=%v", clientID, req.GrantTypes)
-
-		resp := AdminCreateClientResponse{
-			AdminClientResponse: AdminClientResponse{
-				ClientID:      clientID,
-				RedirectURIs:  req.RedirectURIs,
-				GrantTypes:    req.GrantTypes,
-				ResponseTypes: req.ResponseTypes,
-				Scopes:        req.Scopes,
-				Public:        req.Public,
-			},
-			ClientSecret: clientSecret,
-		}
-
-		ctx.JSON(http.StatusCreated, resp)
+		},
+		ClientSecret: clientSecret,
 	}
+
+	return httpapi.OK(resp), nil
 }
 
 // handleAdminDeleteClient removes a client by ID.
@@ -248,24 +348,22 @@ func handleAdminCreateClient(provider *OIDCProvider) gin.HandlerFunc {
 //	@Failure      404  {object}  object  "not_found"
 //	@Failure      500  {object}  object  "server_error"
 //	@Router       /issuer/admin/clients/{id} [delete]
-func handleAdminDeleteClient(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		clientID := ctx.Param("id")
+func handleAdminDeleteClient(reqCtx context.Context, _ *issuerAdminClientInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
+	provider := GetProvider(ctx)
+	clientID := ctx.Param("id")
 
-		deleted, err := provider.Storage().DeleteClient(ctx, clientID)
-		if err != nil {
-			log.WithError(err).Warn("Embedded issuer admin: failed to delete client")
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error", "error_description": "Failed to delete client"})
-			return
-		}
-		if !deleted {
-			ctx.JSON(http.StatusNotFound, gin.H{"error": "not_found", "error_description": "Client not found"})
-			return
-		}
-
-		log.Infof("Embedded issuer admin: deleted client %s", clientID)
-		ctx.Status(http.StatusNoContent)
+	deleted, err := provider.Storage().DeleteClient(ctx, clientID)
+	if err != nil {
+		log.WithError(err).Warn("Embedded issuer admin: failed to delete client")
+		return nil, adminError(http.StatusInternalServerError, "server_error", "Failed to delete client")
 	}
+	if !deleted {
+		return nil, adminError(http.StatusNotFound, "not_found", "Client not found")
+	}
+
+	log.Infof("Embedded issuer admin: deleted client %s", clientID)
+	return &struct{}{}, nil
 }
 
 // AdminUpdateClientRequest is the JSON body for PUT /admin/clients/:id.
@@ -291,54 +389,46 @@ type AdminUpdateClientRequest struct {
 //	@Failure      404   {object}  object  "not_found"
 //	@Failure      500   {object}  object  "server_error"
 //	@Router       /issuer/admin/clients/{id} [put]
-func handleAdminUpdateClient(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		clientID := ctx.Param("id")
+func handleAdminUpdateClient(reqCtx context.Context, _ *issuerAdminClientInput) (*httpapi.Response[*ClientDetail], error) {
+	ctx := httpapi.GinContext(reqCtx)
+	provider := GetProvider(ctx)
+	clientID := ctx.Param("id")
 
-		var req AdminUpdateClientRequest
-		if err := ctx.ShouldBindJSON(&req); err != nil {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request", "error_description": "Invalid JSON body"})
-			return
-		}
-
-		// Validate grant types if provided.
-		if req.GrantTypes != nil {
-			if len(*req.GrantTypes) == 0 {
-				ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request", "error_description": "grant_types must not be empty when provided"})
-				return
-			}
-			for _, gt := range *req.GrantTypes {
-				if !allowedGrantTypes[gt] {
-					ctx.JSON(http.StatusBadRequest, gin.H{
-						"error":             "invalid_request",
-						"error_description": "Unsupported grant_type: " + gt,
-					})
-					return
-				}
-			}
-		}
-
-		update := ClientUpdate{
-			RedirectURIs:  req.RedirectURIs,
-			GrantTypes:    req.GrantTypes,
-			ResponseTypes: req.ResponseTypes,
-			Scopes:        req.Scopes,
-		}
-
-		updated, err := provider.Storage().UpdateClient(ctx, clientID, update)
-		if err != nil {
-			if err == fosite.ErrNotFound {
-				ctx.JSON(http.StatusNotFound, gin.H{"error": "not_found", "error_description": "Client not found"})
-				return
-			}
-			log.WithError(err).Warn("Embedded issuer admin: failed to update client")
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error", "error_description": "Failed to update client"})
-			return
-		}
-
-		log.Infof("Embedded issuer admin: updated client %s", clientID)
-		ctx.JSON(http.StatusOK, updated)
+	var req AdminUpdateClientRequest
+	if err := ctx.ShouldBindJSON(&req); err != nil {
+		return nil, adminError(http.StatusBadRequest, "invalid_request", "Invalid JSON body")
 	}
+
+	// Validate grant types if provided.
+	if req.GrantTypes != nil {
+		if len(*req.GrantTypes) == 0 {
+			return nil, adminError(http.StatusBadRequest, "invalid_request", "grant_types must not be empty when provided")
+		}
+		for _, gt := range *req.GrantTypes {
+			if !allowedGrantTypes[gt] {
+				return nil, adminError(http.StatusBadRequest, "invalid_request", "Unsupported grant_type: "+gt)
+			}
+		}
+	}
+
+	update := ClientUpdate{
+		RedirectURIs:  req.RedirectURIs,
+		GrantTypes:    req.GrantTypes,
+		ResponseTypes: req.ResponseTypes,
+		Scopes:        req.Scopes,
+	}
+
+	updated, err := provider.Storage().UpdateClient(ctx, clientID, update)
+	if err != nil {
+		if err == fosite.ErrNotFound {
+			return nil, adminError(http.StatusNotFound, "not_found", "Client not found")
+		}
+		log.WithError(err).Warn("Embedded issuer admin: failed to update client")
+		return nil, adminError(http.StatusInternalServerError, "server_error", "Failed to update client")
+	}
+
+	log.Infof("Embedded issuer admin: updated client %s", clientID)
+	return httpapi.OK(updated), nil
 }
 
 // ---- Token Exchange (RFC 8693) ----

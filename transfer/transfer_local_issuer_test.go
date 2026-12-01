@@ -109,6 +109,9 @@ func TestTransferOnlyServerLocalIssuer(t *testing.T) {
 		assert.Equal(t, "transfer", resp["service"])
 		assert.Equal(t, issuer.LocalIssuerServiceURL(), resp["issuer"],
 			"ping should advertise the local issuer's discovery URL")
+		issuerJSON, err := json.Marshal(issuer.LocalIssuerServiceURL())
+		require.NoError(t, err)
+		assert.Equal(t, `{"issuer":`+string(issuerJSON)+`,"service":"transfer","status":"ok"}`, w.Body.String())
 	})
 
 	t.Run("LocalIssuerDiscoveryReachable", func(t *testing.T) {

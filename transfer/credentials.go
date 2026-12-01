@@ -25,7 +25,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
@@ -33,37 +32,27 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/httpapi"
 )
 
 // handleCreateCredential handles POST /api/v1.0/transfer/credentials
-func handleCreateCredential(db *gorm.DB) gin.HandlerFunc {
-	return func(c *gin.Context) {
+func handleCreateCredential(db *gorm.DB) httpapi.Handler[struct{}, httpapi.Response[*CredentialResponse]] {
+	return func(reqCtx context.Context, in *struct{}) (*httpapi.Response[*CredentialResponse], error) {
+		c := httpapi.GinContext(reqCtx)
 		owner, err := getOwner(c)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to determine request owner",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to determine request owner")
 		}
 
 		var req CredentialCreateRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, ErrorResponse{
-				Code:  "INVALID_REQUEST",
-				Error: "Invalid request body: " + err.Error(),
-			})
-			return
+			return nil, transferError(http.StatusBadRequest, "INVALID_REQUEST", "Invalid request body: "+err.Error())
 		}
 
 		encAccessToken, err := encryptSecret(req.AccessToken, owner.UserID, fieldCredAccessToken)
 		if err != nil {
 			log.Errorf("Failed to encrypt access token: %v", err)
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to encrypt credential",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to encrypt credential")
 		}
 
 		cred := TransferCredential{
@@ -79,34 +68,23 @@ func handleCreateCredential(db *gorm.DB) gin.HandlerFunc {
 
 		if err := db.Create(&cred).Error; err != nil {
 			if errors.Is(err, gorm.ErrDuplicatedKey) || strings.Contains(err.Error(), "UNIQUE constraint failed") {
-				c.JSON(http.StatusConflict, ErrorResponse{
-					Code:  "CONFLICT",
-					Error: "A credential with this name already exists",
-				})
-				return
+				return nil, transferError(http.StatusConflict, "CONFLICT", "A credential with this name already exists")
 			}
 			log.Errorf("Failed to create credential: %v", err)
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to store credential",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to store credential")
 		}
 
-		c.JSON(http.StatusCreated, credentialToResponse(&cred))
+		return httpapi.OK(credentialToResponse(&cred)), nil
 	}
 }
 
 // handleListCredentials handles GET /api/v1.0/transfer/credentials
-func handleListCredentials(db *gorm.DB) gin.HandlerFunc {
-	return func(c *gin.Context) {
+func handleListCredentials(db *gorm.DB) httpapi.Handler[struct{}, httpapi.Response[[]CredentialResponse]] {
+	return func(reqCtx context.Context, in *struct{}) (*httpapi.Response[[]CredentialResponse], error) {
+		c := httpapi.GinContext(reqCtx)
 		owner, err := getOwner(c)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to determine request owner",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to determine request owner")
 		}
 
 		var creds []TransferCredential
@@ -114,11 +92,7 @@ func handleListCredentials(db *gorm.DB) gin.HandlerFunc {
 			Order("created_at DESC").
 			Find(&creds).Error; err != nil {
 			log.Errorf("Failed to list credentials: %v", err)
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to retrieve credentials",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to retrieve credentials")
 		}
 
 		resp := make([]CredentialResponse, len(creds))
@@ -126,53 +100,39 @@ func handleListCredentials(db *gorm.DB) gin.HandlerFunc {
 			resp[i] = *credentialToResponse(&cred)
 		}
 
-		c.JSON(http.StatusOK, resp)
+		return httpapi.OK(resp), nil
 	}
 }
 
 // handleGetCredential handles GET /api/v1.0/transfer/credentials/:id
-func handleGetCredential(db *gorm.DB) gin.HandlerFunc {
-	return func(c *gin.Context) {
+func handleGetCredential(db *gorm.DB) httpapi.Handler[transferIDInput, httpapi.Response[*CredentialResponse]] {
+	return func(reqCtx context.Context, in *transferIDInput) (*httpapi.Response[*CredentialResponse], error) {
+		c := httpapi.GinContext(reqCtx)
 		owner, err := getOwner(c)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to determine request owner",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to determine request owner")
 		}
 
 		credID := c.Param("id")
 		cred, err := getOwnedCredential(db, credID, owner)
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				c.JSON(http.StatusNotFound, ErrorResponse{
-					Code:  "NOT_FOUND",
-					Error: "Credential not found",
-				})
-			} else {
-				c.JSON(http.StatusInternalServerError, ErrorResponse{
-					Code:  "INTERNAL",
-					Error: "Failed to retrieve credential",
-				})
+				return nil, transferError(http.StatusNotFound, "NOT_FOUND", "Credential not found")
 			}
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to retrieve credential")
 		}
 
-		c.JSON(http.StatusOK, credentialToResponse(cred))
+		return httpapi.OK(credentialToResponse(cred)), nil
 	}
 }
 
 // handleDeleteCredential handles DELETE /api/v1.0/transfer/credentials/:id
-func handleDeleteCredential(db *gorm.DB) gin.HandlerFunc {
-	return func(c *gin.Context) {
+func handleDeleteCredential(db *gorm.DB) httpapi.Handler[transferIDInput, httpapi.Response[TransferMessageResponse]] {
+	return func(reqCtx context.Context, in *transferIDInput) (*httpapi.Response[TransferMessageResponse], error) {
+		c := httpapi.GinContext(reqCtx)
 		owner, err := getOwner(c)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to determine request owner",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to determine request owner")
 		}
 
 		credID := c.Param("id")
@@ -181,22 +141,14 @@ func handleDeleteCredential(db *gorm.DB) gin.HandlerFunc {
 
 		if result.Error != nil {
 			log.Errorf("Failed to delete credential: %v", result.Error)
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to delete credential",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to delete credential")
 		}
 
 		if result.RowsAffected == 0 {
-			c.JSON(http.StatusNotFound, ErrorResponse{
-				Code:  "NOT_FOUND",
-				Error: "Credential not found",
-			})
-			return
+			return nil, transferError(http.StatusNotFound, "NOT_FOUND", "Credential not found")
 		}
 
-		c.JSON(http.StatusOK, gin.H{"message": "Credential deleted"})
+		return httpapi.OK(TransferMessageResponse{Message: "Credential deleted"}), nil
 	}
 }
 

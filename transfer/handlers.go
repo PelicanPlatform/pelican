@@ -37,6 +37,7 @@ import (
 	"github.com/pelicanplatform/pelican/client"
 	"github.com/pelicanplatform/pelican/client_agent"
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/oauth2/issuer"
 )
 
@@ -45,35 +46,28 @@ import (
 // allowing clients to discover whether the transfer service is enabled. It
 // also advertises the OIDC discovery URL of the server's local issuer, so the
 // CLI knows where to obtain a pelican.transfer-scoped token.
-func handlePing() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{
-			"status":  "ok",
-			"service": "transfer",
-			"issuer":  issuer.LocalIssuerServiceURL(),
-		})
+func handlePing() httpapi.Handler[struct{}, httpapi.Response[TransferPingResponse]] {
+	return func(context.Context, *struct{}) (*httpapi.Response[TransferPingResponse], error) {
+		return httpapi.OK(TransferPingResponse{
+			Status:  "ok",
+			Service: "transfer",
+			Issuer:  issuer.LocalIssuerServiceURL(),
+		}), nil
 	}
 }
 
 // handleCreateTransferJob handles POST /api/v1.0/transfer/jobs
-func handleCreateTransferJob(db *gorm.DB, tm *client_agent.TransferManager) gin.HandlerFunc {
-	return func(c *gin.Context) {
+func handleCreateTransferJob(db *gorm.DB, tm *client_agent.TransferManager) httpapi.Handler[struct{}, httpapi.Response[TransferJobResponse]] {
+	return func(reqCtx context.Context, in *struct{}) (*httpapi.Response[TransferJobResponse], error) {
+		c := httpapi.GinContext(reqCtx)
 		owner, err := getOwner(c)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to determine request owner",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to determine request owner")
 		}
 
 		var req TransferJobCreateRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, ErrorResponse{
-				Code:  "INVALID_REQUEST",
-				Error: "Invalid request body: " + err.Error(),
-			})
-			return
+			return nil, transferError(http.StatusBadRequest, "INVALID_REQUEST", "Invalid request body: "+err.Error())
 		}
 
 		// When running on an origin, enforce that every transfer involves
@@ -81,11 +75,7 @@ func handleCreateTransferJob(db *gorm.DB, tm *client_agent.TransferManager) gin.
 		if len(allowedPrefixes) > 0 {
 			for _, t := range req.Transfers {
 				if !transferMatchesPrefixes(t, allowedPrefixes) {
-					c.JSON(http.StatusForbidden, ErrorResponse{
-						Code:  "PATH_NOT_ALLOWED",
-						Error: "Transfer source or destination must be under one of the origin's exported namespaces",
-					})
-					return
+					return nil, transferError(http.StatusForbidden, "PATH_NOT_ALLOWED", "Transfer source or destination must be under one of the origin's exported namespaces")
 				}
 			}
 		}
@@ -97,22 +87,14 @@ func handleCreateTransferJob(db *gorm.DB, tm *client_agent.TransferManager) gin.
 		// checked here.
 		if err := validateTransferEndpointsSSRF(c.Request.Context(), req.Transfers); err != nil {
 			log.Warnf("Rejecting transfer job on SSRF policy: %v", err)
-			c.JSON(http.StatusForbidden, ErrorResponse{
-				Code:  "ENDPOINT_NOT_ALLOWED",
-				Error: "Transfer endpoint is not permitted",
-			})
-			return
+			return nil, transferError(http.StatusForbidden, "ENDPOINT_NOT_ALLOWED", "Transfer endpoint is not permitted")
 		}
 
 		// Build transfer options, potentially including credential tokens
 		options, err := buildTransferOptionsWithCredentials(db, owner, req)
 		if err != nil {
 			log.Errorf("Failed to build transfer options: %v", err)
-			c.JSON(http.StatusBadRequest, ErrorResponse{
-				Code:  "INVALID_REQUEST",
-				Error: "Failed to resolve credentials: " + err.Error(),
-			})
-			return
+			return nil, transferError(http.StatusBadRequest, "INVALID_REQUEST", "Failed to resolve credentials: "+err.Error())
 		}
 
 		// Convert to client_agent.TransferRequest format
@@ -155,11 +137,7 @@ func handleCreateTransferJob(db *gorm.DB, tm *client_agent.TransferManager) gin.
 		}
 		if err := db.Create(&dbJob).Error; err != nil {
 			log.Errorf("Failed to persist transfer job: %v", err)
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to record transfer job",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to record transfer job")
 		}
 
 		// Start execution under the same ID.
@@ -175,17 +153,9 @@ func handleCreateTransferJob(db *gorm.DB, tm *client_agent.TransferManager) gin.
 				"updated_at":   time.Now(),
 			})
 			if errors.Is(err, client_agent.ErrTooManyJobs) {
-				c.JSON(http.StatusTooManyRequests, ErrorResponse{
-					Code:  "TOO_MANY_JOBS",
-					Error: err.Error(),
-				})
-				return
+				return nil, transferError(http.StatusTooManyRequests, "TOO_MANY_JOBS", err.Error())
 			}
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to create transfer job: " + err.Error(),
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to create transfer job: "+err.Error())
 		}
 
 		// Read the job's mutable status under the manager's lock: the
@@ -199,15 +169,15 @@ func handleCreateTransferJob(db *gorm.DB, tm *client_agent.TransferManager) gin.
 		// by reconnecting to GET /jobs/:id/events), then status until terminal.
 		if wantsEventStream(c) {
 			tm.StreamJobEvents(c, snapshot.JobID, snapshot.Status)
-			return
+			return nil, nil
 		}
 
-		c.JSON(http.StatusCreated, TransferJobResponse{
+		return httpapi.OK(TransferJobResponse{
 			JobID:     snapshot.JobID,
 			Status:    snapshot.Status,
 			CreatedAt: snapshot.CreatedAt,
 			Transfers: req.Transfers,
-		})
+		}), nil
 	}
 }
 
@@ -245,15 +215,12 @@ func handleTransferJobEvents(db *gorm.DB, tm *client_agent.TransferManager) gin.
 }
 
 // handleGetTransferJob handles GET /api/v1.0/transfer/jobs/:job_id
-func handleGetTransferJob(db *gorm.DB, tm *client_agent.TransferManager) gin.HandlerFunc {
-	return func(c *gin.Context) {
+func handleGetTransferJob(db *gorm.DB, tm *client_agent.TransferManager) httpapi.Handler[transferJobIDInput, httpapi.Response[TransferJobStatus]] {
+	return func(reqCtx context.Context, in *transferJobIDInput) (*httpapi.Response[TransferJobStatus], error) {
+		c := httpapi.GinContext(reqCtx)
 		owner, err := getOwner(c)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to determine request owner",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to determine request owner")
 		}
 
 		jobID := c.Param("job_id")
@@ -263,17 +230,9 @@ func handleGetTransferJob(db *gorm.DB, tm *client_agent.TransferManager) gin.Han
 		if err := db.Where("id = ? AND user_id = ?",
 			jobID, owner.UserID).First(&dbJob).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				c.JSON(http.StatusNotFound, ErrorResponse{
-					Code:  "NOT_FOUND",
-					Error: "Transfer job not found",
-				})
-			} else {
-				c.JSON(http.StatusInternalServerError, ErrorResponse{
-					Code:  "INTERNAL",
-					Error: "Failed to retrieve transfer job",
-				})
+				return nil, transferError(http.StatusNotFound, "NOT_FOUND", "Transfer job not found")
 			}
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to retrieve transfer job")
 		}
 
 		// Get live status from transfer manager
@@ -281,7 +240,7 @@ func handleGetTransferJob(db *gorm.DB, tm *client_agent.TransferManager) gin.Han
 		if err != nil {
 			// Job may have been evicted from memory; derive status from
 			// saved metadata, or fall back to "unknown".
-			c.JSON(http.StatusOK, TransferJobStatus{
+			return httpapi.OK(TransferJobStatus{
 				JobID:              dbJob.ID,
 				Status:             deriveJobStatus(dbJob),
 				CreatedAt:          dbJob.CreatedAt,
@@ -289,8 +248,7 @@ func handleGetTransferJob(db *gorm.DB, tm *client_agent.TransferManager) gin.Han
 				SourceCredentialID: derefStringPtr(dbJob.SourceCredentialID),
 				DestCredentialID:   derefStringPtr(dbJob.DestCredentialID),
 				Error:              dbJob.Error,
-			})
-			return
+			}), nil
 		}
 
 		// Sync completion metadata to the transfer_jobs row
@@ -307,7 +265,7 @@ func handleGetTransferJob(db *gorm.DB, tm *client_agent.TransferManager) gin.Han
 			db.Model(&TransferJob{}).Where("id = ?", jobID).Updates(updates)
 		}
 
-		c.JSON(http.StatusOK, TransferJobStatus{
+		return httpapi.OK(TransferJobStatus{
 			JobID:              job.ID,
 			Status:             job.Status,
 			CreatedAt:          job.CreatedAt,
@@ -315,20 +273,17 @@ func handleGetTransferJob(db *gorm.DB, tm *client_agent.TransferManager) gin.Han
 			SourceCredentialID: derefStringPtr(dbJob.SourceCredentialID),
 			DestCredentialID:   derefStringPtr(dbJob.DestCredentialID),
 			Error:              errorToString(job.Error),
-		})
+		}), nil
 	}
 }
 
 // handleListTransferJobs handles GET /api/v1.0/transfer/jobs
-func handleListTransferJobs(db *gorm.DB, tm *client_agent.TransferManager) gin.HandlerFunc {
-	return func(c *gin.Context) {
+func handleListTransferJobs(db *gorm.DB, tm *client_agent.TransferManager) httpapi.Handler[transferListJobsInput, httpapi.Response[TransferJobListResponse]] {
+	return func(reqCtx context.Context, in *transferListJobsInput) (*httpapi.Response[TransferJobListResponse], error) {
+		c := httpapi.GinContext(reqCtx)
 		owner, err := getOwner(c)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to determine request owner",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to determine request owner")
 		}
 
 		status := c.Query("status")
@@ -356,11 +311,7 @@ func handleListTransferJobs(db *gorm.DB, tm *client_agent.TransferManager) gin.H
 		var jobs []TransferJob
 		if err := query.Order("transfer_jobs.created_at DESC").Limit(limit).Offset(offset).Find(&jobs).Error; err != nil {
 			log.Errorf("Failed to list transfer jobs: %v", err)
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to retrieve transfer jobs",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to retrieve transfer jobs")
 		}
 
 		resp := make([]TransferJobStatus, 0, len(jobs))
@@ -388,25 +339,22 @@ func handleListTransferJobs(db *gorm.DB, tm *client_agent.TransferManager) gin.H
 			})
 		}
 
-		c.JSON(http.StatusOK, TransferJobListResponse{
+		return httpapi.OK(TransferJobListResponse{
 			Jobs:   resp,
 			Total:  int(total),
 			Limit:  limit,
 			Offset: offset,
-		})
+		}), nil
 	}
 }
 
 // handleCancelTransferJob handles DELETE /api/v1.0/transfer/jobs/:job_id
-func handleCancelTransferJob(db *gorm.DB, tm *client_agent.TransferManager) gin.HandlerFunc {
-	return func(c *gin.Context) {
+func handleCancelTransferJob(db *gorm.DB, tm *client_agent.TransferManager) httpapi.Handler[transferJobIDInput, httpapi.Response[TransferJobCancelResponse]] {
+	return func(reqCtx context.Context, in *transferJobIDInput) (*httpapi.Response[TransferJobCancelResponse], error) {
+		c := httpapi.GinContext(reqCtx)
 		owner, err := getOwner(c)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to determine request owner",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to determine request owner")
 		}
 
 		jobID := c.Param("job_id")
@@ -416,17 +364,9 @@ func handleCancelTransferJob(db *gorm.DB, tm *client_agent.TransferManager) gin.
 		if err := db.Where("id = ? AND user_id = ?",
 			jobID, owner.UserID).First(&dbJob).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				c.JSON(http.StatusNotFound, ErrorResponse{
-					Code:  "NOT_FOUND",
-					Error: "Transfer job not found",
-				})
-			} else {
-				c.JSON(http.StatusInternalServerError, ErrorResponse{
-					Code:  "INTERNAL",
-					Error: "Failed to retrieve transfer job",
-				})
+				return nil, transferError(http.StatusNotFound, "NOT_FOUND", "Transfer job not found")
 			}
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to retrieve transfer job")
 		}
 
 		cancelled, completed, err := tm.CancelJob(jobID)
@@ -439,17 +379,12 @@ func handleCancelTransferJob(db *gorm.DB, tm *client_agent.TransferManager) gin.
 					"completed_at": now,
 					"status":       client_agent.StatusCancelled,
 				})
-				c.JSON(http.StatusOK, gin.H{
-					"job_id":  jobID,
-					"message": "Job cancelled",
-				})
-				return
+				return httpapi.OK(TransferJobCancelResponse{
+					JobID:   jobID,
+					Message: "Job cancelled",
+				}), nil
 			}
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to cancel job: " + err.Error(),
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to cancel job: "+err.Error())
 		}
 
 		// Record cancellation only when something was actually cancelled. This
@@ -467,11 +402,11 @@ func handleCancelTransferJob(db *gorm.DB, tm *client_agent.TransferManager) gin.
 		}
 		db.Model(&TransferJob{}).Where("id = ?", jobID).Updates(updates)
 
-		c.JSON(http.StatusOK, gin.H{
-			"job_id":              jobID,
-			"transfers_cancelled": cancelled,
-			"transfers_completed": completed,
-		})
+		return httpapi.OK(TransferJobCancelResponse{
+			JobID:              jobID,
+			TransfersCancelled: &cancelled,
+			TransfersCompleted: &completed,
+		}), nil
 	}
 }
 
