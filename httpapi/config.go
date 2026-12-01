@@ -44,6 +44,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"gorm.io/gorm"
 
+	"github.com/pelicanplatform/pelican/byte_rate"
 	"github.com/pelicanplatform/pelican/server_structs"
 )
 
@@ -79,6 +80,8 @@ var typeAliases = map[reflect.Type]reflect.Type{
 	// Huma describes url.URL as a URI string, but url.URL has no JSON
 	// marshaler, so encoding/json writes it as an object of its fields.
 	reflect.TypeFor[url.URL](): reflect.TypeFor[urlObject](),
+	// Sent as a human-readable string such as "10 MB/s".
+	reflect.TypeFor[byte_rate.ByteRate](): reflect.TypeFor[string](),
 }
 
 // urlObject has the JSON shape encoding/json gives a url.URL (its fields,

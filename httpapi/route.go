@@ -131,6 +131,9 @@ func Define[I, O any](op huma.Operation, opts ...Option) *Route[I, O] {
 		}
 	}
 
+	checkSchemaMatchesJSON(op.OperationID+" input", reflect.TypeFor[I]())
+	checkSchemaMatchesJSON(op.OperationID+" output", reflect.TypeFor[O]())
+
 	catalogMu.Lock()
 	defer catalogMu.Unlock()
 	key := op.Method + " " + op.Path
@@ -253,6 +256,7 @@ func ResponseBody[T any](status int, description string) Option {
 	return func(b *builder) {
 		var schema *huma.Schema
 		if reflect.TypeFor[T]() != reflect.TypeFor[NoBody]() {
+			checkSchemaMatchesJSON(b.op.OperationID+" response", reflect.TypeFor[T]())
 			schema = b.registry.Schema(reflect.TypeFor[T](), true, "")
 		}
 		b.response(status, description, schema)
@@ -279,6 +283,7 @@ func (b *builder) response(status int, description string, schema *huma.Schema) 
 // be the type the handler decodes into.
 func RequestBody[T any](required bool) Option {
 	return func(b *builder) {
+		checkSchemaMatchesJSON(b.op.OperationID+" request body", reflect.TypeFor[T]())
 		b.op.RequestBody = &huma.RequestBody{
 			Required: required,
 			Content: map[string]*huma.MediaType{
