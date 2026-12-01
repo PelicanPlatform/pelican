@@ -32,12 +32,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
@@ -324,7 +324,8 @@ func cleanupOldFilesInDir(ctx context.Context, dirPath string, keepObjects int) 
 // periodic purge cycle (pfc.diskusage ... purgeinterval ...), and only once the configured
 // disk-usage thresholds are crossed. Under low cache pressure a successfully "evicted" file
 // can remain on disk indefinitely.
-func HandleDirectorEvictRequest(ctx *gin.Context) {
+func HandleDirectorEvictRequest(reqCtx context.Context, _ *struct{}) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	status, ok, err := token.Verify(ctx, token.AuthOption{
 		Sources: []token.TokenSource{token.Header},
 		Issuers: []token.TokenIssuer{token.FederationIssuer},
@@ -335,53 +336,35 @@ func HandleDirectorEvictRequest(ctx *gin.Context) {
 		if err != nil {
 			msg = fmt.Sprintf("%s: %v", msg, err)
 		}
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    msg,
-		})
-		return
+		return nil, httpapi.Error(status, msg)
 	}
 
-	var reqBody struct {
-		Path string `json:"path"`
-	}
+	var reqBody DirectorEvictReq
 	if err := ctx.ShouldBindJSON(&reqBody); err != nil || reqBody.Path == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Missing or invalid 'path' in request body",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Missing or invalid 'path' in request body")
 	}
 
 	// Validate the path matches the director test file shape exactly to prevent
 	// arbitrary evictions (including path-traversal attempts).
 	if !directorTestFilePattern.MatchString(reqBody.Path) {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Path does not match the expected director test file shape; refusing to evict",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Path does not match the expected director test file shape; refusing to evict")
 	}
 
 	log.Debugf("Received authorized eviction request from director for test file %s", reqBody.Path)
 
 	if err := evictViaLocalPlugin(ctx.Request.Context(), reqBody.Path); err != nil {
 		log.Warningf("Failed to submit evict request for director test file %s: %v", reqBody.Path, err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to submit eviction request: " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to submit eviction request: "+err.Error())
 	}
 
 	// Note: the file is now a PFC purge candidate, not necessarily removed from disk.
 	// Physical removal is deferred to PFC's threshold-gated purge cycle (see the doc
 	// comment on evictViaLocalPlugin).
 	log.Debugf("Successfully marked director test file %q as a PFC purge candidate via Evict API", reqBody.Path)
-	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
+	return httpapi.OK(server_structs.SimpleApiResp{
 		Status: server_structs.RespOK,
 		Msg:    "Eviction request accepted; file marked as a purge candidate (physical removal deferred to PFC purge cycle)",
-	})
+	}), nil
 }
 
 // evictViaLocalPlugin calls the cache's own xrdhttp-pelican evict API with a locally-minted

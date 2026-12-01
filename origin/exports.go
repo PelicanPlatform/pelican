@@ -1,13 +1,14 @@
 package origin
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 
-	"github.com/gin-gonic/gin"
 	log "github.com/sirupsen/logrus"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
@@ -30,6 +31,11 @@ type (
 
 		Exports []exportWithStatus `json:"exports"`
 	}
+
+	// ExportPrefixesRes is the body of GET /api/v1.0/origin_ui/exports/prefixes.
+	ExportPrefixesRes struct {
+		Prefixes []string `json:"prefixes" doc:"FederationPrefix of each configured export, in declaration order"`
+	}
 )
 
 // handleExportPrefixes returns just the FederationPrefix list for the
@@ -40,30 +46,26 @@ type (
 // this on AuthHandler alone (rather than AdminAuthHandler) so the
 // collection-onboarding form's prefix dropdown works for callers who
 // hold server.collection_admin without holding server.admin.
-func handleExportPrefixes(ctx *gin.Context) {
+func handleExportPrefixes(context.Context, *struct{}) (*httpapi.Response[ExportPrefixesRes], error) {
 	exports, err := server_utils.GetOriginExports()
 	if err != nil {
 		log.Errorf("Failed to get the origin exports: %v", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Server encountered error when getting the origin exports: " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Server encountered error when getting the origin exports: "+err.Error())
 	}
 	prefixes := make([]string, 0, len(exports))
 	for _, e := range exports {
 		prefixes = append(prefixes, e.FederationPrefix)
 	}
-	ctx.JSON(http.StatusOK, gin.H{"prefixes": prefixes})
+	return httpapi.OK(ExportPrefixesRes{Prefixes: prefixes}), nil
 }
 
-func handleExports(ctx *gin.Context) {
+func handleExports(reqCtx context.Context, _ *struct{}) (*httpapi.Response[exportsRes], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	st := param.Origin_StorageType.GetString()
 	storageType, err := server_structs.ParseOriginStorageType(st)
 	if err != nil {
 		log.Errorf("Failed to parse origin storage type: %v", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "Server encountered error when parsing the storage type of the origin: " + err.Error()})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Server encountered error when parsing the storage type of the origin: "+err.Error())
 	}
 
 	res := exportsRes{Type: string(storageType)}
@@ -80,16 +82,12 @@ func handleExports(ctx *gin.Context) {
 		if !registrationsStatus.Has(originPrefix) {
 			if err := FetchAndSetRegStatus(originPrefix); err != nil {
 				log.Errorf("Failed to fetch registration status from the registry: %v", err)
-				ctx.JSON(http.StatusInternalServerError,
-					server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "Failed to fetch registration status from the registry"})
-				return
+				return nil, httpapi.Error(http.StatusInternalServerError, "Failed to fetch registration status from the registry")
 			}
 		}
 		if rs := registrationsStatus.Get(originPrefix); rs == nil {
 			log.Error("Failed to fetch registration status from the registry: can't find registration status after querying registry")
-			ctx.JSON(http.StatusInternalServerError,
-				server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "Failed to fetch registration status from the registry"})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, "Failed to fetch registration status from the registry")
 		} else {
 			// rs is not nil
 			res.Status = rs.Value().Status
@@ -101,14 +99,12 @@ func handleExports(ctx *gin.Context) {
 	exports, err := server_utils.GetOriginExports()
 	if err != nil {
 		log.Errorf("Failed to get the origin exports: %v", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "Server encountered error when getting the origin exports: " + err.Error()})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Server encountered error when getting the origin exports: "+err.Error())
 	}
 	wrappedExports, err := wrapExportsByStatus(exports)
 	if err != nil {
 		log.Errorf("Failed to get the registration status of the exported prefixes: %v", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "Server encountered error when getting the registration status for the exported prefixes: " + err.Error()})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Server encountered error when getting the registration status for the exported prefixes: "+err.Error())
 	}
 	// Create token for accessing registry edit page. A standalone origin has no
 	// registry, hence no edit URLs to decorate and no audience to mint against.
@@ -116,8 +112,7 @@ func handleExports(ctx *gin.Context) {
 		token, err := MintRegistrationEditToken(ctx)
 		if err != nil {
 			log.Errorf("Failed to create access token for editing registration %v", err)
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "Server encountered error when creating token for access registry edit page " + err.Error()})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, "Server encountered error when creating token for access registry edit page "+err.Error())
 		}
 
 		if res.EditUrl != "" {
@@ -150,5 +145,5 @@ func handleExports(ctx *gin.Context) {
 	case server_structs.OriginStorageHTTPS:
 		res.HttpServiceUrl = param.Origin_HttpServiceUrl.GetString()
 	}
-	ctx.JSON(http.StatusOK, res)
+	return httpapi.OK(res), nil
 }

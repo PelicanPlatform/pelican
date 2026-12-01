@@ -24,11 +24,12 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/gin-gonic/gin"
+	"github.com/danielgtaylor/huma/v2"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
@@ -91,17 +92,37 @@ func LaunchPeriodicDirectorTimeout(ctx context.Context, egrp *errgroup.Group, nC
 	})
 }
 
+// DirectorTestResponse is the output of HandleDirectorTestResponse.
+type DirectorTestResponse = httpapi.Response[server_structs.SimpleApiResp]
+
+// DefineDirectorTestRoute declares an origin's or cache's directorTest
+// endpoint. op supplies the OperationID, Path, Tags and (for an alias)
+// Deprecated; the rest of the contract is shared, because every such route
+// is served by HandleDirectorTestResponse.
+func DefineDirectorTestRoute(op huma.Operation) *httpapi.Route[struct{}, DirectorTestResponse] {
+	op.Method = http.MethodPost
+	op.Summary = "Report the result of a director test"
+	op.Description = "The director periodically uploads and downloads a test object to and from this server, " +
+		"then posts the result here; the server updates its director-test health status from the report. " +
+		"Requires a federation-issued bearer token with the `pelican.director_test_report` scope. " +
+		"Both `ok` and `error` reports are accepted with 200. " +
+		"Returns 501 when director tests are disabled on this server."
+	return httpapi.Define[struct{}, DirectorTestResponse](op,
+		httpapi.RequestBody[server_structs.DirectorTestResult](true),
+		httpapi.Errors(http.StatusBadRequest, http.StatusForbidden, http.StatusInternalServerError, http.StatusNotImplemented))
+}
+
 // The director periodically uploads/downloads files to/from all online
 // origins for testing. It sends a request reporting the status of the test result to this endpoint,
 // and we will update origin internal health status metric by what director returns.
-func HandleDirectorTestResponse(ctx *gin.Context, nChan chan bool) {
+//
+// It is the handler for every route declared with DefineDirectorTestRoute;
+// nChan is the channel the server's LaunchPeriodicDirectorTimeout listens on.
+func HandleDirectorTestResponse(reqCtx context.Context, nChan chan bool) (*DirectorTestResponse, error) {
+	ctx := httpapi.GinContext(reqCtx)
 
 	if !directorTestEnabled() {
-		ctx.JSON(http.StatusNotImplemented, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Director tests are disabled; test results will be ignored.",
-		})
-		return
+		return nil, httpapi.Error(http.StatusNotImplemented, "Director tests are disabled; test results will be ignored.")
 	}
 
 	status, ok, err := token.Verify(ctx, token.AuthOption{
@@ -111,42 +132,31 @@ func HandleDirectorTestResponse(ctx *gin.Context, nChan chan bool) {
 	})
 	if !ok || err != nil {
 		log.Warningf("Failed to verify director test report token from %s: %v", ctx.ClientIP(), err)
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprint("Failed to verify the token: ", err),
-		})
-		return
+		return nil, httpapi.Error(status, fmt.Sprint("Failed to verify the token: ", err))
 	}
 
 	dt := server_structs.DirectorTestResult{}
 	if err := ctx.ShouldBind(&dt); err != nil {
 		log.Errorf("Invalid director test response: %v", err)
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid director test response: " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid director test response: "+err.Error())
 	}
 	updateTime := time.Unix(dt.Timestamp, 0)
 	// We will let the timer go timeout if director didn't send a valid json request
 	notifyNewDirectorResponse(ctx, nChan)
 	if dt.Status == "ok" {
 		metrics.SetComponentHealthStatus(metrics.OriginCache_Director, metrics.StatusOK, fmt.Sprintf("Director object transfer test succeeded at: %s", updateTime.Format("2006-01-02 15:04:05")))
-		ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
+		return httpapi.OK(server_structs.SimpleApiResp{
 			Status: server_structs.RespOK,
 			Msg:    "Success",
-		})
-	} else if dt.Status == "error" {
-		metrics.SetComponentHealthStatus(metrics.OriginCache_Director, metrics.StatusCritical, fmt.Sprint("Director object transfer test failed: ", dt.Message))
-		ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
-			Status: server_structs.RespOK,
-			Msg:    "Success",
-		})
-	} else {
-		log.Errorf("Invalid director test response, status: %s", dt.Status)
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Invalid director test response status: %s", dt.Status),
-		})
+		}), nil
 	}
+	if dt.Status == "error" {
+		metrics.SetComponentHealthStatus(metrics.OriginCache_Director, metrics.StatusCritical, fmt.Sprint("Director object transfer test failed: ", dt.Message))
+		return httpapi.OK(server_structs.SimpleApiResp{
+			Status: server_structs.RespOK,
+			Msg:    "Success",
+		}), nil
+	}
+	log.Errorf("Invalid director test response, status: %s", dt.Status)
+	return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Invalid director test response status: %s", dt.Status))
 }

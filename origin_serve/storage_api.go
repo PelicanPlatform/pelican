@@ -40,13 +40,16 @@
 package origin_serve
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
 
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/local_cache"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/pstore"
@@ -96,6 +99,62 @@ type storageDigestResponse struct {
 	Digest string `json:"digest"`
 }
 
+type storagePathInput struct {
+	Path string `path:"path" doc:"Namespace path in the store, starting with /"`
+}
+
+type storageListInput struct {
+	Path  string `path:"path" doc:"Namespace path of the directory, starting with /"`
+	Limit string `query:"limit" doc:"Maximum entries to return (non-negative integer, default 1000)"`
+	After string `query:"after" doc:"Return entries after this name; pass the last entry of the previous page"`
+}
+
+const storageAPIBasePath = "/api/v1.0/origin/storage/pstore"
+
+const storageAPINote = "Administrative introspection of a running origin's pstore backend; " +
+	"the routes exist only when Origin.StorageType is pstore. "
+
+var (
+	storageListRoute = httpapi.Define[storageListInput, httpapi.Response[storageListResponse]](huma.Operation{
+		OperationID: "originStorageList",
+		Method:      http.MethodGet,
+		Path:        storageAPIBasePath + "/ls/{path}",
+		Tags:        []string{httpapi.TagOrigin},
+		Summary:     "List a directory in the origin's pstore",
+		Description: storageAPINote + "Returns one page of the directory; `more` reports that it continues.",
+	}, httpapi.Wildcard("path"), httpapi.AdminRequired(),
+		httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+	storageStatRoute = httpapi.Define[storagePathInput, httpapi.Response[storageEntryResponse]](huma.Operation{
+		OperationID: "originStorageStat",
+		Method:      http.MethodGet,
+		Path:        storageAPIBasePath + "/stat/{path}",
+		Tags:        []string{httpapi.TagOrigin},
+		Summary:     "Stat an entry in the origin's pstore",
+		Description: storageAPINote,
+	}, httpapi.Wildcard("path"), httpapi.AdminRequired(),
+		httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+	storageDigestRoute = httpapi.Define[storagePathInput, httpapi.Response[storageDigestResponse]](huma.Operation{
+		OperationID: "originStorageDigest",
+		Method:      http.MethodGet,
+		Path:        storageAPIBasePath + "/digest/{path}",
+		Tags:        []string{httpapi.TagOrigin},
+		Summary:     "Get the checksums recorded for an object in the origin's pstore",
+		Description: storageAPINote,
+	}, httpapi.Wildcard("path"), httpapi.AdminRequired(),
+		httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+	storageUsageRoute = httpapi.Define[struct{}, httpapi.Response[storageUsageResponse]](huma.Operation{
+		OperationID: "originStorageUsage",
+		Method:      http.MethodGet,
+		Path:        storageAPIBasePath + "/usage",
+		Tags:        []string{httpapi.TagOrigin},
+		Summary:     "Get the space used by the origin's pstore",
+		Description: storageAPINote,
+	}, httpapi.AdminRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden))
+)
+
 // RegisterStorageAPI mounts the administrative storage-backend routes.
 //
 // Registering nothing when the backend is not a pstore is deliberate: a 404
@@ -119,10 +178,18 @@ func RegisterStorageAPI(router *gin.RouterGroup, auth ...gin.HandlerFunc) {
 	// federation, and nothing here is for federation clients.
 	group := router.Group("/origin/storage/pstore", auth...)
 	{
-		group.GET("/ls/*path", func(c *gin.Context) { handleStorageList(c, store) })
-		group.GET("/stat/*path", func(c *gin.Context) { handleStorageStat(c, store) })
-		group.GET("/digest/*path", func(c *gin.Context) { handleStorageDigest(c, store) })
-		group.GET("/usage", func(c *gin.Context) { handleStorageUsage(c, store) })
+		storageListRoute.Mount(group, func(reqCtx context.Context, _ *storageListInput) (*httpapi.Response[storageListResponse], error) {
+			return handleStorageList(httpapi.GinContext(reqCtx), store)
+		})
+		storageStatRoute.Mount(group, func(reqCtx context.Context, _ *storagePathInput) (*httpapi.Response[storageEntryResponse], error) {
+			return handleStorageStat(httpapi.GinContext(reqCtx), store)
+		})
+		storageDigestRoute.Mount(group, func(reqCtx context.Context, _ *storagePathInput) (*httpapi.Response[storageDigestResponse], error) {
+			return handleStorageDigest(httpapi.GinContext(reqCtx), store)
+		})
+		storageUsageRoute.Mount(group, func(context.Context, *struct{}) (*httpapi.Response[storageUsageResponse], error) {
+			return handleStorageUsage(store)
+		})
 	}
 }
 
@@ -154,12 +221,9 @@ func requestPath(c *gin.Context) string {
 	return p
 }
 
-// respondStorageError maps a store error onto a status the caller can act on.
-func respondStorageError(c *gin.Context, err error) {
-	c.JSON(storageErrorStatus(err), server_structs.SimpleApiResp{
-		Status: server_structs.RespFailed,
-		Msg:    err.Error(),
-	})
+// storageError maps a store error onto a status the caller can act on.
+func storageError(err error) error {
+	return httpapi.Error(storageErrorStatus(err), err.Error())
 }
 
 // storageErrorStatus chooses the status for a store error.
@@ -178,16 +242,12 @@ func storageErrorStatus(err error) int {
 	}
 }
 
-func handleStorageList(c *gin.Context, store *pstore.Store) {
+func handleStorageList(c *gin.Context, store *pstore.Store) (*httpapi.Response[storageListResponse], error) {
 	limit := 1000
 	if raw := c.Query("limit"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed < 0 {
-			c.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "limit must be a non-negative integer",
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, "limit must be a non-negative integer")
 		}
 		limit = parsed
 	}
@@ -195,8 +255,7 @@ func handleStorageList(c *gin.Context, store *pstore.Store) {
 	path := requestPath(c)
 	entries, more, err := store.List(path, c.Query("after"), limit)
 	if err != nil {
-		respondStorageError(c, err)
-		return
+		return nil, storageError(err)
 	}
 
 	resp := storageListResponse{
@@ -208,40 +267,38 @@ func handleStorageList(c *gin.Context, store *pstore.Store) {
 	for _, e := range entries {
 		resp.Entries = append(resp.Entries, entryResponse(path, e.Name, e.Dirent))
 	}
-	c.JSON(http.StatusOK, resp)
+	return httpapi.OK(resp), nil
 }
 
-func handleStorageStat(c *gin.Context, store *pstore.Store) {
+func handleStorageStat(c *gin.Context, store *pstore.Store) (*httpapi.Response[storageEntryResponse], error) {
 	path := requestPath(c)
 	d, err := store.Stat(path)
 	if err != nil {
-		respondStorageError(c, err)
-		return
+		return nil, storageError(err)
 	}
-	c.JSON(http.StatusOK, entryResponse("", path, d))
+	return httpapi.OK(entryResponse("", path, d)), nil
 }
 
-func handleStorageDigest(c *gin.Context, store *pstore.Store) {
+func handleStorageDigest(c *gin.Context, store *pstore.Store) (*httpapi.Response[storageDigestResponse], error) {
 	path := requestPath(c)
 	digests, err := store.Digests(path)
 	if err != nil {
-		respondStorageError(c, err)
-		return
+		return nil, storageError(err)
 	}
-	c.JSON(http.StatusOK, storageDigestResponse{
+	return httpapi.OK(storageDigestResponse{
 		Backend: storageBackendPStore,
 		Path:    path,
 		Digest:  local_cache.FormatDigestHeader(digests),
-	})
+	}), nil
 }
 
-func handleStorageUsage(c *gin.Context, store *pstore.Store) {
+func handleStorageUsage(store *pstore.Store) (*httpapi.Response[storageUsageResponse], error) {
 	used, capacity := store.Usage()
-	c.JSON(http.StatusOK, storageUsageResponse{
+	return httpapi.OK(storageUsageResponse{
 		Backend:       storageBackendPStore,
 		UsedBytes:     used,
 		CapacityBytes: capacity,
-	})
+	}), nil
 }
 
 // entryResponse renders one entry.  When parent is empty, name is taken as a
