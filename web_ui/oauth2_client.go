@@ -37,12 +37,14 @@ import (
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/oauth2"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 	"github.com/lestrrat-go/jwx/v2/jwt"
 
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/database"
+	"github.com/pelicanplatform/pelican/httpapi"
 	pelican_oauth2 "github.com/pelicanplatform/pelican/oauth2"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
@@ -135,6 +137,46 @@ func GenerateCSRFCookie(ctx *gin.Context, metadata map[string]string) (string, e
 	metaStr := GenerateOAuthState(metadata)
 	return metaStr, nil
 }
+
+// OAuthLoginInput documents the query parameters of GET /auth/oauth/login,
+// which the handler binds into server_structs.OAuthLoginRequest.
+type OAuthLoginInput struct {
+	NextURL string `query:"nextUrl" doc:"Where to send the user after a successful login; only a relative URL is honored, anything else sends the user to /"`
+}
+
+var oauthLoginRoute = httpapi.Define[OAuthLoginInput, struct{}](huma.Operation{
+	OperationID: "oauthLogin",
+	Method:      http.MethodGet,
+	Path:        oauthLoginPath,
+	Tags:        []string{httpapi.TagAuth},
+	Summary:     "Start an OAuth2/OIDC login",
+	Description: "Redirects the user to the configured OAuth2 provider's authorization page (CILogon by default), " +
+		"after storing a CSRF token in the session cookie. Registered only when the server has an OIDC client configured.",
+	DefaultStatus: http.StatusTemporaryRedirect,
+}, httpapi.ResponseBody[httpapi.NoBody](http.StatusTemporaryRedirect, "Redirect to the OAuth2 provider's authorization page"),
+	httpapi.Errors(http.StatusInternalServerError))
+
+// OAuthCallbackInput documents the query parameters of GET
+// /auth/oauth/callback, which the handler binds into
+// server_structs.OAuthCallbackRequest.
+type OAuthCallbackInput struct {
+	State string `query:"state" doc:"The state passed along from the start of the login, in the form key1=val1&key2=val2: pkce (required) is the CSRF token, nextUrl (optional) the redirect target"`
+	Code  string `query:"code" doc:"The authorization code issued by the OAuth2 provider"`
+}
+
+var oauthCallbackRoute = httpapi.Define[OAuthCallbackInput, struct{}](huma.Operation{
+	OperationID: "oauthCallback",
+	Method:      http.MethodGet,
+	Path:        oauthCallbackPath,
+	Tags:        []string{httpapi.TagAuth},
+	Summary:     "OAuth2/OIDC login callback",
+	Description: "The OAuth2 provider redirects the user here after authentication. " +
+		"The server checks the CSRF token, exchanges the code for a token, looks up the user's identity and groups, " +
+		"sets the `login` cookie and redirects the user to the `nextUrl` given when the login started, or to `/`. " +
+		"Registered only when the server has an OIDC client configured.",
+	DefaultStatus: http.StatusTemporaryRedirect,
+}, httpapi.ResponseBody[httpapi.NoBody](http.StatusTemporaryRedirect, "Logged in; redirect to nextUrl or /"),
+	httpapi.Errors(http.StatusBadRequest, http.StatusInternalServerError))
 
 // Handler to redirect user to the login page of OAuth2 provider
 // You can pass an optional next_url as query param if you want the user
@@ -903,8 +945,8 @@ func ConfigOAuthClientAPIs(engine *gin.Engine) error {
 
 	oauthGroup := engine.Group("/api/v1.0/auth/oauth", seHandler, ServerHeaderMiddleware)
 	{
-		oauthGroup.GET("/login", handleOAuthLogin)
-		oauthGroup.GET("/callback", handleOAuthCallback)
+		oauthLoginRoute.MountGin(oauthGroup, handleOAuthLogin)
+		oauthCallbackRoute.MountGin(oauthGroup, handleOAuthCallback)
 	}
 	return nil
 }

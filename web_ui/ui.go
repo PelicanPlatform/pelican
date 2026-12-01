@@ -128,9 +128,9 @@ func isSafeRedirectURL(rawURL string) bool {
 }
 
 type CreateApiTokenReq struct {
-	Name       string   `json:"name"`
-	Expiration string   `json:"expiration"` // RFC3339 format, if not provided or "never" or "", token will not expire
-	Scopes     []string `json:"scopes"`
+	Name       string   `json:"name" doc:"A name for the token"`
+	Expiration string   `json:"expiration" required:"false" doc:"When the token expires, in RFC 3339 format; omit, or pass an empty string or never, for a token that does not expire"` // RFC3339 format, if not provided or "never" or "", token will not expire
+	Scopes     []string `json:"scopes" doc:"The scopes to grant the token; at least one"`
 }
 
 var restartRoute = httpapi.Define[struct{}, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
@@ -153,54 +153,61 @@ func hotRestartServer(reqCtx context.Context, _ *struct{}) (*httpapi.Response[se
 	return nil, nil
 }
 
-func getConfigValues(ctx *gin.Context) {
+var getConfigRoute = httpapi.Define[struct{}, httpapi.Response[*param.Config]](huma.Operation{
+	OperationID: "getConfig",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/config",
+	Tags:        []string{httpapi.TagCommon},
+	Summary:     "Return the configuration values of the server",
+	Description: "Returns the server's effective configuration, as parsed into Pelican's typed configuration structure.",
+}, httpapi.AdminRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
+
+func getConfigValues(reqCtx context.Context, _ *struct{}) (*httpapi.Response[*param.Config], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	user := ctx.GetString("User")
 	if user == "" {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Authentication required to visit this API",
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "Authentication required to visit this API")
 	}
 	rawConfig, err := param.UnmarshalConfig()
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get the unmarshaled rawConfig",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get the unmarshaled rawConfig")
 	}
 
-	ctx.JSON(http.StatusOK, rawConfig)
+	return httpapi.OK(rawConfig), nil
 }
 
-func updateConfigValues(ctx *gin.Context) {
+var updateConfigRoute = httpapi.Define[struct{}, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "updateConfig",
+	Method:      http.MethodPatch,
+	Path:        "/api/v1.0/config",
+	Tags:        []string{httpapi.TagCommon},
+	Summary:     "Update the server configuration with user-provided changes",
+	Description: "The request body is a JSON object whose keys and values match configuration parameter names and types " +
+		"(for example `{\"Logging\": {\"Cache\": {\"Scitokens\": \"info\"}}}`); parameter names are case-insensitive. " +
+		"The body must also decode into Pelican's typed configuration structure, or the request is rejected with 400.\n\n" +
+		"The changes are merged into the file at `Server.WebConfigFile`. " +
+		"Every parameter present in the body is written, whatever its value (including `0`, `null` or an empty string), " +
+		"so leave out parameters you do not intend to change.\n\n" +
+		"The server restarts promptly after a successful request; poll `/api/v1.0/health` to see when it is back.",
+}, httpapi.AdminRequired(), httpapi.RequestBody[map[string]interface{}](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
+
+func updateConfigValues(reqCtx context.Context, _ *struct{}) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	updatedConfig := param.Config{}
 	updatedConfigMap := map[string]interface{}{}
 
 	// Check if the request data is a valid config
 	if err := ctx.ShouldBindBodyWith(&updatedConfig, binding.JSON); err != nil {
-		ctx.AbortWithStatusJSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to bind the request. Invalid request data format: " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Failed to bind the request. Invalid request data format: "+err.Error())
 	}
 	if err := ctx.ShouldBindBodyWith(&updatedConfigMap, binding.JSON); err != nil {
-		ctx.AbortWithStatusJSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to bind the request into a map: " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Failed to bind the request into a map: "+err.Error())
 	}
 
 	webConfigPath := param.Server_WebConfigFile.GetString()
 	if webConfigPath == "" {
-		ctx.AbortWithStatusJSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Bad server configuration: Server.WebConfigFile value is empty",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Bad server configuration: Server.WebConfigFile value is empty")
 	}
 
 	// Create a new viper instance to handle config validation and merging
@@ -209,37 +216,28 @@ func updateConfigValues(ctx *gin.Context) {
 
 	if err := webCfgViper.ReadInConfig(); err != nil {
 		log.Error("Failed to read existing web-based config into internal config struct: ", err.Error())
-		ctx.AbortWithStatusJSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to read existing web-based config into internal config struct",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to read existing web-based config into internal config struct")
 	}
 
 	if err := webCfgViper.MergeConfigMap(updatedConfigMap); err != nil {
 		log.Error("Failed to update web-based config with requested changes: ", err.Error())
-		ctx.AbortWithStatusJSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to update web-based config with requested changes",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to update web-based config with requested changes")
 	}
 
 	if err := webCfgViper.WriteConfig(); err != nil {
 		log.Error("Failed to write back the updated config: ", err.Error())
-		ctx.AbortWithStatusJSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to write back the updated config",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to write back the updated config")
 	}
 
+	// The response must be written before the restart is signaled, so it
+	// goes out through Gin rather than being returned.
 	ctx.JSON(http.StatusOK,
 		server_structs.SimpleApiResp{
 			Status: server_structs.RespOK,
 			Msg:    "success",
 		})
 	config.RestartFlag <- true
+	return nil, nil
 }
 
 // EnabledServersResponse lists the server modules this process runs.
@@ -522,7 +520,30 @@ func handleWebUIResource(ctx *gin.Context) {
 	}
 }
 
-func createApiToken(ctx *gin.Context) {
+// CreateApiTokenResponse carries a newly created API token.
+type CreateApiTokenResponse struct {
+	Token string `json:"token" doc:"The new API token, in the form <id>.<secret>. It is shown only once."`
+}
+
+// tokenRouteNote explains the extra credential check the token routes make
+// on top of the admin middleware.
+const tokenRouteNote = "The caller must also present the web UI `login` cookie; a bearer token alone is rejected."
+
+var createApiTokenRoute = httpapi.Define[struct{}, httpapi.Response[CreateApiTokenResponse]](huma.Operation{
+	OperationID: "createApiToken",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/tokens",
+	Tags:        []string{httpapi.TagCommon},
+	Summary:     "Create an API token",
+	Description: tokenRouteNote + "\n\n" +
+		"`expiration` is an RFC 3339 timestamp; omit it, or pass an empty string or `never`, for a token that does not expire. " +
+		"The token's scopes are re-checked against the creator's effective scopes whenever it is used; " +
+		"a request for a user-grantable scope the caller does not currently hold is rejected with 403.",
+}, httpapi.AdminRequired(), httpapi.RequestBody[CreateApiTokenReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
+
+func createApiToken(reqCtx context.Context, _ *struct{}) (*httpapi.Response[CreateApiTokenResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie},
 		Issuers: []token.TokenIssuer{token.LocalIssuer},
@@ -532,37 +553,21 @@ func createApiToken(ctx *gin.Context) {
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
 		log.Warningf("Cannot verify token: %v", err)
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 	// marshall body into struct
 	var req CreateApiTokenReq
 	err = ctx.ShouldBindJSON(&req)
 	if err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Invalid request body: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Invalid request body: %v", err))
 	}
 
 	// check if all of the fields in the request are valid
 	if req.Name == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Name is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Name is required")
 	}
 	if len(req.Scopes) == 0 {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Scopes is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Scopes is required")
 	}
 
 	var expirationTime time.Time
@@ -572,11 +577,7 @@ func createApiToken(ctx *gin.Context) {
 		expirationTime, err = time.Parse(time.RFC3339, req.Expiration)
 		if err != nil {
 			log.Warningf("Failed to parse expiration time: %v", err)
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Expiration time was not given in RFC3339 format",
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, "Expiration time was not given in RFC3339 format")
 		}
 		expirationTime = expirationTime.UTC()
 	}
@@ -587,11 +588,7 @@ func createApiToken(ctx *gin.Context) {
 	_, userID, _, err := GetUserGroups(ctx)
 	if err != nil || userID == "" {
 		log.Warn("Failed to identify the calling user when creating an API key")
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "No user found when creating API key",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "No user found when creating API key")
 	}
 	token, err := api_token.CreateApiKey(database.ServerDatabase, req.Name, userID, scopes, expirationTime)
 	if err != nil {
@@ -601,17 +598,28 @@ func createApiToken(ctx *gin.Context) {
 		if errors.As(err, &notGrantable) {
 			code = http.StatusForbidden
 		}
-		ctx.JSON(code, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(code, err.Error())
 	}
 
-	ctx.JSON(http.StatusOK, gin.H{"token": token})
+	return httpapi.OK(CreateApiTokenResponse{Token: token}), nil
 }
 
-func deleteApiToken(ctx *gin.Context) {
+// ApiTokenInput identifies an API token by its ID.
+type ApiTokenInput struct {
+	ID string `path:"id" doc:"The ID of the API token"`
+}
+
+var deleteApiTokenRoute = httpapi.Define[ApiTokenInput, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "deleteApiToken",
+	Method:      http.MethodDelete,
+	Path:        "/api/v1.0/tokens/{id}",
+	Tags:        []string{httpapi.TagCommon},
+	Summary:     "Delete an API token",
+	Description: tokenRouteNote,
+}, httpapi.AdminRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
+
+func deleteApiToken(reqCtx context.Context, in *ApiTokenInput) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie},
 		Issuers: []token.TokenIssuer{token.LocalIssuer},
@@ -620,30 +628,34 @@ func deleteApiToken(ctx *gin.Context) {
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
 		log.Warningf("Cannot verify token: %v", err)
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
-	id := ctx.Param("id")
+	id := in.ID
 	err = api_token.DeleteApiKey(database.ServerDatabase, id)
 	if err != nil {
 		log.Warning("Failed to delete API key: ", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, err.Error())
 	}
 
-	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
+	return httpapi.OK(server_structs.SimpleApiResp{
 		Status: server_structs.RespOK,
 		Msg:    "API key deleted",
-	})
+	}), nil
 }
 
-func listApiTokens(ctx *gin.Context) {
+var listApiTokensRoute = httpapi.Define[struct{}, httpapi.Response[[]server_structs.ApiKeyResponse]](huma.Operation{
+	OperationID: "listApiTokens",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/tokens",
+	Tags:        []string{httpapi.TagCommon},
+	Summary:     "List all API tokens",
+	Description: tokenRouteNote + "\n\n" +
+		"Lists every API token on the server, not only the caller's. " +
+		"`createdBy` is the creator's current username, empty when that account no longer exists.",
+}, httpapi.AdminRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
+
+func listApiTokens(reqCtx context.Context, _ *struct{}) (*httpapi.Response[[]server_structs.ApiKeyResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie},
 		Issuers: []token.TokenIssuer{token.LocalIssuer},
@@ -652,21 +664,13 @@ func listApiTokens(ctx *gin.Context) {
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
 		log.Warningf("Failed to verify WebUi Access Cookie: %v", err)
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	apiKeys, err := api_token.ListApiKeys(database.ServerDatabase)
 	if err != nil {
 		log.Warning("Failed to list API keys: ", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, err.Error())
 	}
 
 	// created_by is a User.ID; resolve it so the listing can show
@@ -682,11 +686,7 @@ func listApiTokens(ctx *gin.Context) {
 	creatorCards, err := database.GetUserCards(database.ServerDatabase, creatorIDs)
 	if err != nil {
 		log.Warning("Failed to resolve API key creators: ", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, err.Error())
 	}
 
 	// Convert the API keys to the response format
@@ -707,7 +707,7 @@ func listApiTokens(ctx *gin.Context) {
 		}
 	}
 
-	ctx.JSON(http.StatusOK, apiKeysResponse)
+	return httpapi.OK(apiKeysResponse), nil
 }
 
 func configureWebResource(engine *gin.Engine) {
@@ -742,12 +742,12 @@ func registerCommonEndpoints(routerGroup *gin.RouterGroup) error {
 	// Singleton routes
 	restartRoute.Mount(routerGroup, hotRestartServer, AuthHandler, AdminAuthHandler)
 	enabledServersRoute.Mount(routerGroup, getEnabledServers)
-	routerGroup.GET("/federation", AuthHandler, HandleGetFederationInfo)
+	federationInfoRoute.Mount(routerGroup, HandleGetFederationInfo, AuthHandler)
 
 	// TODO: Move this to the Origin or Cache specific API group
 	if config.ValidateServerType([]server_structs.ServerType{server_structs.OriginType, server_structs.CacheType}) {
-		routerGroup.GET("/server/localMetadata", AuthHandler, HandleGetServerLocalMetadata)
-		routerGroup.GET("/server/localMetadata/history", AuthHandler, AdminAuthHandler, HandleGetServerLocalMetadataHistory)
+		serverLocalMetadataRoute.Mount(routerGroup, HandleGetServerLocalMetadata, AuthHandler)
+		serverLocalMetadataHistoryRoute.Mount(routerGroup, HandleGetServerLocalMetadataHistory, AuthHandler, AdminAuthHandler)
 	}
 
 	// Health check endpoint for web routerGroup
@@ -759,24 +759,24 @@ func registerCommonEndpoints(routerGroup *gin.RouterGroup) error {
 	// Config management endpoints
 	configAPIGroup := routerGroup.Group("/config", AuthHandler, AdminAuthHandler)
 	{
-		configAPIGroup.GET("", getConfigValues)
-		configAPIGroup.PATCH("", updateConfigValues)
+		getConfigRoute.Mount(configAPIGroup, getConfigValues)
+		updateConfigRoute.Mount(configAPIGroup, updateConfigValues)
 	}
 
 	// Token management endpoints
 	tokenAPIGroup := routerGroup.Group("/tokens", AuthHandler, AdminAuthHandler)
 	{
-		tokenAPIGroup.POST("", createApiToken)
-		tokenAPIGroup.DELETE("/:id", deleteApiToken)
-		tokenAPIGroup.GET("", listApiTokens)
+		createApiTokenRoute.Mount(tokenAPIGroup, createApiToken)
+		deleteApiTokenRoute.Mount(tokenAPIGroup, deleteApiToken)
+		listApiTokensRoute.Mount(tokenAPIGroup, listApiTokens)
 	}
 
 	// Logging level management API
 	loggingAPI := routerGroup.Group("/logging", AuthHandler, AdminAuthHandler)
 	{
-		loggingAPI.POST("/level", HandleSetLogLevel)
-		loggingAPI.GET("/level", HandleGetLogLevel)
-		loggingAPI.DELETE("/level/:changeId", HandleDeleteLogLevel)
+		setLogLevelRoute.Mount(loggingAPI, HandleSetLogLevel)
+		getLogLevelRoute.Mount(loggingAPI, HandleGetLogLevel)
+		deleteLogLevelRoute.Mount(loggingAPI, HandleDeleteLogLevel)
 	}
 
 	// In-memory log buffer viewer/download API. Gated by the dedicated
@@ -789,18 +789,18 @@ func registerCommonEndpoints(routerGroup *gin.RouterGroup) error {
 	// compression, pending buffer) is not part of the API contract.
 	logBufferAPI := routerGroup.Group("/logs", AuthHandler, LogReadAuthHandler)
 	{
-		logBufferAPI.GET("/tail", HandleLogTail)
-		logBufferAPI.GET("/download", HandleLogTailDownload)
+		logTailRoute.Mount(logBufferAPI, HandleLogTail)
+		logDownloadRoute.MountGin(logBufferAPI, HandleLogTailDownload)
 	}
 
 	downtimeAPI := routerGroup.Group("/downtime")
 	{
-		downtimeAPI.POST("", DowntimeAuthHandler, HandleCreateDowntime)
-		downtimeAPI.POST("/:uuid", DowntimeAuthHandler, HandleCreateDowntime)
-		downtimeAPI.GET("", HandleGetDowntime)
-		downtimeAPI.GET("/:uuid", HandleGetDowntimeByUUID)
-		downtimeAPI.PUT("/:uuid", DowntimeAuthHandler, HandleUpdateDowntime)
-		downtimeAPI.DELETE("/:uuid", DowntimeAuthHandler, HandleDeleteDowntime)
+		createDowntimeRoute.Mount(downtimeAPI, HandleCreateDowntime, DowntimeAuthHandler)
+		createDowntimeWithIDRoute.Mount(downtimeAPI, HandleCreateDowntimeWithID, DowntimeAuthHandler)
+		listDowntimesRoute.Mount(downtimeAPI, HandleGetDowntime)
+		getDowntimeRoute.Mount(downtimeAPI, HandleGetDowntimeByUUID)
+		updateDowntimeRoute.Mount(downtimeAPI, HandleUpdateDowntime, DowntimeAuthHandler)
+		deleteDowntimeRoute.Mount(downtimeAPI, HandleDeleteDowntime, DowntimeAuthHandler)
 	}
 
 	// /groups/* is authenticated; per-route authorization (system admin,
@@ -870,8 +870,8 @@ func registerCommonEndpoints(routerGroup *gin.RouterGroup) error {
 	// versioned URL works only when the requested hash matches what's
 	// configured right now; older versions return 404 with a hint to
 	// look at Server.AUPCanonicalURL for an external archive.
-	routerGroup.GET("/aup", handleGetAUP)
-	routerGroup.GET("/aup/:version", handleGetAUP)
+	getAUPRoute.Mount(routerGroup, handleGetAUP)
+	getAUPVersionRoute.Mount(routerGroup, handleGetAUPVersion)
 	// PUT /aup is the admin-only edit surface, GET /aup/versions is
 	// the history view. Both are admin-walled (system admins; not
 	// user admins, since the AUP is server-policy and applies to
@@ -881,8 +881,8 @@ func registerCommonEndpoints(routerGroup *gin.RouterGroup) error {
 	// rotated AUP could lock its own author out).
 	aupAdminGroup := routerGroup.Group("/aup", AuthHandler, AdminAuthHandler)
 	{
-		aupAdminGroup.PUT("", handleUpdateAUP)
-		aupAdminGroup.GET("/versions", handleListAUPVersions)
+		updateAUPRoute.Mount(aupAdminGroup, handleUpdateAUP)
+		listAUPVersionsRoute.Mount(aupAdminGroup, handleListAUPVersions)
 	}
 
 	// /users/* is gated by UserAdminAuthHandler — accepts holders of either
@@ -1027,6 +1027,23 @@ func mapPrometheusPath(c *gin.Context) string {
 	return url
 }
 
+var metricsHealthRoute = httpapi.Define[struct{}, httpapi.Response[metrics.HealthStatus]](huma.Operation{
+	OperationID: "getMetricsHealth",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/metrics/health",
+	Tags:        []string{httpapi.TagMetrics},
+	Summary:     "Returns the health status of server components",
+	Description: "`Authentication Required` `Admin privilege Required`, unless `Server.HealthMonitoringPublic` is true, " +
+		"in which case the endpoint is public.\n\n" +
+		"`status` is the overall status (the worst status of any component); `components` maps each component " +
+		"(for example `xrootd`, `cmsd`, `federation`, `web-ui`) to its status. " +
+		"`components` is `null` when no component has reported yet.",
+}, httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden))
+
+func getMetricsHealth(context.Context, *struct{}) (*httpapi.Response[metrics.HealthStatus], error) {
+	return httpapi.OK(metrics.GetHealthStatus()), nil
+}
+
 // Configure metrics related endpoints, including Prometheus and /health API
 func configureMetrics(engine *gin.Engine) error {
 	// Add authorization to /metric endpoint
@@ -1037,14 +1054,10 @@ func configureMetrics(engine *gin.Engine) error {
 	prometheusMonitor.Use(engine)
 
 	// Health check endpoint for metrics
-	healthFunc := func(ctx *gin.Context) {
-		healthStatus := metrics.GetHealthStatus()
-		ctx.JSON(http.StatusOK, healthStatus)
-	}
 	if param.Server_HealthMonitoringPublic.GetBool() {
-		engine.GET("/api/v1.0/metrics/health", healthFunc)
+		metricsHealthRoute.Mount(engine, getMetricsHealth)
 	} else {
-		engine.GET("/api/v1.0/metrics/health", AuthHandler, AdminAuthHandler, healthFunc)
+		metricsHealthRoute.Mount(engine, getMetricsHealth, AuthHandler, AdminAuthHandler)
 	}
 	return nil
 }

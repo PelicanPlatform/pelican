@@ -20,6 +20,7 @@ package web_ui
 
 import (
 	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
@@ -28,10 +29,12 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	log "github.com/sirupsen/logrus"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/token_scopes"
@@ -69,32 +72,32 @@ func parseLogTailCursor(s string) (int64, error) {
 // older history. Reached is true when scroll-up has hit the wall: no
 // content older than FirstCursor is currently held.
 type LogTailResponse struct {
-	Enabled     bool   `json:"enabled"`
-	Content     string `json:"content"`
-	FirstCursor string `json:"firstCursor"`
-	LastCursor  string `json:"lastCursor"`
-	Reached     bool   `json:"reached"`
+	Enabled     bool   `json:"enabled" doc:"False when log buffering is disabled; every other field is then empty"`
+	Content     string `json:"content" doc:"The log lines, as text"`
+	FirstCursor string `json:"firstCursor" doc:"Cursor of the oldest line in content; pass as before= to page backwards"`
+	LastCursor  string `json:"lastCursor" doc:"Cursor of the newest line in content; pass as since= to poll for newer lines"`
+	Reached     bool   `json:"reached" doc:"True when no line older than firstCursor is held"`
 	// Dropped is how many lines are missing between the caller's `since`
 	// cursor and the start of Content, because they were evicted from the
 	// buffer before the caller asked for them or trimmed to satisfy
 	// `limit`. Content is contiguous only when this is 0. Cursors are
 	// opaque, so a client cannot derive this and must read it here to know
 	// whether what it is displaying has holes in it.
-	Dropped int64 `json:"dropped"`
+	Dropped int64 `json:"dropped" doc:"Lines missing between the since cursor and the start of content (evicted, or trimmed by limit); content is contiguous only when this is 0"`
 	// InstanceID identifies the buffer that produced this response. It
 	// changes when the server restarts (or the buffer is otherwise
 	// re-initialized); clients use a change here as a signal to drop
 	// their local state and start fresh -- cursors from a previous
 	// instance are meaningless against the new one.
-	InstanceID string `json:"instanceId"`
+	InstanceID string `json:"instanceId" doc:"Identifies the buffer; when it changes (for example after a restart), earlier cursors are meaningless"`
 	// BufferOldest and BufferNewest bracket everything the buffer holds --
 	// i.e. what GET /logs/download would return -- as RFC3339 timestamps,
 	// empty when the buffer holds nothing datable. This is deliberately not
 	// the range covered by Content: a reader has usually paged in only the
 	// newest lines, so it cannot tell from its own state how much history a
 	// download would give it.
-	BufferOldest string `json:"bufferOldest,omitempty"`
-	BufferNewest string `json:"bufferNewest,omitempty"`
+	BufferOldest string `json:"bufferOldest,omitempty" doc:"RFC 3339 time of the oldest line the buffer holds (what a download would start with)"`
+	BufferNewest string `json:"bufferNewest,omitempty" doc:"RFC 3339 time of the newest line the buffer holds"`
 }
 
 // LogReadAuthHandler is the middleware that gates every log-read endpoint.
@@ -139,6 +142,63 @@ func LogReadAuthHandler(ctx *gin.Context) {
 		})
 }
 
+// logReadAccessNote describes who may call the log-read routes.
+const logReadAccessNote = "Access requires either the `server.admin` role or the " +
+	"`pelican.log_read` scope. The scope is resolved from the authenticated user's grants, not read out of the " +
+	"presented credential, so it cannot be used to narrow what a credential may do."
+
+// LogTailInput holds the cursor parameters of GET /logs/tail.
+type LogTailInput struct {
+	Since  string `query:"since" doc:"Opaque cursor. Return lines strictly newer than this cursor. Mutually exclusive with before. Omit or pass an empty string for a fresh read."`
+	Before string `query:"before" doc:"Opaque cursor. Return lines strictly older than this cursor. Mutually exclusive with since. Typically the previous response's firstCursor when paging backwards."`
+	Count  string `query:"count" doc:"A non-negative integer: lower bound on how many lines to return when using before. The server rounds up to whole internal storage units. Ignored when before is not used. Defaults to one storage unit's worth."`
+	Limit  string `query:"limit" doc:"A non-negative integer: upper bound on how many lines to return when not using before. When the delta exceeds limit, only the newest limit lines are returned; older lines can still be reached with before=<firstCursor>. Ignored when before is used. Zero or absent means unbounded."`
+}
+
+var logTailRoute = httpapi.Define[LogTailInput, httpapi.Response[LogTailResponse]](huma.Operation{
+	OperationID: "getLogTail",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/logs/tail",
+	Tags:        []string{httpapi.TagLogs},
+	Summary:     "Read a page of buffered log lines",
+	Description: logReadAccessNote + "\n\n" +
+		"Returns log lines from the server's in-memory buffer relative to an opaque cursor. " +
+		"The caller supplies at most one of `since` or `before`:\n\n" +
+		"- `?since=<cursor>` returns lines newer than the cursor (live tail / forward polling); pass the response's " +
+		"`lastCursor` back as the next request's `since`. An empty (or omitted) `since` yields every line the buffer currently holds.\n" +
+		"- `?before=<cursor>&count=<n>` returns lines older than the cursor; pass the response's `firstCursor` back as the next request's `before`.\n\n" +
+		"Cursors are opaque URL-safe base64 tokens; callers must not interpret them beyond echoing them back. " +
+		"When log buffering is disabled, the response is `{\"enabled\": false, ...}` with every other field empty.",
+}, httpapi.AuthRequired(), httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden))
+
+var logDownloadRoute = httpapi.Define[struct{}, struct{}](huma.Operation{
+	OperationID: "downloadLogs",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/logs/download",
+	Tags:        []string{httpapi.TagLogs},
+	Summary:     "Download the current buffered logs as a gzip archive",
+	Description: logReadAccessNote + "\n\n" +
+		"Streams every log line the buffer currently holds as a gzip file (`Content-Type: application/gzip`). " +
+		"The `Content-Disposition` filename embeds the server hostname and a UTC timestamp so downloads saved into " +
+		"the same directory from different servers or times don't collide. " +
+		"When log buffering is disabled, the file is a valid but empty gzip archive.",
+	DefaultStatus: http.StatusOK,
+	Responses: map[string]*huma.Response{
+		"200": {
+			Description: "The buffered log lines, gzip-compressed",
+			Headers: map[string]*huma.Header{
+				"Content-Disposition": {
+					Description: "`attachment; filename=\"pelican-logs-<host>-<YYYYMMDD-HHMMSSZ>.log.gz\"`",
+					Schema:      &huma.Schema{Type: huma.TypeString},
+				},
+			},
+			Content: map[string]*huma.MediaType{
+				"application/gzip": {Schema: &huma.Schema{Type: huma.TypeString, Format: "binary"}},
+			},
+		},
+	},
+}, httpapi.AuthRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden))
+
 // HandleLogTail returns log lines relative to an opaque cursor. The
 // caller supplies exactly one of:
 //
@@ -160,24 +220,19 @@ func LogReadAuthHandler(ctx *gin.Context) {
 // URL-safe base64 tokens; internal structure (batching, LZ4 compression,
 // pending buffer) is not part of the API contract and clients must not
 // interpret cursors beyond echoing them.
-func HandleLogTail(ctx *gin.Context) {
+func HandleLogTail(_ context.Context, in *LogTailInput) (*httpapi.Response[LogTailResponse], error) {
 	buf := config.GlobalLogRingBuffer()
 	if buf == nil {
-		ctx.JSON(http.StatusOK, LogTailResponse{Enabled: false})
-		return
+		return httpapi.OK(LogTailResponse{Enabled: false}), nil
 	}
 
-	sinceRaw := ctx.Query("since")
-	beforeRaw := ctx.Query("before")
-	countRaw := ctx.Query("count")
-	limitRaw := ctx.Query("limit")
+	sinceRaw := in.Since
+	beforeRaw := in.Before
+	countRaw := in.Count
+	limitRaw := in.Limit
 
 	if sinceRaw != "" && beforeRaw != "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "since= and before= are mutually exclusive",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "since= and before= are mutually exclusive")
 	}
 
 	var tail config.LogTail
@@ -185,21 +240,13 @@ func HandleLogTail(ctx *gin.Context) {
 	case beforeRaw != "":
 		before, err := parseLogTailCursor(beforeRaw)
 		if err != nil {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "invalid before= cursor",
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, "invalid before= cursor")
 		}
 		count := 0
 		if countRaw != "" {
 			n, err := parseCount(countRaw)
 			if err != nil {
-				ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    err.Error(),
-				})
-				return
+				return nil, httpapi.Error(http.StatusBadRequest, err.Error())
 			}
 			count = n
 		}
@@ -207,11 +254,7 @@ func HandleLogTail(ctx *gin.Context) {
 	default:
 		since, err := parseLogTailCursor(sinceRaw)
 		if err != nil {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "invalid since= cursor",
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, "invalid since= cursor")
 		}
 		// limit caps the number of newest lines returned (used by the
 		// viewer to bound its initial load when the server is
@@ -220,11 +263,7 @@ func HandleLogTail(ctx *gin.Context) {
 		if limitRaw != "" {
 			n, err := parseCount(limitRaw)
 			if err != nil {
-				ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    "invalid limit=",
-				})
-				return
+				return nil, httpapi.Error(http.StatusBadRequest, "invalid limit=")
 			}
 			limit = n
 		}
@@ -244,7 +283,7 @@ func HandleLogTail(ctx *gin.Context) {
 		resp.BufferOldest = oldest.Format(time.RFC3339)
 		resp.BufferNewest = newest.Format(time.RFC3339)
 	}
-	ctx.JSON(http.StatusOK, resp)
+	return httpapi.OK(resp), nil
 }
 
 // parseCount decodes the `count=` hint that accompanies a before= scroll-up

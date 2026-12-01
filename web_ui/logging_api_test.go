@@ -49,9 +49,9 @@ func setupLoggingRouter() *gin.Engine {
 
 	loggingAPI := r.Group("/api/v1.0/logging")
 	{
-		loggingAPI.POST("/level", HandleSetLogLevel)
-		loggingAPI.GET("/level", HandleGetLogLevel)
-		loggingAPI.DELETE("/level/:changeId", HandleDeleteLogLevel)
+		setLogLevelRoute.Mount(loggingAPI, HandleSetLogLevel)
+		getLogLevelRoute.Mount(loggingAPI, HandleGetLogLevel)
+		deleteLogLevelRoute.Mount(loggingAPI, HandleDeleteLogLevel)
 	}
 	return r
 }
