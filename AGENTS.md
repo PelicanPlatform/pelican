@@ -64,6 +64,7 @@ Pelican is a data federation platform that allows users to serve and access data
 - `fed_test_utils/` - Shared utilities for federation tests
 - `generate/` - Code generation tools (error codes, Next.js assets, etc.)
 - `htb/` - Hierarchical token bucket (rate limiting)
+- `httpapi/` - Code-first HTTP API declarations (Huma) from which the OpenAPI spec is generated
 - `identity/` - Identity lookup and caching
 - `launcher_utils/` - Utilities for service startup and namespace registration
 - `launchers/` - Service launcher implementations (cache, director, origin, registry)
@@ -83,7 +84,7 @@ Pelican is a data federation platform that allows users to serve and access data
 - `server_structs/` - Shared server data structures (API responses, auth, DB models)
 - `server_utils/` - Shared utilities for server components
 - `ssh_posixv2/` - SSH POSIX v2 authentication backend
-- `swagger/` - OpenAPI/Swagger specification files
+- `swagger/` - Generated OpenAPI specification (see API Documentation)
 - `test_utils/` - Shared utilities for unit tests
 - `token/` - Token generation and validation
 - `token_scopes/` - Token scope definitions and utilities
@@ -343,12 +344,16 @@ Key steps:
 
 ## API Documentation
 
-API endpoints are documented using OpenAPI V2.0 (Swagger). The specification lives in `swagger/pelican-swagger.yaml` and is **hand-edited** — there are no code annotations and no generator. When you add, remove, or change the shape of an HTTP endpoint or a request/response type, update the swagger file in the same change. Conventions to follow:
+API endpoints are documented with OpenAPI 3.1, generated from code: `swagger/pelican-swagger.yaml` is written by `generate/openapi` and must not be edited by hand. Every JSON endpoint is declared with `httpapi.Define` (package `httpapi`, built on [Huma](https://huma.rocks/)), next to its handler, as a package-level var; the declaration's input and output types are the documented contract. After adding, removing, or changing an endpoint or one of its request/response types, run `go generate ./generate/openapi` and commit the regenerated file; `TestSpecUpToDate` fails otherwise. Conventions to follow:
 
-- Pick the right tag (`auth`, `common`, `users`, `me`, `groups`, `invites`, `registry_ui`, `director_ui`, `origin_ui`, `cache_ui`, `collections`, `issuer-admin`, `metrics`, `director`).
-- Note authorization in the description with the existing inline tags: `` `Authentication Required` ``, `` `Admin privilege Required` ``, `` `User Admin Required` ``. OpenAPI 2.0 has no native cookie-auth scheme, so this prose is the contract.
-- Define request/response shapes under `definitions:` and reference them with `$ref`. Reuse existing shapes where the contract genuinely matches; do not introduce near-duplicates.
-- Reflect security-relevant behavior accurately — e.g. when an endpoint's behavior depends on the *kind* of caller (system admin vs owner vs anonymous-token-bearer), say so.
+- Serve a declared route with `route.Mount(router, handler, middleware...)` (typed handler returning `httpapi.Response[T]` or an `httpapi.Error`), or with `route.MountGin` only when the response is not a typed JSON body (redirects, downloads, streams).
+- Keep the wire format stable: `httpapi` writes exactly what Gin's `ctx.JSON` writes, so return the same Go value the old code passed to `ctx.JSON`. When replacing a `gin.H` with a struct, declare its fields in alphabetical order of JSON key.
+- Path and query parameters are `string` fields with `path:"..."`/`query:"..."` tags and no validation tags; request bodies are still read through the Gin context and documented with `httpapi.RequestBody[T]`.
+- Use a tag constant from `httpapi/config.go` (add one there with a description if none fits), and an OperationID that is unique across the codebase.
+- Document authorization with `httpapi.AuthRequired()`, `httpapi.AdminRequired()` or `httpapi.UserAdminRequired()`, matching the middleware on the route; say in the description when behavior depends on the *kind* of caller (system admin vs owner vs anonymous-token-bearer).
+- Document field meanings with `doc:"..."` and `example:"..."` struct tags; reuse existing types where the contract genuinely matches.
+- A type with a custom `MarshalJSON` needs an entry in `typeAliases` in `httpapi/config.go` so its schema matches its JSON.
+- Declare routes in files without build tags, so the generated document is the same on every OS.
 
 ## Testing Philosophy
 

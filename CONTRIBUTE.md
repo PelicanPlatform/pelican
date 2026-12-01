@@ -39,7 +39,7 @@ Pelican is developed based on the following tech stack:
 - Pelican Server/Client
   - [Go](https://go.dev/)
   - [Gin](https://gin-gonic.com/) (HTTP server), [Viper](https://github.com/spf13/viper) (Configuration), [Cobra](https://cobra.dev/) (CLI), [Logrus](https://github.com/sirupsen/logrus) (Logging), [Gorm](https://gorm.io/) (ORM), [Goose](https://github.com/pressly/goose) (Database migration)
-  - [OpenAPI V2.0](https://swagger.io/specification/v2/): API documentation
+  - [OpenAPI 3.1](https://spec.openapis.org/oas/v3.1.0), generated from code with [Huma](https://huma.rocks/): API documentation
   - [SQLite](https://www.sqlite.org/): Database
 - Pelican Server Website
   - [TypeScript](https://www.typescriptlang.org/)
