@@ -27,6 +27,7 @@ package lotman
 // request/response shapes live in api_types.go.
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -35,24 +36,24 @@ import (
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/token_scopes"
 )
 
-// abortWithErr logs the underlying error and writes a SimpleApiResp with a
-// sanitized message. The raw err.Error() is NEVER returned to the caller:
-// lotman C errors and DB-layer errors can leak file paths, internal column
-// names and similar implementation details.
-func abortWithErr(ctx *gin.Context, status int, msg string, err error) {
+// lotsError logs the underlying error and returns an error that sends a
+// SimpleApiResp with a sanitized message. The raw err.Error() is NEVER
+// returned to the caller: lotman C errors and DB-layer errors can leak file
+// paths, internal column names and similar implementation details. The Gin
+// chain is aborted, as the AbortWithStatusJSON this replaced did.
+func lotsError(ctx *gin.Context, status int, msg string, err error) error {
 	if err != nil {
 		log.Debugf("lotman API %s %s -> %d: %s: %v", ctx.Request.Method, ctx.Request.URL.Path, status, msg, err)
 	} else {
 		log.Debugf("lotman API %s %s -> %d: %s", ctx.Request.Method, ctx.Request.URL.Path, status, msg)
 	}
-	ctx.AbortWithStatusJSON(status, server_structs.SimpleApiResp{
-		Status: server_structs.RespFailed,
-		Msg:    msg,
-	})
+	ctx.Abort()
+	return httpapi.Error(status, msg)
 }
 
 // computeReservationStatus derives a Reservation lifecycle status from a
@@ -243,19 +244,18 @@ func projectRestrictiveMPA(in *RestrictiveMPA) LotPolicyResponse {
 // @Failure 403 {object} server_structs.SimpleApiResp
 // @Failure 500 {object} server_structs.SimpleApiResp
 // @Router /api/v1.0/lots [get]
-func listLots(ctx *gin.Context) {
+func listLots(reqCtx context.Context, _ *listLotsInput) (*httpapi.Response[LotListResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	var q ListLotsQuery
 	if err := ctx.ShouldBindQuery(&q); err != nil {
-		abortWithErr(ctx, http.StatusBadRequest, "invalid query parameters", err)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "invalid query parameters", err)
 	}
 	if _, ok := requireAuth(ctx, "root", token_scopes.Lot_Read); !ok {
-		return
+		return nil, nil
 	}
 	names, err := GetChildrenNames("root", q.Recursive, true)
 	if err != nil {
-		abortWithErr(ctx, http.StatusInternalServerError, "failed to enumerate lots", err)
-		return
+		return nil, lotsError(ctx, http.StatusInternalServerError, "failed to enumerate lots", err)
 	}
 	if q.Owner != "" {
 		filtered := make([]string, 0, len(names))
@@ -271,7 +271,7 @@ func listLots(ctx *gin.Context) {
 		}
 		names = filtered
 	}
-	ctx.JSON(http.StatusOK, LotListResponse{Lots: names})
+	return httpapi.OK(LotListResponse{Lots: names}), nil
 }
 
 // createLot handles POST /api/v1.0/lots.
@@ -294,19 +294,17 @@ func listLots(ctx *gin.Context) {
 // @Failure 403 {object} server_structs.SimpleApiResp
 // @Failure 500 {object} server_structs.SimpleApiResp
 // @Router /api/v1.0/lots [post]
-func createLot(ctx *gin.Context) {
+func createLot(reqCtx context.Context, _ *struct{}) (*httpapi.Response[Reservation], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	var req CreateLotRequest
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		abortWithErr(ctx, http.StatusBadRequest, "invalid request body", err)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "invalid request body", err)
 	}
 	if len(req.Paths) > 1 {
-		abortWithErr(ctx, http.StatusBadRequest, "lot creation with more than one path is not yet supported", nil)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "lot creation with more than one path is not yet supported", nil)
 	}
 	if err := applyCreateLotDefaults(&req, time.Now()); err != nil {
-		abortWithErr(ctx, http.StatusBadRequest, "invalid managementPolicyAttrs", err)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "invalid managementPolicyAttrs", err)
 	}
 	// Mint a UUID reservation identifier when the caller didn't supply one.
 	// Per the API contract, callers should treat the returned reservationId
@@ -323,11 +321,10 @@ func createLot(ctx *gin.Context) {
 	}
 	res, ok := requireAuthForCreate(ctx, &lot)
 	if !ok {
-		return
+		return nil, nil
 	}
 	if err := CreateLot(&lot, res.caller); err != nil {
-		abortWithErr(ctx, http.StatusInternalServerError, "failed to create lot", err)
-		return
+		return nil, lotsError(ctx, http.StatusInternalServerError, "failed to create lot", err)
 	}
 	// Re-fetch to capture lotman-derived fields like the assigned Owner,
 	// Parents, etc. before projecting onto the public Reservation shape.
@@ -339,7 +336,7 @@ func createLot(ctx *gin.Context) {
 		log.Warnf("createLot: lot %s created but read-back failed: %v", lot.LotName, err)
 		created = &lot
 	}
-	ctx.JSON(http.StatusCreated, lotToReservation(created, time.Now().UnixMilli()))
+	return httpapi.OK(lotToReservation(created, time.Now().UnixMilli())), nil
 }
 
 // getLot handles GET /api/v1.0/lots/:lotName.
@@ -354,26 +351,24 @@ func createLot(ctx *gin.Context) {
 // @Failure 403 {object} server_structs.SimpleApiResp
 // @Failure 404 {object} server_structs.SimpleApiResp
 // @Router /api/v1.0/lots/{lotName} [get]
-func getLot(ctx *gin.Context) {
+func getLot(reqCtx context.Context, _ *getLotInput) (*httpapi.Response[Reservation], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	lotName := ctx.Param("lotName")
 	if lotName == "" {
-		abortWithErr(ctx, http.StatusBadRequest, "missing :lotName path parameter", nil)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "missing :lotName path parameter", nil)
 	}
 	var q GetLotQuery
 	if err := ctx.ShouldBindQuery(&q); err != nil {
-		abortWithErr(ctx, http.StatusBadRequest, "invalid query parameters", err)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "invalid query parameters", err)
 	}
 	if _, ok := requireAuth(ctx, lotName, token_scopes.Lot_Read); !ok {
-		return
+		return nil, nil
 	}
 	lot, err := GetLot(lotName, q.Recursive)
 	if err != nil {
-		abortWithErr(ctx, http.StatusInternalServerError, "failed to fetch lot", err)
-		return
+		return nil, lotsError(ctx, http.StatusInternalServerError, "failed to fetch lot", err)
 	}
-	ctx.JSON(http.StatusOK, lotToReservation(lot, time.Now().UnixMilli()))
+	return httpapi.OK(lotToReservation(lot, time.Now().UnixMilli())), nil
 }
 
 // patchLot handles PATCH /api/v1.0/lots/:lotName.
@@ -393,24 +388,22 @@ func getLot(ctx *gin.Context) {
 // @Failure 403 {object} server_structs.SimpleApiResp
 // @Failure 500 {object} server_structs.SimpleApiResp
 // @Router /api/v1.0/lots/{lotName} [patch]
-func patchLot(ctx *gin.Context) {
+func patchLot(reqCtx context.Context, _ *lotNameInput) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	lotName := ctx.Param("lotName")
 	if lotName == "" {
-		abortWithErr(ctx, http.StatusBadRequest, "missing :lotName path parameter", nil)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "missing :lotName path parameter", nil)
 	}
 	var req PatchLotRequest
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		abortWithErr(ctx, http.StatusBadRequest, "invalid request body", err)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "invalid request body", err)
 	}
 	if req.ManagementPolicyAttrs == nil && req.ParentAttributions == nil {
-		abortWithErr(ctx, http.StatusBadRequest, "PATCH body must include at least one of managementPolicyAttrs or parentAttributions", nil)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "PATCH body must include at least one of managementPolicyAttrs or parentAttributions", nil)
 	}
 	res, ok := requireAuth(ctx, lotName, token_scopes.Lot_Modify)
 	if !ok {
-		return
+		return nil, nil
 	}
 	internalMPA := mpaInputToInternal(req.ManagementPolicyAttrs)
 	// Validate MPA timestamp ordering against the post-PATCH state. Any
@@ -419,12 +412,10 @@ func patchLot(ctx *gin.Context) {
 	if internalMPA != nil {
 		existing, err := GetLot(lotName, false)
 		if err != nil {
-			abortWithErr(ctx, http.StatusInternalServerError, "failed to fetch lot for validation", err)
-			return
+			return nil, lotsError(ctx, http.StatusInternalServerError, "failed to fetch lot for validation", err)
 		}
 		if err := validatePatchedMPA(existing.MPA, internalMPA); err != nil {
-			abortWithErr(ctx, http.StatusBadRequest, "invalid MPA timestamps", err)
-			return
+			return nil, lotsError(ctx, http.StatusBadRequest, "invalid MPA timestamps", err)
 		}
 	}
 	upd := LotUpdate{
@@ -433,13 +424,12 @@ func patchLot(ctx *gin.Context) {
 		ParentAttributions: parentAttributionsInputToInternal(req.ParentAttributions),
 	}
 	if err := UpdateLot(&upd, res.caller); err != nil {
-		abortWithErr(ctx, http.StatusInternalServerError, "failed to update lot", err)
-		return
+		return nil, lotsError(ctx, http.StatusInternalServerError, "failed to update lot", err)
 	}
-	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
+	return httpapi.OK(server_structs.SimpleApiResp{
 		Status: server_structs.RespOK,
 		Msg:    "lot updated",
-	})
+	}), nil
 }
 
 // validatePatchedMPA checks that the union of the existing and patched MPA
@@ -487,24 +477,23 @@ func validatePatchedMPA(existing, patched *MPA) error {
 // @Failure 403 {object} server_structs.SimpleApiResp
 // @Failure 500 {object} server_structs.SimpleApiResp
 // @Router /api/v1.0/lots/{lotName} [delete]
-func deleteLot(ctx *gin.Context) {
+func deleteLot(reqCtx context.Context, _ *lotNameInput) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	lotName := ctx.Param("lotName")
 	if lotName == "" {
-		abortWithErr(ctx, http.StatusBadRequest, "missing :lotName path parameter", nil)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "missing :lotName path parameter", nil)
 	}
 	res, ok := requireAuth(ctx, lotName, token_scopes.Lot_Delete)
 	if !ok {
-		return
+		return nil, nil
 	}
 	if err := DeleteLotsRecursive(lotName, res.caller); err != nil {
-		abortWithErr(ctx, http.StatusInternalServerError, "failed to delete lot", err)
-		return
+		return nil, lotsError(ctx, http.StatusInternalServerError, "failed to delete lot", err)
 	}
-	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
+	return httpapi.OK(server_structs.SimpleApiResp{
 		Status: server_structs.RespOK,
 		Msg:    "lot deleted",
-	})
+	}), nil
 }
 
 // reclaimLot handles POST /api/v1.0/lots/:lotName/reclaim. Reclamation marks
@@ -531,22 +520,21 @@ func deleteLot(ctx *gin.Context) {
 // @Failure 403 {object} server_structs.SimpleApiResp
 // @Failure 500 {object} server_structs.SimpleApiResp
 // @Router /api/v1.0/lots/{lotName}/reclaim [post]
-func reclaimLot(ctx *gin.Context) {
+func reclaimLot(reqCtx context.Context, _ *lotNameInput) (*httpapi.Response[ReclaimLotResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	lotName := ctx.Param("lotName")
 	if lotName == "" {
-		abortWithErr(ctx, http.StatusBadRequest, "missing :lotName path parameter", nil)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "missing :lotName path parameter", nil)
 	}
 	req := ReclaimLotRequest{}
 	if ctx.Request.ContentLength > 0 {
 		if err := ctx.ShouldBindJSON(&req); err != nil {
-			abortWithErr(ctx, http.StatusBadRequest, "invalid request body", err)
-			return
+			return nil, lotsError(ctx, http.StatusBadRequest, "invalid request body", err)
 		}
 	}
 	res, ok := requireAuth(ctx, lotName, token_scopes.Lot_Reclaim)
 	if !ok {
-		return
+		return nil, nil
 	}
 	// The server is the only entity that stamps the reclamation time.
 	// Allowing the client to backdate or future-date this would let
@@ -554,19 +542,18 @@ func reclaimLot(ctx *gin.Context) {
 	reclaimedAt := time.Now().UnixMilli()
 	rows, err := ReclaimLot(lotName, reclaimedAt, req.Reason, res.caller)
 	if err != nil {
-		abortWithErr(ctx, http.StatusInternalServerError, "failed to reclaim lot", err)
-		return
+		return nil, lotsError(ctx, http.StatusInternalServerError, "failed to reclaim lot", err)
 	}
 	status := ReclaimStatusReclaimed
 	if rows == 0 {
 		status = ReclaimStatusAlreadyReclaimed
 	}
-	ctx.JSON(http.StatusOK, ReclaimLotResponse{
+	return httpapi.OK(ReclaimLotResponse{
 		LotName:       lotName,
 		Status:        status,
 		Reason:        req.Reason,
 		ReclaimedAtMs: reclaimedAt,
-	})
+	}), nil
 }
 
 // getLotChildren handles GET /api/v1.0/lots/:lotName/children.
@@ -581,26 +568,24 @@ func reclaimLot(ctx *gin.Context) {
 // @Failure 403 {object} server_structs.SimpleApiResp
 // @Failure 500 {object} server_structs.SimpleApiResp
 // @Router /api/v1.0/lots/{lotName}/children [get]
-func getLotChildren(ctx *gin.Context) {
+func getLotChildren(reqCtx context.Context, _ *getLotInput) (*httpapi.Response[LotChildrenResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	lotName := ctx.Param("lotName")
 	if lotName == "" {
-		abortWithErr(ctx, http.StatusBadRequest, "missing :lotName path parameter", nil)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "missing :lotName path parameter", nil)
 	}
 	var q GetLotQuery
 	if err := ctx.ShouldBindQuery(&q); err != nil {
-		abortWithErr(ctx, http.StatusBadRequest, "invalid query parameters", err)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "invalid query parameters", err)
 	}
 	if _, ok := requireAuth(ctx, lotName, token_scopes.Lot_Read); !ok {
-		return
+		return nil, nil
 	}
 	names, err := GetChildrenNames(lotName, q.Recursive, false)
 	if err != nil {
-		abortWithErr(ctx, http.StatusInternalServerError, "failed to enumerate children", err)
-		return
+		return nil, lotsError(ctx, http.StatusInternalServerError, "failed to enumerate children", err)
 	}
-	ctx.JSON(http.StatusOK, LotChildrenResponse{LotName: lotName, Children: names})
+	return httpapi.OK(LotChildrenResponse{LotName: lotName, Children: names}), nil
 }
 
 // getLotUsage handles GET /api/v1.0/lots/:lotName/usage. By default all
@@ -621,14 +606,14 @@ func getLotChildren(ctx *gin.Context) {
 // @Failure 403 {object} server_structs.SimpleApiResp
 // @Failure 500 {object} server_structs.SimpleApiResp
 // @Router /api/v1.0/lots/{lotName}/usage [get]
-func getLotUsage(ctx *gin.Context) {
+func getLotUsage(reqCtx context.Context, _ *lotUsageInput) (*httpapi.Response[LotUsageResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	lotName := ctx.Param("lotName")
 	if lotName == "" {
-		abortWithErr(ctx, http.StatusBadRequest, "missing :lotName path parameter", nil)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "missing :lotName path parameter", nil)
 	}
 	if _, ok := requireAuth(ctx, lotName, token_scopes.Lot_Read); !ok {
-		return
+		return nil, nil
 	}
 	// Default-true per-axis flags: opt-out via ?dedicatedGB=false etc.
 	axisOn := func(name string) *bool {
@@ -649,10 +634,9 @@ func getLotUsage(ctx *gin.Context) {
 	}
 	usage, err := GetLotUsage(req)
 	if err != nil {
-		abortWithErr(ctx, http.StatusInternalServerError, "failed to fetch usage", err)
-		return
+		return nil, lotsError(ctx, http.StatusInternalServerError, "failed to fetch usage", err)
 	}
-	ctx.JSON(http.StatusOK, projectLotUsage(usage))
+	return httpapi.OK(projectLotUsage(usage)), nil
 }
 
 // getLotPolicy handles GET /api/v1.0/lots/:lotName/policy. Returns the
@@ -673,14 +657,14 @@ func getLotUsage(ctx *gin.Context) {
 // @Failure 403 {object} server_structs.SimpleApiResp
 // @Failure 500 {object} server_structs.SimpleApiResp
 // @Router /api/v1.0/lots/{lotName}/policy [get]
-func getLotPolicy(ctx *gin.Context) {
+func getLotPolicy(reqCtx context.Context, _ *lotNameInput) (*httpapi.Response[LotPolicyResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	lotName := ctx.Param("lotName")
 	if lotName == "" {
-		abortWithErr(ctx, http.StatusBadRequest, "missing :lotName path parameter", nil)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "missing :lotName path parameter", nil)
 	}
 	if _, ok := requireAuth(ctx, lotName, token_scopes.Lot_Read); !ok {
-		return
+		return nil, nil
 	}
 	req := PolicyAttrsRequest{
 		LotName:         lotName,
@@ -693,10 +677,9 @@ func getLotPolicy(ctx *gin.Context) {
 	}
 	rmpa, err := GetPolicyAttributes(req)
 	if err != nil {
-		abortWithErr(ctx, http.StatusInternalServerError, "failed to fetch policy attributes", err)
-		return
+		return nil, lotsError(ctx, http.StatusInternalServerError, "failed to fetch policy attributes", err)
 	}
-	ctx.JSON(http.StatusOK, projectRestrictiveMPA(rmpa))
+	return httpapi.OK(projectRestrictiveMPA(rmpa)), nil
 }
 
 // listLotsByPath handles GET /api/v1.0/lots/by-path. Returns the lots
@@ -720,27 +703,26 @@ func getLotPolicy(ctx *gin.Context) {
 // @Failure 403 {object} server_structs.SimpleApiResp
 // @Failure 500 {object} server_structs.SimpleApiResp
 // @Router /api/v1.0/lots/by-path [get]
-func listLotsByPath(ctx *gin.Context) {
+func listLotsByPath(reqCtx context.Context, _ *lotsByPathInput) (*httpapi.Response[[]Reservation], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	var q ListLotsByPathQuery
 	if err := ctx.ShouldBindQuery(&q); err != nil {
-		abortWithErr(ctx, http.StatusBadRequest, "invalid query parameters", err)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "invalid query parameters", err)
 	}
 	if _, ok := requireAuthForPath(ctx, q.Path, token_scopes.Lot_Read); !ok {
-		return
+		return nil, nil
 	}
 	from, to := normalizeWindow(q.FromMs, q.ToMs)
 	lots, err := GetLotsForPath(q.Path, q.Recursive, from, to, q.IncludeReclaimed)
 	if err != nil {
-		abortWithErr(ctx, http.StatusInternalServerError, "failed to enumerate lots for path", err)
-		return
+		return nil, lotsError(ctx, http.StatusInternalServerError, "failed to enumerate lots for path", err)
 	}
 	nowMs := time.Now().UnixMilli()
 	out := make([]Reservation, len(lots))
 	for i := range lots {
 		out[i] = lotToReservation(&lots[i], nowMs)
 	}
-	ctx.JSON(http.StatusOK, out)
+	return httpapi.OK(out), nil
 }
 
 // normalizeWindow returns a non-empty (strictly increasing) [from, to)
@@ -773,22 +755,20 @@ func normalizeWindow(from, to int64) (int64, int64) {
 // @Failure 404 {object} server_structs.SimpleApiResp
 // @Failure 500 {object} server_structs.SimpleApiResp
 // @Router /api/v1.0/lots/by-path/capacity [get]
-func getAvailableCapacity(ctx *gin.Context) {
+func getAvailableCapacity(reqCtx context.Context, _ *lotsCapacityInput) (*httpapi.Response[AvailableCapacityResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	var q CapacityQuery
 	if err := ctx.ShouldBindQuery(&q); err != nil {
-		abortWithErr(ctx, http.StatusBadRequest, "invalid query parameters", err)
-		return
+		return nil, lotsError(ctx, http.StatusBadRequest, "invalid query parameters", err)
 	}
 	from, to := normalizeWindow(q.FromMs, q.ToMs)
 	// Resolve path -> owning lot, then ask for its children's headroom.
 	lots, err := GetLotsForPath(q.Path, false, from, to, false)
 	if err != nil {
-		abortWithErr(ctx, http.StatusInternalServerError, "failed to resolve path to owning lot", err)
-		return
+		return nil, lotsError(ctx, http.StatusInternalServerError, "failed to resolve path to owning lot", err)
 	}
 	if len(lots) == 0 {
-		abortWithErr(ctx, http.StatusNotFound, "no lot covers the supplied path", nil)
-		return
+		return nil, lotsError(ctx, http.StatusNotFound, "no lot covers the supplied path", nil)
 	}
 	// The owning lot may be the synthetic "default" lot, which is itself a
 	// rootly lot (a self-parent alongside "root"). Query its capacity
@@ -796,10 +776,9 @@ func getAvailableCapacity(ctx *gin.Context) {
 	parent := lots[0].LotName
 	cap, err := GetAvailableCapacity(parent, from, to)
 	if err != nil {
-		abortWithErr(ctx, http.StatusInternalServerError, "failed to fetch available capacity", err)
-		return
+		return nil, lotsError(ctx, http.StatusInternalServerError, "failed to fetch available capacity", err)
 	}
-	ctx.JSON(http.StatusOK, projectAvailableCapacity(cap))
+	return httpapi.OK(projectAvailableCapacity(cap)), nil
 }
 
 // RegisterLotsAPI wires the /api/v1.0/lots/* surface onto router.
@@ -808,16 +787,16 @@ func RegisterLotsAPI(router *gin.RouterGroup) error {
 		return errors.New("router is nil")
 	}
 	lots := router.Group("/api/v1.0/lots")
-	lots.GET("", listLots)
-	lots.POST("", createLot)
-	lots.GET("/by-path", listLotsByPath)
-	lots.GET("/by-path/capacity", getAvailableCapacity)
-	lots.GET("/:lotName", getLot)
-	lots.PATCH("/:lotName", patchLot)
-	lots.DELETE("/:lotName", deleteLot)
-	lots.POST("/:lotName/reclaim", reclaimLot)
-	lots.GET("/:lotName/children", getLotChildren)
-	lots.GET("/:lotName/usage", getLotUsage)
-	lots.GET("/:lotName/policy", getLotPolicy)
+	lotsListRoute.Mount(lots, listLots)
+	lotsCreateRoute.Mount(lots, createLot)
+	lotsListByPathRoute.Mount(lots, listLotsByPath)
+	lotsCapacityRoute.Mount(lots, getAvailableCapacity)
+	lotsGetRoute.Mount(lots, getLot)
+	lotsPatchRoute.Mount(lots, patchLot)
+	lotsDeleteRoute.Mount(lots, deleteLot)
+	lotsReclaimRoute.Mount(lots, reclaimLot)
+	lotsChildrenRoute.Mount(lots, getLotChildren)
+	lotsUsageRoute.Mount(lots, getLotUsage)
+	lotsPolicyRoute.Mount(lots, getLotPolicy)
 	return nil
 }

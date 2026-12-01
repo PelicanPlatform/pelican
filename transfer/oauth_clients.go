@@ -19,65 +19,47 @@
 package transfer
 
 import (
+	"context"
 	"net/http"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/web_ui"
 )
 
 // handleCreateOAuthClient handles POST /api/v1.0/transfer/oauth-clients
-func handleCreateOAuthClient(db *gorm.DB) gin.HandlerFunc {
-	return func(c *gin.Context) {
+func handleCreateOAuthClient(db *gorm.DB) httpapi.Handler[struct{}, httpapi.Response[*OAuthClientResponse]] {
+	return func(reqCtx context.Context, in *struct{}) (*httpapi.Response[*OAuthClientResponse], error) {
+		c := httpapi.GinContext(reqCtx)
 		if !param.Transfer_EnableOAuth2Clients.GetBool() {
-			c.JSON(http.StatusForbidden, ErrorResponse{
-				Code:  "DISABLED",
-				Error: "OAuth2 client management is disabled",
-			})
-			return
+			return nil, transferError(http.StatusForbidden, "DISABLED", "OAuth2 client management is disabled")
 		}
 
 		owner, err := getOwner(c)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to determine request owner",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to determine request owner")
 		}
 
 		var req OAuthClientCreateRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, ErrorResponse{
-				Code:  "INVALID_REQUEST",
-				Error: "Invalid request body: " + err.Error(),
-			})
-			return
+			return nil, transferError(http.StatusBadRequest, "INVALID_REQUEST", "Invalid request body: "+err.Error())
 		}
 
 		encClientID, err := encryptSecret(req.ClientID, owner.UserID, fieldClientID)
 		if err != nil {
 			log.Errorf("Failed to encrypt client ID: %v", err)
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to encrypt client credentials",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to encrypt client credentials")
 		}
 
 		encClientSecret, err := encryptSecret(req.ClientSecret, owner.UserID, fieldClientSecret)
 		if err != nil {
 			log.Errorf("Failed to encrypt client secret: %v", err)
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to encrypt client credentials",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to encrypt client credentials")
 		}
 
 		// A client registered by a system administrator is shared: any caller
@@ -109,42 +91,27 @@ func handleCreateOAuthClient(db *gorm.DB) gin.HandlerFunc {
 
 		if err := db.Create(&client).Error; err != nil {
 			if isDuplicateKeyError(err) {
-				c.JSON(http.StatusConflict, ErrorResponse{
-					Code:  "CONFLICT",
-					Error: "An OAuth2 client with this name already exists",
-				})
-				return
+				return nil, transferError(http.StatusConflict, "CONFLICT", "An OAuth2 client with this name already exists")
 			}
 			log.Errorf("Failed to create OAuth2 client: %v", err)
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to store OAuth2 client",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to store OAuth2 client")
 		}
 
-		c.JSON(http.StatusCreated, oauthClientToResponse(&client))
+		return httpapi.OK(oauthClientToResponse(&client)), nil
 	}
 }
 
 // handleListOAuthClients handles GET /api/v1.0/transfer/oauth-clients
-func handleListOAuthClients(db *gorm.DB) gin.HandlerFunc {
-	return func(c *gin.Context) {
+func handleListOAuthClients(db *gorm.DB) httpapi.Handler[struct{}, httpapi.Response[[]OAuthClientResponse]] {
+	return func(reqCtx context.Context, in *struct{}) (*httpapi.Response[[]OAuthClientResponse], error) {
+		c := httpapi.GinContext(reqCtx)
 		if !param.Transfer_EnableOAuth2Clients.GetBool() {
-			c.JSON(http.StatusForbidden, ErrorResponse{
-				Code:  "DISABLED",
-				Error: "OAuth2 client management is disabled",
-			})
-			return
+			return nil, transferError(http.StatusForbidden, "DISABLED", "OAuth2 client management is disabled")
 		}
 
 		owner, err := getOwner(c)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to determine request owner",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to determine request owner")
 		}
 
 		var clients []TransferOAuthClient
@@ -152,11 +119,7 @@ func handleListOAuthClients(db *gorm.DB) gin.HandlerFunc {
 			Order("created_at DESC").
 			Find(&clients).Error; err != nil {
 			log.Errorf("Failed to list OAuth2 clients: %v", err)
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to retrieve OAuth2 clients",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to retrieve OAuth2 clients")
 		}
 
 		resp := make([]OAuthClientResponse, len(clients))
@@ -164,28 +127,21 @@ func handleListOAuthClients(db *gorm.DB) gin.HandlerFunc {
 			resp[i] = *oauthClientToResponse(&client)
 		}
 
-		c.JSON(http.StatusOK, resp)
+		return httpapi.OK(resp), nil
 	}
 }
 
 // handleDeleteOAuthClient handles DELETE /api/v1.0/transfer/oauth-clients/:id
-func handleDeleteOAuthClient(db *gorm.DB) gin.HandlerFunc {
-	return func(c *gin.Context) {
+func handleDeleteOAuthClient(db *gorm.DB) httpapi.Handler[transferIDInput, httpapi.Response[TransferMessageResponse]] {
+	return func(reqCtx context.Context, in *transferIDInput) (*httpapi.Response[TransferMessageResponse], error) {
+		c := httpapi.GinContext(reqCtx)
 		if !param.Transfer_EnableOAuth2Clients.GetBool() {
-			c.JSON(http.StatusForbidden, ErrorResponse{
-				Code:  "DISABLED",
-				Error: "OAuth2 client management is disabled",
-			})
-			return
+			return nil, transferError(http.StatusForbidden, "DISABLED", "OAuth2 client management is disabled")
 		}
 
 		owner, err := getOwner(c)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to determine request owner",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to determine request owner")
 		}
 
 		clientID := c.Param("id")
@@ -194,22 +150,14 @@ func handleDeleteOAuthClient(db *gorm.DB) gin.HandlerFunc {
 
 		if result.Error != nil {
 			log.Errorf("Failed to delete OAuth2 client: %v", result.Error)
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to delete OAuth2 client",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to delete OAuth2 client")
 		}
 
 		if result.RowsAffected == 0 {
-			c.JSON(http.StatusNotFound, ErrorResponse{
-				Code:  "NOT_FOUND",
-				Error: "OAuth2 client not found",
-			})
-			return
+			return nil, transferError(http.StatusNotFound, "NOT_FOUND", "OAuth2 client not found")
 		}
 
-		c.JSON(http.StatusOK, gin.H{"message": "OAuth2 client deleted"})
+		return httpapi.OK(TransferMessageResponse{Message: "OAuth2 client deleted"}), nil
 	}
 }
 

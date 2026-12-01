@@ -1,5 +1,3 @@
-//go:build linux && !ppc64le
-
 /***************************************************************
 *
 * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
@@ -21,6 +19,10 @@
 package lotman
 
 // Request and response shapes for the /api/v1.0/lots/* HTTP surface.
+//
+// This file has no build tags, unlike the handlers: the route declarations
+// in lotman_routes.go reference these types, and the generated OpenAPI
+// document must be identical on every platform.
 //
 // Conventions:
 //   - GET endpoints take their inputs from the URL path or query string

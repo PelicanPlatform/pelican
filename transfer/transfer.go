@@ -163,15 +163,15 @@ func registerTransferRoutes(ctx context.Context, engine *gin.Engine, egrp *errgr
 	// Public (unauthenticated) endpoints
 	publicGroup := engine.Group("/api/v1.0/transfer", web_ui.ServerHeaderMiddleware)
 	{
-		publicGroup.GET("/ping", handlePing())
+		transferPingRoute.Mount(publicGroup, handlePing())
 	}
 
 	// Shared OAuth2 callback endpoint — multiple modules can register
 	// handlers here, dispatched by state-parameter prefix.
 	callbackGroup := engine.Group(SharedCallbackPath, web_ui.ServerHeaderMiddleware)
 	{
-		callbackGroup.GET("", HandleSharedCallback(db))
-		callbackGroup.GET("/start/:code", handleStartRedirect())
+		transferOAuthCallbackRoute.MountGin(callbackGroup, HandleSharedCallback(db))
+		transferOAuthCallbackStartRoute.MountGin(callbackGroup, handleStartRedirect())
 	}
 
 	// Authenticated endpoints
@@ -181,31 +181,31 @@ func registerTransferRoutes(ctx context.Context, engine *gin.Engine, egrp *errgr
 		// Credential bootstrap discovery. Authenticated (and gated to
 		// registered issuers) because it triggers a server-side fetch of a
 		// user-supplied issuer URL.
-		transferGroup.GET("/auth-methods", handleGetAuthMethods(db))
+		transferGetAuthMethodsRoute.Mount(transferGroup, handleGetAuthMethods(db))
 
 		// Credential management
-		transferGroup.POST("/credentials", handleCreateCredential(db))
-		transferGroup.GET("/credentials", handleListCredentials(db))
-		transferGroup.GET("/credentials/:id", handleGetCredential(db))
-		transferGroup.DELETE("/credentials/:id", handleDeleteCredential(db))
+		transferCreateCredentialRoute.Mount(transferGroup, handleCreateCredential(db))
+		transferListCredentialsRoute.Mount(transferGroup, handleListCredentials(db))
+		transferGetCredentialRoute.Mount(transferGroup, handleGetCredential(db))
+		transferDeleteCredentialRoute.Mount(transferGroup, handleDeleteCredential(db))
 
 		// Credential bootstrap
-		transferGroup.POST("/credentials/bootstrap/token-exchange", handleTokenExchangeBootstrap(db))
-		transferGroup.POST("/credentials/bootstrap/authcode", handleAuthCodeBootstrapStart(db))
-		transferGroup.GET("/credentials/bootstrap/authcode/:session_id", handleAuthCodeBootstrapPoll(db))
+		transferBootstrapTokenExchangeRoute.Mount(transferGroup, handleTokenExchangeBootstrap(db))
+		transferBootstrapAuthCodeStartRoute.Mount(transferGroup, handleAuthCodeBootstrapStart(db))
+		transferBootstrapAuthCodePollRoute.Mount(transferGroup, handleAuthCodeBootstrapPoll(db))
 
 		// OAuth2 client management
-		transferGroup.POST("/oauth-clients", handleCreateOAuthClient(db))
-		transferGroup.GET("/oauth-clients", handleListOAuthClients(db))
-		transferGroup.DELETE("/oauth-clients/:id", handleDeleteOAuthClient(db))
+		transferCreateOAuthClientRoute.Mount(transferGroup, handleCreateOAuthClient(db))
+		transferListOAuthClientsRoute.Mount(transferGroup, handleListOAuthClients(db))
+		transferDeleteOAuthClientRoute.Mount(transferGroup, handleDeleteOAuthClient(db))
 
 		// Transfer job management
-		transferGroup.POST("/jobs", handleCreateTransferJob(db, tm))
-		transferGroup.GET("/jobs", handleListTransferJobs(db, tm))
-		transferGroup.GET("/jobs/:job_id", handleGetTransferJob(db, tm))
+		transferCreateJobRoute.Mount(transferGroup, handleCreateTransferJob(db, tm))
+		transferListJobsRoute.Mount(transferGroup, handleListTransferJobs(db, tm))
+		transferGetJobRoute.Mount(transferGroup, handleGetTransferJob(db, tm))
 		// SSE stream of a job's status for poll-free waiting.
-		transferGroup.GET("/jobs/:job_id/events", handleTransferJobEvents(db, tm))
-		transferGroup.DELETE("/jobs/:job_id", handleCancelTransferJob(db, tm))
+		transferJobEventsRoute.MountGin(transferGroup, handleTransferJobEvents(db, tm))
+		transferCancelJobRoute.Mount(transferGroup, handleCancelTransferJob(db, tm))
 	}
 
 	// Start bootstrap session cleanup

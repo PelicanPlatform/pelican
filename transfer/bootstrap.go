@@ -37,6 +37,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/httpapi"
 	pelican_oauth2 "github.com/pelicanplatform/pelican/oauth2"
 	"github.com/pelicanplatform/pelican/param"
 )
@@ -368,24 +369,17 @@ func scopesContainAll(haystack, needles []string) bool {
 // given issuer. It is authenticated (it triggers a server-side fetch of a
 // user-supplied issuer URL) and only contacts issuers that already have a
 // registered OAuth client, so it cannot be used to fetch arbitrary URLs.
-func handleGetAuthMethods(db *gorm.DB) gin.HandlerFunc {
-	return func(c *gin.Context) {
+func handleGetAuthMethods(db *gorm.DB) httpapi.Handler[transferAuthMethodsInput, httpapi.Response[AuthMethodsResponse]] {
+	return func(reqCtx context.Context, in *transferAuthMethodsInput) (*httpapi.Response[AuthMethodsResponse], error) {
+		c := httpapi.GinContext(reqCtx)
 		owner, err := getOwner(c)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to determine request owner",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to determine request owner")
 		}
 
 		issuerURL := c.Query("issuer")
 		if issuerURL == "" {
-			c.JSON(http.StatusBadRequest, ErrorResponse{
-				Code:  "INVALID_REQUEST",
-				Error: "issuer query parameter is required",
-			})
-			return
+			return nil, transferError(http.StatusBadRequest, "INVALID_REQUEST", "issuer query parameter is required")
 		}
 
 		// SSRF allow-list: only contact issuers that already have an OAuth client
@@ -399,29 +393,20 @@ func handleGetAuthMethods(db *gorm.DB) gin.HandlerFunc {
 		if err := db.Model(&TransferOAuthClient{}).
 			Where("issuer_url = ? AND (admin_configured = ? OR user_id = ?)", issuerURL, true, owner.UserID).
 			Count(&clientCount).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to look up OAuth clients",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to look up OAuth clients")
 		}
 		if clientCount == 0 {
-			c.JSON(http.StatusOK, AuthMethodsResponse{
+			return httpapi.OK(AuthMethodsResponse{
 				Issuer:  issuerURL,
 				Methods: []string{},
-			})
-			return
+			}), nil
 		}
 
 		// Query issuer OIDC metadata to see what grant types it supports
 		issuerMeta, err := globalIssuerCache.get(issuerURL)
 		if err != nil {
 			log.Debugf("Failed to get issuer metadata for %s: %v", issuerURL, err)
-			c.JSON(http.StatusBadGateway, ErrorResponse{
-				Code:  "ISSUER_UNREACHABLE",
-				Error: "Failed to retrieve issuer metadata: " + err.Error(),
-			})
-			return
+			return nil, transferError(http.StatusBadGateway, "ISSUER_UNREACHABLE", "Failed to retrieve issuer metadata: "+err.Error())
 		}
 
 		var methods []string
@@ -451,10 +436,10 @@ func handleGetAuthMethods(db *gorm.DB) gin.HandlerFunc {
 			methods = append(methods, "device_code")
 		}
 
-		c.JSON(http.StatusOK, AuthMethodsResponse{
+		return httpapi.OK(AuthMethodsResponse{
 			Issuer:  issuerURL,
 			Methods: methods,
-		})
+		}), nil
 	}
 }
 
@@ -462,24 +447,17 @@ func handleGetAuthMethods(db *gorm.DB) gin.HandlerFunc {
 // The user has already obtained a subject_token from the issuer and sends
 // it here; the transfer server exchanges it via the issuer's token endpoint
 // using its registered OAuth client and creates a credential.
-func handleTokenExchangeBootstrap(db *gorm.DB) gin.HandlerFunc {
-	return func(c *gin.Context) {
+func handleTokenExchangeBootstrap(db *gorm.DB) httpapi.Handler[struct{}, httpapi.Response[*CredentialResponse]] {
+	return func(reqCtx context.Context, in *struct{}) (*httpapi.Response[*CredentialResponse], error) {
+		c := httpapi.GinContext(reqCtx)
 		owner, err := getOwner(c)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to determine request owner",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to determine request owner")
 		}
 
 		var req TokenExchangeBootstrapRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, ErrorResponse{
-				Code:  "INVALID_REQUEST",
-				Error: "Invalid request body: " + err.Error(),
-			})
-			return
+			return nil, transferError(http.StatusBadRequest, "INVALID_REQUEST", "Invalid request body: "+err.Error())
 		}
 
 		// Find an OAuth client for this issuer that supports token exchange.
@@ -488,45 +466,25 @@ func handleTokenExchangeBootstrap(db *gorm.DB) gin.HandlerFunc {
 		oauthClient, err := findOAuthClientForGrant(db, req.IssuerURL, owner.UserID, "urn:ietf:params:oauth:grant-type:token-exchange", requestedScopes)
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				c.JSON(http.StatusBadRequest, ErrorResponse{
-					Code:  "NO_OAUTH_CLIENT",
-					Error: "No OAuth client registered for issuer: " + req.IssuerURL,
-				})
-			} else {
-				c.JSON(http.StatusInternalServerError, ErrorResponse{
-					Code:  "INTERNAL",
-					Error: "Failed to look up OAuth client",
-				})
+				return nil, transferError(http.StatusBadRequest, "NO_OAUTH_CLIENT", "No OAuth client registered for issuer: "+req.IssuerURL)
 			}
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to look up OAuth client")
 		}
 
 		// Decrypt the client credentials
 		clientID, err := decryptSecret(oauthClient.EncryptedClientID, oauthClient.UserID, fieldClientID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to decrypt client credentials",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to decrypt client credentials")
 		}
 		clientSecret, err := decryptSecret(oauthClient.EncryptedClientSecret, oauthClient.UserID, fieldClientSecret)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to decrypt client credentials",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to decrypt client credentials")
 		}
 
 		// Get the issuer token endpoint
 		issuerMeta, err := globalIssuerCache.get(req.IssuerURL)
 		if err != nil {
-			c.JSON(http.StatusBadGateway, ErrorResponse{
-				Code:  "ISSUER_UNREACHABLE",
-				Error: "Failed to retrieve issuer metadata",
-			})
-			return
+			return nil, transferError(http.StatusBadGateway, "ISSUER_UNREACHABLE", "Failed to retrieve issuer metadata")
 		}
 
 		// Perform RFC 8693 token exchange. Use the SSRF-resistant transport:
@@ -537,11 +495,7 @@ func handleTokenExchangeBootstrap(db *gorm.DB) gin.HandlerFunc {
 		exchangedToken, err := performTokenExchange(tokenExchangeCtx, issuerMeta.TokenURL, clientID, clientSecret, req.SubjectToken, req.Scopes)
 		if err != nil {
 			log.Errorf("Token exchange failed for issuer %s: %v", req.IssuerURL, err)
-			c.JSON(http.StatusBadGateway, ErrorResponse{
-				Code:  "TOKEN_EXCHANGE_FAILED",
-				Error: "Token exchange with issuer failed: " + err.Error(),
-			})
-			return
+			return nil, transferError(http.StatusBadGateway, "TOKEN_EXCHANGE_FAILED", "Token exchange with issuer failed: "+err.Error())
 		}
 
 		// Create the credential. Determine the effective scopes: use the
@@ -554,14 +508,10 @@ func handleTokenExchangeBootstrap(db *gorm.DB) gin.HandlerFunc {
 		cred, err := createCredentialFromToken(db, owner, req.Name, req.IssuerURL,
 			exchangedToken.AccessToken, exchangedToken.RefreshToken, credScopes, exchangedToken.Expiry)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to store credential: " + err.Error(),
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to store credential: "+err.Error())
 		}
 
-		c.JSON(http.StatusCreated, credentialToResponse(cred))
+		return httpapi.OK(credentialToResponse(cred)), nil
 	}
 }
 
@@ -570,24 +520,17 @@ func handleTokenExchangeBootstrap(db *gorm.DB) gin.HandlerFunc {
 // visit (which the server then redirects to the full issuer authorization URL).
 // The session ID is returned for polling but is NOT embedded in the short URL,
 // preventing someone with terminal access from stealing it.
-func handleAuthCodeBootstrapStart(db *gorm.DB) gin.HandlerFunc {
-	return func(c *gin.Context) {
+func handleAuthCodeBootstrapStart(db *gorm.DB) httpapi.Handler[struct{}, httpapi.Response[AuthCodeBootstrapResponse]] {
+	return func(reqCtx context.Context, in *struct{}) (*httpapi.Response[AuthCodeBootstrapResponse], error) {
+		c := httpapi.GinContext(reqCtx)
 		owner, err := getOwner(c)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to determine request owner",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to determine request owner")
 		}
 
 		var req AuthCodeBootstrapRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, ErrorResponse{
-				Code:  "INVALID_REQUEST",
-				Error: "Invalid request body: " + err.Error(),
-			})
-			return
+			return nil, transferError(http.StatusBadRequest, "INVALID_REQUEST", "Invalid request body: "+err.Error())
 		}
 
 		// Find an OAuth client for this issuer that supports authorization_code
@@ -595,53 +538,29 @@ func handleAuthCodeBootstrapStart(db *gorm.DB) gin.HandlerFunc {
 		oauthClient, err := findOAuthClientForGrant(db, req.IssuerURL, owner.UserID, "authorization_code", requestedScopes)
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				c.JSON(http.StatusBadRequest, ErrorResponse{
-					Code:  "NO_OAUTH_CLIENT",
-					Error: "No OAuth client registered for issuer: " + req.IssuerURL,
-				})
-			} else {
-				c.JSON(http.StatusInternalServerError, ErrorResponse{
-					Code:  "INTERNAL",
-					Error: "Failed to look up OAuth client",
-				})
+				return nil, transferError(http.StatusBadRequest, "NO_OAUTH_CLIENT", "No OAuth client registered for issuer: "+req.IssuerURL)
 			}
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to look up OAuth client")
 		}
 
 		clientID, err := decryptSecret(oauthClient.EncryptedClientID, oauthClient.UserID, fieldClientID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to decrypt client credentials",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to decrypt client credentials")
 		}
 
 		issuerMeta, err := globalIssuerCache.get(req.IssuerURL)
 		if err != nil {
-			c.JSON(http.StatusBadGateway, ErrorResponse{
-				Code:  "ISSUER_UNREACHABLE",
-				Error: "Failed to retrieve issuer metadata",
-			})
-			return
+			return nil, transferError(http.StatusBadGateway, "ISSUER_UNREACHABLE", "Failed to retrieve issuer metadata")
 		}
 
 		state, err := generateState()
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to generate CSRF state",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to generate CSRF state")
 		}
 
 		startCode, err := generateStartCode()
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to generate start code",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to generate start code")
 		}
 
 		// Use the requested scopes, or fall back to offline_access
@@ -657,11 +576,7 @@ func handleAuthCodeBootstrapStart(db *gorm.DB) gin.HandlerFunc {
 
 		authURL, err := url.Parse(issuerMeta.AuthURL)
 		if err != nil {
-			c.JSON(http.StatusBadGateway, ErrorResponse{
-				Code:  "ISSUER_UNREACHABLE",
-				Error: "Invalid authorization endpoint in issuer metadata",
-			})
-			return
+			return nil, transferError(http.StatusBadGateway, "ISSUER_UNREACHABLE", "Invalid authorization endpoint in issuer metadata")
 		}
 		q := authURL.Query()
 		q.Set("response_type", "code")
@@ -692,10 +607,10 @@ func handleAuthCodeBootstrapStart(db *gorm.DB) gin.HandlerFunc {
 		// the terminal and does NOT contain the session ID.
 		shortURL := serverBase + SharedCallbackPath + "/start/" + startCode
 
-		c.JSON(http.StatusOK, AuthCodeBootstrapResponse{
+		return httpapi.OK(AuthCodeBootstrapResponse{
 			SessionID:        sessionID,
 			AuthorizationURL: shortURL,
-		})
+		}), nil
 	}
 }
 
@@ -883,34 +798,23 @@ func processAuthCodeCallback(c *gin.Context, db *gorm.DB, state string) {
 
 // handleAuthCodeBootstrapPoll handles GET /api/v1.0/transfer/credentials/bootstrap/authcode/:session_id
 // The CLI polls this to check whether the authorization code flow has completed.
-func handleAuthCodeBootstrapPoll(db *gorm.DB) gin.HandlerFunc {
-	return func(c *gin.Context) {
+func handleAuthCodeBootstrapPoll(db *gorm.DB) httpapi.Handler[transferBootstrapPollInput, httpapi.Response[AuthCodeBootstrapStatus]] {
+	return func(reqCtx context.Context, in *transferBootstrapPollInput) (*httpapi.Response[AuthCodeBootstrapStatus], error) {
+		c := httpapi.GinContext(reqCtx)
 		owner, err := getOwner(c)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Code:  "INTERNAL",
-				Error: "Failed to determine request owner",
-			})
-			return
+			return nil, transferError(http.StatusInternalServerError, "INTERNAL", "Failed to determine request owner")
 		}
 
 		sessionID := c.Param("session_id")
 		sess, ok := globalBootstrapStore.get(sessionID)
 		if !ok {
-			c.JSON(http.StatusNotFound, ErrorResponse{
-				Code:  "NOT_FOUND",
-				Error: "Bootstrap session not found or expired",
-			})
-			return
+			return nil, transferError(http.StatusNotFound, "NOT_FOUND", "Bootstrap session not found or expired")
 		}
 
 		// Verify ownership
 		if sess.Owner.UserID != owner.UserID {
-			c.JSON(http.StatusNotFound, ErrorResponse{
-				Code:  "NOT_FOUND",
-				Error: "Bootstrap session not found",
-			})
-			return
+			return nil, transferError(http.StatusNotFound, "NOT_FOUND", "Bootstrap session not found")
 		}
 
 		status, credID, errMsg := sess.result()
@@ -931,7 +835,7 @@ func handleAuthCodeBootstrapPoll(db *gorm.DB) gin.HandlerFunc {
 			globalBootstrapStore.delete(sessionID)
 		}
 
-		c.JSON(http.StatusOK, resp)
+		return httpapi.OK(resp), nil
 	}
 }
 

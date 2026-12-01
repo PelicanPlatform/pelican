@@ -26,6 +26,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 	"time"
 
@@ -243,8 +244,10 @@ func TestCredentialCRUD(t *testing.T) {
 	t.Run("DeleteCredential", func(t *testing.T) {
 		w := doRequest(t, engine, "DELETE", "/api/v1.0/transfer/credentials/"+credID, nil, tok)
 		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, `{"message":"Credential deleted"}`, w.Body.String())
 		w = doRequest(t, engine, "GET", "/api/v1.0/transfer/credentials/"+credID, nil, tok)
 		assert.Equal(t, http.StatusNotFound, w.Code)
+		assert.Equal(t, `{"code":"NOT_FOUND","error":"Credential not found"}`, w.Body.String())
 	})
 
 	t.Run("DeleteNonExistent", func(t *testing.T) {
@@ -397,6 +400,7 @@ func TestOAuthClientCRUD(t *testing.T) {
 	t.Run("DeleteOAuthClient", func(t *testing.T) {
 		w := doRequest(t, engine, "DELETE", "/api/v1.0/transfer/oauth-clients/"+clientID, nil, tok)
 		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, `{"message":"OAuth2 client deleted"}`, w.Body.String())
 		w = doRequest(t, engine, "GET", "/api/v1.0/transfer/oauth-clients", nil, tok)
 		assert.Equal(t, http.StatusOK, w.Code)
 		var resp []OAuthClientResponse
@@ -544,6 +548,14 @@ func TestTransferJobOwnershipIsolation(t *testing.T) {
 		var status TransferJobStatus
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &status))
 		assert.Equal(t, aliceJobID, status.JobID)
+	})
+
+	t.Run("AliceCanCancelOwnJob", func(t *testing.T) {
+		w := doRequest(t, engine, "DELETE", "/api/v1.0/transfer/jobs/"+aliceJobID, nil, tokAlice)
+		require.Equal(t, http.StatusOK, w.Code, "Body: %s", w.Body.String())
+		// The job is still held by the transfer manager, so the body reports
+		// counts (whose values depend on timing) rather than a message.
+		assert.Regexp(t, `^\{"job_id":"`+regexp.QuoteMeta(aliceJobID)+`","transfers_cancelled":\d+,"transfers_completed":\d+\}$`, w.Body.String())
 	})
 }
 

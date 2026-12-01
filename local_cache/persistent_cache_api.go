@@ -45,6 +45,7 @@ import (
 	"github.com/pelicanplatform/pelican/client"
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/error_codes"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
@@ -1398,9 +1399,9 @@ func (pc *PersistentCache) LaunchListener(ctx context.Context, egrp *errgroup.Gr
 
 // Register registers the control & monitoring routines with Gin
 func (pc *PersistentCache) Register(ctx context.Context, router *gin.RouterGroup) {
-	router.POST("/api/v1.0/localcache/purge", func(ginCtx *gin.Context) { pc.purgeCmd(ginCtx) })
-	router.POST("/api/v1.0/localcache/purge_first", func(ginCtx *gin.Context) { pc.purgeFirstCmd(ginCtx) })
-	router.GET("/api/v1.0/localcache/stats", func(ginCtx *gin.Context) { pc.statsCmd(ginCtx) })
+	localCachePurgeRoute.Mount(router, pc.purgeCmd)
+	localCachePurgeFirstRoute.Mount(router, pc.purgeFirstCmd)
+	localCacheStatsRoute.Mount(router, pc.statsCmd)
 }
 
 // decodeDiscoveryHost decodes a URL-encoded discovery host:port from a URL path
@@ -1436,7 +1437,8 @@ func isFederationAllowed(discoveryHost, primaryFed string, allowList []string) b
 }
 
 // purgeCmd handles the purge API command
-func (pc *PersistentCache) purgeCmd(ginCtx *gin.Context) {
+func (pc *PersistentCache) purgeCmd(reqCtx context.Context, _ *struct{}) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	ginCtx := httpapi.GinContext(reqCtx)
 	status, verified, err := token.Verify(ginCtx, token.AuthOption{
 		Sources: []token.TokenSource{token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -1446,31 +1448,21 @@ func (pc *PersistentCache) purgeCmd(ginCtx *gin.Context) {
 		if status == http.StatusOK {
 			status = http.StatusInternalServerError
 		}
-		ginCtx.AbortWithStatusJSON(
-			status,
-			server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: err.Error()})
-		return
+		return nil, abortError(ginCtx, status, err.Error())
 	} else if !verified {
-		ginCtx.AbortWithStatusJSON(
-			http.StatusInternalServerError,
-			server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "Unknown verification error"})
-		return
+		return nil, abortError(ginCtx, http.StatusInternalServerError, "Unknown verification error")
 	}
 
 	err = pc.Purge()
 	if err != nil {
-		ginCtx.AbortWithStatusJSON(
-			http.StatusInternalServerError,
-			server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "Failed to successfully run purge"})
-		return
+		return nil, abortError(ginCtx, http.StatusInternalServerError, "Failed to successfully run purge")
 	}
-	ginCtx.JSON(
-		http.StatusOK,
-		server_structs.SimpleApiResp{Status: server_structs.RespOK})
+	return httpapi.OK(server_structs.SimpleApiResp{Status: server_structs.RespOK}), nil
 }
 
 // purgeFirstCmd handles the purge_first API command
-func (pc *PersistentCache) purgeFirstCmd(ginCtx *gin.Context) {
+func (pc *PersistentCache) purgeFirstCmd(reqCtx context.Context, _ *struct{}) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	ginCtx := httpapi.GinContext(reqCtx)
 	log.Infoln("Received request to mark object for priority purge")
 	status, verified, err := token.Verify(ginCtx, token.AuthOption{
 		Sources: []token.TokenSource{token.Header},
@@ -1481,45 +1473,33 @@ func (pc *PersistentCache) purgeFirstCmd(ginCtx *gin.Context) {
 		if status == http.StatusOK {
 			status = http.StatusInternalServerError
 		}
-		ginCtx.AbortWithStatusJSON(
-			status,
-			server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: err.Error()})
-		return
+		return nil, abortError(ginCtx, status, err.Error())
 	} else if !verified {
-		ginCtx.AbortWithStatusJSON(
-			http.StatusInternalServerError,
-			server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "Unknown verification error"})
-		return
+		return nil, abortError(ginCtx, http.StatusInternalServerError, "Unknown verification error")
 	}
 
-	var req struct {
-		Path string `json:"path"`
-	}
+	var req purgeFirstRequest
 
 	if err = ginCtx.ShouldBindJSON(&req); err != nil {
 		log.Warningln("Received invalid JSON request")
-		ginCtx.AbortWithStatusJSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed, Msg: "Invalid request format"})
-		return
+		return nil, abortError(ginCtx, http.StatusBadRequest, "Invalid request format")
 	}
 
 	log.Debugf("Request received to mark object for priority purge (path: %s)", req.Path)
 	err = pc.MarkPurgeFirst(req.Path)
 	if err != nil {
 		log.Warningf("Failed to mark object for priority purge (path: %s, error: %v)", req.Path, err)
-		ginCtx.AbortWithStatusJSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed, Msg: err.Error()})
-		return
+		return nil, abortError(ginCtx, http.StatusInternalServerError, err.Error())
 	}
 
 	log.Infof("Successfully marked object for priority purge (path: %s)", req.Path)
-	ginCtx.JSON(http.StatusOK, server_structs.SimpleApiResp{Status: server_structs.RespOK})
+	return httpapi.OK(server_structs.SimpleApiResp{Status: server_structs.RespOK}), nil
 }
 
 // statsCmd returns cache statistics
-func (pc *PersistentCache) statsCmd(ginCtx *gin.Context) {
+func (pc *PersistentCache) statsCmd(context.Context, *struct{}) (*httpapi.Response[PersistentCacheStats], error) {
 	stats := pc.GetStats()
-	ginCtx.JSON(http.StatusOK, stats)
+	return httpapi.OK(stats), nil
 }
 
 // Purge triggers the eviction manager to purge old entries
@@ -1534,7 +1514,8 @@ func (pc *PersistentCache) PurgeToBytes(targetBytes uint64) (uint64, int64, erro
 }
 
 // purgeToTargetCmd handles POST /api/v1.0/cache/purge_to_target
-func (pc *PersistentCache) purgeToTargetCmd(ginCtx *gin.Context) {
+func (pc *PersistentCache) purgeToTargetCmd(reqCtx context.Context, _ *struct{}) (*httpapi.Response[PurgeToTargetResponse], error) {
+	ginCtx := httpapi.GinContext(reqCtx)
 	status, verified, err := token.Verify(ginCtx, token.AuthOption{
 		Sources: []token.TokenSource{token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -1544,36 +1525,26 @@ func (pc *PersistentCache) purgeToTargetCmd(ginCtx *gin.Context) {
 		if status == http.StatusOK {
 			status = http.StatusInternalServerError
 		}
-		ginCtx.AbortWithStatusJSON(status,
-			server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: err.Error()})
-		return
+		return nil, abortError(ginCtx, status, err.Error())
 	} else if !verified {
-		ginCtx.AbortWithStatusJSON(http.StatusInternalServerError,
-			server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "Unknown verification error"})
-		return
+		return nil, abortError(ginCtx, http.StatusInternalServerError, "Unknown verification error")
 	}
 
-	var req struct {
-		TargetBytes uint64 `json:"target_bytes"`
-	}
+	var req purgeToTargetRequest
 	if err := ginCtx.ShouldBindJSON(&req); err != nil || req.TargetBytes == 0 {
-		ginCtx.AbortWithStatusJSON(http.StatusBadRequest,
-			server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "Request must include a non-zero target_bytes field"})
-		return
+		return nil, abortError(ginCtx, http.StatusBadRequest, "Request must include a non-zero target_bytes field")
 	}
 
 	freedBytes, freedObjects, purgeErr := pc.PurgeToBytes(req.TargetBytes)
 	if purgeErr != nil {
-		ginCtx.AbortWithStatusJSON(http.StatusInternalServerError,
-			server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: purgeErr.Error()})
-		return
+		return nil, abortError(ginCtx, http.StatusInternalServerError, purgeErr.Error())
 	}
 
-	ginCtx.JSON(http.StatusOK, gin.H{
-		"status":          "ok",
-		"freed_bytes":     freedBytes,
-		"evicted_objects": freedObjects,
-	})
+	return httpapi.OK(PurgeToTargetResponse{
+		Status:         "ok",
+		FreedBytes:     freedBytes,
+		EvictedObjects: freedObjects,
+	}), nil
 }
 
 // MarkPurgeFirst marks an object to be purged first during next eviction
@@ -1702,19 +1673,19 @@ func (pc *PersistentCache) RegisterCacheHandlers(engine *gin.Engine, directorEna
 	// These are normally registered by pc.Register() for the local cache module,
 	// but the cache server module needs them too. Use NoRoute-safe individual
 	// registrations to avoid conflicts if the local cache module also registers them.
-	engine.GET("/api/v1.0/cache/stats", func(c *gin.Context) { pc.statsCmd(c) })
+	localCacheServerStatsRoute.Mount(engine, pc.statsCmd)
 
 	// Expose purge routes on TCP behind admin auth.  On the Unix socket
 	// (Register method) the same purge handlers are available with only
 	// Localcache_Purge token scope — no admin check.
 	adminPurge := engine.Group("/api/v1.0/cache", web_ui.AuthHandler, web_ui.AdminAuthHandler)
-	adminPurge.POST("/purge", func(c *gin.Context) { pc.purgeCmd(c) })
-	adminPurge.POST("/purge_first", func(c *gin.Context) { pc.purgeFirstCmd(c) })
-	adminPurge.POST("/purge_to_target", func(c *gin.Context) { pc.purgeToTargetCmd(c) })
+	localCacheServerPurgeRoute.Mount(adminPurge, pc.purgeCmd)
+	localCacheServerPurgeFirstRoute.Mount(adminPurge, pc.purgeFirstCmd)
+	localCacheServerPurgeToTargetRoute.Mount(adminPurge, pc.purgeToTargetCmd)
 
 	// Prestage and eviction API — compatible with the xrdhttp-pelican
 	// C++ plugin.
-	engine.GET("/pelican/api/v1.0/prestage", func(c *gin.Context) {
+	localCachePrestageRoute.MountGin(engine, func(c *gin.Context) {
 		pc.prestageHandler(c.Writer, c.Request)
 	})
 	// Eviction modifies state, so POST or DELETE would be the correct HTTP
@@ -1726,27 +1697,27 @@ func (pc *PersistentCache) RegisterCacheHandlers(engine *gin.Engine, directorEna
 	evictHandler := func(c *gin.Context) {
 		pc.evictHandler(c.Writer, c.Request)
 	}
-	engine.GET("/pelican/api/v1.0/evict", evictHandler)
-	engine.POST("/pelican/api/v1.0/evict", evictHandler)
-	engine.DELETE("/pelican/api/v1.0/evict", evictHandler)
+	localCacheEvictGetRoute.MountGin(engine, evictHandler)
+	localCacheEvictPostRoute.MountGin(engine, evictHandler)
+	localCacheEvictDeleteRoute.MountGin(engine, evictHandler)
 	log.Info("Prestage and eviction API registered at /pelican/api/v1.0/{prestage,evict}")
 
 	// Register introspection endpoints behind admin auth.
 	adminIntrospect := engine.Group("/api/v1.0/cache/introspect", web_ui.AuthHandler, web_ui.AdminAuthHandler)
-	adminIntrospect.GET("/list", pc.introspectListHandler)
-	adminIntrospect.GET("/etags", pc.introspectEtagsHandler)
-	adminIntrospect.GET("/metadata", pc.introspectMetadataHandler)
-	adminIntrospect.POST("/verify", pc.introspectVerifyHandler)
-	adminIntrospect.GET("/stats", pc.introspectStatsHandler)
-	adminIntrospect.POST("/disk-usage", pc.introspectDiskUsageHandler)
-	adminIntrospect.POST("/consistency", pc.introspectConsistencyHandler)
+	localCacheIntrospectListRoute.Mount(adminIntrospect, pc.introspectListHandler)
+	localCacheIntrospectEtagsRoute.Mount(adminIntrospect, pc.introspectEtagsHandler)
+	localCacheIntrospectMetadataRoute.Mount(adminIntrospect, pc.introspectMetadataHandler)
+	localCacheIntrospectVerifyRoute.Mount(adminIntrospect, pc.introspectVerifyHandler)
+	localCacheIntrospectStatsRoute.Mount(adminIntrospect, pc.introspectStatsHandler)
+	localCacheIntrospectDiskUsageRoute.Mount(adminIntrospect, pc.introspectDiskUsageHandler)
+	localCacheIntrospectConsistencyRoute.MountGin(adminIntrospect, pc.introspectConsistencyHandler)
 	log.Info("Cache introspection API registered at /api/v1.0/cache/introspect/")
 
 	// Register the destructive chaos/fault-injection endpoint only when
 	// explicitly enabled (Cache.EnableChaosAPI), since it deliberately corrupts
 	// cached data.  It is admin-authenticated like the rest of introspect.
 	if param.Cache_EnableChaosAPI.GetBool() {
-		adminIntrospect.POST("/chaos", pc.introspectChaosHandler)
+		localCacheIntrospectChaosRoute.Mount(adminIntrospect, pc.introspectChaosHandler)
 		chaosAPIEnabled.Set(1)
 		log.Warn("Cache chaos/fault-injection API is ENABLED at /api/v1.0/cache/introspect/chaos (Cache.EnableChaosAPI); this can corrupt cached data and should only be used for testing")
 	} else {
@@ -1759,7 +1730,8 @@ func (pc *PersistentCache) RegisterCacheHandlers(engine *gin.Engine, directorEna
 // introspectListHandler returns a list of cached objects, optionally filtered.
 //
 // GET /api/v1.0/cache/introspect/list?limit=100&pattern=*.bin
-func (pc *PersistentCache) introspectListHandler(c *gin.Context) {
+func (pc *PersistentCache) introspectListHandler(reqCtx context.Context, _ *introspectListInput) (*httpapi.Response[[]ObjectInstance], error) {
+	c := httpapi.GinContext(reqCtx)
 	limitStr := c.DefaultQuery("limit", "100")
 	limit, err := strconv.Atoi(limitStr)
 	if err != nil || limit <= 0 {
@@ -1770,27 +1742,25 @@ func (pc *PersistentCache) introspectListHandler(c *gin.Context) {
 	api := &IntrospectAPIOpen{db: pc.db, storage: pc.storage}
 	instances, listErr := api.ListAllObjects(limit, pattern)
 	if listErr != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": listErr.Error()})
-		return
+		return nil, introspectError(http.StatusInternalServerError, listErr.Error())
 	}
 
-	c.JSON(http.StatusOK, instances)
+	return httpapi.OK(instances), nil
 }
 
 // introspectEtagsHandler returns all cached instances for an object URL.
 //
 // GET /api/v1.0/cache/introspect/etags?url=pelican://...
-func (pc *PersistentCache) introspectEtagsHandler(c *gin.Context) {
+func (pc *PersistentCache) introspectEtagsHandler(reqCtx context.Context, _ *introspectURLInput) (*httpapi.Response[[]ObjectInstance], error) {
+	c := httpapi.GinContext(reqCtx)
 	objectURL := c.Query("url")
 	if objectURL == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "url query parameter is required"})
-		return
+		return nil, introspectError(http.StatusBadRequest, "url query parameter is required")
 	}
 
 	normalized := NormalizePelicanURL(objectURL)
 	if normalized == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid object URL"})
-		return
+		return nil, introspectError(http.StatusBadRequest, "invalid object URL")
 	}
 
 	objectHash := pc.db.ObjectHash(normalized)
@@ -1823,30 +1793,28 @@ func (pc *PersistentCache) introspectEtagsHandler(c *gin.Context) {
 		return nil
 	})
 	if scanErr != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": scanErr.Error()})
-		return
+		return nil, introspectError(http.StatusInternalServerError, scanErr.Error())
 	}
 
-	c.JSON(http.StatusOK, instances)
+	return httpapi.OK(instances), nil
 }
 
 // introspectMetadataHandler returns detailed metadata for a cached object.
 //
 // GET /api/v1.0/cache/introspect/metadata?url=pelican://...&etag=abc&instance=hash
-func (pc *PersistentCache) introspectMetadataHandler(c *gin.Context) {
+func (pc *PersistentCache) introspectMetadataHandler(reqCtx context.Context, _ *introspectInstanceInput) (*httpapi.Response[*ObjectDetails], error) {
+	c := httpapi.GinContext(reqCtx)
 	instanceHashStr := c.Query("instance")
 
 	if instanceHashStr == "" {
 		objectURL := c.Query("url")
 		if objectURL == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "url or instance query parameter is required"})
-			return
+			return nil, introspectError(http.StatusBadRequest, "url or instance query parameter is required")
 		}
 
 		normalized := NormalizePelicanURL(objectURL)
 		if normalized == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid object URL"})
-			return
+			return nil, introspectError(http.StatusBadRequest, "invalid object URL")
 		}
 
 		objectHash := pc.db.ObjectHash(normalized)
@@ -1856,8 +1824,7 @@ func (pc *PersistentCache) introspectMetadataHandler(c *gin.Context) {
 			var err error
 			etag, found, err = pc.db.GetLatestETag(objectHash)
 			if err != nil || !found {
-				c.JSON(http.StatusNotFound, gin.H{"error": "no cached version found for this object"})
-				return
+				return nil, introspectError(http.StatusNotFound, "no cached version found for this object")
 			}
 		}
 		instanceHashStr = string(pc.db.InstanceHash(etag, objectHash))
@@ -1865,13 +1832,11 @@ func (pc *PersistentCache) introspectMetadataHandler(c *gin.Context) {
 
 	hash, err := ParseInstanceHash(instanceHashStr)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
+		return nil, introspectError(http.StatusBadRequest, err.Error())
 	}
 	meta, err := pc.storage.GetMetadata(hash)
 	if err != nil || meta == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "object instance not found"})
-		return
+		return nil, introspectError(http.StatusNotFound, "object instance not found")
 	}
 
 	expires := meta.Expires
@@ -1937,26 +1902,25 @@ func (pc *PersistentCache) introspectMetadataHandler(c *gin.Context) {
 	latestETag, _, _ := pc.db.GetLatestETag(objectHash)
 	details.IsLatest = meta.ETag == latestETag
 
-	c.JSON(http.StatusOK, details)
+	return httpapi.OK(details), nil
 }
 
 // introspectVerifyHandler triggers checksum verification for a cached object.
 //
 // POST /api/v1.0/cache/introspect/verify?url=pelican://...&etag=abc&instance=hash
-func (pc *PersistentCache) introspectVerifyHandler(c *gin.Context) {
+func (pc *PersistentCache) introspectVerifyHandler(reqCtx context.Context, _ *introspectInstanceInput) (*httpapi.Response[*VerificationResult], error) {
+	c := httpapi.GinContext(reqCtx)
 	instanceHashStr := c.Query("instance")
 
 	if instanceHashStr == "" {
 		objectURL := c.Query("url")
 		if objectURL == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "url or instance query parameter is required"})
-			return
+			return nil, introspectError(http.StatusBadRequest, "url or instance query parameter is required")
 		}
 
 		normalized := NormalizePelicanURL(objectURL)
 		if normalized == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid object URL"})
-			return
+			return nil, introspectError(http.StatusBadRequest, "invalid object URL")
 		}
 
 		objectHash := pc.db.ObjectHash(normalized)
@@ -1966,8 +1930,7 @@ func (pc *PersistentCache) introspectVerifyHandler(c *gin.Context) {
 			var err error
 			etag, found, err = pc.db.GetLatestETag(objectHash)
 			if err != nil || !found {
-				c.JSON(http.StatusNotFound, gin.H{"error": "no cached version found for this object"})
-				return
+				return nil, introspectError(http.StatusNotFound, "no cached version found for this object")
 			}
 		}
 		instanceHashStr = string(pc.db.InstanceHash(etag, objectHash))
@@ -1975,13 +1938,11 @@ func (pc *PersistentCache) introspectVerifyHandler(c *gin.Context) {
 
 	hash, err := ParseInstanceHash(instanceHashStr)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
+		return nil, introspectError(http.StatusBadRequest, err.Error())
 	}
 	meta, err := pc.storage.GetMetadata(hash)
 	if err != nil || meta == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "object instance not found"})
-		return
+		return nil, introspectError(http.StatusNotFound, "object instance not found")
 	}
 
 	result := &VerificationResult{InstanceHash: instanceHashStr}
@@ -1990,21 +1951,18 @@ func (pc *PersistentCache) introspectVerifyHandler(c *gin.Context) {
 		complete, completeErr := pc.storage.IsComplete(hash)
 		if completeErr != nil {
 			result.Error = fmt.Sprintf("failed to check completeness: %v", completeErr)
-			c.JSON(http.StatusOK, result)
-			return
+			return httpapi.OK(result), nil
 		}
 		if !complete {
 			result.Error = "object download is not complete, cannot verify"
-			c.JSON(http.StatusOK, result)
-			return
+			return httpapi.OK(result), nil
 		}
 	}
 
 	valid, verifyErr := pc.consistency.VerifyObject(hash)
 	if verifyErr != nil {
 		result.Error = fmt.Sprintf("verification failed: %v", verifyErr)
-		c.JSON(http.StatusOK, result)
-		return
+		return httpapi.OK(result), nil
 	}
 
 	result.Valid = valid
@@ -2018,7 +1976,7 @@ func (pc *PersistentCache) introspectVerifyHandler(c *gin.Context) {
 		}
 	}
 
-	c.JSON(http.StatusOK, result)
+	return httpapi.OK(result), nil
 }
 
 // introspectChaosHandler injects corruption into a cached object for
@@ -2029,15 +1987,15 @@ func (pc *PersistentCache) introspectVerifyHandler(c *gin.Context) {
 //
 //	corrupt:  &block=<n>&bytes=<n>
 //	truncate: &chunk=<n>&drop-bytes=<n>
-func (pc *PersistentCache) introspectChaosHandler(c *gin.Context) {
+func (pc *PersistentCache) introspectChaosHandler(reqCtx context.Context, _ *introspectChaosInput) (*httpapi.Response[*ChaosResult], error) {
+	c := httpapi.GinContext(reqCtx)
 	op := c.Query("op")
 	objectURL := c.Query("url")
 	etag := c.Query("etag")
 	instance := c.Query("instance")
 
 	if objectURL == "" && instance == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "url or instance query parameter is required"})
-		return
+		return nil, introspectError(http.StatusBadRequest, "url or instance query parameter is required")
 	}
 
 	// Parsing helpers that bound each value to its target type's width via the
@@ -2074,38 +2032,32 @@ func (pc *PersistentCache) introspectChaosHandler(c *gin.Context) {
 		var block uint32
 		var nbytes int32
 		if block, err = parseU32("block", 0); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
+			return nil, introspectError(http.StatusBadRequest, err.Error())
 		}
 		if nbytes, err = parseI32("bytes", 0); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
+			return nil, introspectError(http.StatusBadRequest, err.Error())
 		}
 		result, err = injector.CorruptBlock(objectURL, etag, instance, block, int(nbytes))
 	case "truncate":
 		var chunk int32
 		if chunk, err = parseI32("chunk", -1); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
+			return nil, introspectError(http.StatusBadRequest, err.Error())
 		}
 		var drop int64
 		if v := c.Query("drop-bytes"); v != "" {
 			if drop, err = strconv.ParseInt(v, 10, 64); err != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid drop-bytes parameter"})
-				return
+				return nil, introspectError(http.StatusBadRequest, "invalid drop-bytes parameter")
 			}
 		}
 		result, err = injector.TruncateObject(objectURL, etag, instance, int(chunk), drop)
 	default:
-		c.JSON(http.StatusBadRequest, gin.H{"error": "op must be 'corrupt' or 'truncate'"})
-		return
+		return nil, introspectError(http.StatusBadRequest, "op must be 'corrupt' or 'truncate'")
 	}
 
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
+		return nil, introspectError(http.StatusBadRequest, err.Error())
 	}
-	c.JSON(http.StatusOK, result)
+	return httpapi.OK(result), nil
 }
 
 // getBlockSummaryLive computes block status using the live database.
@@ -2211,7 +2163,7 @@ func (pc *PersistentCache) GetCacheStats() (*CacheStats, error) {
 }
 
 // GET /api/v1.0/cache/introspect/stats
-func (pc *PersistentCache) introspectStatsHandler(c *gin.Context) {
+func (pc *PersistentCache) introspectStatsHandler(context.Context, *struct{}) (*httpapi.Response[*CacheStats], error) {
 	stats := &CacheStats{
 		StorageBreakdown: make(map[string]*StorageDirStats),
 	}
@@ -2240,15 +2192,13 @@ func (pc *PersistentCache) introspectStatsHandler(c *gin.Context) {
 		return nil
 	})
 	if scanErr != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": scanErr.Error()})
-		return
+		return nil, introspectError(http.StatusInternalServerError, scanErr.Error())
 	}
 
 	// Inline data size
 	inlineBytes, inlineErr := pc.db.ComputeInlineDataSize()
 	if inlineErr != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": inlineErr.Error()})
-		return
+		return nil, introspectError(http.StatusInternalServerError, inlineErr.Error())
 	}
 	stats.TotalInlineBytes = inlineBytes
 
@@ -2276,13 +2226,13 @@ func (pc *PersistentCache) introspectStatsHandler(c *gin.Context) {
 		}
 	}
 
-	c.JSON(http.StatusOK, stats)
+	return httpapi.OK(stats), nil
 }
 
 // introspectDiskUsageHandler walks storage directories to compute actual disk usage.
 //
 // POST /api/v1.0/cache/introspect/disk-usage
-func (pc *PersistentCache) introspectDiskUsageHandler(c *gin.Context) {
+func (pc *PersistentCache) introspectDiskUsageHandler(context.Context, *struct{}) (*httpapi.Response[*DiskUsageResult], error) {
 	start := time.Now()
 	result := &DiskUsageResult{
 		Directories: make(map[string]*DirDiskStat),
@@ -2312,8 +2262,7 @@ func (pc *PersistentCache) introspectDiskUsageHandler(c *gin.Context) {
 			return nil
 		})
 		if walkErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": walkErr.Error()})
-			return
+			return nil, introspectError(http.StatusInternalServerError, walkErr.Error())
 		}
 
 		result.Directories[dirKey] = ds
@@ -2322,7 +2271,7 @@ func (pc *PersistentCache) introspectDiskUsageHandler(c *gin.Context) {
 	}
 
 	result.Duration = time.Since(start).String()
-	c.JSON(http.StatusOK, result)
+	return httpapi.OK(result), nil
 }
 
 // introspectConsistencyHandler triggers a consistency check and streams

@@ -21,6 +21,7 @@ package issuer
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -182,6 +183,9 @@ func TestAdminCreateClientAPI(t *testing.T) {
 		defer resp.Body.Close()
 
 		assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+		respBody, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.Equal(t, `{"error":"invalid_request","error_description":"Unsupported grant_type: bogus_grant"}`, string(respBody))
 	})
 
 	t.Run("create-empty-grant-types", func(t *testing.T) {
@@ -223,6 +227,9 @@ func TestAdminDeleteClientAPI(t *testing.T) {
 		require.NoError(t, err)
 		defer resp.Body.Close()
 		assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+		respBody, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.Empty(t, respBody)
 	})
 
 	t.Run("delete-nonexistent", func(t *testing.T) {
@@ -231,6 +238,10 @@ func TestAdminDeleteClientAPI(t *testing.T) {
 		require.NoError(t, err)
 		defer resp.Body.Close()
 		assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+		assert.Equal(t, "application/json; charset=utf-8", resp.Header.Get("Content-Type"))
+		respBody, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.Equal(t, `{"error":"not_found","error_description":"Client not found"}`, string(respBody))
 	})
 }
 

@@ -1511,19 +1511,19 @@ func handleAdminDispatch(ctx *gin.Context) {
 
 	switch {
 	case action == "clients" && ctx.Request.Method == http.MethodGet:
-		handleAdminListClients(provider)(ctx)
+		adminListClientsHandler(ctx)
 	case action == "clients" && ctx.Request.Method == http.MethodPost:
-		handleAdminCreateClient(provider)(ctx)
+		adminCreateClientHandler(ctx)
 	case strings.HasPrefix(action, "clients/"):
 		clientID := strings.TrimPrefix(action, "clients/")
 		ctx.Params = append(ctx.Params, gin.Param{Key: "id", Value: clientID})
 		switch ctx.Request.Method {
 		case http.MethodGet:
-			handleAdminGetClient(provider)(ctx)
+			adminGetClientHandler(ctx)
 		case http.MethodPut:
-			handleAdminUpdateClient(provider)(ctx)
+			adminUpdateClientHandler(ctx)
 		case http.MethodDelete:
-			handleAdminDeleteClient(provider)(ctx)
+			adminDeleteClientHandler(ctx)
 		default:
 			ctx.JSON(http.StatusMethodNotAllowed, gin.H{"error": "method_not_allowed"})
 		}
