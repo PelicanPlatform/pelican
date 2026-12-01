@@ -48,18 +48,19 @@ package web_ui
 // stored or named in config is never returned.
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
-	"github.com/gin-gonic/gin"
+	"github.com/danielgtaylor/huma/v2"
 	pkgerrors "github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/api_token"
 	"github.com/pelicanplatform/pelican/database"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
-	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/token_scopes"
 )
 
@@ -307,15 +308,26 @@ func warnNonUsernameAdminEntries() {
 // drives the management UI's "what does this scope imply?"
 // affordance on the grant picker.
 type scopeCatalogEntry struct {
-	Name        token_scopes.TokenScope `json:"name"`
-	Description string                  `json:"description,omitempty"`
+	Name        token_scopes.TokenScope `json:"name" doc:"Machine-readable scope name"`
+	Description string                  `json:"description,omitempty" doc:"Human-readable description of what the scope grants"`
 }
+
+var listScopeCatalogRoute = httpapi.Define[struct{}, httpapi.Response[[]scopeCatalogEntry]](huma.Operation{
+	OperationID: "listScopeCatalog",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/scopes",
+	Tags:        []string{httpapi.TagScopes},
+	Summary:     "List the user-grantable scope catalog",
+	Description: "Returns every scope that may be assigned to a user or group via the management API, with its human-readable description from docs/scopes.yaml. Data-plane and inter-server scopes are intentionally absent.",
+},
+	httpapi.AuthRequired(),
+	httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden))
 
 // handleListScopeCatalog returns the user-grantable scope set. Public
 // to any authenticated caller — knowing what scopes exist isn't
 // sensitive — so the UI can populate its scope-picker without each
 // caller needing admin privileges first.
-func handleListScopeCatalog(ctx *gin.Context) {
+func handleListScopeCatalog(context.Context, *struct{}) (*httpapi.Response[[]scopeCatalogEntry], error) {
 	out := make([]scopeCatalogEntry, 0, len(token_scopes.UserGrantableScopes))
 	for _, s := range token_scopes.UserGrantableScopes {
 		out = append(out, scopeCatalogEntry{
@@ -323,16 +335,29 @@ func handleListScopeCatalog(ctx *gin.Context) {
 			Description: s.Describe(),
 		})
 	}
-	ctx.JSON(http.StatusOK, out)
+	return httpapi.OK(out), nil
 }
+
+var getMyScopesRoute = httpapi.Define[struct{}, httpapi.Response[[]token_scopes.TokenScope]](huma.Operation{
+	OperationID: "getMyScopes",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/me/scopes",
+	Tags:        []string{httpapi.TagScopes},
+	Summary:     "Return the calling user's effective scopes",
+	Description: "Returns the union of every user-grantable scope the caller holds: direct `user_scopes` grants, scopes inherited from group membership (database and OIDC-asserted), and scopes derived from configuration (`Server.UIAdminUsers`, `Server.AdminGroups`, ...). `server.admin` implies `server.user_admin` and `server.collection_admin`.",
+},
+	httpapi.AuthRequired(),
+	httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError),
+	aupForbidden())
 
 // handleGetMyScopes returns the calling user's effective scopes.
 // Self-service surface — the user already knows who they are, so
 // listing their own scopes leaks nothing.
-func handleGetMyScopes(ctx *gin.Context) {
+func handleGetMyScopes(reqCtx context.Context, in *struct{}) (*httpapi.Response[[]token_scopes.TokenScope], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	id := callerID(ctx)
 	if id == "" {
-		return
+		return nil, nil
 	}
 	var groups []string
 	if v, ok := ctx.Get("Groups"); ok {
@@ -346,60 +371,72 @@ func handleGetMyScopes(ctx *gin.Context) {
 		Sub:      ctx.GetString("OIDCSub"),
 		Groups:   groups,
 	}
-	ctx.JSON(http.StatusOK, EffectiveScopesForIdentity(identity))
+	return httpapi.OK(EffectiveScopesForIdentity(identity)), nil
 }
+
+var listUserScopesRoute = httpapi.Define[userIDInput, httpapi.Response[[]database.UserScope]](huma.Operation{
+	OperationID: "listUserScopes",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/users/{id}/scopes",
+	Tags:        []string{httpapi.TagScopes},
+	Summary:     "List a user's direct scope grants (admin)",
+	Description: "Returns the rows in `user_scopes` for the target user, i.e. only scopes granted directly through the management API. Group-derived and config-derived scopes are not included; for the full effective set use GET `/me/scopes` for self.",
+},
+	httpapi.UserAdminRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError),
+	aupForbidden())
 
 // handleListUserScopes returns the DB-stored direct grants for a
 // user. Does NOT include group-derived or config-derived scopes; for
 // the full effective set use EffectiveScopesForIdentity. The split
 // is deliberate: this surface is for editing direct grants, where
 // "what's stored vs. what's evaluated" matters.
-func handleListUserScopes(ctx *gin.Context) {
+func handleListUserScopes(reqCtx context.Context, in *userIDInput) (*httpapi.Response[[]database.UserScope], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "user id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "user id is required")
 	}
 	rows, err := database.ListUserScopes(database.ServerDatabase, id)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to list user scopes",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to list user scopes")
 	}
-	ctx.JSON(http.StatusOK, rows)
+	return httpapi.OK(rows), nil
 }
 
 // scopeMutationReq is the body for POST /users/:id/scopes and
 // POST /groups/:id/scopes.
 type scopeMutationReq struct {
-	Scope string `json:"scope"`
+	Scope string `json:"scope" doc:"Machine-readable scope name from GET /scopes. Required"`
 }
+
+var grantUserScopeRoute = httpapi.Define[userIDInput, struct{}](huma.Operation{
+	OperationID:   "grantUserScope",
+	Method:        http.MethodPost,
+	Path:          "/api/v1.0/users/{id}/scopes",
+	Tags:          []string{httpapi.TagScopes},
+	Summary:       "Grant a scope to a user (system admin only)",
+	Description:   "System administrators only (not user administrators). Adds a row to `user_scopes`. The `scope` value must be in the user-grantable catalog returned by GET `/scopes`; data-plane and inter-server scopes are rejected. Idempotent.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.AdminRequired(),
+	httpapi.RequestBody[scopeMutationReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError),
+	aupForbidden())
 
 // handleGrantUserScope assigns a scope to a user. Admin-walled at the
 // route level. The scope value must be in token_scopes.UserGrantableScopes —
 // the database layer rejects anything else, so a client can't sneak in
 // a data-plane scope.
-func handleGrantUserScope(ctx *gin.Context) {
+func handleGrantUserScope(reqCtx context.Context, in *userIDInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "user id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "user id is required")
 	}
 	var req scopeMutationReq
 	if err := ctx.ShouldBindJSON(&req); err != nil || req.Scope == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "scope is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "scope is required")
 	}
 	authMethod, authMethodID := captureAuthMethod(ctx)
 	creator := database.Creator{
@@ -410,94 +447,100 @@ func handleGrantUserScope(ctx *gin.Context) {
 	err := database.GrantUserScope(database.ServerDatabase, id, token_scopes.TokenScope(req.Scope), creator)
 	if err != nil {
 		if errors.Is(err, database.ErrUngrantableScope) || pkgerrors.Is(err, database.ErrUngrantableScope) {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    err.Error(),
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, err.Error())
 		}
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to grant scope: " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to grant scope: "+err.Error())
 	}
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
+
+var revokeUserScopeRoute = httpapi.Define[userScopeInput, struct{}](huma.Operation{
+	OperationID:   "revokeUserScope",
+	Method:        http.MethodDelete,
+	Path:          "/api/v1.0/users/{id}/scopes/{scope}",
+	Tags:          []string{httpapi.TagScopes},
+	Summary:       "Revoke a direct scope grant from a user (system admin only)",
+	Description:   "System administrators only. Removes the named row from `user_scopes`. Has no effect on scopes the user inherits via group membership or config.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.AdminRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError),
+	aupForbidden())
 
 // handleRevokeUserScope removes a direct user-level scope grant.
 // Has no effect on scopes the user inherits via group membership or
 // config — those are revoked elsewhere (group_scopes endpoint or
 // editing the corresponding param).
-func handleRevokeUserScope(ctx *gin.Context) {
+func handleRevokeUserScope(reqCtx context.Context, in *userScopeInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	id := ctx.Param("id")
 	scope := ctx.Param("scope")
 	if id == "" || scope == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "user id and scope are required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "user id and scope are required")
 	}
 	err := database.RevokeUserScope(database.ServerDatabase, id, token_scopes.TokenScope(scope))
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "scope was not directly granted to this user",
-			})
-			return
+			return nil, httpapi.Error(http.StatusNotFound, "scope was not directly granted to this user")
 		}
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to revoke scope",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to revoke scope")
 	}
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
+var listGroupScopesRoute = httpapi.Define[groupIDInput, httpapi.Response[[]database.GroupScope]](huma.Operation{
+	OperationID: "listGroupScopes",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/groups/{id}/scopes",
+	Tags:        []string{httpapi.TagScopes},
+	Summary:     "List a group's direct scope grants",
+	Description: "Returns the rows in `group_scopes` for the target group. Any authenticated caller may read the list; group visibility is not checked. Granting and revoking is system-admin-only (see POST/DELETE).",
+},
+	httpapi.AuthRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError),
+	aupForbidden())
+
 // handleListGroupScopes mirrors handleListUserScopes for groups.
-func handleListGroupScopes(ctx *gin.Context) {
+func handleListGroupScopes(reqCtx context.Context, in *groupIDInput) (*httpapi.Response[[]database.GroupScope], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "group id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "group id is required")
 	}
 	rows, err := database.ListGroupScopes(database.ServerDatabase, id)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to list group scopes",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to list group scopes")
 	}
-	ctx.JSON(http.StatusOK, rows)
+	return httpapi.OK(rows), nil
 }
+
+var grantGroupScopeRoute = httpapi.Define[groupIDInput, struct{}](huma.Operation{
+	OperationID:   "grantGroupScope",
+	Method:        http.MethodPost,
+	Path:          "/api/v1.0/groups/{id}/scopes",
+	Tags:          []string{httpapi.TagScopes},
+	Summary:       "Grant a scope to a group (system admin only)",
+	Description:   "System administrators only (not user administrators). Granting a management scope to a group transitively grants it to every member of the group, so only system administrators may make this change. The `scope` value must be in the user-grantable catalog returned by GET `/scopes`. Idempotent.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.AdminRequired(),
+	httpapi.RequestBody[scopeMutationReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError),
+	aupForbidden())
 
 // handleGrantGroupScope assigns a scope to a group. System-admin-only
 // at the route level: granting Server_Admin (or any management
 // scope) to a group lets every member of that group act as an admin,
 // so the privilege boundary has to be tight.
-func handleGrantGroupScope(ctx *gin.Context) {
+func handleGrantGroupScope(reqCtx context.Context, in *groupIDInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "group id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "group id is required")
 	}
 	var req scopeMutationReq
 	if err := ctx.ShouldBindJSON(&req); err != nil || req.Scope == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "scope is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "scope is required")
 	}
 	authMethod, authMethodID := captureAuthMethod(ctx)
 	creator := database.Creator{
@@ -508,46 +551,40 @@ func handleGrantGroupScope(ctx *gin.Context) {
 	err := database.GrantGroupScope(database.ServerDatabase, id, token_scopes.TokenScope(req.Scope), creator)
 	if err != nil {
 		if errors.Is(err, database.ErrUngrantableScope) || pkgerrors.Is(err, database.ErrUngrantableScope) {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    err.Error(),
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, err.Error())
 		}
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to grant scope: " + err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to grant scope: "+err.Error())
 	}
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
+var revokeGroupScopeRoute = httpapi.Define[groupScopeInput, struct{}](huma.Operation{
+	OperationID:   "revokeGroupScope",
+	Method:        http.MethodDelete,
+	Path:          "/api/v1.0/groups/{id}/scopes/{scope}",
+	Tags:          []string{httpapi.TagScopes},
+	Summary:       "Revoke a scope grant from a group (system admin only)",
+	Description:   "System administrators only. Removes the named row from `group_scopes`; the scope is no longer inherited by group members.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.AdminRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError),
+	aupForbidden())
+
 // handleRevokeGroupScope removes a group-level scope grant.
-func handleRevokeGroupScope(ctx *gin.Context) {
+func handleRevokeGroupScope(reqCtx context.Context, in *groupScopeInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	id := ctx.Param("id")
 	scope := ctx.Param("scope")
 	if id == "" || scope == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "group id and scope are required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "group id and scope are required")
 	}
 	err := database.RevokeGroupScope(database.ServerDatabase, id, token_scopes.TokenScope(scope))
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "scope was not granted to this group",
-			})
-			return
+			return nil, httpapi.Error(http.StatusNotFound, "scope was not granted to this group")
 		}
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to revoke scope",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to revoke scope")
 	}
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }

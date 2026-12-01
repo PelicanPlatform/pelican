@@ -19,16 +19,18 @@
 package web_ui
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"time"
 
-	"github.com/gin-gonic/gin"
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/database"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 )
@@ -38,8 +40,22 @@ import (
 // default tracks Server.GroupInviteLinkExpiration so the operator only
 // needs to configure one timeout.
 type passwordInviteCreateReq struct {
-	ExpiresIn string `json:"expiresIn"`
+	ExpiresIn string `json:"expiresIn" doc:"Optional Go duration string (e.g. \"24h\"). Defaults to Server.GroupInviteLinkExpiration (168h fallback)"`
 }
+
+var createPasswordInviteRoute = httpapi.Define[userIDInput, httpapi.Response[InviteLinkCreatedResponse]](huma.Operation{
+	OperationID:   "createPasswordInvite",
+	Method:        http.MethodPost,
+	Path:          "/api/v1.0/users/{id}/password-invite",
+	Tags:          []string{httpapi.TagUsers},
+	Summary:       "Mint a single-use password-set invite for a user",
+	Description:   "Generates a single-use, time-bounded link the holder can follow to set the user's password. The plaintext token is in the response's `inviteToken` field and is shown only once; the server stores only a hash.\n\nAdministrators do not set passwords directly: the user picks their own when they redeem the link. User administrators may mint these for non-system-admin users; only system administrators may mint them for system administrators. The request body is optional.",
+	DefaultStatus: http.StatusCreated,
+},
+	httpapi.UserAdminRequired(),
+	httpapi.RequestBody[passwordInviteCreateReq](false),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError),
+	aupForbidden())
 
 // handleCreatePasswordInvite mints a single-use password-set link for a
 // user and returns its plaintext token (shown exactly once). The admin
@@ -50,22 +66,15 @@ type passwordInviteCreateReq struct {
 // handler doesn't repeat the check. We also accept user-administrators
 // here so a user-admin can onboard non-privileged accounts without going
 // through a system admin.
-func handleCreatePasswordInvite(ctx *gin.Context) {
+func handleCreatePasswordInvite(reqCtx context.Context, in *userIDInput) (*httpapi.Response[InviteLinkCreatedResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "user id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "user id is required")
 	}
 	caller, callerID, callerGroups, err := GetUserGroups(ctx)
 	if err != nil || callerID == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify caller",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify caller")
 	}
 	identity := UserIdentity{
 		Username: caller,
@@ -76,21 +85,13 @@ func handleCreatePasswordInvite(ctx *gin.Context) {
 	isAdmin, _ := CheckAdmin(identity)
 	isUserAdmin, _ := CheckUserAdmin(identity)
 	if !isAdmin && !isUserAdmin {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "you do not have permission to create password invites",
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "you do not have permission to create password invites")
 	}
 	// User admins must not be able to mint setup links for system admins —
 	// otherwise a user admin could effectively claim a system admin
 	// account. Only system admins may do that.
 	if mustRefuse, why := MustTreatAsSystemAdmin(database.ServerDatabase, id); !isAdmin && mustRefuse {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "cannot mint a password invite for this account: " + why,
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "cannot mint a password invite for this account: "+why)
 	}
 
 	var req passwordInviteCreateReq
@@ -104,11 +105,7 @@ func handleCreatePasswordInvite(ctx *gin.Context) {
 	if req.ExpiresIn != "" {
 		parsed, perr := time.ParseDuration(req.ExpiresIn)
 		if perr != nil {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("invalid expiresIn duration: %v", perr),
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("invalid expiresIn duration: %v", perr))
 		}
 		expDuration = parsed
 	}
@@ -120,50 +117,43 @@ func handleCreatePasswordInvite(ctx *gin.Context) {
 	)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "user not found",
-			})
-			return
+			return nil, httpapi.Error(http.StatusNotFound, "user not found")
 		}
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to create password invite: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to create password invite: %v", err))
 	}
-	type response struct {
-		database.GroupInviteLink
-		InviteToken string `json:"inviteToken"`
-	}
-	ctx.JSON(http.StatusCreated, response{
+	return httpapi.OK(InviteLinkCreatedResponse{
 		GroupInviteLink: *link,
 		InviteToken:     plainToken,
-	})
+	}), nil
 }
+
+var listPasswordInvitesRoute = httpapi.Define[userIDInput, httpapi.Response[[]database.GroupInviteLink]](huma.Operation{
+	OperationID: "listPasswordInvites",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/users/{id}/password-invites",
+	Tags:        []string{httpapi.TagUsers},
+	Summary:     "List password-set invites targeting a user",
+	Description: "Returns every password invite, live and historical, that targets this user. Plaintext tokens are not included (they are only available at creation time).",
+},
+	httpapi.UserAdminRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError),
+	aupForbidden())
 
 // handleListPasswordInvites returns every password invite (live or
 // historical, including redeemed/revoked) targeting a given user. Used by
 // the admin UI to surface "this user already has 2 outstanding setup
 // links" so admins don't keep minting new ones uncontrolled.
-func handleListPasswordInvites(ctx *gin.Context) {
+func handleListPasswordInvites(reqCtx context.Context, in *userIDInput) (*httpapi.Response[[]database.GroupInviteLink], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "user id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "user id is required")
 	}
 	links, err := database.ListPasswordInvitesForUser(database.ServerDatabase, id)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to list password invites: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to list password invites: %v", err))
 	}
-	ctx.JSON(http.StatusOK, links)
+	return httpapi.OK(links), nil
 }
 
 // inviteInfoResp is the safe-for-public projection of an invite link:
@@ -202,6 +192,16 @@ type inviteInfoResp struct {
 	RegistrationSiteName string `json:"registrationSiteName,omitempty"`
 }
 
+var getInviteInfoRoute = httpapi.Define[inviteInfoInput, httpapi.Response[inviteInfoResp]](huma.Operation{
+	OperationID: "getInviteInfo",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/invites/info",
+	Tags:        []string{httpapi.TagInvites},
+	Summary:     "Probe an invite token without consuming it",
+	Description: "Returns metadata about an invite link so the redemption UI can render the right form (password entry vs. confirm-join). No authentication; the token in the query string is the credential. Group invites also carry the group's name and display name, collection-ownership invites the collection's ID, name and namespace, and registration-ownership invites the registration's ID, prefix and site name. The creator and target user are never included.\n\n404 covers every \"not redeemable\" case (unknown token, expired, revoked, already used) without distinguishing them, so tokens cannot be enumerated.",
+},
+	httpapi.Errors(http.StatusBadRequest, http.StatusNotFound))
+
 // handleGetInviteInfo lets the redemption UI peek at a token *without*
 // consuming it: it returns the kind and expiration so the page can
 // render a password form (for password invites) or a join-this-group
@@ -213,24 +213,17 @@ type inviteInfoResp struct {
 // display name ARE included for group-kind invites — without them the
 // confirm-join UI can only say "some group" and the user has no way to
 // tell which group the invite refers to before clicking Accept.
-func handleGetInviteInfo(ctx *gin.Context) {
+func handleGetInviteInfo(reqCtx context.Context, in *inviteInfoInput) (*httpapi.Response[inviteInfoResp], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	tok := ctx.Query("token")
 	if tok == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "token query parameter is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "token query parameter is required")
 	}
 	link, err := database.LookupInviteLinkByToken(database.ServerDatabase, tok)
 	if err != nil {
 		// Always 404 — don't distinguish "expired" from "wrong token";
 		// the difference would let an attacker probe for valid tokens.
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "invite not found",
-		})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "invite not found")
 	}
 	resp := inviteInfoResp{
 		Kind:        link.Kind,
@@ -273,56 +266,65 @@ func handleGetInviteInfo(ctx *gin.Context) {
 			resp.RegistrationSiteName = reg.AdminMetadata.SiteName
 		}
 	}
-	ctx.JSON(http.StatusOK, resp)
+	return httpapi.OK(resp), nil
 }
 
 // passwordRedeemReq is the body for POST /invites/redeem/password.
 type passwordRedeemReq struct {
-	Token    string `json:"token"`
-	Password string `json:"password"`
+	Token    string `json:"token" doc:"Plaintext invite token from the link. Required"`
+	Password string `json:"password" doc:"New password, at least 8 characters"`
 }
+
+var redeemPasswordInviteRoute = httpapi.Define[struct{}, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "redeemPasswordInvite",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/invites/redeem/password",
+	Tags:        []string{httpapi.TagInvites},
+	Summary:     "Redeem a password-set invite (no authentication)",
+	Description: "Sets the password for the user the invite link was minted for. No authentication on this endpoint by design: possession of the (single-use, time-bounded) token is the credential. This lets administrators onboard local accounts without ever knowing the chosen password.\n\nThe server enforces a minimum password length of 8. A successful redemption marks the link consumed.",
+},
+	httpapi.RequestBody[passwordRedeemReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusNotFound))
 
 // handleRedeemPasswordInvite consumes a password-set token and applies the
 // supplied password to the link's target user. There is no auth on this
 // endpoint by design — the token is the credential. We *do* require some
 // minimum password length so the user doesn't end up with a one-character
 // password through this flow.
-func handleRedeemPasswordInvite(ctx *gin.Context) {
+func handleRedeemPasswordInvite(reqCtx context.Context, in *struct{}) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	var req passwordRedeemReq
 	if err := ctx.ShouldBindJSON(&req); err != nil || req.Token == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "token and password are required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "token and password are required")
 	}
 	if len(req.Password) < 8 {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "password must be at least 8 characters",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "password must be at least 8 characters")
 	}
 	if _, err := database.RedeemPasswordInviteLink(database.ServerDatabase, req.Token, req.Password); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "invite not found, expired, or already used",
-			})
-			return
+			return nil, httpapi.Error(http.StatusNotFound, "invite not found, expired, or already used")
 		}
 		log.Warningf("Password invite redemption failed: %v", err)
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, err.Error())
 	}
-	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
+	return httpapi.OK(server_structs.SimpleApiResp{
 		Status: server_structs.RespOK,
 		Msg:    "Password set; you may now log in with your new password",
-	})
+	}), nil
 }
+
+var clearUserPasswordRoute = httpapi.Define[userIDInput, struct{}](huma.Operation{
+	OperationID:   "clearUserPassword",
+	Method:        http.MethodDelete,
+	Path:          "/api/v1.0/users/{id}/password",
+	Tags:          []string{httpapi.TagUsers},
+	Summary:       "Clear a user's local password (admin)",
+	Description:   "Wipes the password hash for the target user, disabling username/password login for that account. To re-enable password login, mint a fresh password-set invite via POST `/users/{id}/password-invite`. User administrators cannot clear a system administrator's password.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.UserAdminRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError),
+	aupForbidden())
 
 // handleClearUserPassword wipes a user's local password hash, disabling
 // password login for that account without ever revealing the password.
@@ -336,22 +338,15 @@ func handleRedeemPasswordInvite(ctx *gin.Context) {
 //
 // Authorization mirrors handleCreatePasswordInvite: system admins or
 // user admins; user admins cannot clear a system admin's password.
-func handleClearUserPassword(ctx *gin.Context) {
+func handleClearUserPassword(reqCtx context.Context, in *userIDInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "user id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "user id is required")
 	}
 	caller, callerID, callerGroups, err := GetUserGroups(ctx)
 	if err != nil || callerID == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify caller",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify caller")
 	}
 	identity := UserIdentity{
 		Username: caller,
@@ -362,34 +357,18 @@ func handleClearUserPassword(ctx *gin.Context) {
 	isAdmin, _ := CheckAdmin(identity)
 	isUserAdmin, _ := CheckUserAdmin(identity)
 	if !isAdmin && !isUserAdmin {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "you do not have permission to clear passwords",
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "you do not have permission to clear passwords")
 	}
 	if mustRefuse, why := MustTreatAsSystemAdmin(database.ServerDatabase, id); !isAdmin && mustRefuse {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "cannot clear this account's password: " + why,
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "cannot clear this account's password: "+why)
 	}
 
 	if err := database.SetUserPassword(database.ServerDatabase, id, ""); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "user not found",
-			})
-			return
+			return nil, httpapi.Error(http.StatusNotFound, "user not found")
 		}
 		log.Warningf("Failed to clear password for user %s: %v", id, err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to clear password: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to clear password: %v", err))
 	}
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }

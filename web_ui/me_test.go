@@ -106,7 +106,7 @@ func TestHandleUpdateMyPassword(t *testing.T) {
 		withMyPasswordTestDB(t)
 		seedUser(t, "u-noPW", "alice", "")
 		body := []byte(`{"currentPassword":"x","newPassword":"newSecret123"}`)
-		w := invokeWithCaller(handleUpdateMyPassword, "u-noPW", http.MethodPut, "/me/password", body)
+		w := invokeWithCaller(updateMyPasswordRoute.GinHandler(handleUpdateMyPassword), "u-noPW", http.MethodPut, "/me/password", body)
 		assert.Equal(t, http.StatusForbidden, w.Code, "body: %s", w.Body.String())
 		assert.Contains(t, w.Body.String(), "no local password is set",
 			"users without a password must be told to use the admin-invite path, not have a quiet path to create one here")
@@ -116,7 +116,7 @@ func TestHandleUpdateMyPassword(t *testing.T) {
 		withMyPasswordTestDB(t)
 		seedUser(t, "u-bob", "bob", "correct-pw")
 		body := []byte(`{"currentPassword":"wrong","newPassword":"newSecret123"}`)
-		w := invokeWithCaller(handleUpdateMyPassword, "u-bob", http.MethodPut, "/me/password", body)
+		w := invokeWithCaller(updateMyPasswordRoute.GinHandler(handleUpdateMyPassword), "u-bob", http.MethodPut, "/me/password", body)
 		assert.Equal(t, http.StatusForbidden, w.Code)
 		assert.Contains(t, w.Body.String(), "current password is incorrect")
 	})
@@ -126,7 +126,7 @@ func TestHandleUpdateMyPassword(t *testing.T) {
 		seedUser(t, "u-carol", "carol", "old-pw-123")
 		// Missing newPassword.
 		body := []byte(`{"currentPassword":"old-pw-123"}`)
-		w := invokeWithCaller(handleUpdateMyPassword, "u-carol", http.MethodPut, "/me/password", body)
+		w := invokeWithCaller(updateMyPasswordRoute.GinHandler(handleUpdateMyPassword), "u-carol", http.MethodPut, "/me/password", body)
 		assert.Equal(t, http.StatusBadRequest, w.Code)
 		assert.Contains(t, w.Body.String(), "currentPassword and newPassword are required")
 	})
@@ -136,7 +136,7 @@ func TestHandleUpdateMyPassword(t *testing.T) {
 		body := []byte(`{"currentPassword":"x","newPassword":"y"}`)
 		// userID = "" → callerID() short-circuits before reaching
 		// any password code.
-		w := invokeWithCaller(handleUpdateMyPassword, "", http.MethodPut, "/me/password", body)
+		w := invokeWithCaller(updateMyPasswordRoute.GinHandler(handleUpdateMyPassword), "", http.MethodPut, "/me/password", body)
 		assert.Equal(t, http.StatusInternalServerError, w.Code)
 	})
 
@@ -144,7 +144,7 @@ func TestHandleUpdateMyPassword(t *testing.T) {
 		withMyPasswordTestDB(t)
 		seedUser(t, "u-dan", "dan", "old-pw-123")
 		body := []byte(`{"currentPassword":"old-pw-123","newPassword":"newSecret123"}`)
-		w := invokeWithCaller(handleUpdateMyPassword, "u-dan", http.MethodPut, "/me/password", body)
+		w := invokeWithCaller(updateMyPasswordRoute.GinHandler(handleUpdateMyPassword), "u-dan", http.MethodPut, "/me/password", body)
 		assert.Equal(t, http.StatusNoContent, w.Code, "body: %s", w.Body.String())
 
 		// The new password must verify; the old one must not. (Both
@@ -175,7 +175,7 @@ func TestHandleClearMyPassword(t *testing.T) {
 	t.Run("refused when caller has no password", func(t *testing.T) {
 		withMyPasswordTestDB(t)
 		seedUser(t, "u-eve", "eve", "")
-		w := invokeWithCaller(handleClearMyPassword, "u-eve", http.MethodDelete, "/me/password", nil)
+		w := invokeWithCaller(clearMyPasswordRoute.GinHandler(handleClearMyPassword), "u-eve", http.MethodDelete, "/me/password", nil)
 		assert.Equal(t, http.StatusForbidden, w.Code)
 		assert.Contains(t, w.Body.String(), "no local password is set")
 	})
@@ -183,7 +183,7 @@ func TestHandleClearMyPassword(t *testing.T) {
 	t.Run("clears an existing password", func(t *testing.T) {
 		withMyPasswordTestDB(t)
 		seedUser(t, "u-frank", "frank", "old-pw-123")
-		w := invokeWithCaller(handleClearMyPassword, "u-frank", http.MethodDelete, "/me/password", nil)
+		w := invokeWithCaller(clearMyPasswordRoute.GinHandler(handleClearMyPassword), "u-frank", http.MethodDelete, "/me/password", nil)
 		assert.Equal(t, http.StatusNoContent, w.Code, "body: %s", w.Body.String())
 
 		// After clear, login with the OLD password must fail. There's
@@ -194,7 +194,7 @@ func TestHandleClearMyPassword(t *testing.T) {
 
 	t.Run("aborts with 500 when caller has no UserId", func(t *testing.T) {
 		withMyPasswordTestDB(t)
-		w := invokeWithCaller(handleClearMyPassword, "", http.MethodDelete, "/me/password", nil)
+		w := invokeWithCaller(clearMyPasswordRoute.GinHandler(handleClearMyPassword), "", http.MethodDelete, "/me/password", nil)
 		assert.Equal(t, http.StatusInternalServerError, w.Code)
 	})
 }
