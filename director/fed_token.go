@@ -19,15 +19,18 @@
 package director
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/token"
@@ -147,15 +150,31 @@ func createFedTok(ginCtx *gin.Context, rInfo requestInfo) (tok string, err error
 	return
 }
 
-func getFedToken(ginCtx *gin.Context) {
+// directorGetFedTokenInput documents the query of GET /getFedToken; the
+// handler reads the request parameters itself.
+type directorGetFedTokenInput struct {
+	Host  string `query:"host" doc:"The hostname of the requesting server. Required, exactly once"`
+	SType string `query:"sType" doc:"The type of the requesting server: Cache or Origin. Required, exactly once"`
+	Authz string `query:"authz" doc:"The server's advertise token. May be passed in the Authorization header instead"`
+}
+
+var directorGetFedTokenRoute = httpapi.Define[directorGetFedTokenInput, httpapi.Response[server_structs.TokenResponse]](huma.Operation{
+	OperationID: "directorGetFedToken",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/director/getFedToken",
+	Tags:        []string{httpapi.TagDirector},
+	Summary:     "Get a token signed by the federation's issuer",
+	Description: "Issues a federation token to an origin or cache that proves, with an advertise token for its registry prefix, that it belongs to the federation. " +
+		"The token grants read access to the prefixes the registry allows the server to serve (all prefixes if it has no restriction). " +
+		"`error` is always empty.",
+}, httpapi.Errors(http.StatusForbidden, http.StatusInternalServerError))
+
+func getFedToken(reqCtx context.Context, _ *directorGetFedTokenInput) (*httpapi.Response[server_structs.TokenResponse], error) {
+	ginCtx := httpapi.GinContext(reqCtx)
 	rInfo, err := validateFedTokRequest(ginCtx)
 	if err != nil {
 		log.Debugf("Error validating incoming request: %s", err)
-		ginCtx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, err.Error())
 	}
 
 	// Validate the token by talking to the Registry. Note that server type has already been validated
@@ -171,43 +190,27 @@ func getFedToken(ginCtx *gin.Context) {
 	if ok, err := verifyAdvertiseToken(ginCtx, rInfo.Tok, registryPrefix); err != nil {
 		if errors.Is(err, adminApprovalErr) {
 			log.Debugf("Host '%s' has not been approved by an administrator", rInfo.Host)
-			ginCtx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Host '%s' has not been approved by an administrator", rInfo.Host),
-			})
-			return
+			return nil, httpapi.Error(http.StatusForbidden, fmt.Sprintf("Host '%s' has not been approved by an administrator", rInfo.Host))
 		}
 
 		// An otherwise unexpected error occurred
 		log.Warningf("Failed to verify advertise token from host '%s': %v", rInfo.Host, err)
-		ginCtx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to verify advertise token",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to verify advertise token")
 	} else if !ok {
 		// We read the token, but we don't like it
 		log.Debugf("Advertise token from host '%s' was rejected", rInfo.Host)
-		ginCtx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "The provided advertise token was rejected",
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "The provided advertise token was rejected")
 	}
 
 	// We've validated the incoming token and decided to issue the federation token
 	tok, err := createFedTok(ginCtx, rInfo)
 	if err != nil {
 		log.Warningf("Failed to create federation token for host '%s': %v", rInfo.Host, err)
-		ginCtx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Attempted to create federation token but failed unexpectedly",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Attempted to create federation token but failed unexpectedly")
 	}
 
 	// Respond with the token
-	ginCtx.JSON(http.StatusOK, server_structs.TokenResponse{
+	return httpapi.OK(server_structs.TokenResponse{
 		AccessToken: tok,
-	})
+	}), nil
 }

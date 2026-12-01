@@ -26,29 +26,71 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/gin-gonic/gin"
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/utils"
 )
 
 type RegisteredPrefixUpdate struct {
-	ClientNonce             string `json:"client_nonce"`
-	ClientPayload           string `json:"client_payload"`
-	ClientSignature         string `json:"client_signature"`
-	KeyUpdateAuthzSignature string `json:"key_update_authz_signature"`
-	MatchedKeyId            string `json:"matched_key_id"`
+	ClientNonce             string `json:"client_nonce" doc:"The client's nonce for the key-sign challenge"`
+	ClientPayload           string `json:"client_payload" doc:"The hex-encoded payload the client signed (client nonce followed by server nonce)"`
+	ClientSignature         string `json:"client_signature" doc:"The hex-encoded signature of the client payload, made with the client's active key"`
+	KeyUpdateAuthzSignature string `json:"key_update_authz_signature" doc:"The hex-encoded signature of the client payload, made with the key matching matched_key_id"`
+	MatchedKeyId            string `json:"matched_key_id" doc:"The ID of a currently registered key that the client holds"`
 
-	ServerNonce     string `json:"server_nonce"`
-	ServerPayload   string `json:"server_payload"`
-	ServerSignature string `json:"server_signature"`
+	ServerNonce     string `json:"server_nonce" doc:"The server nonce returned by the challenge's first step"`
+	ServerPayload   string `json:"server_payload" doc:"The hex-encoded server payload returned by the challenge's first step"`
+	ServerSignature string `json:"server_signature" doc:"The hex-encoded server signature returned by the challenge's first step"`
 
-	Pubkey     json.RawMessage `json:"pubkey"`
-	AllPubkeys json.RawMessage `json:"all_pubkeys"`
-	Prefixes   []string        `json:"prefixes"`
+	Pubkey     json.RawMessage `json:"pubkey" doc:"The client's active public key, as a JWK Set"`
+	AllPubkeys json.RawMessage `json:"all_pubkeys" doc:"All of the client's current public keys, as a JWK Set; they replace the registered keys"`
+	Prefixes   []string        `json:"prefixes" doc:"The registered prefixes whose keys to update"`
+}
+
+// namespacesPubKeyUpdateResponse is the success body of
+// POST /api/v1.0/registry/updateNamespacesPubKey. It replaces maps, so the
+// fields are in JSON key order and a field is present exactly when the map
+// had the key.
+type namespacesPubKeyUpdateResponse struct {
+	ClientNonce     *string            `json:"client_nonce,omitempty" doc:"First step: the client nonce, echoed back"`
+	Message         *string            `json:"message,omitempty" doc:"Second step: the outcome of the update"`
+	RegisteredKeys  *map[string]string `json:"registered_keys,omitempty" doc:"First step: the currently registered JWK Set of each requested prefix"`
+	ServerNonce     *string            `json:"server_nonce,omitempty" doc:"First step: the server nonce"`
+	ServerPayload   *string            `json:"server_payload,omitempty" doc:"First step: the hex-encoded server payload"`
+	ServerSignature *string            `json:"server_signature,omitempty" doc:"First step: the hex-encoded signature of the server payload"`
+}
+
+// newNamespacesPubKeyUpdateResponse converts a key-sign challenge result to
+// the documented response type.
+func newNamespacesPubKeyUpdateResponse(m map[string]interface{}) *namespacesPubKeyUpdateResponse {
+	if m == nil {
+		return nil
+	}
+	str := func(key string) *string {
+		v, ok := m[key]
+		if !ok {
+			return nil
+		}
+		s := v.(string)
+		return &s
+	}
+	res := &namespacesPubKeyUpdateResponse{
+		ClientNonce:     str("client_nonce"),
+		Message:         str("message"),
+		ServerNonce:     str("server_nonce"),
+		ServerPayload:   str("server_payload"),
+		ServerSignature: str("server_signature"),
+	}
+	if v, ok := m["registered_keys"]; ok {
+		keys := v.(map[string]string)
+		res.RegisteredKeys = &keys
+	}
+	return res
 }
 
 // Generate server nonce for key-sign challenge when updating the public key of registered namespace(s)
@@ -259,42 +301,44 @@ func updateNsKeySignChallenge(data *RegisteredPrefixUpdate) (map[string]interfac
 	}
 }
 
-func updateNamespacesPubKey(ctx *gin.Context) {
+var registryUpdateNamespacesPubKeyRoute = httpapi.Define[struct{}, httpapi.Response[*namespacesPubKeyUpdateResponse]](huma.Operation{
+	OperationID: "registryUpdateNamespacesPubKey",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/registry/updateNamespacesPubKey",
+	Tags:        []string{httpapi.TagRegistry},
+	Summary:     "Replace the public keys of registered prefixes",
+	Description: "Used by origins to update the registered keys of their prefixes after a key rotation. It is a two-step key-sign challenge: " +
+		"a request with only `client_nonce` (and `prefixes`) returns the server nonce, payload and signature together with the registered keys; " +
+		"a second request with both nonces, payloads and signatures, proving possession of a registered key (`matched_key_id`), " +
+		"replaces the registered keys with `all_pubkeys` and returns `message`.",
+}, httpapi.RequestBody[RegisteredPrefixUpdate](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusForbidden, http.StatusInternalServerError))
+
+func updateNamespacesPubKey(reqCtx context.Context, _ *struct{}) (*httpapi.Response[*namespacesPubKeyUpdateResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 
 	var reqData RegisteredPrefixUpdate
 	if err := ctx.BindJSON(&reqData); err != nil {
 		log.Errorln("Bad request: ", err)
+		// BindJSON has already sent the 400 status, so this is written
+		// through Gin to keep the response exactly as it was.
 		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprint("Bad Request: ", err.Error())})
-		return
+		return nil, nil
 	}
 
 	res, err := updateNsKeySignChallenge(&reqData)
 	if err != nil {
 		if errors.As(err, &permissionDeniedError{}) {
-			ctx.JSON(http.StatusForbidden,
-				server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    fmt.Sprintf("You don't have permission to update the registered public key of the prefix: %v", err),
-				})
-			return
+			return nil, httpapi.Error(http.StatusForbidden, fmt.Sprintf("You don't have permission to update the registered public key of the prefix: %v", err))
 		} else if errors.As(err, &badRequestError{}) {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Bad request for key-sign challenge: %v", err),
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Bad request for key-sign challenge: %v", err))
 		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Server encountered an error during key-sign challenge: %v", err),
-			})
 			log.Warningf("Failed to complete key sign challenge without identity requirement: %v", err)
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Server encountered an error during key-sign challenge: %v", err))
 		}
 	} else {
-		ctx.JSON(http.StatusOK, res)
-		return
+		return httpapi.OK(newNamespacesPubKeyUpdateResponse(res)), nil
 	}
 }

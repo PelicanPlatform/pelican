@@ -96,7 +96,7 @@ func TestListNamespaces(t *testing.T) {
 
 	router := gin.Default()
 
-	router.GET("/namespaces", listNamespaces)
+	router.GET("/namespaces", registryListNamespacesRoute.GinHandler(listNamespaces))
 
 	tests := []struct {
 		description  string
@@ -401,11 +401,11 @@ func TestListNamespacesForUser(t *testing.T) {
 				router.GET("/namespaces/user", func(ctx *gin.Context) {
 					ctx.Set("User", "mockUser")
 					ctx.Set("UserId", "u-mock-id")
-				}, listNamespacesForUser)
+				}, registryListUserNamespacesRoute.GinHandler(listNamespacesForUser))
 				router.ServeHTTP(w, req)
 			} else {
 				router := gin.Default()
-				router.GET("/namespaces/user", listNamespacesForUser)
+				router.GET("/namespaces/user", registryListUserNamespacesRoute.GinHandler(listNamespacesForUser))
 				router.ServeHTTP(w, req)
 			}
 
@@ -541,11 +541,11 @@ func TestGetNamespace(t *testing.T) {
 					} else if tc.userName == "randomUser" {
 						ctx.Set("UserId", "u-random-id")
 					}
-				}, getNamespace)
+				}, registryGetNamespaceRoute.GinHandler(getNamespace))
 				router.ServeHTTP(w, req)
 			} else {
 				router := gin.Default()
-				router.GET("/test/:id", getNamespace)
+				router.GET("/test/:id", registryGetNamespaceRoute.GinHandler(getNamespace))
 				router.ServeHTTP(w, req)
 			}
 
@@ -582,7 +582,7 @@ func TestGetNamespaceJWKS(t *testing.T) {
 
 	router := gin.Default()
 
-	router.GET("/test/:id/pubkey", getNamespaceJWKS)
+	router.GET("/test/:id/pubkey", registryGetNamespacePubkeyRoute.GinHandler(getNamespaceJWKS))
 
 	tests := []struct {
 		description  string
@@ -688,7 +688,7 @@ func TestGetNamespaceJWKSStripsPrivateKey(t *testing.T) {
 	defer resetMockRegistryDB(t)
 
 	router := gin.New()
-	router.GET("/test/:id/pubkey", getNamespaceJWKS)
+	router.GET("/test/:id/pubkey", registryGetNamespacePubkeyRoute.GinHandler(getNamespaceJWKS))
 
 	w := httptest.NewRecorder()
 	req, _ := http.NewRequest("GET", "/test/1/pubkey", nil)
@@ -733,7 +733,7 @@ func TestGetNamespaceJWKSAllKeysUnpublishable(t *testing.T) {
 	defer resetMockRegistryDB(t)
 
 	router := gin.New()
-	router.GET("/test/:id/pubkey", getNamespaceJWKS)
+	router.GET("/test/:id/pubkey", registryGetNamespacePubkeyRoute.GinHandler(getNamespaceJWKS))
 
 	w := httptest.NewRecorder()
 	req, _ := http.NewRequest("GET", "/test/1/pubkey", nil)
@@ -817,11 +817,11 @@ func TestUpdateNamespaceStatus(t *testing.T) {
 			router := gin.Default()
 			router.PATCH("/test/:id/approve", func(ctx *gin.Context) {
 				ctx.Set("User", "admin")
-				updateNamespaceStatus(ctx, server_structs.RegApproved)
+				registryApproveNamespaceRoute.GinHandler(approveNamespace)(ctx)
 			})
 			router.PATCH("/test/:id/deny", func(ctx *gin.Context) {
 				ctx.Set("User", "admin")
-				updateNamespaceStatus(ctx, server_structs.RegDenied)
+				registryDenyNamespaceRoute.GinHandler(denyNamespace)(ctx)
 			})
 
 			finalId := tc.requestId
@@ -881,7 +881,7 @@ func TestCreateNamespace(t *testing.T) {
 	router.POST("/namespaces", func(ctx *gin.Context) {
 		ctx.Set("User", "admin")
 		ctx.Set("UserId", "u-admin-id")
-		createUpdateNamespace(ctx, false)
+		registryCreateNamespaceRoute.GinHandler(createNamespace)(ctx)
 	})
 
 	t.Run("no-user-returns-401", func(t *testing.T) {
@@ -889,7 +889,7 @@ func TestCreateNamespace(t *testing.T) {
 
 		router := gin.Default()
 		router.POST("/namespaces", func(ctx *gin.Context) {
-			createUpdateNamespace(ctx, false)
+			registryCreateNamespaceRoute.GinHandler(createNamespace)(ctx)
 		})
 
 		w := httptest.NewRecorder()
@@ -1299,7 +1299,7 @@ func TestUpdateNamespaceHandler(t *testing.T) {
 	router.PUT("/namespaces/:id", func(ctx *gin.Context) {
 		ctx.Set("User", "mockUser")
 		ctx.Set("UserId", "u-mock-id")
-		createUpdateNamespace(ctx, true)
+		registryUpdateNamespaceRoute.GinHandler(updateNamespace)(ctx)
 	})
 
 	t.Run("no-id-returns-404", func(t *testing.T) {
@@ -1730,7 +1730,7 @@ func TestUpdateNamespaceHandler(t *testing.T) {
 		router := gin.Default()
 		router.PUT("/namespaces/:id", func(ctx *gin.Context) {
 			ctx.Set("User", "admin")
-			createUpdateNamespace(ctx, true)
+			registryUpdateNamespaceRoute.GinHandler(updateNamespace)(ctx)
 		})
 
 		w := httptest.NewRecorder()
@@ -1770,7 +1770,7 @@ func TestUpdateNamespaceAccessTokenProofOfPossession(t *testing.T) {
 	router.PUT("/namespaces/:id", func(ctx *gin.Context) {
 		ctx.Set("User", "mockUser")
 		ctx.Set("UserId", "u-mock-id")
-		createUpdateNamespace(ctx, true)
+		registryUpdateNamespaceRoute.GinHandler(updateNamespace)(ctx)
 	})
 
 	// mintEditToken returns a registry.edit_registration token signed by privKey.
@@ -1947,7 +1947,7 @@ func TestUpdateNamespaceOwnerNeverFromBody(t *testing.T) {
 		router.PUT("/namespaces/:id", func(ctx *gin.Context) {
 			ctx.Set("User", user)
 			ctx.Set("UserId", userId)
-			createUpdateNamespace(ctx, true)
+			registryUpdateNamespaceRoute.GinHandler(updateNamespace)(ctx)
 		})
 		return router
 	}
@@ -2076,7 +2076,7 @@ func TestUpdateNamespaceAdminAssignsOwner(t *testing.T) {
 		router.PUT("/namespaces/:id", func(ctx *gin.Context) {
 			ctx.Set("User", user)
 			ctx.Set("UserId", userId)
-			createUpdateNamespace(ctx, true)
+			registryUpdateNamespaceRoute.GinHandler(updateNamespace)(ctx)
 		})
 		return router
 	}
@@ -2253,7 +2253,7 @@ func TestClaimNamespaceHandler(t *testing.T) {
 			if userId != "" {
 				ctx.Set("UserId", userId)
 			}
-			claimNamespace(ctx)
+			registryClaimNamespaceRoute.GinHandler(claimNamespace)(ctx)
 		})
 		return router
 	}
@@ -2404,7 +2404,7 @@ func TestListInstitutions(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	server_utils.ResetTestState()
 	router := gin.Default()
-	router.GET("/institutions", listInstitutions)
+	router.GET("/institutions", registryListInstitutionsRoute.GinHandler(listInstitutions))
 
 	t.Run("nil-cache-with-nil-config-returns-error", func(t *testing.T) {
 		optionsCache.DeleteAll()
@@ -2532,8 +2532,8 @@ func TestDeleteNamespaceDeletesServerWhenSingleService(t *testing.T) {
 
 	// Set up router for delete and get server endpoints
 	router := gin.Default()
-	router.DELETE("/namespaces/:id", deleteNamespace)
-	router.GET("/servers/:id", getServerHandler)
+	router.DELETE("/namespaces/:id", registryDeleteNamespaceRoute.GinHandler(deleteNamespace))
+	router.GET("/servers/:id", registryGetServerRoute.GinHandler(getServerHandler))
 
 	// Delete the namespace
 	w := httptest.NewRecorder()
@@ -2592,8 +2592,8 @@ func TestDeleteNamespaceKeepsServerWhenMultipleServices(t *testing.T) {
 
 	// Set up router for delete and get server endpoints
 	router := gin.Default()
-	router.DELETE("/namespaces/:id", deleteNamespace)
-	router.GET("/servers/:id", getServerHandler)
+	router.DELETE("/namespaces/:id", registryDeleteNamespaceRoute.GinHandler(deleteNamespace))
+	router.GET("/servers/:id", registryGetServerRoute.GinHandler(getServerHandler))
 
 	// Delete one namespace (cache)
 	wDel := httptest.NewRecorder()
@@ -2650,7 +2650,7 @@ func TestClaimNamespace(t *testing.T) {
 			if userId != "" {
 				ctx.Set("UserId", userId)
 			}
-			claimNamespace(ctx)
+			registryClaimNamespaceRoute.GinHandler(claimNamespace)(ctx)
 		})
 		return router
 	}
@@ -2774,7 +2774,7 @@ func TestClaimNamespace(t *testing.T) {
 		require.NoError(t, err)
 
 		router := gin.Default()
-		router.POST("/test/:id/claim", claimNamespace)
+		router.POST("/test/:id/claim", registryClaimNamespaceRoute.GinHandler(claimNamespace))
 		w := httptest.NewRecorder()
 		reqUrl := fmt.Sprintf("/test/%d/claim?access_token=%s", id, url.QueryEscape(mintClaimToken(t, privKey)))
 		req, _ := http.NewRequest("POST", reqUrl, nil)

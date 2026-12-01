@@ -288,7 +288,7 @@ func TestCheckNamespaceCompleteHandler(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	setupMockRegistryDB(t)
 	router := gin.New()
-	router.POST("/namespaces/check/status", checkStatusHandler)
+	router.POST("/namespaces/check/status", registryCheckNamespaceCompletenessRoute.GinHandler(checkStatusHandler))
 
 	t.Cleanup(func() {
 		server_utils.ResetTestState()

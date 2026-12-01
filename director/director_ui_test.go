@@ -55,7 +55,7 @@ func TestListServers(t *testing.T) {
 
 	router := gin.Default()
 
-	router.GET("/servers", listServers)
+	router.GET("/servers", directorListServersRoute.GinHandler(listServers))
 
 	serverAds.DeleteAll()
 	mockOriginNamespace := mockNamespaceAds(5, "origin1")
@@ -213,8 +213,8 @@ func TestGetServer(t *testing.T) {
 
 	router := gin.Default()
 
-	router.GET("/servers/:name", getServerHandler)
-	router.GET("/servers/:name/namespaces", listServerNamespaces)
+	router.GET("/servers/:name", directorGetServerRoute.GinHandler(getServerHandler))
+	router.GET("/servers/:name/namespaces", directorListServerNamespacesRoute.GinHandler(listServerNamespaces))
 
 	serverAds.DeleteAll()
 	mockOriginNamespace := mockNamespaceAds(5, "origin1")
@@ -367,7 +367,7 @@ func TestGetNamespaces(t *testing.T) {
 
 	router := gin.Default()
 
-	router.GET("/namespaces", listNamespacesHandler)
+	router.GET("/namespaces", directorListNamespacesRoute.GinHandler(listNamespacesHandler))
 
 	serverAds.DeleteAll()
 	mockOriginNamespace := mockNamespaceAds(5, "origin1")
