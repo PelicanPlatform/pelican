@@ -55,7 +55,7 @@ type wellDescribed struct {
 	Recursive *wellDescribed        `json:"recursive"`
 	ByKey     map[string]APIError   `json:"byKey"`
 	Items     []*Response[struct{}] `json:"items"`
-	private   customJSON
+	private   customJSON            //nolint:unused // checks that unexported fields are skipped
 }
 
 func TestSchemaProblems(t *testing.T) {
