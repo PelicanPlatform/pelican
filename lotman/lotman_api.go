@@ -229,21 +229,6 @@ func projectRestrictiveMPA(in *RestrictiveMPA) LotPolicyResponse {
 
 // listLots handles GET /api/v1.0/lots. It returns the names of all lots
 // reachable from the synthetic root, optionally filtered by Owner.
-//
-// @Summary List all lots
-// @Description Returns the names of every lot known to lotman, optionally
-// @Description including only the descendants of the synthetic root. When
-// @Description the `owner` query parameter is set, only lots whose Owner
-// @Description matches are returned.
-// @Tags lots
-// @Produce json
-// @Param recursive query bool false "Include all descendants of root (default true)"
-// @Param owner query string false "Restrict to lots whose owner equals this issuer URL"
-// @Success 200 {object} LotListResponse
-// @Failure 401 {object} server_structs.SimpleApiResp
-// @Failure 403 {object} server_structs.SimpleApiResp
-// @Failure 500 {object} server_structs.SimpleApiResp
-// @Router /api/v1.0/lots [get]
 func listLots(reqCtx context.Context, _ *listLotsInput) (*httpapi.Response[LotListResponse], error) {
 	ctx := httpapi.GinContext(reqCtx)
 	var q ListLotsQuery
@@ -275,25 +260,6 @@ func listLots(reqCtx context.Context, _ *listLotsInput) (*httpapi.Response[LotLi
 }
 
 // createLot handles POST /api/v1.0/lots.
-//
-// @Summary Create a new reservation (lot)
-// @Description Creates a new reservation under the parent determined by
-// @Description its first path. Owner is set from the request's authentication
-// @Description context (namespace issuer for bearer tokens, federation issuer
-// @Description for admin cookies); Parents are derived from the path. MPA
-// @Description fields the caller omits are filled in with sensible defaults.
-// @Description If lot_name is omitted, the server mints a UUID-v4 reservation
-// @Description identifier and returns it in the response.
-// @Tags lots
-// @Accept json
-// @Produce json
-// @Param body body CreateLotRequest true "Reservation to create"
-// @Success 201 {object} Reservation
-// @Failure 400 {object} server_structs.SimpleApiResp
-// @Failure 401 {object} server_structs.SimpleApiResp
-// @Failure 403 {object} server_structs.SimpleApiResp
-// @Failure 500 {object} server_structs.SimpleApiResp
-// @Router /api/v1.0/lots [post]
 func createLot(reqCtx context.Context, _ *struct{}) (*httpapi.Response[Reservation], error) {
 	ctx := httpapi.GinContext(reqCtx)
 	var req CreateLotRequest
@@ -340,17 +306,6 @@ func createLot(reqCtx context.Context, _ *struct{}) (*httpapi.Response[Reservati
 }
 
 // getLot handles GET /api/v1.0/lots/:lotName.
-//
-// @Summary Get a lot's full record as a Reservation projection
-// @Tags lots
-// @Produce json
-// @Param lotName path string true "Lot name"
-// @Param recursive query bool false "Include descendant aggregation (default false)"
-// @Success 200 {object} Reservation
-// @Failure 401 {object} server_structs.SimpleApiResp
-// @Failure 403 {object} server_structs.SimpleApiResp
-// @Failure 404 {object} server_structs.SimpleApiResp
-// @Router /api/v1.0/lots/{lotName} [get]
 func getLot(reqCtx context.Context, _ *getLotInput) (*httpapi.Response[Reservation], error) {
 	ctx := httpapi.GinContext(reqCtx)
 	lotName := ctx.Param("lotName")
@@ -372,22 +327,6 @@ func getLot(reqCtx context.Context, _ *getLotInput) (*httpapi.Response[Reservati
 }
 
 // patchLot handles PATCH /api/v1.0/lots/:lotName.
-//
-// @Summary Modify a lot's MPA / parent attributions
-// @Description Updates MPA fields or parent attributions on an existing
-// @Description reservation. When MPA timestamps are modified, the resulting
-// @Description record must satisfy creation_time < expiration_time <= deletion_time.
-// @Tags lots
-// @Accept json
-// @Produce json
-// @Param lotName path string true "Lot name"
-// @Param body body PatchLotRequest true "Fields to update"
-// @Success 200 {object} server_structs.SimpleApiResp
-// @Failure 400 {object} server_structs.SimpleApiResp
-// @Failure 401 {object} server_structs.SimpleApiResp
-// @Failure 403 {object} server_structs.SimpleApiResp
-// @Failure 500 {object} server_structs.SimpleApiResp
-// @Router /api/v1.0/lots/{lotName} [patch]
 func patchLot(reqCtx context.Context, _ *lotNameInput) (*httpapi.Response[server_structs.SimpleApiResp], error) {
 	ctx := httpapi.GinContext(reqCtx)
 	lotName := ctx.Param("lotName")
@@ -467,16 +406,6 @@ func validatePatchedMPA(existing, patched *MPA) error {
 }
 
 // deleteLot handles DELETE /api/v1.0/lots/:lotName.
-//
-// @Summary Delete a lot and all its descendants
-// @Tags lots
-// @Produce json
-// @Param lotName path string true "Lot name"
-// @Success 200 {object} server_structs.SimpleApiResp
-// @Failure 401 {object} server_structs.SimpleApiResp
-// @Failure 403 {object} server_structs.SimpleApiResp
-// @Failure 500 {object} server_structs.SimpleApiResp
-// @Router /api/v1.0/lots/{lotName} [delete]
 func deleteLot(reqCtx context.Context, _ *lotNameInput) (*httpapi.Response[server_structs.SimpleApiResp], error) {
 	ctx := httpapi.GinContext(reqCtx)
 	lotName := ctx.Param("lotName")
@@ -504,22 +433,6 @@ func deleteLot(reqCtx context.Context, _ *lotNameInput) (*httpapi.Response[serve
 // the data covered by a reservation may already be in cache, and reclaiming
 // only affects the lot's accounting record. Operators who need a soft-cancel
 // before admission should use PATCH to bring expiration_time forward.
-//
-// @Summary Mark a lot as reclaimed
-// @Description Records a reclamation event against the lot at the server's
-// @Description current wall-clock time. The reclamation timestamp is always
-// @Description stamped by the server and cannot be supplied by the client.
-// @Tags lots
-// @Accept json
-// @Produce json
-// @Param lotName path string true "Lot name"
-// @Param body body ReclaimLotRequest false "Reclamation metadata"
-// @Success 200 {object} ReclaimLotResponse
-// @Failure 400 {object} server_structs.SimpleApiResp
-// @Failure 401 {object} server_structs.SimpleApiResp
-// @Failure 403 {object} server_structs.SimpleApiResp
-// @Failure 500 {object} server_structs.SimpleApiResp
-// @Router /api/v1.0/lots/{lotName}/reclaim [post]
 func reclaimLot(reqCtx context.Context, _ *lotNameInput) (*httpapi.Response[ReclaimLotResponse], error) {
 	ctx := httpapi.GinContext(reqCtx)
 	lotName := ctx.Param("lotName")
@@ -557,17 +470,6 @@ func reclaimLot(reqCtx context.Context, _ *lotNameInput) (*httpapi.Response[Recl
 }
 
 // getLotChildren handles GET /api/v1.0/lots/:lotName/children.
-//
-// @Summary List a lot's children
-// @Tags lots
-// @Produce json
-// @Param lotName path string true "Lot name"
-// @Param recursive query bool false "Include all descendants (default false)"
-// @Success 200 {object} LotChildrenResponse
-// @Failure 401 {object} server_structs.SimpleApiResp
-// @Failure 403 {object} server_structs.SimpleApiResp
-// @Failure 500 {object} server_structs.SimpleApiResp
-// @Router /api/v1.0/lots/{lotName}/children [get]
 func getLotChildren(reqCtx context.Context, _ *getLotInput) (*httpapi.Response[LotChildrenResponse], error) {
 	ctx := httpapi.GinContext(reqCtx)
 	lotName := ctx.Param("lotName")
@@ -590,22 +492,6 @@ func getLotChildren(reqCtx context.Context, _ *getLotInput) (*httpapi.Response[L
 
 // getLotUsage handles GET /api/v1.0/lots/:lotName/usage. By default all
 // usage axes are reported; the caller may opt out via per-axis query params.
-//
-// @Summary Get a lot's usage statistics
-// @Tags lots
-// @Produce json
-// @Param lotName path string true "Lot name"
-// @Param dedicatedGB query bool false "Include dedicatedGB axis (default true)"
-// @Param opportunisticGB query bool false "Include opportunisticGB axis (default true)"
-// @Param totalGB query bool false "Include totalGB axis (default true)"
-// @Param numObjects query bool false "Include numObjects axis (default true)"
-// @Param gbBeingWritten query bool false "Include gbBeingWritten axis (default true)"
-// @Param objectsBeingWritten query bool false "Include objectsBeingWritten axis (default true)"
-// @Success 200 {object} LotUsageResponse
-// @Failure 401 {object} server_structs.SimpleApiResp
-// @Failure 403 {object} server_structs.SimpleApiResp
-// @Failure 500 {object} server_structs.SimpleApiResp
-// @Router /api/v1.0/lots/{lotName}/usage [get]
 func getLotUsage(reqCtx context.Context, _ *lotUsageInput) (*httpapi.Response[LotUsageResponse], error) {
 	ctx := httpapi.GinContext(reqCtx)
 	lotName := ctx.Param("lotName")
@@ -647,16 +533,6 @@ func getLotUsage(reqCtx context.Context, _ *lotUsageInput) (*httpapi.Response[Lo
 // a single struct with omitempty fields anyway, so per-axis opt-out adds
 // no real value here. Contrast getLotUsage, where the per-axis flags
 // translate into separate (potentially expensive) DB aggregations.
-//
-// @Summary Get a lot's effective (most-restrictive) policy attributes
-// @Tags lots
-// @Produce json
-// @Param lotName path string true "Lot name"
-// @Success 200 {object} LotPolicyResponse
-// @Failure 401 {object} server_structs.SimpleApiResp
-// @Failure 403 {object} server_structs.SimpleApiResp
-// @Failure 500 {object} server_structs.SimpleApiResp
-// @Router /api/v1.0/lots/{lotName}/policy [get]
 func getLotPolicy(reqCtx context.Context, _ *lotNameInput) (*httpapi.Response[LotPolicyResponse], error) {
 	ctx := httpapi.GinContext(reqCtx)
 	lotName := ctx.Param("lotName")
@@ -688,21 +564,6 @@ func getLotPolicy(reqCtx context.Context, _ *lotNameInput) (*httpapi.Response[Lo
 // Authorization keys off the PATH (not "root"), so namespace owners can
 // answer "what reservations cover my path?" without holding a federation-
 // signed token.
-//
-// @Summary List reservations that cover a path
-// @Tags lots
-// @Produce json
-// @Param path query string true "Path to look up"
-// @Param recursive query bool false "Include lots whose paths are recursive descendants (default false)"
-// @Param includeReclaimed query bool false "Include lots already marked reclaimed (default false)"
-// @Param fromMs query integer false "Start of the time window (ms since epoch); 0 = now"
-// @Param toMs query integer false "End of the time window (ms since epoch); 0 = fromMs+1"
-// @Success 200 {array} Reservation
-// @Failure 400 {object} server_structs.SimpleApiResp
-// @Failure 401 {object} server_structs.SimpleApiResp
-// @Failure 403 {object} server_structs.SimpleApiResp
-// @Failure 500 {object} server_structs.SimpleApiResp
-// @Router /api/v1.0/lots/by-path [get]
 func listLotsByPath(reqCtx context.Context, _ *lotsByPathInput) (*httpapi.Response[[]Reservation], error) {
 	ctx := httpapi.GinContext(reqCtx)
 	var q ListLotsByPathQuery
@@ -743,18 +604,6 @@ func normalizeWindow(from, to int64) (int64, int64) {
 // by clients deciding whether to upload, and the response is restricted
 // (by api_types.AvailableCapacity) to numeric capacity fields only -- it
 // carries no owner-, lot-name- or path-identifying data.
-//
-// @Summary Get available capacity at a path
-// @Tags lots
-// @Produce json
-// @Param path query string true "Path whose owning lot's children should be queried"
-// @Param fromMs query integer false "Start of the window (ms since epoch); 0 = now"
-// @Param toMs query integer false "End of the window (ms since epoch); 0 = fromMs+1"
-// @Success 200 {object} AvailableCapacityResponse
-// @Failure 400 {object} server_structs.SimpleApiResp
-// @Failure 404 {object} server_structs.SimpleApiResp
-// @Failure 500 {object} server_structs.SimpleApiResp
-// @Router /api/v1.0/lots/by-path/capacity [get]
 func getAvailableCapacity(reqCtx context.Context, _ *lotsCapacityInput) (*httpapi.Response[AvailableCapacityResponse], error) {
 	ctx := httpapi.GinContext(reqCtx)
 	var q CapacityQuery
