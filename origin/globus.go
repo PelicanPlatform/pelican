@@ -28,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
@@ -37,6 +38,7 @@ import (
 	"github.com/pelicanplatform/pelican/web_ui"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
@@ -44,11 +46,14 @@ import (
 
 type globusExportStatus string
 
-// For internal globusExports map
-type globusExport struct {
+// GlobusExport is an entry of the internal globusExports map. It is
+// exported only so that the OpenAPI schema generator, which skips
+// unexported embedded structs, documents the fields globusExportUI
+// inherits from it.
+type GlobusExport struct {
 	DisplayName       string             `json:"displayName"`
 	FederationPrefix  string             `json:"federationPrefix"`
-	Status            globusExportStatus `json:"status"`
+	Status            globusExportStatus `json:"status" doc:"Activated or Inactive"`
 	Description       string             `json:"description,omitempty"` // status description
 	HttpsServer       string             `json:"httpsServer"`           // server url to access files in the collection
 	Token             *oauth2.Token      `json:"-"`
@@ -59,8 +64,8 @@ type globusExport struct {
 
 // For UI
 type globusExportUI struct {
-	globusExport
-	UUID string `json:"uuid"`
+	GlobusExport
+	UUID string `json:"uuid" doc:"The Globus collection UUID"`
 }
 
 // GlobusTokenType represents the type of Globus token
@@ -78,8 +83,52 @@ const (
 
 var (
 	// An in-memory map-struct to keep Globus collections information with key being the collection UUID.
-	globusExports      map[string]*globusExport
+	globusExports      map[string]*GlobusExport
 	globusExportsMutex = sync.RWMutex{}
+)
+
+type globusAuthLoginInput struct {
+	ID      string `path:"id" doc:"The Globus collection UUID to authenticate for"`
+	NextUrl string `query:"nextUrl" doc:"The URL to send the user to when authentication succeeds"`
+}
+
+type globusCallbackInput struct {
+	State string `query:"state" doc:"The state passed along from the start of the authentication, in the form key1=val1&key2=val2: pkce (required, CSRF check), id (required, the Globus collection UUID) and nextUrl (optional)"`
+	Code  string `query:"code" doc:"The authorization code returned by Globus"`
+}
+
+// The Globus routes exist only when Origin.StorageType is globus.
+var (
+	listGlobusExportsRoute = httpapi.Define[struct{}, httpapi.Response[[]globusExportUI]](huma.Operation{
+		OperationID: "originListGlobusExports",
+		Method:      http.MethodGet,
+		Path:        "/api/v1.0/origin_ui/globus/exports",
+		Tags:        []string{httpapi.TagOriginUI},
+		Summary:     "Get a list of Globus exports",
+		Description: "Lists the origin's Globus collection exports with their activation status. Available only when `Origin.StorageType` is `globus`.",
+	}, httpapi.AdminRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
+
+	globusAuthLoginRoute = httpapi.Define[globusAuthLoginInput, struct{}](huma.Operation{
+		OperationID:   "originGlobusAuthLogin",
+		Method:        http.MethodGet,
+		Path:          "/api/v1.0/origin_ui/globus/auth/login/{id}",
+		Tags:          []string{httpapi.TagOriginUI},
+		Summary:       "Start the OAuth2 code flow for authenticating a Globus collection",
+		DefaultStatus: http.StatusTemporaryRedirect,
+		Description:   "Redirects to Globus to authorize access to the collection. Available only when `Origin.StorageType` is `globus`.",
+	}, httpapi.AdminRequired(),
+		httpapi.ResponseBody[httpapi.NoBody](http.StatusTemporaryRedirect, "Redirect to the Globus authorization endpoint"),
+		httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
+
+	globusAuthCallbackRoute = httpapi.Define[globusCallbackInput, httpapi.Response[globusAuthCallbackRes]](huma.Operation{
+		OperationID: "originGlobusAuthCallback",
+		Method:      http.MethodGet,
+		Path:        "/api/v1.0/origin_ui/globus/auth/callback",
+		Tags:        []string{httpapi.TagOriginUI},
+		Summary:     "The callback endpoint for the Globus OAuth2 code flow",
+		Description: "Exchanges the authorization code for tokens, activates the Globus collection, and then restarts the server. " +
+			"Returns the URL the web UI should send the user to. Available only when `Origin.StorageType` is `globus`.",
+	}, httpapi.AdminRequired(), httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
 )
 
 func RegisterGlobusAPI(routerGroup *gin.RouterGroup) error {
@@ -98,11 +147,11 @@ func RegisterGlobusAPI(routerGroup *gin.RouterGroup) error {
 		return err
 	}
 
-	routerGroup.GET("/exports", web_ui.AuthHandler, web_ui.AdminAuthHandler, listGlobusExports)
+	listGlobusExportsRoute.Mount(routerGroup, listGlobusExports, web_ui.AuthHandler, web_ui.AdminAuthHandler)
 
 	globusAuthAPI := routerGroup.Group("/auth", seHandler)
-	globusAuthAPI.GET("/login/:id", web_ui.AuthHandler, web_ui.AdminAuthHandler, handleGlobusAuth)
-	globusAuthAPI.GET("/callback", web_ui.AuthHandler, web_ui.AdminAuthHandler, handleGlobusCallback)
+	globusAuthLoginRoute.MountGin(globusAuthAPI, handleGlobusAuth, web_ui.AuthHandler, web_ui.AdminAuthHandler)
+	globusAuthCallbackRoute.Mount(globusAuthAPI, handleGlobusCallback, web_ui.AuthHandler, web_ui.AdminAuthHandler)
 
 	return nil
 }
@@ -147,7 +196,7 @@ func InitGlobusBackend(exps []server_utils.OriginExport) error {
 		tokenGid = xrootdGid
 	}
 	// Init map
-	globusExports = make(map[string]*globusExport)
+	globusExports = make(map[string]*GlobusExport)
 
 	// Check and setup token location
 	// Directories are owned by pelican:<tokenGid> with mode 0750:
@@ -180,7 +229,7 @@ func InitGlobusBackend(exps []server_utils.OriginExport) error {
 			continue
 		}
 
-		globusEsp := globusExport{
+		globusEsp := GlobusExport{
 			DisplayName:      esp.GlobusCollectionName,
 			FederationPrefix: esp.FederationPrefix,
 			Status:           GlobusInactive,
@@ -270,7 +319,7 @@ func isExportActivated(fedPrefix string) (ok bool) {
 }
 
 // refreshTokenWithRetry handles token refresh with retry logic for a specific token type
-func refreshTokenWithRetry(cid string, token *oauth2.Token, tokenType GlobusTokenType, exp *globusExport) (*oauth2.Token, error) {
+func refreshTokenWithRetry(cid string, token *oauth2.Token, tokenType GlobusTokenType, exp *GlobusExport) (*oauth2.Token, error) {
 	newTok, err := refreshGlobusToken(cid, token, tokenType)
 	if err != nil {
 		log.Errorf("Failed to refresh Globus %s token for collection %s with name %s. Will retry once: %v", tokenType, cid, exp.DisplayName, err)
@@ -298,7 +347,7 @@ func refreshTokenWithRetry(cid string, token *oauth2.Token, tokenType GlobusToke
 func doGlobusTokenRefresh() error {
 	var firstErr error
 	for cid, exp := range globusExports {
-		err := func(cidInt string, expInt *globusExport) error {
+		err := func(cidInt string, expInt *GlobusExport) error {
 			globusExportsMutex.Lock()
 			defer globusExportsMutex.Unlock()
 			// We can't refresh exports that are never activated
@@ -354,10 +403,10 @@ func LaunchGlobusTokenRefresh(ctx context.Context, egrp *errgroup.Group) {
 }
 
 // Get all values of Globus exports map. Returned values are read-only
-func GetGlobusExportsValues(activeOnly bool) []globusExport {
+func GetGlobusExportsValues(activeOnly bool) []GlobusExport {
 	globusExportsMutex.RLock()
 	defer globusExportsMutex.RUnlock()
-	exps := []globusExport{}
+	exps := []GlobusExport{}
 	for _, val := range globusExports {
 		if activeOnly {
 			if val.Status == GlobusActivated {
@@ -429,7 +478,7 @@ func originExportToGlobusExport(exps []server_utils.OriginExport) ([]globusExpor
 		} else {
 			exportList = append(exportList, globusExportUI{
 				UUID:         exp.GlobusCollectionID,
-				globusExport: *gexp,
+				GlobusExport: *gexp,
 			})
 		}
 	}
@@ -447,27 +496,17 @@ func originExportToGlobusExport(exps []server_utils.OriginExport) ([]globusExpor
 }
 
 // Handle listing all Globus exports
-func listGlobusExports(ctx *gin.Context) {
+func listGlobusExports(context.Context, *struct{}) (*httpapi.Response[[]globusExportUI], error) {
 	exps, err := server_utils.GetOriginExports()
 	if err != nil {
 		log.Errorf("Failed to get origin exports: %v", err)
-		ctx.JSON(http.StatusInternalServerError,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to get origin exports: %v", err),
-			})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to get origin exports: %v", err))
 	}
 	exportList, err := originExportToGlobusExport(exps)
 	if err != nil {
 		log.Errorf("Failed to get Globus exports: %v", err)
-		ctx.JSON(http.StatusInternalServerError,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to get Globus exports: %v", err),
-			})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to get Globus exports: %v", err))
 	}
 
-	ctx.JSON(http.StatusOK, exportList)
+	return httpapi.OK(exportList), nil
 }

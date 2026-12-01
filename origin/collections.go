@@ -1,6 +1,7 @@
 package origin
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -8,12 +9,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/lestrrat-go/jwx/v2/jwt"
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_utils"
 
@@ -26,28 +29,28 @@ import (
 
 func RegisterCollectionsAPI(group *gin.RouterGroup) {
 	// Collections API
-	group.GET("", web_ui.AuthHandler, handleListCollections)
-	group.POST("", web_ui.AuthHandler, handleCreateCollection)
-	group.PATCH("/:id", web_ui.AuthHandler, handleUpdateCollection)
-	group.DELETE("/:id", web_ui.AuthHandler, handleDeleteCollection)
-	group.GET("/:id", web_ui.AuthHandler, handleGetCollection)
+	listCollectionsRoute.Mount(group, handleListCollections, web_ui.AuthHandler)
+	createCollectionRoute.Mount(group, handleCreateCollection, web_ui.AuthHandler)
+	updateCollectionRoute.Mount(group, handleUpdateCollection, web_ui.AuthHandler)
+	deleteCollectionRoute.Mount(group, handleDeleteCollection, web_ui.AuthHandler)
+	getCollectionRoute.Mount(group, handleGetCollection, web_ui.AuthHandler)
 	// TODO: More collections work in the future, the notion of members is up in the air
 	// group.POST("/:id/members", web_ui.AuthHandler, handleAddCollectionMembers)
 	// group.DELETE("/:id/members", web_ui.AuthHandler, handleRemoveCollectionMembers)
 	// group.DELETE("/:id/members/:encoded_object_url", web_ui.AuthHandler, handleRemoveCollectionMember)
 	// group.GET("/:id/members", web_ui.AuthHandler, handleListCollectionMembers)
-	group.GET("/:id/metadata", web_ui.AuthHandler, handleGetCollectionMetadata)
-	group.PUT("/:id/metadata/:key", web_ui.AuthHandler, handlePutCollectionMetadata)
-	group.DELETE("/:id/metadata/:key", web_ui.AuthHandler, handleDeleteCollectionMetadata)
-	group.GET("/:id/acl", web_ui.AuthHandler, handleGetCollectionAcls)
-	group.POST("/:id/acl", web_ui.AuthHandler, handleGrantCollectionAcl)
-	group.DELETE("/:id/acl", web_ui.AuthHandler, handleRevokeCollectionAcl)
+	getCollectionMetadataRoute.Mount(group, handleGetCollectionMetadata, web_ui.AuthHandler)
+	putCollectionMetadataRoute.Mount(group, handlePutCollectionMetadata, web_ui.AuthHandler)
+	deleteCollectionMetadataRoute.Mount(group, handleDeleteCollectionMetadata, web_ui.AuthHandler)
+	getCollectionAclsRoute.Mount(group, handleGetCollectionAcls, web_ui.AuthHandler)
+	grantCollectionAclRoute.Mount(group, handleGrantCollectionAcl, web_ui.AuthHandler)
+	revokeCollectionAclRoute.Mount(group, handleRevokeCollectionAcl, web_ui.AuthHandler)
 	// Candidate-owners list — drives the owner-picker on the edit
 	// page for callers who don't hold server.user_admin (and so
 	// can't list every user). The set is the union of: current
 	// owner, admin-group members, and members of every group
 	// attached via an ACL row.
-	group.GET("/:id/candidate-owners", web_ui.AuthHandler, handleListCollectionCandidateOwners)
+	listCollectionCandidateOwnersRoute.Mount(group, handleListCollectionCandidateOwners, web_ui.AuthHandler)
 
 	// Ownership-transfer invites: mint a single-use link that, when
 	// redeemed, transfers Collection.OwnerID to the redeemer. Useful
@@ -55,7 +58,7 @@ func RegisterCollectionsAPI(group *gin.RouterGroup) {
 	// collection" flow without having to pre-create their User row.
 	// Authorization mirrors PATCH-ownerId — the underlying DB helper
 	// re-gates on owner / admin-group / collection_admin.
-	group.POST("/:id/ownership-invites", web_ui.AuthHandler, handleCreateCollectionOwnershipInvite)
+	createCollectionOwnershipInviteRoute.Mount(group, handleCreateCollectionOwnershipInvite, web_ui.AuthHandler)
 
 	// Shares: child collections that delegate a subset of the parent's
 	// access. Listing the children of a given parent feeds the parent's
@@ -63,7 +66,7 @@ func RegisterCollectionsAPI(group *gin.RouterGroup) {
 	// Creation is the self-service POST below; only callers with at
 	// least Collection_Read on the parent (and parent.EnableSharing
 	// == true) can mint a share.
-	group.GET("/:id/shares", web_ui.AuthHandler, handleListCollectionShares)
+	listCollectionSharesRoute.Mount(group, handleListCollectionShares, web_ui.AuthHandler)
 
 	// Self-service share creation. Any caller with Collection_Read on
 	// the parent can mint a share, provided the parent's owner has
@@ -71,8 +74,205 @@ func RegisterCollectionsAPI(group *gin.RouterGroup) {
 	// configured storage backend is multi-user, since the design
 	// excludes that backend from share semantics (impersonation is
 	// not supported there).
-	group.POST("/:id/shares", web_ui.AuthHandler, handleCreateCollectionShare)
+	createCollectionShareRoute.Mount(group, handleCreateCollectionShare, web_ui.AuthHandler)
 }
+
+// collectionsBasePath is where RegisterCollectionsAPI's group is mounted
+// (see RegisterOriginWebAPI).
+const collectionsBasePath = "/api/v1.0/origin_ui/collections"
+
+// collectionAuthNote explains how every collection endpoint authenticates
+// the caller after web_ui.AuthHandler.
+const collectionAuthNote = "The caller is authenticated by a login cookie or bearer token carrying `web_ui.access`, " +
+	"or by a bearer token carrying the endpoint's `collection.*` scope (OA4MP may suffix the scope with the collection ID). "
+
+type collectionIDInput struct {
+	ID string `path:"id" doc:"The collection ID"`
+}
+
+type collectionMetadataKeyInput struct {
+	ID  string `path:"id" doc:"The collection ID"`
+	Key string `path:"key" doc:"The metadata key"`
+}
+
+var (
+	listCollectionsRoute = httpapi.Define[struct{}, httpapi.Response[[]ListCollectionRes]](huma.Operation{
+		OperationID: "originListCollections",
+		Method:      http.MethodGet,
+		Path:        collectionsBasePath,
+		Tags:        []string{httpapi.TagCollections},
+		Summary:     "List collections accessible to the caller",
+		Description: collectionAuthNote + "Requires `collection.read` (or `web_ui.access`). " +
+			"System and collection admins (`server.admin`, `server.collection_admin`) see every collection; " +
+			"other callers see public collections, collections they own or administer, and collections shared with them through an ACL.",
+	}, httpapi.AuthRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
+
+	createCollectionRoute = httpapi.Define[struct{}, httpapi.Response[ListCollectionRes]](huma.Operation{
+		OperationID:   "originCreateCollection",
+		Method:        http.MethodPost,
+		Path:          collectionsBasePath,
+		Tags:          []string{httpapi.TagCollections},
+		Summary:       "Create a new collection",
+		DefaultStatus: http.StatusCreated,
+		Description: collectionAuthNote + "The caller must hold `server.collection_admin` (or `server.admin`), " +
+			"or present a bearer token with an explicit `collection.create` scope. " +
+			"The namespace must equal or be below a prefix exported by this origin. " +
+			"The response has the same shape as a row of the collection listing.",
+	}, httpapi.AuthRequired(), httpapi.RequestBody[CreateCollectionReq](true),
+		httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError))
+
+	updateCollectionRoute = httpapi.Define[collectionIDInput, struct{}](huma.Operation{
+		OperationID:   "originUpdateCollection",
+		Method:        http.MethodPatch,
+		Path:          collectionsBasePath + "/{id}",
+		Tags:          []string{httpapi.TagCollections},
+		Summary:       "Update a collection",
+		DefaultStatus: http.StatusNoContent,
+		Description: collectionAuthNote + "Requires `collection.modify` (or `web_ui.access`). " +
+			"Only fields present in the body are changed. The collection's owner, members of its admin group, " +
+			"and `server.collection_admin` holders may update it; write-ACL holders cannot change the ownership fields (`ownerId`, `adminId`). " +
+			"A collection the caller may not update is reported as not found.",
+	}, httpapi.AuthRequired(), httpapi.RequestBody[UpdateCollectionReq](true),
+		httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+	deleteCollectionRoute = httpapi.Define[collectionIDInput, struct{}](huma.Operation{
+		OperationID:   "originDeleteCollection",
+		Method:        http.MethodDelete,
+		Path:          collectionsBasePath + "/{id}",
+		Tags:          []string{httpapi.TagCollections},
+		Summary:       "Delete a collection",
+		DefaultStatus: http.StatusNoContent,
+		Description: collectionAuthNote + "Requires `collection.delete` (or `web_ui.access`). " +
+			"A collection the caller may not delete is reported as not found.",
+	}, httpapi.AuthRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+	getCollectionRoute = httpapi.Define[collectionIDInput, httpapi.Response[GetCollectionRes]](huma.Operation{
+		OperationID: "originGetCollection",
+		Method:      http.MethodGet,
+		Path:        collectionsBasePath + "/{id}",
+		Tags:        []string{httpapi.TagCollections},
+		Summary:     "Get a collection by ID",
+		Description: collectionAuthNote + "Requires `collection.read` (or `web_ui.access`); a local-issuer token without it can still read a public collection. " +
+			"System and collection admins can read any collection; a collection the caller cannot read is reported as not found.",
+	}, httpapi.AuthRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+	getCollectionMetadataRoute = httpapi.Define[collectionIDInput, httpapi.Response[[]database.CollectionMetadata]](huma.Operation{
+		OperationID: "originGetCollectionMetadata",
+		Method:      http.MethodGet,
+		Path:        collectionsBasePath + "/{id}/metadata",
+		Tags:        []string{httpapi.TagCollections},
+		Summary:     "Get a collection's metadata",
+		Description: collectionAuthNote + "Requires `collection.read` (or `web_ui.access`). Returns the metadata as a list of key/value rows.",
+	}, httpapi.AuthRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+	putCollectionMetadataRoute = httpapi.Define[collectionMetadataKeyInput, struct{}](huma.Operation{
+		OperationID:   "originPutCollectionMetadata",
+		Method:        http.MethodPut,
+		Path:          collectionsBasePath + "/{id}/metadata/{key}",
+		Tags:          []string{httpapi.TagCollections},
+		Summary:       "Set a collection metadata key",
+		DefaultStatus: http.StatusNoContent,
+		Description: collectionAuthNote + "Requires `collection.modify` (or `web_ui.access`). " +
+			"With `Content-Type: application/json` the body is a `MetadataValue` object; with any other content type the raw body is stored as the value.",
+	}, httpapi.AuthRequired(), httpapi.RequestBody[MetadataValue](true),
+		httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+	deleteCollectionMetadataRoute = httpapi.Define[collectionMetadataKeyInput, struct{}](huma.Operation{
+		OperationID:   "originDeleteCollectionMetadata",
+		Method:        http.MethodDelete,
+		Path:          collectionsBasePath + "/{id}/metadata/{key}",
+		Tags:          []string{httpapi.TagCollections},
+		Summary:       "Delete a collection metadata key",
+		DefaultStatus: http.StatusNoContent,
+		Description:   collectionAuthNote + "Requires `collection.modify` (or `web_ui.access`).",
+	}, httpapi.AuthRequired(), httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+	getCollectionAclsRoute = httpapi.Define[collectionIDInput, httpapi.Response[[]database.CollectionACL]](huma.Operation{
+		OperationID: "originGetCollectionAcls",
+		Method:      http.MethodGet,
+		Path:        collectionsBasePath + "/{id}/acl",
+		Tags:        []string{httpapi.TagCollections},
+		Summary:     "Get a collection's access control list",
+		Description: collectionAuthNote + "Requires `collection.read` (or `web_ui.access`). " +
+			"System and collection admins can read any collection's ACLs.",
+	}, httpapi.AuthRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+	grantCollectionAclRoute = httpapi.Define[collectionIDInput, struct{}](huma.Operation{
+		OperationID:   "originGrantCollectionAcl",
+		Method:        http.MethodPost,
+		Path:          collectionsBasePath + "/{id}/acl",
+		Tags:          []string{httpapi.TagCollections},
+		Summary:       "Grant access to a collection",
+		DefaultStatus: http.StatusNoContent,
+		Description: collectionAuthNote + "Requires `collection.modify` (or `web_ui.access`). " +
+			"Name the target either by name (`groupId`/`group_id`: a group name, `user-<name>`, or `@authenticated`) " +
+			"or by ID (`subjectType` + `subjectId`). The role must be `read` or `write`. A name that resolves to nothing is a 400.",
+	}, httpapi.AuthRequired(), httpapi.RequestBody[GrantAclReq](true),
+		httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+	revokeCollectionAclRoute = httpapi.Define[collectionIDInput, struct{}](huma.Operation{
+		OperationID:   "originRevokeCollectionAcl",
+		Method:        http.MethodDelete,
+		Path:          collectionsBasePath + "/{id}/acl",
+		Tags:          []string{httpapi.TagCollections},
+		Summary:       "Revoke access from a collection",
+		DefaultStatus: http.StatusNoContent,
+		Description: collectionAuthNote + "Requires `collection.modify` (or `web_ui.access`). " +
+			"The target is named as for a grant; `subjectType` + `subjectId` also clears a grant whose subject no longer exists. " +
+			"The role must be `read`, `write`, or the legacy `owner`.",
+	}, httpapi.AuthRequired(), httpapi.RequestBody[RevokeAclReq](true),
+		httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+	listCollectionCandidateOwnersRoute = httpapi.Define[collectionIDInput, httpapi.Response[[]database.UserCard]](huma.Operation{
+		OperationID: "originListCollectionCandidateOwners",
+		Method:      http.MethodGet,
+		Path:        collectionsBasePath + "/{id}/candidate-owners",
+		Tags:        []string{httpapi.TagCollections},
+		Summary:     "Candidate users for an ownership transfer on this collection",
+		Description: collectionAuthNote + "Requires `collection.read` (or `web_ui.access`). " +
+			"Returns the union of the current owner, admin-group members, and members of groups attached through ACLs, as `UserCard` rows. " +
+			"Drives the owner picker for callers who do not hold `server.user_admin` (who should prefer the users listing). " +
+			"Callers who cannot read the collection get 404.",
+	}, httpapi.AuthRequired(), httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+	createCollectionOwnershipInviteRoute = httpapi.Define[collectionIDInput, httpapi.Response[CreateCollectionOwnershipInviteRes]](huma.Operation{
+		OperationID:   "originCreateCollectionOwnershipInvite",
+		Method:        http.MethodPost,
+		Path:          collectionsBasePath + "/{id}/ownership-invites",
+		Tags:          []string{httpapi.TagCollections},
+		Summary:       "Mint a single-use ownership-transfer invite",
+		DefaultStatus: http.StatusCreated,
+		Description: collectionAuthNote + "Requires `collection.modify` (or `web_ui.access`). " +
+			"Mints a single-use invite link that, when redeemed by an authenticated user, transfers ownership of the collection to the redeemer. " +
+			"The database layer decides who may mint one; callers who may not get 404. " +
+			"The body is optional; `expiresIn` is a Go duration string and defaults to 7 days. The plaintext token is returned only here.",
+	}, httpapi.AuthRequired(), httpapi.RequestBody[CreateCollectionOwnershipInviteReq](false),
+		httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+	listCollectionSharesRoute = httpapi.Define[collectionIDInput, httpapi.Response[[]ListCollectionRes]](huma.Operation{
+		OperationID: "originListCollectionShares",
+		Method:      http.MethodGet,
+		Path:        collectionsBasePath + "/{id}/shares",
+		Tags:        []string{httpapi.TagCollections},
+		Summary:     "List a collection's shares",
+		Description: collectionAuthNote + "Requires `collection.read` (or `web_ui.access`) and read access to the parent collection (otherwise 404). " +
+			"Returns the child collections (shares) of the parent, filtered by the same visibility rules as the collection listing.",
+	}, httpapi.AuthRequired(), httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
+
+	createCollectionShareRoute = httpapi.Define[collectionIDInput, httpapi.Response[ListCollectionRes]](huma.Operation{
+		OperationID:   "originCreateCollectionShare",
+		Method:        http.MethodPost,
+		Path:          collectionsBasePath + "/{id}/shares",
+		Tags:          []string{httpapi.TagCollections},
+		Summary:       "Create a share of a collection",
+		DefaultStatus: http.StatusCreated,
+		Description: collectionAuthNote + "Requires `collection.read` (or `web_ui.access`) and read access to the parent collection. " +
+			"Creates a child collection owned by the caller that delegates a subset of the parent's access. " +
+			"Refused with 409 when the parent has not enabled sharing or the origin uses a multi-user backend. " +
+			"Visibility defaults to `private`.",
+	}, httpapi.AuthRequired(), httpapi.RequestBody[CreateShareReq](true),
+		httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusInternalServerError))
+)
 
 // callerIsCollectionAdmin reports whether the cookie/bearer-bound
 // caller's effective scope set contains server.admin or
@@ -583,31 +783,20 @@ func ownerCardsFor(colls []database.Collection) (map[string]database.UserCard, e
 	return database.GetUserCards(database.ServerDatabase, ids)
 }
 
-func handleListCollections(ctx *gin.Context) {
+func handleListCollections(reqCtx context.Context, _ *struct{}) (*httpapi.Response[[]ListCollectionRes], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	// List collections doesn't target a specific collection, so pass empty string
 	status, ok, err := verifyTokenWithCollectionScope(ctx, token_scopes.Collection_Read, "")
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to get user from context: %v", err))
 	}
 	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user from context")
 	}
 
 	// Admin bypass: a system or collection admin gets global
@@ -629,11 +818,7 @@ func handleListCollections(ctx *gin.Context) {
 
 	collections, err := database.ListCollections(database.ServerDatabase, user, userId, groups, isAdmin)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to list collections: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to list collections: %v", err))
 	}
 
 	// Batch-resolve owner User.IDs → UserCard and admin Group.IDs →
@@ -651,19 +836,11 @@ func handleListCollections(ctx *gin.Context) {
 	}
 	ownerCards, err := database.GetUserCards(database.ServerDatabase, ownerIDs)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to resolve owner cards: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to resolve owner cards: %v", err))
 	}
 	adminCards, err := database.GetGroupCards(database.ServerDatabase, adminIDs)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to resolve admin-group cards: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to resolve admin-group cards: %v", err))
 	}
 
 	// One identity resolution for the whole listing — the per-row
@@ -700,18 +877,15 @@ func handleListCollections(ctx *gin.Context) {
 		res = append(res, row)
 	}
 
-	ctx.JSON(http.StatusOK, res)
+	return httpapi.OK(res), nil
 }
 
-func handleCreateCollection(ctx *gin.Context) {
+func handleCreateCollection(reqCtx context.Context, _ *struct{}) (*httpapi.Response[ListCollectionRes], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	// Collection create doesn't have a specific collection ID yet, so pass empty string
 	status, ok, err := verifyTokenWithCollectionScope(ctx, token_scopes.Collection_Create, "")
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	// AUTHORIZATION: verifyTokenWithCollectionScope only AUTHENTICATES.
@@ -723,29 +897,17 @@ func handleCreateCollection(ctx *gin.Context) {
 	// stays open for OA4MP / device-flow clients.
 	if !hasExplicitBearerCollectionScope(ctx, token_scopes.Collection_Create) &&
 		!callerIsCollectionAdmin(ctx) {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "you must hold server.collection_admin (or server.admin) to create a collection",
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "you must hold server.collection_admin (or server.admin) to create a collection")
 	}
 
 	var req CreateCollectionReq
 	err = ctx.ShouldBindJSON(&req)
 	if err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Invalid request body: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Invalid request body: %v", err))
 	}
 
 	if req.Name == "" || req.Namespace == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "A name and namespace for the collection are required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "A name and namespace for the collection are required")
 	}
 
 	// Canonicalize and reject scope-corrupting characters up front, then
@@ -756,11 +918,7 @@ func handleCreateCollection(ctx *gin.Context) {
 	// the prefix check and mint a scope outside the export.
 	cleanedNamespace, err := database.CleanNamespacePath(req.Namespace)
 	if err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Invalid namespace: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Invalid namespace: %v", err))
 	}
 	req.Namespace = cleanedNamespace
 
@@ -776,42 +934,27 @@ func handleCreateCollection(ctx *gin.Context) {
 	exports, err := server_utils.GetOriginExports()
 	if err != nil {
 		log.Errorf("Failed to get origin exports: %v", err)
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to validate namespace",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to validate namespace")
 	}
 	if !namespaceWithinExport(req.Namespace, exports) {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Namespace '%s' is not within a prefix exported by this origin", req.Namespace),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Namespace '%s' is not within a prefix exported by this origin", req.Namespace))
 	}
 
 	user, userId, _, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
+		// Written through Gin with no return, as before: execution continues.
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
 		})
 	}
 	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user from context")
 	}
 
 	visibility := database.Visibility(strings.ToLower(req.Visibility))
 	if visibility != database.VisibilityPublic && visibility != database.VisibilityPrivate {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "A collection's visibility must be either 'private' or 'public'",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "A collection's visibility must be either 'private' or 'public'")
 	}
 
 	// `userId` (the User.ID slug) is the sole ownership handle. It may
@@ -820,61 +963,43 @@ func handleCreateCollection(ctx *gin.Context) {
 	// its ACLs, or an admin scope.
 	coll, err := database.CreateCollectionWithMetadata(database.ServerDatabase, req.Name, req.Description, userId, req.Namespace, visibility, req.EnableSharing, req.Metadata)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to create collection: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to create collection: %v", err))
 	}
 
 	// Echo the same shape the listing returns, so `owner` (the owner's
 	// username, resolved from owner_id) is present on the created row
 	// too — the collection itself stores only the ID.
-	ctx.JSON(http.StatusCreated, collectionSummary(*coll))
+	return httpapi.OK(collectionSummary(*coll)), nil
 }
 
-func handleUpdateCollection(ctx *gin.Context) {
+func handleUpdateCollection(reqCtx context.Context, _ *collectionIDInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	collectionID := ctx.Param("id")
 	if collectionID == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Collection ID is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Collection ID is required")
 	}
 
 	status, ok, err := verifyTokenWithCollectionScope(ctx, token_scopes.Collection_Modify, collectionID)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	var req UpdateCollectionReq
 	err = ctx.ShouldBindJSON(&req)
 	if err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Invalid request body: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Invalid request body: %v", err))
 	}
 
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
+		// Written through Gin with no return, as before: execution continues.
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
 		})
 	}
 	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user from context")
 	}
 
 	identity := web_ui.UserIdentity{
@@ -889,11 +1014,7 @@ func handleUpdateCollection(ctx *gin.Context) {
 	if req.Visibility != nil {
 		v := database.Visibility(strings.ToLower(*req.Visibility))
 		if v != database.VisibilityPublic && v != database.VisibilityPrivate {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "A collection's visibility must be either 'private' or 'public'",
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, "A collection's visibility must be either 'private' or 'public'")
 		}
 		visibility = v
 	}
@@ -906,20 +1027,12 @@ func handleUpdateCollection(ctx *gin.Context) {
 	err = database.UpdateCollection(database.ServerDatabase, ctx.Param("id"), user, userId, groups, req.Name, req.Description, visPtr, req.OwnerID, req.AdminID, req.EnableSharing, isAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "collection not found",
-			})
-		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to update collection: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "collection not found")
 		}
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to update collection: %v", err))
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
 /*
@@ -1200,69 +1313,48 @@ func handleListCollectionMembers(ctx *gin.Context) {
 }
 */
 
-func handleGetCollectionMetadata(ctx *gin.Context) {
+func handleGetCollectionMetadata(reqCtx context.Context, _ *collectionIDInput) (*httpapi.Response[[]database.CollectionMetadata], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	collectionID := ctx.Param("id")
 	status, ok, err := verifyTokenWithCollectionScope(ctx, token_scopes.Collection_Read, collectionID)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
+		// Written through Gin with no return, as before: execution continues.
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
 		})
 	}
 	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user from context")
 	}
 
 	metadata, err := database.GetCollectionMetadata(database.ServerDatabase, ctx.Param("id"), user, userId, groups)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "collection not found",
-			})
-		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to get collection metadata: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "collection not found")
 		}
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to get collection metadata: %v", err))
 	}
 
-	ctx.JSON(http.StatusOK, metadata)
+	return httpapi.OK(metadata), nil
 }
 
-func handlePutCollectionMetadata(ctx *gin.Context) {
+func handlePutCollectionMetadata(reqCtx context.Context, _ *collectionMetadataKeyInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	collectionID := ctx.Param("id")
 	status, ok, err := verifyTokenWithCollectionScope(ctx, token_scopes.Collection_Modify, collectionID)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	key := ctx.Param("key")
 	if key == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Metadata key is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Metadata key is required")
 	}
 
 	var value string
@@ -1270,38 +1362,27 @@ func handlePutCollectionMetadata(ctx *gin.Context) {
 	if contentType == "application/json" {
 		var mv MetadataValue
 		if err := ctx.ShouldBindJSON(&mv); err != nil {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Invalid JSON body: %v", err),
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Invalid JSON body: %v", err))
 		}
 		value = mv.Value
 	} else {
 		bodyBytes, err := io.ReadAll(ctx.Request.Body)
 		if err != nil {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Failed to read request body",
-			})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, "Failed to read request body")
 		}
 		value = string(bodyBytes)
 	}
 
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
+		// Written through Gin with no return, as before: execution continues.
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
 		})
 	}
 	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user from context")
 	}
 
 	identity := web_ui.UserIdentity{
@@ -1315,55 +1396,37 @@ func handlePutCollectionMetadata(ctx *gin.Context) {
 	err = database.UpsertCollectionMetadata(database.ServerDatabase, ctx.Param("id"), user, userId, groups, key, value, isAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "collection not found",
-			})
-		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to put collection metadata: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "collection not found")
 		}
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to put collection metadata: %v", err))
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
-func handleDeleteCollectionMetadata(ctx *gin.Context) {
+func handleDeleteCollectionMetadata(reqCtx context.Context, _ *collectionMetadataKeyInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	collectionID := ctx.Param("id")
 	status, ok, err := verifyTokenWithCollectionScope(ctx, token_scopes.Collection_Modify, collectionID)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	key := ctx.Param("key")
 	if key == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Metadata key is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Metadata key is required")
 	}
 
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
+		// Written through Gin with no return, as before: execution continues.
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
 		})
 	}
 	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user from context")
 	}
 
 	identity := web_ui.UserIdentity{
@@ -1377,46 +1440,32 @@ func handleDeleteCollectionMetadata(ctx *gin.Context) {
 	err = database.DeleteCollectionMetadata(database.ServerDatabase, ctx.Param("id"), user, userId, groups, key, isAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "collection not found",
-			})
-		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to delete collection metadata: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "collection not found")
 		}
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to delete collection metadata: %v", err))
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
-func handleGetCollection(ctx *gin.Context) {
+func handleGetCollection(reqCtx context.Context, _ *collectionIDInput) (*httpapi.Response[GetCollectionRes], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	collectionID := ctx.Param("id")
 	status, ok, err := verifyTokenWithCollectionScope(ctx, token_scopes.Collection_Read, collectionID)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
+		// Written through Gin with no return, as before: execution continues.
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
 		})
 	}
 	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user from context")
 	}
 
 	// Same admin bypass as list/update/delete: a collection admin can
@@ -1438,14 +1487,9 @@ func handleGetCollection(ctx *gin.Context) {
 	coll, err := database.GetCollection(database.ServerDatabase, ctx.Param("id"), user, userId, groups, isAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "collection not found"})
-			return
+			return nil, httpapi.Error(http.StatusNotFound, "collection not found")
 		}
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to get collection: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to get collection: %v", err))
 	}
 
 	metadata := make(map[string]string)
@@ -1462,19 +1506,11 @@ func handleGetCollection(ctx *gin.Context) {
 	// (subjectName / the legacy groupId spelling) so clients keep
 	// rendering a human-readable target.
 	if err := database.AnnotateACLSubjects(database.ServerDatabase, coll.ACLs); err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to resolve ACL subjects: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to resolve ACL subjects: %v", err))
 	}
 	ownerCards, err := ownerCardsFor([]database.Collection{*coll})
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to resolve owner card: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to resolve owner card: %v", err))
 	}
 
 	res := GetCollectionRes{
@@ -1503,35 +1539,24 @@ func handleGetCollection(ctx *gin.Context) {
 				user, userId, groups,
 			),
 	}
-	ctx.JSON(http.StatusOK, res)
+	return httpapi.OK(res), nil
 }
 
-func handleDeleteCollection(ctx *gin.Context) {
+func handleDeleteCollection(reqCtx context.Context, _ *collectionIDInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	collectionID := ctx.Param("id")
 	status, ok, err := verifyTokenWithCollectionScope(ctx, token_scopes.Collection_Delete, collectionID)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to get user from context: %v", err))
 	}
 
 	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user from context")
 	}
 
 	// we will use this check to determine if we can bypass the collection owner check
@@ -1546,20 +1571,12 @@ func handleDeleteCollection(ctx *gin.Context) {
 	err = database.DeleteCollection(database.ServerDatabase, ctx.Param("id"), user, userId, groups, isAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "collection not found",
-			})
-		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to delete collection: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "collection not found")
 		}
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to delete collection: %v", err))
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
 // handleListCollectionCandidateOwners drives the owner-picker on the
@@ -1582,32 +1599,21 @@ func handleDeleteCollection(ctx *gin.Context) {
 // Authorization: same gate as PATCH on the collection — owner /
 // admin-group / collection_admin pass; everyone else gets the
 // generic 404 to match GetCollection's leak posture.
-func handleListCollectionCandidateOwners(ctx *gin.Context) {
+func handleListCollectionCandidateOwners(reqCtx context.Context, _ *collectionIDInput) (*httpapi.Response[[]database.UserCard], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	collectionID := ctx.Param("id")
 	if collectionID == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Collection ID is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Collection ID is required")
 	}
 
 	status, ok, err := verifyTokenWithCollectionScope(ctx, token_scopes.Collection_Read, collectionID)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil || user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user from context")
 	}
 	identity := web_ui.UserIdentity{
 		Username: user,
@@ -1623,28 +1629,16 @@ func handleListCollectionCandidateOwners(ctx *gin.Context) {
 	coll, err := database.GetCollection(database.ServerDatabase, collectionID, user, userId, groups, isCollectionAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "collection not found",
-			})
-			return
+			return nil, httpapi.Error(http.StatusNotFound, "collection not found")
 		}
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to load collection: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to load collection: %v", err))
 	}
 
 	cards, err := database.CollectionCandidateOwners(database.ServerDatabase, coll)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to compute candidate owners: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to compute candidate owners: %v", err))
 	}
-	ctx.JSON(http.StatusOK, cards)
+	return httpapi.OK(cards), nil
 }
 
 // handleListCollectionShares returns the children of a collection —
@@ -1656,32 +1650,21 @@ func handleListCollectionCandidateOwners(ctx *gin.Context) {
 // read gate (we surface a "not found" the same way the rest of this
 // surface does) so a stranger to the parent can't enumerate its
 // shares.
-func handleListCollectionShares(ctx *gin.Context) {
+func handleListCollectionShares(reqCtx context.Context, _ *collectionIDInput) (*httpapi.Response[[]ListCollectionRes], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	parentID := ctx.Param("id")
 	if parentID == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Collection ID is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Collection ID is required")
 	}
 
 	status, ok, err := verifyTokenWithCollectionScope(ctx, token_scopes.Collection_Read, parentID)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil || user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user from context")
 	}
 	identity := web_ui.UserIdentity{
 		Username: user,
@@ -1699,36 +1682,20 @@ func handleListCollectionShares(ctx *gin.Context) {
 	// Authorise on the parent first so a stranger can't enumerate.
 	if _, err := database.GetCollection(database.ServerDatabase, parentID, user, userId, groups, isAdmin); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "collection not found",
-			})
-			return
+			return nil, httpapi.Error(http.StatusNotFound, "collection not found")
 		}
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to load parent: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to load parent: %v", err))
 	}
 
 	shares, err := database.ListCollectionShares(database.ServerDatabase, parentID, user, userId, groups, isAdmin)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to list shares: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to list shares: %v", err))
 	}
 
 	shareSubjects := database.ResolveCallerACLSubjects(database.ServerDatabase, user, userId, groups)
 	shareOwnerCards, err := ownerCardsFor(shares)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to resolve owner cards: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to resolve owner cards: %v", err))
 	}
 
 	out := make([]ListCollectionRes, 0, len(shares))
@@ -1750,7 +1717,7 @@ func handleListCollectionShares(ctx *gin.Context) {
 			CanEdit: isAdmin || shareSubjects.IsOwnerOrAdmin(&share),
 		})
 	}
-	ctx.JSON(http.StatusOK, out)
+	return httpapi.OK(out), nil
 }
 
 // CreateShareReq is the body for POST /collections/:id/shares. The
@@ -1783,14 +1750,11 @@ type CreateShareReq struct {
 // is intersected with the share owner's CURRENT access to the
 // parent, so revocation propagates: removing the share owner from
 // the parent's ACLs clamps any token they mint via the share.
-func handleCreateCollectionShare(ctx *gin.Context) {
+func handleCreateCollectionShare(reqCtx context.Context, _ *collectionIDInput) (*httpapi.Response[ListCollectionRes], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	parentID := ctx.Param("id")
 	if parentID == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Collection ID is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Collection ID is required")
 	}
 
 	// Sharing is unsafe on multi-user backends — the design says the
@@ -1800,30 +1764,18 @@ func handleCreateCollectionShare(ctx *gin.Context) {
 	// mint, ACL evaluation) doesn't need to be aware of this gate
 	// because nothing reaches it without a row first.
 	if param.Origin_Multiuser.GetBool() {
-		ctx.JSON(http.StatusConflict, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Shares are not supported on multi-user origin backends",
-		})
-		return
+		return nil, httpapi.Error(http.StatusConflict, "Shares are not supported on multi-user origin backends")
 	}
 
 	// Authn (cookie or bearer with web_ui.access OR Collection_Read).
 	status, ok, err := verifyTokenWithCollectionScope(ctx, token_scopes.Collection_Read, parentID)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil || user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user from context")
 	}
 	identity := web_ui.UserIdentity{
 		Username: user,
@@ -1844,44 +1796,24 @@ func handleCreateCollectionShare(ctx *gin.Context) {
 	// flatten to a single 404 to match the rest of the surface.
 	if _, err := database.GetCollection(database.ServerDatabase, parentID, user, userId, groups, isAdmin); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "collection not found",
-			})
-			return
+			return nil, httpapi.Error(http.StatusNotFound, "collection not found")
 		}
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to load parent: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to load parent: %v", err))
 	}
 
 	var req CreateShareReq
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Invalid request body: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Invalid request body: %v", err))
 	}
 	if req.Name == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "A name is required for the share",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "A name is required for the share")
 	}
 	visibility := database.Visibility(strings.ToLower(req.Visibility))
 	if visibility == "" {
 		visibility = database.VisibilityPrivate
 	}
 	if visibility != database.VisibilityPublic && visibility != database.VisibilityPrivate {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "A share's visibility must be 'public' or 'private'",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "A share's visibility must be 'public' or 'private'")
 	}
 
 	share, err := database.CreateShare(database.ServerDatabase, database.CreateShareReq{
@@ -1895,24 +1827,14 @@ func handleCreateCollectionShare(ctx *gin.Context) {
 	if err != nil {
 		switch {
 		case errors.Is(err, database.ErrSharingDisabled):
-			ctx.JSON(http.StatusConflict, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Sharing is not enabled on this collection",
-			})
+			return nil, httpapi.Error(http.StatusConflict, "Sharing is not enabled on this collection")
 		case errors.Is(err, gorm.ErrRecordNotFound):
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "collection not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "collection not found")
 		default:
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to create share: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Failed to create share: %v", err))
 		}
-		return
 	}
-	ctx.JSON(http.StatusCreated, collectionSummary(*share))
+	return httpapi.OK(collectionSummary(*share)), nil
 }
 
 // CreateCollectionOwnershipInviteReq is the body for
@@ -1942,51 +1864,32 @@ type CreateCollectionOwnershipInviteRes struct {
 // path: existing owner / admin-group member / server.collection_admin
 // or admin holders pass; everyone else gets ErrForbidden (mapped
 // to 404 to match the rest of the surface's leak posture).
-func handleCreateCollectionOwnershipInvite(ctx *gin.Context) {
+func handleCreateCollectionOwnershipInvite(reqCtx context.Context, _ *collectionIDInput) (*httpapi.Response[CreateCollectionOwnershipInviteRes], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	collectionID := ctx.Param("id")
 	if collectionID == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Collection ID is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Collection ID is required")
 	}
 	status, ok, err := verifyTokenWithCollectionScope(ctx, token_scopes.Collection_Modify, collectionID)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 	var req CreateCollectionOwnershipInviteReq
 	if bindErr := ctx.ShouldBindJSON(&req); bindErr != nil && bindErr.Error() != "EOF" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Invalid request body: %v", bindErr),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Invalid request body: %v", bindErr))
 	}
 	expiry := 7 * 24 * time.Hour
 	if req.ExpiresIn != "" {
 		d, parseErr := time.ParseDuration(req.ExpiresIn)
 		if parseErr != nil {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Invalid expiresIn (Go duration): %v", parseErr),
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Invalid expiresIn (Go duration): %v", parseErr))
 		}
 		expiry = d
 	}
 
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil || user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user from context")
 	}
 	identity := web_ui.UserIdentity{
 		Username: user,
@@ -2008,50 +1911,36 @@ func handleCreateCollectionOwnershipInvite(ctx *gin.Context) {
 	)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "collection not found",
-			})
-			return
+			return nil, httpapi.Error(http.StatusNotFound, "collection not found")
 		}
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to mint ownership invite: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to mint ownership invite: %v", err))
 	}
-	ctx.JSON(http.StatusCreated, CreateCollectionOwnershipInviteRes{
+	return httpapi.OK(CreateCollectionOwnershipInviteRes{
 		ID:          link.ID,
 		InviteToken: plaintext,
 		ExpiresAt:   link.ExpiresAt,
 		IsSingleUse: link.IsSingleUse,
-	})
+	}), nil
 }
 
-func handleGetCollectionAcls(ctx *gin.Context) {
+func handleGetCollectionAcls(reqCtx context.Context, _ *collectionIDInput) (*httpapi.Response[[]database.CollectionACL], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	collectionID := ctx.Param("id")
 	status, ok, err := verifyTokenWithCollectionScope(ctx, token_scopes.Collection_Read, collectionID)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
+		// Written through Gin with no return, as before: execution continues.
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
 		})
 	}
 	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user from context")
 	}
 
 	// Same admin bypass as GetCollection: a system or collection
@@ -2075,41 +1964,26 @@ func handleGetCollectionAcls(ctx *gin.Context) {
 	acls, err := database.GetCollectionAcls(database.ServerDatabase, ctx.Param("id"), user, userId, groups, isAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "collection not found",
-			})
-		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to get collection acls: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "collection not found")
 		}
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to get collection acls: %v", err))
 	}
 
-	ctx.JSON(http.StatusOK, acls)
+	return httpapi.OK(acls), nil
 }
 
-func handleGrantCollectionAcl(ctx *gin.Context) {
+func handleGrantCollectionAcl(reqCtx context.Context, _ *collectionIDInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	collectionID := ctx.Param("id")
 	status, ok, err := verifyTokenWithCollectionScope(ctx, token_scopes.Collection_Modify, collectionID)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	var req GrantAclReq
 	err = ctx.ShouldBindJSON(&req)
 	if err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Invalid request body: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Invalid request body: %v", err))
 	}
 	aclTarget := req.resolvedACLTarget()
 	expiresAt := req.resolvedExpiresAt()
@@ -2117,11 +1991,7 @@ func handleGrantCollectionAcl(ctx *gin.Context) {
 	// An `authenticated` subject has an empty subject ID by design, so
 	// the presence of subjectType is what makes that target complete.
 	if (aclTarget == "" && req.SubjectType == "") || req.Role == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "groupId (or subjectType) and role are required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "groupId (or subjectType) and role are required")
 	}
 
 	role := database.AclRole(req.Role)
@@ -2131,26 +2001,19 @@ func handleGrantCollectionAcl(ctx *gin.Context) {
 	// limited to read/write — owner-equivalent authority comes from
 	// the Owner / AdminID fields on the collection.
 	if role != database.AclRoleRead && role != database.AclRoleWrite {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid role. Must be one of 'read' or 'write'. To make a user the owner, set the collection's owner field; to give a group full management rights, set the collection's admin group.",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid role. Must be one of 'read' or 'write'. To make a user the owner, set the collection's owner field; to give a group full management rights, set the collection's admin group.")
 	}
 
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
+		// Written through Gin with no return, as before: execution continues.
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
 		})
 	}
 	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user from context")
 	}
 
 	identity := web_ui.UserIdentity{
@@ -2178,56 +2041,35 @@ func handleGrantCollectionAcl(ctx *gin.Context) {
 			// on IDs, so there is nothing to store — tell the caller
 			// rather than silently persisting a string that would match
 			// whoever claims the name next.
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    err.Error(),
-			})
-		} else if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "collection not found",
-			})
-		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to grant collection acl: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusBadRequest, err.Error())
 		}
-		return
+		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
+			return nil, httpapi.Error(http.StatusNotFound, "collection not found")
+		}
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to grant collection acl: %v", err))
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
-func handleRevokeCollectionAcl(ctx *gin.Context) {
+func handleRevokeCollectionAcl(reqCtx context.Context, _ *collectionIDInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	collectionID := ctx.Param("id")
 	status, ok, err := verifyTokenWithCollectionScope(ctx, token_scopes.Collection_Modify, collectionID)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	var req RevokeAclReq
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Invalid request body: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Invalid request body: %v", err))
 	}
 
 	aclTarget := req.resolvedACLTarget()
 	// An `authenticated` subject has an empty subject ID by design, so
 	// the presence of subjectType is what makes the target complete.
 	if (aclTarget == "" && req.SubjectType == "") || req.Role == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "groupId (or subjectType) and role are required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "groupId (or subjectType) and role are required")
 	}
 
 	role := database.AclRole(req.Role)
@@ -2236,26 +2078,19 @@ func handleRevokeCollectionAcl(ctx *gin.Context) {
 	// be able to clear them. Grant is what gets locked down to
 	// read/write.
 	if role != database.AclRoleRead && role != database.AclRoleWrite && role != database.AclRoleOwner {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid role. Must be one of 'read', 'write', or 'owner' (legacy)",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid role. Must be one of 'read', 'write', or 'owner' (legacy)")
 	}
 
 	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
+		// Written through Gin with no return, as before: execution continues.
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
 		})
 	}
 	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to get user from context")
 	}
 
 	identity := web_ui.UserIdentity{
@@ -2279,23 +2114,13 @@ func handleRevokeCollectionAcl(ctx *gin.Context) {
 	}
 	if err != nil {
 		if errors.Is(err, database.ErrUnknownACLSubject) {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    err.Error(),
-			})
-		} else if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "collection not found",
-			})
-		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to revoke collection acl: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusBadRequest, err.Error())
 		}
-		return
+		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
+			return nil, httpapi.Error(http.StatusNotFound, "collection not found")
+		}
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to revoke collection acl: %v", err))
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }

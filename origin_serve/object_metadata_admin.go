@@ -37,13 +37,17 @@
 package origin_serve
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	log "github.com/sirupsen/logrus"
+
+	"github.com/pelicanplatform/pelican/httpapi"
 )
 
 // adminObjectMetadataRow is the JSON shape of one live row.
@@ -130,35 +134,124 @@ func decodeJSONColumnOrEmpty(raw, eventID, column string) map[string]any {
 	return out
 }
 
+// ObjectMetadataListRes is the body of GET /api/v1.0/origin_ui/object_metadata.
+// Fields are in alphabetical order of JSON key because the response used
+// to be a map, which encoding/json writes with sorted keys.
+type ObjectMetadataListRes struct {
+	Count     int                      `json:"count" doc:"Number of rows returned"`
+	Limit     int                      `json:"limit" doc:"Effective limit (default 100, at most 1000)"`
+	Namespace string                   `json:"namespace"`
+	Offset    int                      `json:"offset" doc:"Effective offset"`
+	Rows      []adminObjectMetadataRow `json:"rows"`
+}
+
+// ObjectMetadataLookupRes is the body of GET /api/v1.0/origin_ui/object_metadata/lookup.
+// Fields are in alphabetical order of JSON key (formerly a map).
+type ObjectMetadataLookupRes struct {
+	History   *[]adminObjectMetadataHistoryRow `json:"history,omitempty" doc:"The most recent history rows; present only when the history query parameter is a positive integer"`
+	Live      *adminObjectMetadataRow          `json:"live,omitempty" doc:"The live row; absent when the object has no live row"`
+	Namespace string                           `json:"namespace"`
+	Path      string                           `json:"path"`
+}
+
+// ObjectMetadataHistoryRes is the body of GET /api/v1.0/origin_ui/object_metadata/history.
+// Fields are in alphabetical order of JSON key (formerly a map).
+type ObjectMetadataHistoryRes struct {
+	Count     int                             `json:"count" doc:"Number of rows returned"`
+	Limit     int                             `json:"limit" doc:"Effective limit (default 100, at most 1000)"`
+	Namespace string                          `json:"namespace"`
+	Path      string                          `json:"path"`
+	Rows      []adminObjectMetadataHistoryRow `json:"rows"`
+}
+
+type objectMetadataListInput struct {
+	Namespace string `query:"namespace" doc:"The namespace to list (required)"`
+	Limit     string `query:"limit" doc:"Maximum rows (integer, default 100, at most 1000)"`
+	Offset    string `query:"offset" doc:"Rows to skip (integer, default 0)"`
+}
+
+type objectMetadataLookupInput struct {
+	Namespace string `query:"namespace" doc:"The object's namespace (required)"`
+	Path      string `query:"path" doc:"The object's path (required)"`
+	History   string `query:"history" doc:"Also return up to this many recent history rows (positive integer)"`
+}
+
+type objectMetadataHistoryInput struct {
+	Namespace string `query:"namespace" doc:"The object's namespace (required)"`
+	Path      string `query:"path" doc:"The object's path (required)"`
+	Limit     string `query:"limit" doc:"Maximum rows (integer, default 100, at most 1000)"`
+}
+
+const objectMetadataBasePath = "/api/v1.0/origin_ui/object_metadata"
+
+const objectMetadataNote = "Reads the V2 origin's local object-metadata tracking database. " +
+	"Returns 503 when object-metadata tracking is not enabled on this origin."
+
+var (
+	errObjMetaBadRequest = httpapi.ResponseBody[OriginAdminError](http.StatusBadRequest, "A required query parameter is missing")
+	errObjMetaInternal   = httpapi.ResponseBody[OriginAdminError](http.StatusInternalServerError, "Database error")
+	errObjMetaDisabled   = httpapi.ResponseBody[OriginAdminError](http.StatusServiceUnavailable, "Object-metadata tracking is not enabled on this origin")
+
+	listObjectMetadataRoute = httpapi.Define[objectMetadataListInput, httpapi.Response[ObjectMetadataListRes]](huma.Operation{
+		OperationID: "originListObjectMetadata",
+		Method:      http.MethodGet,
+		Path:        objectMetadataBasePath,
+		Tags:        []string{httpapi.TagOriginUI},
+		Summary:     "List tracked objects in a namespace",
+		Description: objectMetadataNote + " Lists live (non-deleted) rows, oldest first.",
+	}, httpapi.AdminRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden),
+		errObjMetaBadRequest, errObjMetaInternal, errObjMetaDisabled)
+
+	lookupObjectMetadataRoute = httpapi.Define[objectMetadataLookupInput, httpapi.Response[ObjectMetadataLookupRes]](huma.Operation{
+		OperationID: "originLookupObjectMetadata",
+		Method:      http.MethodGet,
+		Path:        objectMetadataBasePath + "/lookup",
+		Tags:        []string{httpapi.TagOriginUI},
+		Summary:     "Look up one tracked object",
+		Description: objectMetadataNote + " Returns the object's live row and, when `history` is a positive integer, its most recent history rows. " +
+			"Returns 404 when there is no live row and no history was requested.",
+	}, httpapi.AdminRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden),
+		errObjMetaBadRequest,
+		httpapi.ResponseBody[OriginAdminError](http.StatusNotFound, "No live row for the namespace and path"),
+		errObjMetaInternal, errObjMetaDisabled)
+
+	historyObjectMetadataRoute = httpapi.Define[objectMetadataHistoryInput, httpapi.Response[ObjectMetadataHistoryRes]](huma.Operation{
+		OperationID: "originListObjectMetadataHistory",
+		Method:      http.MethodGet,
+		Path:        objectMetadataBasePath + "/history",
+		Tags:        []string{httpapi.TagOriginUI},
+		Summary:     "List the history of one tracked object",
+		Description: objectMetadataNote + " Lists the object's history rows, oldest first.",
+	}, httpapi.AdminRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden),
+		errObjMetaBadRequest, errObjMetaInternal, errObjMetaDisabled)
+)
+
 // RegisterObjectMetadataAdminAPI registers the routes on the given
 // router group. Pass any auth middlewares the caller wants applied.
 func RegisterObjectMetadataAdminAPI(rg *gin.RouterGroup, mw ...gin.HandlerFunc) {
 	om := rg.Group("/object_metadata", mw...)
-	om.GET("", listObjectMetadataHandler)
-	om.GET("/lookup", lookupObjectMetadataHandler)
-	om.GET("/history", historyObjectMetadataHandler)
+	listObjectMetadataRoute.Mount(om, listObjectMetadataHandler)
+	lookupObjectMetadataRoute.Mount(om, lookupObjectMetadataHandler)
+	historyObjectMetadataRoute.Mount(om, historyObjectMetadataHandler)
 }
 
 // requireObjectMetadataDAO is the guard for endpoints that need the
-// DAO. Returns false (and writes 503) when tracking is disabled.
-func requireObjectMetadataDAO(c *gin.Context) bool {
+// DAO. Returns an error that sends a 503 when tracking is disabled.
+func requireObjectMetadataDAO() error {
 	if objectMetaDAO == nil {
-		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
-			"error": "object-metadata tracking is not enabled on this origin",
-		})
-		return false
+		return originAdminError(http.StatusServiceUnavailable, "object-metadata tracking is not enabled on this origin")
 	}
-	return true
+	return nil
 }
 
-func listObjectMetadataHandler(c *gin.Context) {
-	if !requireObjectMetadataDAO(c) {
-		return
+func listObjectMetadataHandler(reqCtx context.Context, _ *objectMetadataListInput) (*httpapi.Response[ObjectMetadataListRes], error) {
+	if err := requireObjectMetadataDAO(); err != nil {
+		return nil, err
 	}
+	c := httpapi.GinContext(reqCtx)
 	ns := c.Query("namespace")
 	if ns == "" {
-		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "missing required query parameter: namespace"})
-		return
+		return nil, originAdminError(http.StatusBadRequest, "missing required query parameter: namespace")
 	}
 	limit := 100
 	if l := c.Query("limit"); l != "" {
@@ -190,84 +283,76 @@ func listObjectMetadataHandler(c *gin.Context) {
 		Offset(offset).
 		Find(&rows).Error
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
+		return nil, originAdminError(http.StatusInternalServerError, err.Error())
 	}
 	out := make([]adminObjectMetadataRow, 0, len(rows))
 	for i := range rows {
 		out = append(out, adminRowFromLive(&rows[i]))
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"namespace": ns,
-		"rows":      out,
-		"limit":     limit,
-		"offset":    offset,
-		"count":     len(out),
-	})
+	return httpapi.OK(ObjectMetadataListRes{
+		Namespace: ns,
+		Rows:      out,
+		Limit:     limit,
+		Offset:    offset,
+		Count:     len(out),
+	}), nil
 }
 
-func lookupObjectMetadataHandler(c *gin.Context) {
-	if !requireObjectMetadataDAO(c) {
-		return
+func lookupObjectMetadataHandler(reqCtx context.Context, _ *objectMetadataLookupInput) (*httpapi.Response[ObjectMetadataLookupRes], error) {
+	if err := requireObjectMetadataDAO(); err != nil {
+		return nil, err
 	}
+	c := httpapi.GinContext(reqCtx)
 	ns := c.Query("namespace")
 	path := c.Query("path")
 	if ns == "" || path == "" {
-		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
-			"error": "missing required query parameters: namespace, path",
-		})
-		return
+		return nil, originAdminError(http.StatusBadRequest, "missing required query parameters: namespace, path")
 	}
 	live, err := objectMetaDAO.LookupLive(c.Request.Context(), ns, path)
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
+		return nil, originAdminError(http.StatusInternalServerError, err.Error())
 	}
-	resp := gin.H{
-		"namespace": ns,
-		"path":      path,
+	resp := ObjectMetadataLookupRes{
+		Namespace: ns,
+		Path:      path,
 	}
 	if live != nil {
 		row := adminRowFromLive(live)
-		resp["live"] = row
+		resp.Live = &row
 	}
 	// Optional inline history: ?history=N
 	if h := c.Query("history"); h != "" {
 		if n, err := strconv.Atoi(h); err == nil && n > 0 {
 			hrows, hErr := objectMetaDAO.ListHistory(c.Request.Context(), ns, path, n)
 			if hErr != nil {
-				c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": hErr.Error()})
-				return
+				return nil, originAdminError(http.StatusInternalServerError, hErr.Error())
 			}
 			out := make([]adminObjectMetadataHistoryRow, 0, len(hrows))
 			for _, r := range hrows {
 				out = append(out, adminHistoryRowFromRow(r))
 			}
-			resp["history"] = out
+			resp.History = &out
 		}
 	}
 	if live == nil {
 		// 404 only when no live AND no history was requested —
 		// caller intent ambiguous, default to "no live = 404".
-		if _, asked := resp["history"]; !asked {
-			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": "no live row for the supplied (namespace, path)"})
-			return
+		if resp.History == nil {
+			return nil, originAdminError(http.StatusNotFound, "no live row for the supplied (namespace, path)")
 		}
 	}
-	c.JSON(http.StatusOK, resp)
+	return httpapi.OK(resp), nil
 }
 
-func historyObjectMetadataHandler(c *gin.Context) {
-	if !requireObjectMetadataDAO(c) {
-		return
+func historyObjectMetadataHandler(reqCtx context.Context, _ *objectMetadataHistoryInput) (*httpapi.Response[ObjectMetadataHistoryRes], error) {
+	if err := requireObjectMetadataDAO(); err != nil {
+		return nil, err
 	}
+	c := httpapi.GinContext(reqCtx)
 	ns := c.Query("namespace")
 	path := c.Query("path")
 	if ns == "" || path == "" {
-		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
-			"error": "missing required query parameters: namespace, path",
-		})
-		return
+		return nil, originAdminError(http.StatusBadRequest, "missing required query parameters: namespace, path")
 	}
 	limit := 100
 	if l := c.Query("limit"); l != "" {
@@ -283,18 +368,17 @@ func historyObjectMetadataHandler(c *gin.Context) {
 	}
 	rows, err := objectMetaDAO.ListHistory(c.Request.Context(), ns, path, limit)
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
+		return nil, originAdminError(http.StatusInternalServerError, err.Error())
 	}
 	out := make([]adminObjectMetadataHistoryRow, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, adminHistoryRowFromRow(r))
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"namespace": ns,
-		"path":      path,
-		"rows":      out,
-		"limit":     limit,
-		"count":     len(out),
-	})
+	return httpapi.OK(ObjectMetadataHistoryRes{
+		Namespace: ns,
+		Path:      path,
+		Rows:      out,
+		Limit:     limit,
+		Count:     len(out),
+	}), nil
 }

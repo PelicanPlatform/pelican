@@ -39,14 +39,18 @@
 package origin_serve
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"net/http"
 	"net/url"
+	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
 )
 
@@ -88,83 +92,131 @@ func metadataStatusURL(token string) string {
 	return u
 }
 
+// MetadataPublishStatusRes is the JSON body returned by the query endpoint.
+// Fields are in alphabetical order of JSON key because the response used
+// to be a map, which encoding/json writes with sorted keys.
+type MetadataPublishStatusRes struct {
+	Attempts      int       `json:"attempts" doc:"Publish attempts so far"`
+	CreatedAt     time.Time `json:"created_at"`
+	EventID       string    `json:"event_id"`
+	LastError     string    `json:"last_error"`
+	Namespace     string    `json:"namespace"`
+	NextAttemptAt time.Time `json:"next_attempt_at"`
+	ObjectPath    string    `json:"object_path"`
+	State         string    `json:"state" doc:"pending (still being retried) or rejected (terminal)"`
+}
+
+// MetadataPublishCancelRes is the JSON body returned by the manage endpoint.
+// Fields are in alphabetical order of JSON key (formerly a map).
+type MetadataPublishCancelRes struct {
+	Cancelled bool   `json:"cancelled"`
+	EventID   string `json:"event_id"`
+}
+
+type metadataPublishTokenInput struct {
+	Token string `path:"token" doc:"The query or manage capability token from the upload response"`
+}
+
+const metadataPublishNote = "No authentication: the unguessable capability token in the URL, handed to the uploader on the upload response, is the authorization. " +
+	"Returns 503 when metadata publishing is not enabled on this origin."
+
+var (
+	metadataStatusRoute = httpapi.Define[metadataPublishTokenInput, httpapi.Response[MetadataPublishStatusRes]](huma.Operation{
+		OperationID: "originGetMetadataPublishStatus",
+		Method:      http.MethodGet,
+		Path:        metadataStatusRoutePrefix + "/{token}",
+		Tags:        []string{httpapi.TagOrigin},
+		Summary:     "Get the status of an eventual-mode metadata publish",
+		Description: metadataPublishNote + " Either the query or the manage token works. " +
+			"A 404 means the token is unknown or the publish already completed (completed publishes are deleted).",
+	}, httpapi.ResponseBody[OriginAdminError](http.StatusNotFound, "No pending or rejected publish for this token"),
+		httpapi.ResponseBody[OriginAdminError](http.StatusInternalServerError, "Database error"),
+		httpapi.ResponseBody[OriginAdminError](http.StatusServiceUnavailable, "Metadata publishing is not enabled on this origin"))
+
+	metadataCancelRoute = httpapi.Define[metadataPublishTokenInput, httpapi.Response[MetadataPublishCancelRes]](huma.Operation{
+		OperationID: "originCancelMetadataPublish",
+		Method:      http.MethodDelete,
+		Path:        metadataStatusRoutePrefix + "/{token}",
+		Tags:        []string{httpapi.TagOrigin},
+		Summary:     "Cancel an eventual-mode metadata publish",
+		Description: metadataPublishNote + " Requires the manage token; the query token gets 403.",
+	}, httpapi.ResponseBody[OriginAdminError](http.StatusForbidden, "The token is the read-only query token"),
+		httpapi.ResponseBody[OriginAdminError](http.StatusNotFound, "No publish found for this token"),
+		httpapi.ResponseBody[OriginAdminError](http.StatusInternalServerError, "Database error"),
+		httpapi.ResponseBody[OriginAdminError](http.StatusServiceUnavailable, "Metadata publishing is not enabled on this origin"))
+)
+
 // RegisterMetadataStatusAPI mounts the capability endpoints on rg. It is
 // registered WITHOUT auth middleware on purpose: the random token in the path
 // is the capability. Call it with the same router group the admin API uses;
 // the resulting paths are <group>/metadata_publish/:token.
 func RegisterMetadataStatusAPI(rg *gin.RouterGroup) {
-	rg.GET("/metadata_publish/:token", handleMetadataStatus)
-	rg.DELETE("/metadata_publish/:token", handleMetadataCancel)
+	metadataStatusRoute.Mount(rg, handleMetadataStatus)
+	metadataCancelRoute.Mount(rg, handleMetadataCancel)
 }
 
-// requireStatusController writes a 503 and returns false when metadata
+// requireStatusController returns an error that sends a 503 when metadata
 // publishing is not enabled on this origin.
-func requireStatusController(c *gin.Context) bool {
+func requireStatusController() error {
 	if metadataCtl == nil {
-		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "metadata publishing is not enabled on this origin"})
-		return false
+		return originAdminError(http.StatusServiceUnavailable, "metadata publishing is not enabled on this origin")
 	}
-	return true
+	return nil
 }
 
 // metadataStatusView is the JSON body returned by the query endpoint.
-func metadataStatusView(row *MetadataPublishRow) gin.H {
-	return gin.H{
-		"event_id":        row.EventID,
-		"namespace":       row.Namespace,
-		"object_path":     row.ObjectPath,
-		"state":           row.State, // "pending" | "rejected"
-		"attempts":        row.Attempts,
-		"last_error":      row.LastError,
-		"created_at":      row.CreatedAt.UTC(),
-		"next_attempt_at": row.NextAttemptAt.UTC(),
+func metadataStatusView(row *MetadataPublishRow) MetadataPublishStatusRes {
+	return MetadataPublishStatusRes{
+		EventID:       row.EventID,
+		Namespace:     row.Namespace,
+		ObjectPath:    row.ObjectPath,
+		State:         row.State, // "pending" | "rejected"
+		Attempts:      row.Attempts,
+		LastError:     row.LastError,
+		CreatedAt:     row.CreatedAt.UTC(),
+		NextAttemptAt: row.NextAttemptAt.UTC(),
 	}
 }
 
 // handleMetadataStatus (GET) reports the current state of a queued publish.
 // Either capability token works. A 404 means the token is unknown OR the
 // publish already completed successfully (successful rows are deleted).
-func handleMetadataStatus(c *gin.Context) {
-	if !requireStatusController(c) {
-		return
+func handleMetadataStatus(reqCtx context.Context, _ *metadataPublishTokenInput) (*httpapi.Response[MetadataPublishStatusRes], error) {
+	if err := requireStatusController(); err != nil {
+		return nil, err
 	}
+	c := httpapi.GinContext(reqCtx)
 	row, _, err := metadataCtl.queue.FindByToken(c.Param("token"))
 	if errors.Is(err, ErrEventNotFound) {
-		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
-			"error": "no pending or rejected publish for this token (it may have already completed, or the token is unknown)",
-		})
-		return
+		return nil, originAdminError(http.StatusNotFound,
+			"no pending or rejected publish for this token (it may have already completed, or the token is unknown)")
 	}
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
+		return nil, originAdminError(http.StatusInternalServerError, err.Error())
 	}
-	c.JSON(http.StatusOK, metadataStatusView(row))
+	return httpapi.OK(metadataStatusView(row)), nil
 }
 
 // handleMetadataCancel (DELETE) cancels/deletes a publish. It requires the
 // MANAGE token; the (read-only) query token gets a 403.
-func handleMetadataCancel(c *gin.Context) {
-	if !requireStatusController(c) {
-		return
+func handleMetadataCancel(reqCtx context.Context, _ *metadataPublishTokenInput) (*httpapi.Response[MetadataPublishCancelRes], error) {
+	if err := requireStatusController(); err != nil {
+		return nil, err
 	}
+	c := httpapi.GinContext(reqCtx)
 	row, isManage, err := metadataCtl.queue.FindByToken(c.Param("token"))
 	if errors.Is(err, ErrEventNotFound) {
-		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": "no publish found for this token"})
-		return
+		return nil, originAdminError(http.StatusNotFound, "no publish found for this token")
 	}
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
+		return nil, originAdminError(http.StatusInternalServerError, err.Error())
 	}
 	if !isManage {
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "this URL can only query status; use the manage URL to cancel"})
-		return
+		return nil, originAdminError(http.StatusForbidden, "this URL can only query status; use the manage URL to cancel")
 	}
 	if err := metadataCtl.queue.deleteByID(row.ID); err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
+		return nil, originAdminError(http.StatusInternalServerError, err.Error())
 	}
 	metadataAdminDeletes.WithLabelValues(row.Namespace).Inc()
-	c.JSON(http.StatusOK, gin.H{"event_id": row.EventID, "cancelled": true})
+	return httpapi.OK(MetadataPublishCancelRes{EventID: row.EventID, Cancelled: true}), nil
 }

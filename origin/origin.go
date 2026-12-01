@@ -21,17 +21,36 @@ package origin
 import (
 	"context"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/server_utils"
 )
 
 var (
 	notificationChan = make(chan bool)
+
+	originDirectorTestRoute = server_utils.DefineDirectorTestRoute(huma.Operation{
+		OperationID: "originDirectorTest",
+		Path:        "/api/v1.0/origin/directorTest",
+		Tags:        []string{httpapi.TagOrigin},
+	})
+
+	originDirectorTestDeprecatedRoute = server_utils.DefineDirectorTestRoute(huma.Operation{
+		OperationID: "originDirectorTestDeprecated",
+		Path:        "/api/v1.0/origin-api/directorTest",
+		Tags:        []string{httpapi.TagOrigin},
+		Deprecated:  true,
+	})
 )
+
+func handleOriginDirectorTest(reqCtx context.Context, _ *struct{}) (*server_utils.DirectorTestResponse, error) {
+	return server_utils.HandleDirectorTestResponse(reqCtx, notificationChan)
+}
 
 // Configure API endpoints for origin that are not tied to UI
 func RegisterOriginAPI(routerGroup *gin.RouterGroup, ctx context.Context, egrp *errgroup.Group) error {
@@ -45,12 +64,12 @@ func RegisterOriginAPI(routerGroup *gin.RouterGroup, ctx context.Context, egrp *
 
 	deprecatedGroup := routerGroup.Group("/origin-api")
 	{
-		deprecatedGroup.POST("/directorTest", func(ctx *gin.Context) { server_utils.HandleDirectorTestResponse(ctx, notificationChan) })
+		originDirectorTestDeprecatedRoute.Mount(deprecatedGroup, handleOriginDirectorTest)
 	}
 
 	group := routerGroup.Group("/origin")
 	{
-		group.POST("/directorTest", func(ctx *gin.Context) { server_utils.HandleDirectorTestResponse(ctx, notificationChan) })
+		originDirectorTestRoute.Mount(group, handleOriginDirectorTest)
 	}
 	return nil
 }

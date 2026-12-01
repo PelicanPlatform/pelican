@@ -38,6 +38,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/httpapi"
 	pelican_oauth2 "github.com/pelicanplatform/pelican/oauth2"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
@@ -52,7 +53,7 @@ type globusEndpointRes struct {
 }
 
 type globusAuthCallbackRes struct {
-	NextUrl string `json:"nextUrl"`
+	NextUrl string `json:"nextUrl" doc:"The URL to redirect the user to" example:"/view/origin/globus/"`
 }
 
 var (
@@ -277,67 +278,38 @@ func GetGlobusOAuthCfg() (client *oauth2.Config, err error) {
 }
 
 // Handle Globus OAuth2 code flow callback
-func handleGlobusCallback(ctx *gin.Context) {
+func handleGlobusCallback(reqCtx context.Context, _ *globusCallbackInput) (*httpapi.Response[globusAuthCallbackRes], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	session := sessions.Default(ctx)
 	c := context.Background()
 	csrfFromSession := session.Get("oauthstate")
 	if csrfFromSession == nil {
-		ctx.JSON(http.StatusBadRequest,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Invalid OAuth callback: CSRF token from cookie is missing",
-			})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid OAuth callback: CSRF token from cookie is missing")
 	}
 
 	req := server_structs.OAuthCallbackRequest{}
 	if ctx.ShouldBindQuery(&req) != nil {
-		ctx.JSON(http.StatusBadRequest,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprint("Invalid OAuth callback: fail to bind state: ", ctx.Request.URL),
-			})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprint("Invalid OAuth callback: fail to bind state: ", ctx.Request.URL))
 	}
 
 	stateMap, err := web_ui.ParseOAuthState(req.State)
 	if err != nil {
-		ctx.JSON(http.StatusBadRequest,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprint("Invalid OAuth callback: failed to parse state metadata", ctx.Request.URL),
-			})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprint("Invalid OAuth callback: failed to parse state metadata", ctx.Request.URL))
 	}
 	pkce, ok := stateMap["pkce"]
 	if !ok {
-		ctx.JSON(http.StatusBadRequest,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprint("Invalid OAuth callback: pkce is missing from the callback state", ctx.Request.URL),
-			})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprint("Invalid OAuth callback: pkce is missing from the callback state", ctx.Request.URL))
 	}
 
 	nextUrl := stateMap["nextUrl"]
 
 	if pkce != csrfFromSession {
-		ctx.JSON(http.StatusBadRequest,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprint("Invalid OAuth callback: CSRF token doesn't match: ", ctx.Request.URL),
-			})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprint("Invalid OAuth callback: CSRF token doesn't match: ", ctx.Request.URL))
 	}
 
 	cid, ok := stateMap["id"]
 	if !ok {
-		ctx.JSON(http.StatusBadRequest,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprint("Invalid OAuth callback: id is missing from the callback state: ", ctx.Request.URL),
-			})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprint("Invalid OAuth callback: id is missing from the callback state: ", ctx.Request.URL))
 	}
 	// Make sure there's no path traversal here
 	// We will eventually use the cid as the file name of the access token we persist on the disk
@@ -345,70 +317,40 @@ func handleGlobusCallback(ctx *gin.Context) {
 	cid = path.Clean(cid)
 	if path.Base(cid) != cid {
 		// Someone is trying to hack us!
-		ctx.JSON(http.StatusBadRequest,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprint("Path traversal is forbidden for collection ID: ", cid),
-			})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprint("Path traversal is forbidden for collection ID: ", cid))
 	}
 
 	client, err := GetGlobusOAuthCfg()
 	if err != nil {
 		log.Errorf("Error in getting Globus OAuth client: %v", err)
-		ctx.JSON(http.StatusInternalServerError,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprint("Error in getting Globus OAuth client: ", ctx.Request.URL),
-			})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprint("Error in getting Globus OAuth client: ", ctx.Request.URL))
 	}
 
 	token, err := client.Exchange(c, req.Code)
 	if err != nil {
 		log.Errorf("Error in exchanging code for token: %v", err)
-		ctx.JSON(http.StatusInternalServerError,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprint("Error in exchanging code for token: ", ctx.Request.URL),
-			})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprint("Error in exchanging code for token: ", ctx.Request.URL))
 	}
 
 	// For getting the https server of the collection
 	transferToken, err := getGlobusResourceToken(token, "transfer.api.globus.org")
 	if err != nil {
 		log.Errorf("Error getting token for Globus transfer API server: %v", err)
-		ctx.JSON(http.StatusInternalServerError,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Error getting token for Globus transfer API server: %v", err),
-			})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Error getting token for Globus transfer API server: %v", err))
 	}
 
 	// For accessing files in the collection
 	collectionToken, err := getGlobusResourceToken(token, cid)
 	if err != nil {
 		log.Errorf("Error getting token for Globus the collection %s: %v", cid, err)
-		ctx.JSON(http.StatusInternalServerError,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Error getting token for Globus the collection %s: %v", cid, err),
-			})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Error getting token for Globus the collection %s: %v", cid, err))
 	}
 
 	// Get the https server of the collection from Globus transfer API server
 	transferReq, err := http.NewRequest(http.MethodGet, globusTransferAPIBaseURL()+"endpoint/"+cid, nil)
 	if err != nil {
 		log.Errorf("Error creating http request for Globus transfer API: %v", err)
-		ctx.JSON(http.StatusInternalServerError,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Error creating http request for Globus transfer API",
-			})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Error creating http request for Globus transfer API")
 	}
 	transferReq.Header.Add("Authorization", "Bearer "+transferToken.AccessToken)
 
@@ -417,54 +359,29 @@ func handleGlobusCallback(ctx *gin.Context) {
 	transferRes, err := httpClient.Do(transferReq)
 	if err != nil {
 		log.Errorf("Error requesting Globus transfer API with URL %s: %v", transferReq.URL, err)
-		ctx.JSON(http.StatusInternalServerError,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Error requesting Globus transfer API",
-			})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Error requesting Globus transfer API")
 	}
 
 	transferResBody, err := io.ReadAll(transferRes.Body)
 	if err != nil {
 		log.Errorf("Error reading response body from Globus transfer API with URL %s: %v", transferReq.URL, err)
-		ctx.JSON(http.StatusInternalServerError,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Error reading response body from Globus transfer API",
-			})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Error reading response body from Globus transfer API")
 	}
 
 	if transferRes.StatusCode != 200 {
 		log.Errorf("Globus transfer API returns non-200 status %d with URL %s and body %s", transferRes.StatusCode, transferReq.URL, string(transferResBody))
-		ctx.JSON(http.StatusInternalServerError,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Globus transfer API returns non-200 status %d with URL %s and body %s", transferRes.StatusCode, transferReq.URL, string(transferResBody)),
-			})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Globus transfer API returns non-200 status %d with URL %s and body %s", transferRes.StatusCode, transferReq.URL, string(transferResBody)))
 	}
 
 	transferJSON := globusEndpointRes{}
 	if err := json.Unmarshal(transferResBody, &transferJSON); err != nil {
 		log.Errorf("Error parsing response body from Globus transfer API with URL %s and body %s: %v", transferReq.URL, string(transferResBody), err)
-		ctx.JSON(http.StatusInternalServerError,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Error parsing response body from Globus transfer API",
-			})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Error parsing response body from Globus transfer API")
 	}
 
 	if transferJSON.HttpsServer == "" {
 		log.Errorf("Globus collection %s with name %s does not enable https server", cid, transferJSON.DisplayName)
-		ctx.JSON(http.StatusBadRequest,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Globus collection %s with name %s does not enable https server", cid, transferJSON.DisplayName),
-			})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Globus collection %s with name %s does not enable https server", cid, transferJSON.DisplayName))
 	}
 
 	// We have all the data in place, let's create/update related data structures:
@@ -530,19 +447,17 @@ func handleGlobusCallback(ctx *gin.Context) {
 
 	if err != nil {
 		log.Errorf("Failed to update Globus collection %s with name %s: %v", cid, transferJSON.DisplayName, err)
-		ctx.JSON(http.StatusBadRequest,
-			server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to update Globus collection %s with name %s: %v", cid, transferJSON.DisplayName, err),
-			})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Failed to update Globus collection %s with name %s: %v", cid, transferJSON.DisplayName, err))
 	}
 
+	// The response must be written before the restart is signaled, so it
+	// goes out through Gin rather than being returned.
 	ctx.JSON(http.StatusOK, globusAuthCallbackRes{NextUrl: nextUrl})
 
 	// Restart the server
 	log.Debugf("Sending the signal to restart the server")
 	config.RestartFlag <- true
+	return nil, nil
 }
 
 // Start Globus OAuth2 code flow for a Globus collection
