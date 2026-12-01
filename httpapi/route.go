@@ -209,6 +209,11 @@ func (r *Route[I, O]) GinHandler(handler Handler[I, O]) gin.HandlerFunc {
 	// the body before the handler runs. Handlers read it through Gin, so it
 	// is documented only in the catalog.
 	op.RequestBody = nil
+	// Parameters are parsed but never validated: handlers do their own
+	// checks, and a constraint here would reject requests they used to
+	// accept. It also lets a dispatcher invoke the handler on a context
+	// whose Gin params do not match the documented path.
+	op.SkipValidateParams = true
 	huma.Register(api, op, func(ctx context.Context, in *I) (*O, error) {
 		out, err := handler(ctx, in)
 		if out == nil && err == nil {
