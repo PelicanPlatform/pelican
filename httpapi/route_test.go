@@ -316,3 +316,14 @@ func TestSchemaNamerDisambiguates(t *testing.T) {
 	assert.Equal(t, "Namespace", n.name(reflect.TypeFor[*Namespace](), ""))
 	assert.Equal(t, "HttpapiNamespace", n.name(other, ""))
 }
+
+func TestStatusResponseWithoutStatusUsesDefault(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	testCreateRoute.Mount(engine, func(context.Context, *struct{}) (*StatusResponse[server_structs.SimpleApiResp], error) {
+		return &StatusResponse[server_structs.SimpleApiResp]{Body: server_structs.SimpleApiResp{Status: server_structs.RespOK}}, nil
+	})
+	got := serve(t, engine, http.MethodPost, "/api/v1.0/httpapi-test/items", `{}`)
+	assert.Equal(t, http.StatusOK, got.Code)
+	assert.Equal(t, `{"status":"success"}`, got.Body.String())
+}

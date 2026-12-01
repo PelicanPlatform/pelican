@@ -217,6 +217,7 @@ func (r *Route[I, O]) GinHandler(handler Handler[I, O]) gin.HandlerFunc {
 	// accept. It also lets a dispatcher invoke the handler on a context
 	// whose Gin params do not match the documented path.
 	op.SkipValidateParams = true
+	fallbackStatus := statusFallback[O](op.DefaultStatus)
 	huma.Register(api, op, func(ctx context.Context, in *I) (*O, error) {
 		out, err := handler(ctx, in)
 		if out == nil && err == nil {
@@ -224,9 +225,36 @@ func (r *Route[I, O]) GinHandler(handler Handler[I, O]) gin.HandlerFunc {
 				c.Set(handledKey, true)
 			}
 		}
+		if out != nil && fallbackStatus != nil {
+			fallbackStatus(out)
+		}
 		return out, err
 	})
 	return adapter.ginHandler
+}
+
+// statusFallback returns a function that replaces a zero Status field in
+// an output (StatusResponse and the like) with the operation's default
+// status, or nil if O has no such field. Huma would otherwise send status
+// 0, which Gin turns into a 200 that the documentation may not list.
+func statusFallback[O any](defaultStatus int) func(*O) {
+	field, ok := reflect.TypeFor[O]().FieldByName("Status")
+	if !ok || field.Type.Kind() != reflect.Int {
+		return nil
+	}
+	if defaultStatus == 0 {
+		// Huma's rule for an operation without an explicit default.
+		defaultStatus = http.StatusNoContent
+		if _, hasBody := reflect.TypeFor[O]().FieldByName("Body"); hasBody {
+			defaultStatus = http.StatusOK
+		}
+	}
+	return func(out *O) {
+		status := reflect.ValueOf(out).Elem().FieldByIndex(field.Index)
+		if status.Int() == 0 {
+			status.SetInt(int64(defaultStatus))
+		}
+	}
 }
 
 // MountGin serves the route on router with a plain Gin handler. Use it only
