@@ -814,53 +814,53 @@ func registerCommonEndpoints(routerGroup *gin.RouterGroup) error {
 	// `requires_aup` flag and routes the user to /aup-acceptance/.
 	groupRouterGroup := routerGroup.Group("/groups", AuthHandler, RequireAUPCompliance)
 	{
-		groupRouterGroup.GET("", handleListGroups)
-		groupRouterGroup.POST("", handleCreateGroup)
-		groupRouterGroup.GET("/:id", handleGetGroup)
-		groupRouterGroup.PATCH("/:id", handleUpdateGroup)
-		groupRouterGroup.DELETE("/:id", handleDeleteGroup)
-		groupRouterGroup.PUT("/:id/ownership", handleUpdateGroupOwnership)
-		groupRouterGroup.GET("/:id/members", handleListGroupMembers)
-		groupRouterGroup.POST("/:id/members", handleAddGroupMember)
-		groupRouterGroup.DELETE("/:id/members/:userId", handleRemoveGroupMember)
-		groupRouterGroup.GET("/:id/invites", handleListGroupInviteLinks)
-		groupRouterGroup.POST("/:id/invites", handleCreateGroupInviteLink)
-		groupRouterGroup.DELETE("/:id/invites/:linkId", handleRevokeGroupInviteLink)
+		listGroupsRoute.Mount(groupRouterGroup, handleListGroups)
+		createGroupRoute.Mount(groupRouterGroup, handleCreateGroup)
+		getGroupRoute.Mount(groupRouterGroup, handleGetGroup)
+		updateGroupRoute.Mount(groupRouterGroup, handleUpdateGroup)
+		deleteGroupRoute.Mount(groupRouterGroup, handleDeleteGroup)
+		updateGroupOwnershipRoute.Mount(groupRouterGroup, handleUpdateGroupOwnership)
+		listGroupMembersRoute.Mount(groupRouterGroup, handleListGroupMembers)
+		addGroupMemberRoute.Mount(groupRouterGroup, handleAddGroupMember)
+		removeGroupMemberRoute.Mount(groupRouterGroup, handleRemoveGroupMember)
+		listGroupInviteLinksRoute.Mount(groupRouterGroup, handleListGroupInviteLinks)
+		createGroupInviteLinkRoute.Mount(groupRouterGroup, handleCreateGroupInviteLink)
+		revokeGroupInviteLinkRoute.Mount(groupRouterGroup, handleRevokeGroupInviteLink)
 		// Group-level scope grants. Listing is open to anyone who can
 		// see the group; granting/revoking is system-admin-only because
 		// pinning Server_Admin to a group transitively elevates
 		// every member of it.
-		groupRouterGroup.GET("/:id/scopes", handleListGroupScopes)
-		groupRouterGroup.POST("/:id/scopes", AdminAuthHandler, handleGrantGroupScope)
-		groupRouterGroup.DELETE("/:id/scopes/:scope", AdminAuthHandler, handleRevokeGroupScope)
+		listGroupScopesRoute.Mount(groupRouterGroup, handleListGroupScopes)
+		grantGroupScopeRoute.Mount(groupRouterGroup, handleGrantGroupScope, AdminAuthHandler)
+		revokeGroupScopeRoute.Mount(groupRouterGroup, handleRevokeGroupScope, AdminAuthHandler)
 	}
 
 	// Group-invite redeem joins the caller's existing user to a group.
 	// We DO require AUP compliance here: an unsigned user cannot
 	// be conscripted into a group as a side effect of redeeming a
 	// link — they have to sign first and try again.
-	routerGroup.POST("/invites/redeem", AuthHandler, RequireAUPCompliance, handleRedeemGroupInviteLink)
+	redeemGroupInviteLinkRoute.Mount(routerGroup, handleRedeemGroupInviteLink, AuthHandler, RequireAUPCompliance)
 	// Password-set invite redemption is intentionally unauthenticated:
 	// possession of the (single-use, time-bounded) token IS the
 	// credential, so admins never have to know the user's password.
-	routerGroup.POST("/invites/redeem/password", handleRedeemPasswordInvite)
+	redeemPasswordInviteRoute.Mount(routerGroup, handleRedeemPasswordInvite)
 	// Ownership-transfer redemption — separate from /redeem so the
 	// authenticated-but-no-AUP-required posture is unambiguous: the
 	// redeemer is asserting "yes, transfer this collection to me",
 	// which doesn't itself require AUP acceptance (collection ownership
 	// doesn't grant management-policy authority — those gates run on
 	// the API surface itself, not on the act of being an owner).
-	routerGroup.POST("/invites/redeem/collection-ownership", AuthHandler, handleRedeemCollectionOwnershipInvite)
+	redeemCollectionOwnershipInviteRoute.Mount(routerGroup, handleRedeemCollectionOwnershipInvite, AuthHandler)
 	// Same posture for registry-registration ownership transfers.
-	routerGroup.POST("/invites/redeem/registration-ownership", AuthHandler, handleRedeemRegistrationOwnershipInvite)
+	redeemRegistrationOwnershipInviteRoute.Mount(routerGroup, handleRedeemRegistrationOwnershipInvite, AuthHandler)
 	// Public-info probe so the redemption UI can render the right form
 	// without consuming the link.
-	routerGroup.GET("/invites/info", handleGetInviteInfo)
+	getInviteInfoRoute.Mount(routerGroup, handleGetInviteInfo)
 	// User-onboarding invite link (no group; requires user admin privileges).
 	// User-admin actions touch policy state, so the AUP must be signed.
 	// Gated by UserAdminAuthHandler so a holder of server.user_admin (not
 	// just server.admin) can mint onboarding links.
-	routerGroup.POST("/invites/onboarding", AuthHandler, RequireAUPCompliance, UserAdminAuthHandler, handleCreateUserOnboardingInvite)
+	createUserOnboardingInviteRoute.Mount(routerGroup, handleCreateUserOnboardingInvite, AuthHandler, RequireAUPCompliance, UserAdminAuthHandler)
 
 	// AUP endpoint (public read, no auth required). The bare /aup path
 	// always serves the *currently active* policy. /aup/:version is the
@@ -899,26 +899,26 @@ func registerCommonEndpoints(routerGroup *gin.RouterGroup) error {
 	// access to whoever holds that sub.
 	userRouterGroup := routerGroup.Group("/users", AuthHandler, RequireAUPCompliance, UserAdminAuthHandler)
 	{
-		userRouterGroup.GET("", handleListUsers)
-		userRouterGroup.POST("", handleAddUser)
-		userRouterGroup.GET("/:id", handleGetUser)
-		userRouterGroup.PATCH("/:id", handleUpdateUser)
-		userRouterGroup.DELETE("/:id", handleDeleteUser)
+		listUsersRoute.Mount(userRouterGroup, handleListUsers)
+		addUserRoute.Mount(userRouterGroup, handleAddUser)
+		getUserRoute.Mount(userRouterGroup, handleGetUser)
+		updateUserRoute.Mount(userRouterGroup, handleUpdateUser)
+		deleteUserRoute.Mount(userRouterGroup, handleDeleteUser)
 		// No PUT /:id/password here on purpose: admins must never know
 		// a user's password. To onboard a local-password account, mint
 		// a password-set invite and hand it to the user.
-		userRouterGroup.POST("/:id/password-invite", handleCreatePasswordInvite)
-		userRouterGroup.GET("/:id/password-invites", handleListPasswordInvites)
+		createPasswordInviteRoute.Mount(userRouterGroup, handleCreatePasswordInvite)
+		listPasswordInvitesRoute.Mount(userRouterGroup, handleListPasswordInvites)
 		// DELETE /:id/password is the *clear* path — admins can disable
 		// local-password login on a compromised account without ever
 		// learning what the password was.
-		userRouterGroup.DELETE("/:id/password", handleClearUserPassword)
-		userRouterGroup.PUT("/:id/status", handleUpdateUserStatus)
-		userRouterGroup.POST("/:id/aup", handleRecordAUPAgreement)
+		clearUserPasswordRoute.Mount(userRouterGroup, handleClearUserPassword)
+		updateUserStatusRoute.Mount(userRouterGroup, handleUpdateUserStatus)
+		recordAUPAgreementRoute.Mount(userRouterGroup, handleRecordAUPAgreement)
 		// Admin tooling for forcing a single user back through the AUP
 		// workflow (without rotating the policy itself, which would
 		// re-prompt every user on the server).
-		userRouterGroup.DELETE("/:id/aup", handleClearAUPAgreement)
+		clearAUPAgreementRoute.Mount(userRouterGroup, handleClearAUPAgreement)
 		// First-class scope grants per docs/user-group-design.md.
 		// Only direct user_scopes rows live here; the full effective set
 		// (which folds in group memberships and config) is read via
@@ -926,16 +926,16 @@ func registerCommonEndpoints(routerGroup *gin.RouterGroup) error {
 		// Listing is open to user-admins, but mutating (grant/revoke)
 		// is system-admin-only — granting yourself a scope is exactly
 		// the elevation we're guarding against.
-		userRouterGroup.GET("/:id/scopes", handleListUserScopes)
-		userRouterGroup.POST("/:id/scopes", AdminAuthHandler, handleGrantUserScope)
-		userRouterGroup.DELETE("/:id/scopes/:scope", AdminAuthHandler, handleRevokeUserScope)
+		listUserScopesRoute.Mount(userRouterGroup, handleListUserScopes)
+		grantUserScopeRoute.Mount(userRouterGroup, handleGrantUserScope, AdminAuthHandler)
+		revokeUserScopeRoute.Mount(userRouterGroup, handleRevokeUserScope, AdminAuthHandler)
 		// Linked-identity management is system-admin-only: a user-admin
 		// who could attach an arbitrary OIDC sub to another account
 		// (especially a system admin's) would hand admin access to
 		// whoever owns that sub at the IdP.
-		userRouterGroup.GET("/:id/identities", handleListUserIdentities)
-		userRouterGroup.POST("/:id/identities", AdminAuthHandler, handleAddUserIdentity)
-		userRouterGroup.DELETE("/:id/identities/:identityId", AdminAuthHandler, handleDeleteUserIdentity)
+		listUserIdentitiesRoute.Mount(userRouterGroup, handleListUserIdentities)
+		addUserIdentityRoute.Mount(userRouterGroup, handleAddUserIdentity, AdminAuthHandler)
+		deleteUserIdentityRoute.Mount(userRouterGroup, handleDeleteUserIdentity, AdminAuthHandler)
 	}
 
 	// Self-service endpoints for any authenticated user. These never accept a
@@ -947,15 +947,15 @@ func registerCommonEndpoints(routerGroup *gin.RouterGroup) error {
 	// other action surface.
 	meExemptGroup := routerGroup.Group("/me", AuthHandler)
 	{
-		meExemptGroup.GET("", handleGetMe)
+		getMeRoute.Mount(meExemptGroup, handleGetMe)
 		// POST /me/aup is the signing endpoint itself — it MUST work for
 		// callers who haven't yet signed, otherwise they'd be locked out
 		// of the only way to comply.
-		meExemptGroup.POST("/aup", handleRecordMyAUPAgreement)
+		recordMyAUPAgreementRoute.Mount(meExemptGroup, handleRecordMyAUPAgreement)
 	}
 	meRouterGroup := routerGroup.Group("/me", AuthHandler, RequireAUPCompliance)
 	{
-		meRouterGroup.PATCH("", handleUpdateMe)
+		updateMeRoute.Mount(meRouterGroup, handleUpdateMe)
 		// /me/password is "manage what's already set". The handlers
 		// refuse to operate on an account with no password, so an
 		// OIDC-only user can't quietly grow a local password that
@@ -963,27 +963,27 @@ func registerCommonEndpoints(routerGroup *gin.RouterGroup) error {
 		// *create* one is admin-issued password-invite redemption
 		// (see /invites/redeem/password). PUT is rotate (current +
 		// new); DELETE is clear (turns off local-password login).
-		meRouterGroup.PUT("/password", handleUpdateMyPassword)
-		meRouterGroup.DELETE("/password", handleClearMyPassword)
-		meRouterGroup.GET("/groups", handleListMyGroups)
-		meRouterGroup.DELETE("/groups/:id", handleLeaveMyGroup)
+		updateMyPasswordRoute.Mount(meRouterGroup, handleUpdateMyPassword)
+		clearMyPasswordRoute.Mount(meRouterGroup, handleClearMyPassword)
+		listMyGroupsRoute.Mount(meRouterGroup, handleListMyGroups)
+		leaveMyGroupRoute.Mount(meRouterGroup, handleLeaveMyGroup)
 		// Self-service identity management. Read returns the caller's
 		// secondary identities (the primary one is on the User row,
 		// already exposed via GET /me). Delete unlinks a secondary
 		// only — the primary identity is admin-managed.
-		meRouterGroup.GET("/identities", handleListMyIdentities)
-		meRouterGroup.DELETE("/identities/:id", handleUnlinkMyIdentity)
+		listMyIdentitiesRoute.Mount(meRouterGroup, handleListMyIdentities)
+		unlinkMyIdentityRoute.Mount(meRouterGroup, handleUnlinkMyIdentity)
 		// Self-service: read the caller's effective scopes. Useful so
 		// the UI can hide management surfaces the caller can't use
 		// without each component fetching ALL of /users/:id/scopes.
-		meRouterGroup.GET("/scopes", handleGetMyScopes)
+		getMyScopesRoute.Mount(meRouterGroup, handleGetMyScopes)
 	}
 
 	// Public catalog of user-grantable scopes — drives the management
 	// UI's scope picker. Authentication isn't required (knowing the
 	// scope catalog leaks nothing); placing it under AuthHandler keeps
 	// it simple though.
-	routerGroup.GET("/scopes", AuthHandler, handleListScopeCatalog)
+	listScopeCatalogRoute.Mount(routerGroup, handleListScopeCatalog, AuthHandler)
 
 	return nil
 }

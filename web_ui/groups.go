@@ -1,17 +1,19 @@
 package web_ui
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
-	"github.com/gin-gonic/gin"
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/database"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/token"
@@ -22,22 +24,22 @@ type CreateGroupReq struct {
 	// Name is the machine-readable group identifier. Goes into policy
 	// strings, admin-group lists, and ACL grants. Validated by
 	// ValidateIdentifier.
-	Name string `json:"name"`
+	Name string `json:"name" doc:"Machine-readable group identifier used in policy strings. Required; validated by ValidateIdentifier and may not start with \"user-\""`
 	// DisplayName is the human-friendly label rendered in the UI.
 	// Optional; UIs typically fall back to Name when empty.
-	DisplayName string `json:"displayName,omitempty"`
-	Description string `json:"description"`
+	DisplayName string `json:"displayName,omitempty" doc:"Optional human-readable label"`
+	Description string `json:"description" doc:"Free-form description"`
 	// CreatedForCollectionID ties the new group to a specific collection's
 	// onboarding pass. Set by the collection-onboarding form so a later
 	// ownership transfer of that collection cascades to its onboarded
 	// groups; empty for standalone group creation.
-	CreatedForCollectionID string `json:"createdForCollectionId,omitempty"`
+	CreatedForCollectionID string `json:"createdForCollectionId,omitempty" doc:"ID of the collection whose onboarding created this group, so a later ownership transfer of that collection cascades to it"`
 	// AuthTemplateEligible asks the server to mark this new group as
 	// eligible to match Issuer.AuthorizationTemplates and the
 	// Server.*AdminGroups config lists. Only an admin / user-admin
 	// caller may set this to true — for everyone else the request
 	// field is silently forced to false (the handler enforces this).
-	AuthTemplateEligible bool `json:"authTemplateEligible,omitempty"`
+	AuthTemplateEligible bool `json:"authTemplateEligible,omitempty" doc:"Mark the group as eligible to match Issuer.AuthorizationTemplates and the Server.*AdminGroups lists. Honored only for system administrators and user administrators"`
 }
 
 // GroupView wraps a database.Group with resolved user/group summaries for
@@ -134,7 +136,7 @@ func enrichGroup(db *gorm.DB, g *database.Group) (*GroupView, error) {
 }
 
 type AddGroupMemberReq struct {
-	UserID string `json:"userId"`
+	UserID string `json:"userId" doc:"ID of the user to add. Required"`
 }
 
 // UpdateGroupReq carries optional updates for PATCH /groups/:id.
@@ -142,28 +144,28 @@ type AddGroupMemberReq struct {
 //     Owners/group-admins attempting it get 403.
 //   - DisplayName and Description are owner-editable.
 type UpdateGroupReq struct {
-	Name        *string `json:"name"`
-	DisplayName *string `json:"displayName"`
-	Description *string `json:"description"`
+	Name        *string `json:"name" doc:"New machine-readable name. Validated by ValidateIdentifier; system administrators only"`
+	DisplayName *string `json:"displayName" doc:"New human-readable display name. Owner-editable"`
+	Description *string `json:"description" doc:"New description. Owner-editable"`
 	// AuthTemplateEligible may only be flipped by an admin or
 	// user-admin (the database layer also enforces this). nil = no
 	// change; &true / &false = explicit set.
-	AuthTemplateEligible *bool `json:"authTemplateEligible"`
+	AuthTemplateEligible *bool `json:"authTemplateEligible" doc:"Change authorization-template eligibility. System administrators and user administrators only"`
 }
 
 type UpdateGroupOwnershipReq struct {
-	OwnerID   *string             `json:"ownerId"`
-	AdminID   *string             `json:"adminId"`
-	AdminType *database.AdminType `json:"adminType"`
+	OwnerID   *string             `json:"ownerId" doc:"New owner user ID"`
+	AdminID   *string             `json:"adminId" doc:"Admin user or group ID"`
+	AdminType *database.AdminType `json:"adminType" doc:"Whether adminId refers to a user or a group"`
 }
 
 type CreateInviteLinkReq struct {
-	IsSingleUse bool   `json:"isSingleUse"`
-	ExpiresIn   string `json:"expiresIn"` // Duration string, e.g. "168h", "7d"
+	IsSingleUse bool   `json:"isSingleUse" doc:"Whether the invite link can only be used once"`
+	ExpiresIn   string `json:"expiresIn" doc:"Optional Go duration string (e.g. \"168h\"). When empty, Server.GroupInviteLinkExpiration (168h fallback) applies"` // Duration string, e.g. "168h", "7d"
 }
 
 type RedeemInviteLinkReq struct {
-	Token string `json:"token"`
+	Token string `json:"token" doc:"The plaintext invite token. Required"`
 }
 
 // UpdateUserStatusReq is for the admin-only PUT /users/:id/status endpoint.
@@ -172,19 +174,32 @@ type RedeemInviteLinkReq struct {
 // here; it now goes through PATCH /users/:id (admin) or PATCH /me (self),
 // matching the user-record contract on database.User.
 type UpdateUserStatusReq struct {
-	Status *database.UserStatus `json:"status"`
+	Status *database.UserStatus `json:"status" doc:"New account status: \"active\" or \"inactive\". Required"`
 }
 
 type RecordAUPAgreementReq struct {
-	Version string `json:"version"`
+	Version string `json:"version" doc:"Version of the AUP being agreed to (the hash from GET /aup). Required"`
 }
 
 type AddUserIdentityReq struct {
-	Sub    string `json:"sub"`
-	Issuer string `json:"issuer"`
+	Sub    string `json:"sub" doc:"The sub claim from the identity provider. Required"`
+	Issuer string `json:"issuer" doc:"The iss claim from the identity provider. Required"`
 }
 
-func handleListGroups(ctx *gin.Context) {
+var listGroupsRoute = httpapi.Define[struct{}, httpapi.Response[[]GroupView]](huma.Operation{
+	OperationID: "listGroups",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/groups",
+	Tags:        []string{httpapi.TagGroups},
+	Summary:     "List groups visible to the caller",
+	Description: "System administrators and user administrators see every group. Everyone else sees the groups they own, administer or are a member of, plus existing groups their login asserts membership of (`wlcg.groups`).",
+},
+	httpapi.AuthRequired(),
+	httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleListGroups(reqCtx context.Context, in *struct{}) (*httpapi.Response[[]GroupView], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -192,20 +207,12 @@ func handleListGroups(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	user, userId, callerGroups, err := GetUserGroups(ctx)
 	if err != nil || userId == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify caller",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify caller")
 	}
 	identity := UserIdentity{
 		Username: user,
@@ -232,25 +239,30 @@ func handleListGroups(ctx *gin.Context) {
 		groups, err = database.ListGroupsVisibleToUser(database.ServerDatabase, userId, callerGroups)
 	}
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to list groups",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to list groups")
 	}
 	views, err := enrichGroups(database.ServerDatabase, groups)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to resolve group ownership details",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to resolve group ownership details")
 	}
 
-	ctx.JSON(http.StatusOK, views)
+	return httpapi.OK(views), nil
 }
 
-func handleGetGroup(ctx *gin.Context) {
+var getGroupRoute = httpapi.Define[groupIDInput, httpapi.Response[*GroupView]](huma.Operation{
+	OperationID: "getGroup",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/groups/{id}",
+	Tags:        []string{httpapi.TagGroups},
+	Summary:     "Get a group by ID",
+	Description: "Returns the group with its members and resolved owner/admin/creator summaries. Visible to system administrators and to the group's owner, admins and members; anyone else gets 404, so the existence of the group is not revealed.",
+},
+	httpapi.AuthRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleGetGroup(reqCtx context.Context, in *groupIDInput) (*httpapi.Response[*GroupView], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -258,36 +270,21 @@ func handleGetGroup(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "group id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "group id is required")
 	}
 
 	group, err := database.GetGroupWithMembers(database.ServerDatabase, id)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "group not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "group not found")
 		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to get group: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to get group: %v", err))
 		}
-		return
 	}
 
 	// Restrict to callers who can see this group: system admin, owner, admin,
@@ -295,11 +292,7 @@ func handleGetGroup(ctx *gin.Context) {
 	// confirming the existence of groups the caller can't access.
 	caller, callerID, callerGroups, err := GetUserGroups(ctx)
 	if err != nil || callerID == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify caller",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify caller")
 	}
 	isAdmin, _ := CheckAdmin(UserIdentity{
 		Username: caller,
@@ -308,25 +301,32 @@ func handleGetGroup(ctx *gin.Context) {
 		Sub:      ctx.GetString("OIDCSub"),
 	})
 	if !database.CanSeeGroup(database.ServerDatabase, group, callerID, isAdmin, callerGroups) {
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "group not found",
-		})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "group not found")
 	}
 
 	view, err := enrichGroup(database.ServerDatabase, group)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to resolve group ownership details",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to resolve group ownership details")
 	}
-	ctx.JSON(http.StatusOK, view)
+	return httpapi.OK(view), nil
 }
 
-func handleCreateGroup(ctx *gin.Context) {
+var createGroupRoute = httpapi.Define[struct{}, httpapi.Response[*database.Group]](huma.Operation{
+	OperationID:   "createGroup",
+	Method:        http.MethodPost,
+	Path:          "/api/v1.0/groups",
+	Tags:          []string{httpapi.TagGroups},
+	Summary:       "Create a new group",
+	Description:   "Open to any authenticated user. `authTemplateEligible` is honored only for system administrators and user administrators; for everyone else it is silently forced to false.",
+	DefaultStatus: http.StatusCreated,
+},
+	httpapi.AuthRequired(),
+	httpapi.RequestBody[CreateGroupReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusConflict, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleCreateGroup(reqCtx context.Context, in *struct{}) (*httpapi.Response[*database.Group], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -334,37 +334,21 @@ func handleCreateGroup(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	var req CreateGroupReq
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid request body",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid request body")
 	}
 
 	if req.Name == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Group name is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Group name is required")
 	}
 
 	caller, userId, callerGroups, err := GetUserGroups(ctx)
 	if err != nil || userId == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify group creator",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify group creator")
 	}
 	identity := UserIdentity{
 		Username: caller,
@@ -397,41 +381,40 @@ func handleCreateGroup(ctx *gin.Context) {
 	}, req.CreatedForCollectionID, authTemplateEligible)
 	if err != nil {
 		if errors.Is(err, database.ErrReservedGroupPrefix) {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Group name cannot start with 'user-'",
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, "Group name cannot start with 'user-'")
 		}
 		if errors.Is(err, database.ErrGroupNameConflict) {
 			// The name belongs to a group this server's identity
 			// provider asserts. Handing it to a local group would let
 			// its members stand in for the provider's group in every
 			// ACL keyed on it.
-			ctx.JSON(http.StatusConflict, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    err.Error(),
-			})
-			return
+			return nil, httpapi.Error(http.StatusConflict, err.Error())
 		}
 		if errors.Is(err, database.ErrInvalidIdentifier) || errors.Is(err, database.ErrInvalidDisplayName) {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    err.Error(),
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, err.Error())
 		}
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to create group: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to create group: %v", err))
 	}
 
-	ctx.JSON(http.StatusCreated, group)
+	return httpapi.OK(group), nil
 }
 
-func handleUpdateGroup(ctx *gin.Context) {
+var updateGroupRoute = httpapi.Define[groupIDInput, struct{}](huma.Operation{
+	OperationID:   "updateGroup",
+	Method:        http.MethodPatch,
+	Path:          "/api/v1.0/groups/{id}",
+	Tags:          []string{httpapi.TagGroups},
+	Summary:       "Update an existing group",
+	Description:   "Authorization is split per the design contract: `name` (the machine-readable identifier used in policy strings) may be changed **only by a system administrator**; owners and group admins attempting it get 403. `displayName` and `description` are owner-editable. `authTemplateEligible` may only be changed by a system administrator or user administrator.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.AuthRequired(),
+	httpapi.RequestBody[UpdateGroupReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleUpdateGroup(reqCtx context.Context, in *groupIDInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -439,38 +422,22 @@ func handleUpdateGroup(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "group id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "group id is required")
 	}
 
 	var req UpdateGroupReq
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid request body",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid request body")
 	}
 
 	user, userId, groups, err := GetUserGroups(ctx)
 	if err != nil || userId == "" || user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify group updater",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify group updater")
 	}
 	identity := UserIdentity{
 		Username: user,
@@ -483,43 +450,37 @@ func handleUpdateGroup(ctx *gin.Context) {
 
 	if err := database.UpdateGroup(database.ServerDatabase, id, req.Name, req.DisplayName, req.Description, req.AuthTemplateEligible, userId, isAdmin, isUserAdmin); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "group not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "group not found")
 		} else if errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "you do not have permission to update this group",
-			})
+			return nil, httpapi.Error(http.StatusForbidden, "you do not have permission to update this group")
 		} else if errors.Is(err, database.ErrReservedGroupPrefix) {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Group name cannot start with 'user-'",
-			})
+			return nil, httpapi.Error(http.StatusBadRequest, "Group name cannot start with 'user-'")
 		} else if errors.Is(err, database.ErrGroupNameConflict) {
-			ctx.JSON(http.StatusConflict, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    err.Error(),
-			})
+			return nil, httpapi.Error(http.StatusConflict, err.Error())
 		} else if errors.Is(err, database.ErrInvalidIdentifier) {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    err.Error(),
-			})
+			return nil, httpapi.Error(http.StatusBadRequest, err.Error())
 		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to update group: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to update group: %v", err))
 		}
-		return
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
-func handleListGroupMembers(ctx *gin.Context) {
+var listGroupMembersRoute = httpapi.Define[groupIDInput, httpapi.Response[[]database.GroupMember]](huma.Operation{
+	OperationID: "listGroupMembers",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/groups/{id}/members",
+	Tags:        []string{httpapi.TagGroups},
+	Summary:     "List members of a group",
+	Description: "Visible to the same callers as GET `/groups/{id}`; anyone else gets 404.",
+},
+	httpapi.AuthRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleListGroupMembers(reqCtx context.Context, in *groupIDInput) (*httpapi.Response[[]database.GroupMember], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -527,44 +488,25 @@ func handleListGroupMembers(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "group id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "group id is required")
 	}
 	group, err := database.GetGroupWithMembers(database.ServerDatabase, id)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "group not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "group not found")
 		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to get group members: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to get group members: %v", err))
 		}
-		return
 	}
 
 	caller, callerID, callerGroups, err := GetUserGroups(ctx)
 	if err != nil || callerID == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify caller",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify caller")
 	}
 	isAdmin, _ := CheckAdmin(UserIdentity{
 		Username: caller,
@@ -573,17 +515,28 @@ func handleListGroupMembers(ctx *gin.Context) {
 		Sub:      ctx.GetString("OIDCSub"),
 	})
 	if !database.CanSeeGroup(database.ServerDatabase, group, callerID, isAdmin, callerGroups) {
-		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "group not found",
-		})
-		return
+		return nil, httpapi.Error(http.StatusNotFound, "group not found")
 	}
 
-	ctx.JSON(http.StatusOK, group.Members)
+	return httpapi.OK(group.Members), nil
 }
 
-func handleAddGroupMember(ctx *gin.Context) {
+var addGroupMemberRoute = httpapi.Define[groupIDInput, struct{}](huma.Operation{
+	OperationID:   "addGroupMember",
+	Method:        http.MethodPost,
+	Path:          "/api/v1.0/groups/{id}/members",
+	Tags:          []string{httpapi.TagGroups},
+	Summary:       "Add a member to a group",
+	Description:   "Allowed for the group's owner or admins, and for system administrators.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.AuthRequired(),
+	httpapi.RequestBody[AddGroupMemberReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleAddGroupMember(reqCtx context.Context, in *groupIDInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -591,44 +544,24 @@ func handleAddGroupMember(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	var req AddGroupMemberReq
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid request body",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid request body")
 	}
 
 	if req.UserID == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "user_id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "user_id is required")
 	}
 
 	user, userId, groups, err := GetUserGroups(ctx)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify user adding member",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify user adding member")
 	}
 	if userId == "" {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Unable to determine user identity for group management",
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "Unable to determine user identity for group management")
 	}
 
 	// Check if user is admin (allows bypassing ownership check)
@@ -642,34 +575,20 @@ func handleAddGroupMember(ctx *gin.Context) {
 
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "group id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "group id is required")
 	}
 	err = database.AddGroupMember(database.ServerDatabase, id, req.UserID, userId, isAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "group not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "group not found")
 		} else if errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "you do not have permission to add members to this group",
-			})
+			return nil, httpapi.Error(http.StatusForbidden, "you do not have permission to add members to this group")
 		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to add group member: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to add group member: %v", err))
 		}
-		return
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
 // AddUserReq describes a user-create request. There are two flavors:
@@ -681,13 +600,28 @@ func handleAddGroupMember(ctx *gin.Context) {
 //     never see or set passwords directly — that's the whole point.
 //   - External (OIDC) user: supply Username, Sub, and Issuer.
 type AddUserReq struct {
-	Username    string `json:"username"`
-	Sub         string `json:"sub,omitempty"`
-	Issuer      string `json:"issuer,omitempty"`
-	DisplayName string `json:"displayName,omitempty"`
+	Username    string `json:"username" doc:"Machine-readable username. Required; validated by ValidateIdentifier"`
+	Sub         string `json:"sub,omitempty" doc:"External (OIDC) flavor only: the sub claim from the user's identity provider. Must be supplied together with issuer"`
+	Issuer      string `json:"issuer,omitempty" doc:"External (OIDC) flavor only: the iss claim from the user's identity provider"`
+	DisplayName string `json:"displayName,omitempty" doc:"Optional human-readable label (local users only)"`
 }
 
-func handleAddUser(ctx *gin.Context) {
+var addUserRoute = httpapi.Define[struct{}, httpapi.Response[*database.User]](huma.Operation{
+	OperationID:   "addUser",
+	Method:        http.MethodPost,
+	Path:          "/api/v1.0/users",
+	Tags:          []string{httpapi.TagUsers},
+	Summary:       "Create a new user",
+	Description:   "Two flavors, decided by whether `sub`/`issuer` are supplied:\n\n* **Local user** (omit `sub`/`issuer`): created without a password. Administrators do not set passwords directly; to enable login, follow up with POST `/users/{id}/password-invite` and hand the invite link to the user. Requires `Server.ExternalWebUrl`.\n* **External (OIDC) user** (provide both `sub` and `issuer`): links the user record to an external identity provider for login.",
+	DefaultStatus: http.StatusCreated,
+},
+	httpapi.UserAdminRequired(),
+	httpapi.RequestBody[AddUserReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleAddUser(reqCtx context.Context, in *struct{}) (*httpapi.Response[*database.User], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -695,28 +629,16 @@ func handleAddUser(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	var req AddUserReq
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid request body",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid request body")
 	}
 
 	if req.Username == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Username is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Username is required")
 	}
 
 	// Capture the caller for the audit trail. Route is admin-walled so
@@ -724,11 +646,7 @@ func handleAddUser(ctx *gin.Context) {
 	// request (cookie vs API token).
 	_, callerID, _, idErr := GetUserGroups(ctx)
 	if idErr != nil || callerID == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify caller",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify caller")
 	}
 	authMethod, authMethodID := captureAuthMethod(ctx)
 	creator := database.Creator{
@@ -747,47 +665,45 @@ func handleAddUser(ctx *gin.Context) {
 	if isLocal {
 		localIssuer := param.Server_ExternalWebUrl.GetString()
 		if localIssuer == "" {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Server.ExternalWebUrl is not configured; cannot create local users",
-			})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, "Server.ExternalWebUrl is not configured; cannot create local users")
 		}
 		// Pass an empty password — the user will set their own via the
 		// invite flow.
 		user, err = database.CreateLocalUser(database.ServerDatabase, req.Username, req.DisplayName, localIssuer, creator)
 	} else {
 		if req.Sub == "" || req.Issuer == "" {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Sub and issuer are required for external (OIDC) users",
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, "Sub and issuer are required for external (OIDC) users")
 		}
 		user, err = database.CreateUser(database.ServerDatabase, req.Username, req.Sub, req.Issuer, creator)
 	}
 	if err != nil {
 		if errors.Is(err, database.ErrInvalidIdentifier) || errors.Is(err, database.ErrInvalidDisplayName) {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    err.Error(),
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, err.Error())
 		}
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to create user: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to create user: %v", err))
 	}
 
 	// Returning the full user record (rather than just {id}) is convenient
 	// for the admin UI: it can immediately follow up with a
 	// POST /users/:id/password-invite call and show the resulting link.
-	ctx.JSON(http.StatusCreated, user)
+	return httpapi.OK(user), nil
 }
 
-func handleRemoveGroupMember(ctx *gin.Context) {
+var removeGroupMemberRoute = httpapi.Define[groupMemberInput, struct{}](huma.Operation{
+	OperationID:   "removeGroupMember",
+	Method:        http.MethodDelete,
+	Path:          "/api/v1.0/groups/{id}/members/{userId}",
+	Tags:          []string{httpapi.TagGroups},
+	Summary:       "Remove a member from a group",
+	Description:   "Allowed for the group's owner or admins, and for system administrators. A membership asserted by the identity provider cannot be removed here and returns 409.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.AuthRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleRemoveGroupMember(reqCtx context.Context, in *groupMemberInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -795,36 +711,20 @@ func handleRemoveGroupMember(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	memberUserId := ctx.Param("userId")
 	if memberUserId == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "userId path parameter is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "userId path parameter is required")
 	}
 
 	user, userId, groups, err := GetUserGroups(ctx)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify user removing member",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify user removing member")
 	}
 	if userId == "" {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Unable to determine user identity for group management",
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "Unable to determine user identity for group management")
 	}
 
 	// Check if user is admin (allows bypassing ownership check)
@@ -838,44 +738,40 @@ func handleRemoveGroupMember(ctx *gin.Context) {
 
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "group id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "group id is required")
 	}
 	err = database.RemoveGroupMember(database.ServerDatabase, id, memberUserId, userId, isAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "group or member not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "group or member not found")
 		} else if errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "you do not have permission to remove members from this group",
-			})
+			return nil, httpapi.Error(http.StatusForbidden, "you do not have permission to remove members from this group")
 		} else if errors.Is(err, database.ErrMembershipNotLocal) {
 			// Not a permission problem — no one, including an admin, can
 			// remove a membership the identity provider keeps asserting.
-			ctx.JSON(http.StatusConflict, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    err.Error() + "; remove them at the identity provider instead",
-			})
+			return nil, httpapi.Error(http.StatusConflict, err.Error()+"; remove them at the identity provider instead")
 		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to remove group member: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to remove group member: %v", err))
 		}
-		return
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
-func handleListUsers(ctx *gin.Context) {
+var listUsersRoute = httpapi.Define[struct{}, httpapi.Response[[]database.User]](huma.Operation{
+	OperationID: "listUsers",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/users",
+	Tags:        []string{httpapi.TagUsers},
+	Summary:     "List all users",
+	Description: "Returns every (non-deleted) user record.",
+},
+	httpapi.UserAdminRequired(),
+	httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleListUsers(reqCtx context.Context, in *struct{}) (*httpapi.Response[[]database.User], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -883,26 +779,31 @@ func handleListUsers(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	users, err := database.ListUsers(database.ServerDatabase)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to list users",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to list users")
 	}
 
-	ctx.JSON(http.StatusOK, users)
+	return httpapi.OK(users), nil
 }
 
-func handleGetUser(ctx *gin.Context) {
+var getUserRoute = httpapi.Define[userIDInput, httpapi.Response[*database.User]](huma.Operation{
+	OperationID: "getUser",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/users/{id}",
+	Tags:        []string{httpapi.TagUsers},
+	Summary:     "Get a user by ID",
+	Description: "For self-access use GET `/me` instead.",
+},
+	httpapi.UserAdminRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleGetUser(reqCtx context.Context, in *userIDInput) (*httpapi.Response[*database.User], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -910,39 +811,24 @@ func handleGetUser(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "user id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "user id is required")
 	}
 
 	user, err := database.GetUserByID(database.ServerDatabase, id)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "user not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "user not found")
 		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to get user: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to get user: %v", err))
 		}
-		return
 	}
 
-	ctx.JSON(http.StatusOK, user)
+	return httpapi.OK(user), nil
 }
 
 type UpdateUserReq struct {
@@ -952,8 +838,8 @@ type UpdateUserReq struct {
 	//     even though users normally edit their own via PATCH /me.
 	//   - Sub/Issuer are linked OIDC identities; managed via
 	//     /users/:id/identities, never directly here.
-	Username    *string `json:"username"`
-	DisplayName *string `json:"displayName"`
+	Username    *string `json:"username" doc:"New machine-readable username. Validated by ValidateIdentifier"`
+	DisplayName *string `json:"displayName" doc:"New human-readable display name"`
 	// GroupAdminRuledOut records that a full administrator has checked
 	// and this account does not hold an administrative group. It exists
 	// because that state is otherwise only reached by the account
@@ -963,10 +849,25 @@ type UpdateUserReq struct {
 	// Only `true` is accepted, and only from a full system admin. It
 	// cannot clear the latch on an account already observed holding an
 	// administrative group; see database.RuleOutGroupAdmin.
-	GroupAdminRuledOut *bool `json:"groupAdminRuledOut"`
+	GroupAdminRuledOut *bool `json:"groupAdminRuledOut" doc:"Record that a system administrator has checked this account does not hold an administrative group. Only true is accepted, and only from a system administrator"`
 }
 
-func handleUpdateUser(ctx *gin.Context) {
+var updateUserRoute = httpapi.Define[userIDInput, struct{}](huma.Operation{
+	OperationID:   "updateUser",
+	Method:        http.MethodPatch,
+	Path:          "/api/v1.0/users/{id}",
+	Tags:          []string{httpapi.TagUsers},
+	Summary:       "Update an existing user",
+	Description:   "Only `username`, `displayName` and `groupAdminRuledOut` are mutable here; at least one must be set. The primary OIDC identity (`sub`, `issuer`) is managed via `/users/{id}/identities`; a username rename of a local-issuer account also rotates the primary `sub` so password login keeps working.\n\n`username` and `displayName` accept a user administrator, except on an account that must be treated as a system administrator (403). `groupAdminRuledOut` requires a system administrator and may only be set to true; it returns 409 for an account already observed holding an administrative group.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.UserAdminRequired(),
+	httpapi.RequestBody[UpdateUserReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleUpdateUser(reqCtx context.Context, in *userIDInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -974,45 +875,25 @@ func handleUpdateUser(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "user id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "user id is required")
 	}
 
 	var req UpdateUserReq
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid request body",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid request body")
 	}
 	if req.Username == nil && req.DisplayName == nil && req.GroupAdminRuledOut == nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "request must specify at least one of: username, displayName, groupAdminRuledOut",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "request must specify at least one of: username, displayName, groupAdminRuledOut")
 	}
 	if req.GroupAdminRuledOut != nil && !*req.GroupAdminRuledOut {
 		// Un-ruling-out would only ever restrict the caller, and
 		// accepting it would imply the reverse is possible too.
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "groupAdminRuledOut may only be set to true",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "groupAdminRuledOut may only be set to true")
 	}
 
 	// Route-level UserAdminAuthHandler clears either admin or
@@ -1022,11 +903,7 @@ func handleUpdateUser(ctx *gin.Context) {
 	// of Server.UIAdminUsers). System admins keep full access.
 	user, userId, groups, idErr := GetUserGroups(ctx)
 	if idErr != nil || userId == "" || user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify caller",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify caller")
 	}
 	identity := UserIdentity{
 		Username: user,
@@ -1036,27 +913,16 @@ func handleUpdateUser(ctx *gin.Context) {
 	}
 	isSystemAdmin, _ := CheckAdmin(identity)
 	if mustRefuse, why := MustTreatAsSystemAdmin(database.ServerDatabase, id); !isSystemAdmin && mustRefuse {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "cannot modify this account: " + why,
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "cannot modify this account: "+why)
 	}
 
 	// Ensure the user exists so we can return 404 for unknown IDs.
 	if _, err := database.GetUserByID(database.ServerDatabase, id); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "user not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "user not found")
 		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to update user: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to update user: %v", err))
 		}
-		return
 	}
 
 	if req.Username != nil {
@@ -1066,25 +932,14 @@ func handleUpdateUser(ctx *gin.Context) {
 		localIssuer := param.Server_ExternalWebUrl.GetString()
 		if err := database.RenameUser(database.ServerDatabase, id, *req.Username, localIssuer); err != nil {
 			if errors.Is(err, database.ErrInvalidIdentifier) {
-				ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    err.Error(),
-				})
-				return
+				return nil, httpapi.Error(http.StatusBadRequest, err.Error())
 			}
 			msg := err.Error()
 			if strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "user shares either username or (sub and iss) with another") {
-				ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    msg,
-				})
+				return nil, httpapi.Error(http.StatusBadRequest, msg)
 			} else {
-				ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg:    fmt.Sprintf("Failed to update user: %v", err),
-				})
+				return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to update user: %v", err))
 			}
-			return
 		}
 	}
 	if req.GroupAdminRuledOut != nil {
@@ -1092,42 +947,40 @@ func handleUpdateUser(ctx *gin.Context) {
 		// not an administrator" would be changing something about an
 		// account that might outrank it.
 		if !isSystemAdmin {
-			ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "only a system administrator may record that an account is not an administrator",
-			})
-			return
+			return nil, httpapi.Error(http.StatusForbidden, "only a system administrator may record that an account is not an administrator")
 		}
 		if err := database.RuleOutGroupAdmin(database.ServerDatabase, id); err != nil {
 			if errors.Is(err, database.ErrGroupAdminLatched) {
-				ctx.JSON(http.StatusConflict, server_structs.SimpleApiResp{
-					Status: server_structs.RespFailed,
-					Msg: "this account has been observed holding an administrative group and cannot be " +
-						"marked otherwise; remove it from that group at the identity provider first",
-				})
-				return
+				return nil, httpapi.Error(http.StatusConflict, "this account has been observed holding an administrative group and cannot be "+
+					"marked otherwise; remove it from that group at the identity provider first")
 			}
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to update administrator status: %v", err),
-			})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to update administrator status: %v", err))
 		}
 	}
 	if req.DisplayName != nil {
 		if err := database.UpdateUserDisplayName(database.ServerDatabase, id, *req.DisplayName); err != nil {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to update display name: %v", err),
-			})
-			return
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to update display name: %v", err))
 		}
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
-func handleDeleteGroup(ctx *gin.Context) {
+var deleteGroupRoute = httpapi.Define[groupIDInput, struct{}](huma.Operation{
+	OperationID:   "deleteGroup",
+	Method:        http.MethodDelete,
+	Path:          "/api/v1.0/groups/{id}",
+	Tags:          []string{httpapi.TagGroups},
+	Summary:       "Delete a group",
+	Description:   "Only the group's owner or a system administrator can delete the group. A group named in the server's authority configuration (for example `Server.AdminGroups`) cannot be deleted by anyone and returns 409.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.AuthRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleDeleteGroup(reqCtx context.Context, in *groupIDInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -1135,29 +988,17 @@ func handleDeleteGroup(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "group id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "group id is required")
 	}
 
 	user, userId, groups, err := GetUserGroups(ctx)
 	if err != nil || userId == "" || user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify group deleter",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify group deleter")
 	}
 	isAdmin, _ := CheckAdmin(UserIdentity{
 		Username: user,
@@ -1168,36 +1009,37 @@ func handleDeleteGroup(ctx *gin.Context) {
 
 	if err := database.DeleteGroup(database.ServerDatabase, id, userId, isAdmin); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "group not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "group not found")
 		} else if errors.Is(err, database.ErrConfiguredAuthorityGroup) {
 			// Not a permissions problem — a full administrator is
 			// refused too — so the remedy travels with the message
 			// rather than being flattened into a generic 403.
-			ctx.JSON(http.StatusConflict, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    err.Error(),
-			})
+			return nil, httpapi.Error(http.StatusConflict, err.Error())
 		} else if errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "you do not have permission to delete this group",
-			})
+			return nil, httpapi.Error(http.StatusForbidden, "you do not have permission to delete this group")
 		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to delete group: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to delete group: %v", err))
 		}
-		return
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
-func handleDeleteUser(ctx *gin.Context) {
+var deleteUserRoute = httpapi.Define[userIDInput, struct{}](huma.Operation{
+	OperationID:   "deleteUser",
+	Method:        http.MethodDelete,
+	Path:          "/api/v1.0/users/{id}",
+	Tags:          []string{httpapi.TagUsers},
+	Summary:       "Delete a user (soft delete)",
+	Description:   "Soft-deletes the row (sets `deleted_at`) so historical references remain resolvable; the user's group memberships are dropped at the same time. User administrators cannot delete an account that must be treated as a system administrator.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.UserAdminRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleDeleteUser(reqCtx context.Context, in *userIDInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -1205,29 +1047,17 @@ func handleDeleteUser(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "user id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "user id is required")
 	}
 
 	user, userId, groups, err := GetUserGroups(ctx)
 	if err != nil || userId == "" || user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify user deleter",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify user deleter")
 	}
 	identity := UserIdentity{
 		Username: user,
@@ -1240,48 +1070,45 @@ func handleDeleteUser(ctx *gin.Context) {
 	isAdmin, _ := CheckAdmin(identity)
 	isUserAdmin, _ := CheckUserAdmin(identity)
 	if !isAdmin && !isUserAdmin {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "you do not have permission to delete users",
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "you do not have permission to delete users")
 	}
 
 	// User admins cannot delete system admin users
 	if mustRefuse, why := MustTreatAsSystemAdmin(database.ServerDatabase, id); !isAdmin && mustRefuse {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "cannot delete this account: " + why,
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "cannot delete this account: "+why)
 	}
 
 	if err := database.DeleteUser(database.ServerDatabase, id, userId, isAdmin); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "user not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "user not found")
 		} else if errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "you do not have permission to delete this user",
-			})
+			return nil, httpapi.Error(http.StatusForbidden, "you do not have permission to delete this user")
 		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to delete user: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to delete user: %v", err))
 		}
-		return
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
 // --- Group Ownership Handlers ---
 
-func handleUpdateGroupOwnership(ctx *gin.Context) {
+var updateGroupOwnershipRoute = httpapi.Define[groupIDInput, struct{}](huma.Operation{
+	OperationID:   "updateGroupOwnership",
+	Method:        http.MethodPut,
+	Path:          "/api/v1.0/groups/{id}/ownership",
+	Tags:          []string{httpapi.TagGroups},
+	Summary:       "Update group ownership settings",
+	Description:   "Only the group owner or a system administrator can change ownership settings.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.AuthRequired(),
+	httpapi.RequestBody[UpdateGroupOwnershipReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleUpdateGroupOwnership(reqCtx context.Context, in *groupIDInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -1289,38 +1116,22 @@ func handleUpdateGroupOwnership(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "group id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "group id is required")
 	}
 
 	var req UpdateGroupOwnershipReq
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid request body",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid request body")
 	}
 
 	user, userId, groups, err := GetUserGroups(ctx)
 	if err != nil || userId == "" || user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify user",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify user")
 	}
 	isAdmin, _ := CheckAdmin(UserIdentity{
 		Username: user,
@@ -1331,30 +1142,35 @@ func handleUpdateGroupOwnership(ctx *gin.Context) {
 
 	if err := database.UpdateGroupOwnership(database.ServerDatabase, id, req.OwnerID, req.AdminID, req.AdminType, userId, isAdmin); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "group not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "group not found")
 		} else if errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "only the group owner can change ownership settings",
-			})
+			return nil, httpapi.Error(http.StatusForbidden, "only the group owner can change ownership settings")
 		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to update group ownership: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to update group ownership: %v", err))
 		}
-		return
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
 // --- Group Invite Link Handlers ---
 
-func handleCreateGroupInviteLink(ctx *gin.Context) {
+var createGroupInviteLinkRoute = httpapi.Define[groupIDInput, httpapi.Response[InviteLinkCreatedResponse]](huma.Operation{
+	OperationID:   "createGroupInviteLink",
+	Method:        http.MethodPost,
+	Path:          "/api/v1.0/groups/{id}/invites",
+	Tags:          []string{httpapi.TagGroups},
+	Summary:       "Create an invite link for a group",
+	Description:   "Only the group owner or admin can create invite links. The plaintext token is in `inviteToken` of the response and is shown only once. When `expiresIn` is empty, `Server.GroupInviteLinkExpiration` (168h fallback) applies.",
+	DefaultStatus: http.StatusCreated,
+},
+	httpapi.AuthRequired(),
+	httpapi.RequestBody[CreateInviteLinkReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleCreateGroupInviteLink(reqCtx context.Context, in *groupIDInput) (*httpapi.Response[InviteLinkCreatedResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -1362,29 +1178,17 @@ func handleCreateGroupInviteLink(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	groupID := ctx.Param("id")
 	if groupID == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "group id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "group id is required")
 	}
 
 	var req CreateInviteLinkReq
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid request body",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid request body")
 	}
 
 	// Default expiration from config (duration string)
@@ -1392,11 +1196,7 @@ func handleCreateGroupInviteLink(ctx *gin.Context) {
 	if req.ExpiresIn != "" {
 		parsed, parseErr := time.ParseDuration(req.ExpiresIn)
 		if parseErr != nil {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Invalid expiresIn duration format (e.g. '168h', '24h')",
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, "Invalid expiresIn duration format (e.g. '168h', '24h')")
 		}
 		expDuration = parsed
 	} else {
@@ -1409,11 +1209,7 @@ func handleCreateGroupInviteLink(ctx *gin.Context) {
 
 	user, userId, groups, err := GetUserGroups(ctx)
 	if err != nil || userId == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify user",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify user")
 	}
 	isAdmin, _ := CheckAdmin(UserIdentity{
 		Username: user,
@@ -1426,36 +1222,35 @@ func handleCreateGroupInviteLink(ctx *gin.Context) {
 	link, plainToken, err := database.CreateGroupInviteLink(database.ServerDatabase, groupID, userId, expiresAt, req.IsSingleUse, isAdmin, authMethod, authMethodID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "group not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "group not found")
 		} else if errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "you do not have permission to create invite links for this group",
-			})
+			return nil, httpapi.Error(http.StatusForbidden, "you do not have permission to create invite links for this group")
 		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to create invite link: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to create invite link: %v", err))
 		}
-		return
 	}
 
 	// Return the link metadata along with the plaintext token (shown only once)
-	type InviteLinkResponse struct {
-		database.GroupInviteLink
-		InviteToken string `json:"inviteToken"`
-	}
-	ctx.JSON(http.StatusCreated, InviteLinkResponse{
+	return httpapi.OK(InviteLinkCreatedResponse{
 		GroupInviteLink: *link,
 		InviteToken:     plainToken,
-	})
+	}), nil
 }
 
-func handleListGroupInviteLinks(ctx *gin.Context) {
+var listGroupInviteLinksRoute = httpapi.Define[groupIDInput, httpapi.Response[[]InviteLinkView]](huma.Operation{
+	OperationID: "listGroupInviteLinks",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/groups/{id}/invites",
+	Tags:        []string{httpapi.TagGroups},
+	Summary:     "List invite links for a group",
+	Description: "Only the group's owner or admins, or a system administrator, may list invite links. Plaintext tokens are never included.",
+},
+	httpapi.AuthRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleListGroupInviteLinks(reqCtx context.Context, in *groupIDInput) (*httpapi.Response[[]InviteLinkView], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -1463,31 +1258,19 @@ func handleListGroupInviteLinks(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	groupID := ctx.Param("id")
 	if groupID == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "group id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "group id is required")
 	}
 
 	// Invite links are sensitive (their existence is itself an invitation
 	// signal); only owners/admins can list them, never plain members.
 	caller, callerID, callerGroups, err := GetUserGroups(ctx)
 	if err != nil || callerID == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify caller",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify caller")
 	}
 	isAdmin, _ := CheckAdmin(UserIdentity{
 		Username: caller,
@@ -1498,33 +1281,17 @@ func handleListGroupInviteLinks(ctx *gin.Context) {
 	group, err := database.GetGroupWithMembers(database.ServerDatabase, groupID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "group not found",
-			})
-			return
+			return nil, httpapi.Error(http.StatusNotFound, "group not found")
 		}
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to load group: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to load group: %v", err))
 	}
 	if !database.CanManageGroup(database.ServerDatabase, group, callerID, isAdmin) {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "you do not have permission to view this group's invite links",
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "you do not have permission to view this group's invite links")
 	}
 
 	links, err := database.ListGroupInviteLinks(database.ServerDatabase, groupID)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to list invite links: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to list invite links: %v", err))
 	}
 
 	// Resolve redeemed-by user IDs to lightweight cards in a single
@@ -1532,7 +1299,7 @@ func handleListGroupInviteLinks(ctx *gin.Context) {
 	// (username)") instead of an opaque ID. Same pattern as
 	// enrichGroups for owner/admin/createdBy.
 	views := enrichInviteLinks(database.ServerDatabase, links)
-	ctx.JSON(http.StatusOK, views)
+	return httpapi.OK(views), nil
 }
 
 // InviteLinkView wraps a GroupInviteLink with a resolved RedeemedByUser
@@ -1573,7 +1340,21 @@ func enrichInviteLinks(db *gorm.DB, links []database.GroupInviteLink) []InviteLi
 	return views
 }
 
-func handleRevokeGroupInviteLink(ctx *gin.Context) {
+var revokeGroupInviteLinkRoute = httpapi.Define[groupInviteLinkInput, struct{}](huma.Operation{
+	OperationID:   "revokeGroupInviteLink",
+	Method:        http.MethodDelete,
+	Path:          "/api/v1.0/groups/{id}/invites/{linkId}",
+	Tags:          []string{httpapi.TagGroups},
+	Summary:       "Revoke an invite link",
+	Description:   "Only the group owner or admin can revoke invite links. The link is identified by `linkId` alone.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.AuthRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleRevokeGroupInviteLink(reqCtx context.Context, in *groupInviteLinkInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -1581,29 +1362,17 @@ func handleRevokeGroupInviteLink(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	linkID := ctx.Param("linkId")
 	if linkID == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "invite link id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "invite link id is required")
 	}
 
 	user, userId, groups, err := GetUserGroups(ctx)
 	if err != nil || userId == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify user",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify user")
 	}
 	isAdmin, _ := CheckAdmin(UserIdentity{
 		Username: user,
@@ -1614,28 +1383,32 @@ func handleRevokeGroupInviteLink(ctx *gin.Context) {
 
 	if err := database.RevokeGroupInviteLink(database.ServerDatabase, linkID, userId, isAdmin); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "invite link not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "invite link not found")
 		} else if errors.Is(err, database.ErrForbidden) {
-			ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "you do not have permission to revoke this invite link",
-			})
+			return nil, httpapi.Error(http.StatusForbidden, "you do not have permission to revoke this invite link")
 		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to revoke invite link: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to revoke invite link: %v", err))
 		}
-		return
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
-func handleRedeemGroupInviteLink(ctx *gin.Context) {
+var redeemGroupInviteLinkRoute = httpapi.Define[struct{}, httpapi.Response[GroupInviteRedeemResponse]](huma.Operation{
+	OperationID: "redeemGroupInviteLink",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/invites/redeem",
+	Tags:        []string{httpapi.TagGroups},
+	Summary:     "Redeem an invite link to join a group",
+	Description: "Uses an invite token to add the authenticated user to the group. A user-onboarding invite (one with no group) instead activates the caller's account; its response has no `groupId`. The caller must have accepted the current AUP.",
+},
+	httpapi.AuthRequired(),
+	httpapi.RequestBody[RedeemInviteLinkReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleRedeemGroupInviteLink(reqCtx context.Context, in *struct{}) (*httpapi.Response[GroupInviteRedeemResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -1643,29 +1416,17 @@ func handleRedeemGroupInviteLink(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	var req RedeemInviteLinkReq
 	if err := ctx.ShouldBindJSON(&req); err != nil || req.Token == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "invite token is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "invite token is required")
 	}
 
 	_, userId, _, err := GetUserGroups(ctx)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify user",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify user")
 	}
 
 	// Extract OIDC identity from context for auto-creation
@@ -1691,38 +1452,43 @@ func handleRedeemGroupInviteLink(ctx *gin.Context) {
 	groupID, _, err := database.RedeemGroupInviteLink(database.ServerDatabase, req.Token, userId, sub, issuer, username)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "invite link not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "invite link not found")
 		} else {
 			log.Warningf("Failed to redeem invite link: %v", err)
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Failed to redeem invite link",
-			})
+			return nil, httpapi.Error(http.StatusBadRequest, "Failed to redeem invite link")
 		}
-		return
 	}
 
 	// Resolve group name for the response so the UI can deep-link without a
 	// follow-up call. groupID is empty for user-onboarding invites.
-	resp := gin.H{
-		"status":  server_structs.RespOK,
-		"message": "Successfully joined the group",
+	resp := GroupInviteRedeemResponse{
+		Status:  server_structs.RespOK,
+		Message: "Successfully joined the group",
 	}
 	if groupID != "" {
 		if grp, err := database.GetGroupWithMembers(database.ServerDatabase, groupID); err == nil {
-			resp["groupId"] = grp.ID
-			resp["groupName"] = grp.Name
+			resp.GroupID = &grp.ID
+			resp.GroupName = &grp.Name
 		} else {
-			resp["groupId"] = groupID
+			resp.GroupID = &groupID
 		}
 	} else {
-		resp["message"] = "Invite redeemed; your account is now active."
+		resp.Message = "Invite redeemed; your account is now active."
 	}
-	ctx.JSON(http.StatusOK, resp)
+	return httpapi.OK(resp), nil
 }
+
+var redeemCollectionOwnershipInviteRoute = httpapi.Define[struct{}, httpapi.Response[CollectionOwnershipRedeemResponse]](huma.Operation{
+	OperationID: "redeemCollectionOwnershipInvite",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/invites/redeem/collection-ownership",
+	Tags:        []string{httpapi.TagInvites},
+	Summary:     "Redeem a collection-ownership invite",
+	Description: "Consumes a single-use ownership-transfer invite: the authenticated caller becomes the new owner of the referenced collection, and the previous owner loses ownership at the same moment. ACL grants and admin-group settings are unchanged. AUP acceptance is not required.",
+},
+	httpapi.AuthRequired(),
+	httpapi.RequestBody[RedeemInviteLinkReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
 
 // handleRedeemCollectionOwnershipInvite consumes a single-use
 // ownership-transfer invite link, swapping the collection's
@@ -1732,7 +1498,8 @@ func handleRedeemGroupInviteLink(ctx *gin.Context) {
 // caller MUST be authenticated — anonymous redemption would let
 // link-holders make ANYBODY the owner; we record the caller's
 // User.ID specifically so the audit trail names a real account.
-func handleRedeemCollectionOwnershipInvite(ctx *gin.Context) {
+func handleRedeemCollectionOwnershipInvite(reqCtx context.Context, in *struct{}) (*httpapi.Response[CollectionOwnershipRedeemResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -1740,51 +1507,44 @@ func handleRedeemCollectionOwnershipInvite(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 	var req RedeemInviteLinkReq
 	if err := ctx.ShouldBindJSON(&req); err != nil || req.Token == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "invite token is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "invite token is required")
 	}
 	_, userId, _, err := GetUserGroups(ctx)
 	if err != nil || userId == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify user",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify user")
 	}
 	collectionID, prevOwner, err := database.RedeemCollectionOwnershipInviteLink(database.ServerDatabase, req.Token, userId)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "invite link not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "invite link not found")
 		} else {
 			log.Warningf("Failed to redeem ownership invite link: %v", err)
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to redeem invite link: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Failed to redeem invite link: %v", err))
 		}
-		return
 	}
-	ctx.JSON(http.StatusOK, gin.H{
-		"status":          server_structs.RespOK,
-		"message":         "Ownership transferred to you.",
-		"collectionId":    collectionID,
-		"previousOwnerId": prevOwner,
-	})
+	return httpapi.OK(CollectionOwnershipRedeemResponse{
+		Status:          server_structs.RespOK,
+		Message:         "Ownership transferred to you.",
+		CollectionID:    collectionID,
+		PreviousOwnerID: prevOwner,
+	}), nil
 }
+
+var redeemRegistrationOwnershipInviteRoute = httpapi.Define[struct{}, httpapi.Response[RegistrationOwnershipRedeemResponse]](huma.Operation{
+	OperationID: "redeemRegistrationOwnershipInvite",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/invites/redeem/registration-ownership",
+	Tags:        []string{httpapi.TagInvites},
+	Summary:     "Redeem a registration-ownership invite",
+	Description: "Consumes a single-use ownership-transfer invite: the authenticated caller becomes the owner of the referenced registry registration. The previous owner, if any, loses ownership at the same moment. AUP acceptance is not required.",
+},
+	httpapi.AuthRequired(),
+	httpapi.RequestBody[RedeemInviteLinkReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError))
 
 // handleRedeemRegistrationOwnershipInvite consumes a single-use
 // ownership-transfer invite for a registry registration, recording the
@@ -1793,7 +1553,8 @@ func handleRedeemCollectionOwnershipInvite(ctx *gin.Context) {
 // authenticated — anonymous redemption would let link-holders make
 // ANYBODY the owner; we record the caller's User.ID specifically so
 // the registration names a real account.
-func handleRedeemRegistrationOwnershipInvite(ctx *gin.Context) {
+func handleRedeemRegistrationOwnershipInvite(reqCtx context.Context, in *struct{}) (*httpapi.Response[RegistrationOwnershipRedeemResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -1801,58 +1562,54 @@ func handleRedeemRegistrationOwnershipInvite(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 	var req RedeemInviteLinkReq
 	if err := ctx.ShouldBindJSON(&req); err != nil || req.Token == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "invite token is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "invite token is required")
 	}
 	_, userId, _, err := GetUserGroups(ctx)
 	if err != nil || userId == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify user",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify user")
 	}
 	registrationID, prefix, err := database.RedeemRegistrationOwnershipInviteLink(database.ServerDatabase, req.Token, userId)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "invite link not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "invite link not found")
 		} else {
 			// The helper's errors name the actual obstacle (link already
 			// redeemed, registration gone, account inactive); pass them on so
 			// the caller can tell what to do next.
 			log.Warningf("Failed to redeem registration ownership invite link: %v", err)
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to redeem invite link: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusBadRequest, fmt.Sprintf("Failed to redeem invite link: %v", err))
 		}
-		return
 	}
-	ctx.JSON(http.StatusOK, gin.H{
-		"status":             server_structs.RespOK,
-		"message":            "Registration ownership transferred to you.",
-		"registrationId":     registrationID,
-		"registrationPrefix": prefix,
-	})
+	return httpapi.OK(RegistrationOwnershipRedeemResponse{
+		Status:             server_structs.RespOK,
+		Message:            "Registration ownership transferred to you.",
+		RegistrationID:     registrationID,
+		RegistrationPrefix: prefix,
+	}), nil
 }
 
 // --- User Status / AUP Handlers ---
 
-func handleUpdateUserStatus(ctx *gin.Context) {
+var updateUserStatusRoute = httpapi.Define[userIDInput, struct{}](huma.Operation{
+	OperationID:   "updateUserStatus",
+	Method:        http.MethodPut,
+	Path:          "/api/v1.0/users/{id}/status",
+	Tags:          []string{httpapi.TagUsers},
+	Summary:       "Update user status (active/inactive)",
+	Description:   "Toggles a user's account status. Display names are changed through PATCH `/users/{id}` (admin) or PATCH `/me` (self). User administrators cannot change the status of an account that must be treated as a system administrator.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.UserAdminRequired(),
+	httpapi.RequestBody[UpdateUserStatusReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleUpdateUserStatus(reqCtx context.Context, in *userIDInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -1860,30 +1617,18 @@ func handleUpdateUserStatus(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "user id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "user id is required")
 	}
 
 	// Require user admin or system admin privileges
 	user, userId, groups, verifyErr := GetUserGroups(ctx)
 	if verifyErr != nil || userId == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify user",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify user")
 	}
 	identity := UserIdentity{
 		Username: user,
@@ -1893,58 +1638,49 @@ func handleUpdateUserStatus(ctx *gin.Context) {
 	}
 	isUserAdmin, msg := CheckUserAdmin(identity)
 	if !isUserAdmin {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    msg,
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, msg)
 	}
 
 	// User admins cannot modify system admin users (only system admins can)
 	isSystemAdmin, _ := CheckAdmin(identity)
 	if mustRefuse, why := MustTreatAsSystemAdmin(database.ServerDatabase, id); !isSystemAdmin && mustRefuse {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "cannot modify this account: " + why,
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "cannot modify this account: "+why)
 	}
 
 	var req UpdateUserStatusReq
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid request body",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid request body")
 	}
 
 	if req.Status == nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "status is required (use PATCH /users/:id or /me to change display name)",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "status is required (use PATCH /users/:id or /me to change display name)")
 	}
 	if *req.Status != database.UserStatusActive && *req.Status != database.UserStatusInactive {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "status must be 'active' or 'inactive'",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "status must be 'active' or 'inactive'")
 	}
 	if err := database.UpdateUserStatus(database.ServerDatabase, id, *req.Status); err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to update user status: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to update user status: %v", err))
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
-func handleRecordAUPAgreement(ctx *gin.Context) {
+var recordAUPAgreementRoute = httpapi.Define[userIDInput, struct{}](huma.Operation{
+	OperationID:   "recordUserAUPAgreement",
+	Method:        http.MethodPost,
+	Path:          "/api/v1.0/users/{id}/aup",
+	Tags:          []string{httpapi.TagUsers},
+	Summary:       "Record AUP agreement (admin)",
+	Description:   "Records that a user agreed to a specific AUP version. Self-service equivalent: POST `/me/aup`.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.UserAdminRequired(),
+	httpapi.RequestBody[RecordAUPAgreementReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleRecordAUPAgreement(reqCtx context.Context, in *userIDInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -1952,41 +1688,38 @@ func handleRecordAUPAgreement(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "user id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "user id is required")
 	}
 
 	var req RecordAUPAgreementReq
 	if err := ctx.ShouldBindJSON(&req); err != nil || req.Version == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "AUP version is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "AUP version is required")
 	}
 
 	if err := database.RecordAUPAgreement(database.ServerDatabase, id, req.Version); err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to record AUP agreement: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to record AUP agreement: %v", err))
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
+
+var clearAUPAgreementRoute = httpapi.Define[userIDInput, struct{}](huma.Operation{
+	OperationID:   "clearUserAUPAgreement",
+	Method:        http.MethodDelete,
+	Path:          "/api/v1.0/users/{id}/aup",
+	Tags:          []string{httpapi.TagUsers},
+	Summary:       "Clear a user's recorded AUP acceptance (admin)",
+	Description:   "Wipes a user's recorded AUP acceptance so their next page load routes them through the AUP-acceptance workflow. Use this to force one user back through the workflow without rotating the active AUP itself. User administrators cannot clear a system administrator's acceptance.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.UserAdminRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError),
+	aupForbidden())
 
 // handleClearAUPAgreement wipes a user's recorded AUP acceptance.
 // Admin tooling for an operator who needs to force one user back
@@ -2000,23 +1733,16 @@ func handleRecordAUPAgreement(ctx *gin.Context) {
 // refuse the operation when the target is a system admin and the
 // caller is only a user-admin, so a user-admin can't lock a system
 // admin out of the system by repeatedly clearing their AUP.
-func handleClearAUPAgreement(ctx *gin.Context) {
+func handleClearAUPAgreement(reqCtx context.Context, in *userIDInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "user id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "user id is required")
 	}
 
 	caller, callerID, callerGroups, err := GetUserGroups(ctx)
 	if err != nil || callerID == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify caller",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify caller")
 	}
 	identity := UserIdentity{
 		Username: caller,
@@ -2026,33 +1752,34 @@ func handleClearAUPAgreement(ctx *gin.Context) {
 	}
 	isAdmin, _ := CheckAdmin(identity)
 	if mustRefuse, why := MustTreatAsSystemAdmin(database.ServerDatabase, id); !isAdmin && mustRefuse {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "cannot clear this account's AUP acceptance: " + why,
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, "cannot clear this account's AUP acceptance: "+why)
 	}
 
 	if err := database.ClearAUPAgreement(database.ServerDatabase, id); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "user not found",
-			})
-			return
+			return nil, httpapi.Error(http.StatusNotFound, "user not found")
 		}
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to clear AUP agreement: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to clear AUP agreement: %v", err))
 	}
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
 
 // --- User Identity Handlers ---
 
-func handleListUserIdentities(ctx *gin.Context) {
+var listUserIdentitiesRoute = httpapi.Define[userIDInput, httpapi.Response[[]database.UserIdentity]](huma.Operation{
+	OperationID: "listUserIdentities",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/users/{id}/identities",
+	Tags:        []string{httpapi.TagUsers},
+	Summary:     "List user secondary identities (admin)",
+	Description: "Returns the user's secondary OIDC identities (rows in `user_identities`). The primary identity is on the user record itself; read it via GET `/users/{id}`. Self-service equivalent: GET `/me/identities`.",
+},
+	httpapi.UserAdminRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleListUserIdentities(reqCtx context.Context, in *userIDInput) (*httpapi.Response[[]database.UserIdentity], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -2060,35 +1787,38 @@ func handleListUserIdentities(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "user id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "user id is required")
 	}
 
 	identities, err := database.ListUserIdentities(database.ServerDatabase, id)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to list identities: %v", err),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to list identities: %v", err))
 	}
 
-	ctx.JSON(http.StatusOK, identities)
+	return httpapi.OK(identities), nil
 }
 
-func handleAddUserIdentity(ctx *gin.Context) {
+var addUserIdentityRoute = httpapi.Define[userIDInput, httpapi.Response[*database.UserIdentity]](huma.Operation{
+	OperationID:   "addUserIdentity",
+	Method:        http.MethodPost,
+	Path:          "/api/v1.0/users/{id}/identities",
+	Tags:          []string{httpapi.TagUsers},
+	Summary:       "Add a secondary identity to a user (system admin only)",
+	Description:   "System administrators only. Associates a new OIDC identity with a user; returns 409 if the identity is already associated with a user.",
+	DefaultStatus: http.StatusCreated,
+},
+	httpapi.AdminRequired(),
+	httpapi.RequestBody[AddUserIdentityReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusConflict, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleAddUserIdentity(reqCtx context.Context, in *userIDInput) (*httpapi.Response[*database.UserIdentity], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -2096,59 +1826,50 @@ func handleAddUserIdentity(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	id := ctx.Param("id")
 	if id == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "user id is required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "user id is required")
 	}
 
 	var req AddUserIdentityReq
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid request body",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid request body")
 	}
 
 	if req.Sub == "" || req.Issuer == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "sub and issuer are required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "sub and issuer are required")
 	}
 
 	identity, err := database.CreateUserIdentity(database.ServerDatabase, id, req.Sub, req.Issuer)
 	if err != nil {
 		if strings.Contains(err.Error(), "already associated") {
-			ctx.JSON(http.StatusConflict, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    err.Error(),
-			})
+			return nil, httpapi.Error(http.StatusConflict, err.Error())
 		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to add identity: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to add identity: %v", err))
 		}
-		return
 	}
 
-	ctx.JSON(http.StatusCreated, identity)
+	return httpapi.OK(identity), nil
 }
 
-func handleDeleteUserIdentity(ctx *gin.Context) {
+var deleteUserIdentityRoute = httpapi.Define[userIdentityInput, struct{}](huma.Operation{
+	OperationID:   "deleteUserIdentity",
+	Method:        http.MethodDelete,
+	Path:          "/api/v1.0/users/{id}/identities/{identityId}",
+	Tags:          []string{httpapi.TagUsers},
+	Summary:       "Remove a secondary identity from a user (system admin only)",
+	Description:   "System administrators only. Removes a row from `user_identities`. The user's primary identity is not removable through this endpoint.",
+	DefaultStatus: http.StatusNoContent,
+},
+	httpapi.AdminRequired(),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError),
+	aupForbidden())
+
+func handleDeleteUserIdentity(reqCtx context.Context, in *userIdentityInput) (*struct{}, error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -2156,44 +1877,44 @@ func handleDeleteUserIdentity(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	userID := ctx.Param("id")
 	identityID := ctx.Param("identityId")
 	if userID == "" || identityID == "" {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "user id and identity id are required",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "user id and identity id are required")
 	}
 
 	if err := database.DeleteUserIdentity(database.ServerDatabase, identityID, userID); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "identity not found",
-			})
+			return nil, httpapi.Error(http.StatusNotFound, "identity not found")
 		} else {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("Failed to delete identity: %v", err),
-			})
+			return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to delete identity: %v", err))
 		}
-		return
 	}
 
-	ctx.Status(http.StatusNoContent)
+	return &struct{}{}, nil
 }
+
+var createUserOnboardingInviteRoute = httpapi.Define[struct{}, httpapi.Response[InviteLinkCreatedResponse]](huma.Operation{
+	OperationID:   "createUserOnboardingInvite",
+	Method:        http.MethodPost,
+	Path:          "/api/v1.0/invites/onboarding",
+	Tags:          []string{httpapi.TagGroups},
+	Summary:       "Create a user-onboarding invite link",
+	Description:   "Creates an invite link that onboards users without adding them to a group. The plaintext token is in `inviteToken` and is shown only once.",
+	DefaultStatus: http.StatusCreated,
+},
+	httpapi.UserAdminRequired(),
+	httpapi.RequestBody[CreateInviteLinkReq](true),
+	httpapi.Errors(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError),
+	aupForbidden())
 
 // handleCreateUserOnboardingInvite creates an invite link for onboarding users
 // without adding them to a specific group. Only user admins or system admins can use this.
-func handleCreateUserOnboardingInvite(ctx *gin.Context) {
+func handleCreateUserOnboardingInvite(reqCtx context.Context, in *struct{}) (*httpapi.Response[InviteLinkCreatedResponse], error) {
+	ctx := httpapi.GinContext(reqCtx)
 	authOption := token.AuthOption{
 		Sources: []token.TokenSource{token.Cookie, token.Header},
 		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
@@ -2201,20 +1922,12 @@ func handleCreateUserOnboardingInvite(ctx *gin.Context) {
 	}
 	status, ok, err := token.Verify(ctx, authOption)
 	if !ok {
-		ctx.JSON(status, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    err.Error(),
-		})
-		return
+		return nil, httpapi.Error(status, err.Error())
 	}
 
 	user, userId, groups, verifyErr := GetUserGroups(ctx)
 	if verifyErr != nil || userId == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to identify user",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "Failed to identify user")
 	}
 
 	identity := UserIdentity{
@@ -2225,31 +1938,19 @@ func handleCreateUserOnboardingInvite(ctx *gin.Context) {
 	}
 	isUserAdmin, msg := CheckUserAdmin(identity)
 	if !isUserAdmin {
-		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    msg,
-		})
-		return
+		return nil, httpapi.Error(http.StatusForbidden, msg)
 	}
 
 	var req CreateInviteLinkReq
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid request body",
-		})
-		return
+		return nil, httpapi.Error(http.StatusBadRequest, "Invalid request body")
 	}
 
 	var expDuration time.Duration
 	if req.ExpiresIn != "" {
 		parsed, parseErr := time.ParseDuration(req.ExpiresIn)
 		if parseErr != nil {
-			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Invalid expiresIn duration format (e.g. '168h', '24h')",
-			})
-			return
+			return nil, httpapi.Error(http.StatusBadRequest, "Invalid expiresIn duration format (e.g. '168h', '24h')")
 		}
 		expDuration = parsed
 	} else {
@@ -2263,21 +1964,13 @@ func handleCreateUserOnboardingInvite(ctx *gin.Context) {
 	authMethod, authMethodID := captureAuthMethod(ctx)
 	link, plainToken, createErr := database.CreateUserOnboardingInviteLink(database.ServerDatabase, userId, expiresAt, req.IsSingleUse, authMethod, authMethodID)
 	if createErr != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to create invite link: %v", createErr),
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, fmt.Sprintf("Failed to create invite link: %v", createErr))
 	}
 
-	type InviteLinkResponse struct {
-		database.GroupInviteLink
-		InviteToken string `json:"inviteToken"`
-	}
-	ctx.JSON(http.StatusCreated, InviteLinkResponse{
+	return httpapi.OK(InviteLinkCreatedResponse{
 		GroupInviteLink: *link,
 		InviteToken:     plainToken,
-	})
+	}), nil
 }
 
 // handleGetAUP has moved to web_ui/aup.go to consolidate AUP source
