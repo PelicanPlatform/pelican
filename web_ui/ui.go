@@ -40,6 +40,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
 	"github.com/pkg/errors"
@@ -53,6 +54,7 @@ import (
 	"github.com/pelicanplatform/pelican/api_token"
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/database"
+	"github.com/pelicanplatform/pelican/httpapi"
 	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
@@ -131,13 +133,24 @@ type CreateApiTokenReq struct {
 	Scopes     []string `json:"scopes"`
 }
 
+var restartRoute = httpapi.Define[struct{}, httpapi.Response[server_structs.SimpleApiResp]](huma.Operation{
+	OperationID: "restartServer",
+	Method:      http.MethodPost,
+	Path:        "/api/v1.0/restart",
+	Tags:        []string{httpapi.TagCommon},
+	Summary:     "Restart the server",
+}, httpapi.AdminRequired(), httpapi.Errors(http.StatusUnauthorized, http.StatusForbidden))
+
 // Initialize a hot restart of the server
-func hotRestartServer(ctx *gin.Context) {
-	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
+func hotRestartServer(reqCtx context.Context, _ *struct{}) (*httpapi.Response[server_structs.SimpleApiResp], error) {
+	// The response must be written before the restart is signaled, so it
+	// goes out through Gin rather than being returned.
+	httpapi.GinContext(reqCtx).JSON(http.StatusOK, server_structs.SimpleApiResp{
 		Status: server_structs.RespOK,
 		Msg:    "Server hot restart initiated",
 	})
 	config.RestartFlag <- true
+	return nil, nil
 }
 
 func getConfigValues(ctx *gin.Context) {
@@ -229,34 +242,78 @@ func updateConfigValues(ctx *gin.Context) {
 	config.RestartFlag <- true
 }
 
-func getEnabledServers(ctx *gin.Context) {
+// EnabledServersResponse lists the server modules this process runs.
+type EnabledServersResponse struct {
+	// Fields are in JSON key order, matching the map this replaced.
+	Servers          []string `json:"servers" doc:"Enabled server types, lower-case and sorted alphabetically"`
+	StandaloneOrigin bool     `json:"standaloneOrigin" doc:"True when this is an origin deliberately running without a federation, so the UI hides federation-only views"`
+}
+
+var enabledServersRoute = httpapi.Define[struct{}, httpapi.Response[EnabledServersResponse]](huma.Operation{
+	OperationID: "listEnabledServers",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/servers",
+	Tags:        []string{httpapi.TagCommon},
+	Summary:     "Returns a list of enabled servers",
+	Description: "Server names are in lower-case, sorted in alphabetical order.",
+}, httpapi.Errors(http.StatusInternalServerError))
+
+func getEnabledServers(context.Context, *struct{}) (*httpapi.Response[EnabledServersResponse], error) {
 	enabledServers := config.GetEnabledServerString(true)
 	if len(enabledServers) == 0 {
-		ctx.JSON(500, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "No enabled servers found",
-		})
-		return
+		return nil, httpapi.Error(http.StatusInternalServerError, "No enabled servers found")
 	}
 
 	// standaloneOrigin tells the web UI that this server deliberately has no
 	// federation behind it, so it can drop the registration status, downtime, and
 	// federation-overview affordances instead of rendering them as broken.
-	ctx.JSON(200, gin.H{
-		"servers":          enabledServers,
-		"standaloneOrigin": config.IsStandaloneOrigin(),
-	})
+	return httpapi.OK(EnabledServersResponse{
+		Servers:          enabledServers,
+		StandaloneOrigin: config.IsStandaloneOrigin(),
+	}), nil
 }
 
-func getVersionHandler(ctx *gin.Context) {
-	response := gin.H{
-		"version":     config.GetVersion(),
-		"buildDate":   config.GetBuiltDate(),
-		"buildCommit": config.GetBuiltCommit(),
-		"builtBy":     config.GetBuiltBy(),
-	}
+// VersionResponse describes the running build.
+type VersionResponse struct {
+	// Fields are in JSON key order, matching the map this replaced.
+	BuildCommit string `json:"buildCommit" doc:"The commit hash used for the build"`
+	BuildDate   string `json:"buildDate" doc:"The timestamp when the build was created"`
+	BuiltBy     string `json:"builtBy" doc:"The tool responsible for the build"`
+	Version     string `json:"version" doc:"The Pelican version"`
+}
 
-	ctx.JSON(http.StatusOK, response)
+var versionRoute = httpapi.Define[struct{}, httpapi.Response[VersionResponse]](huma.Operation{
+	OperationID: "getVersion",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/version",
+	Tags:        []string{httpapi.TagCommon},
+	Summary:     "Retrieve server version and build details",
+})
+
+func getVersionHandler(context.Context, *struct{}) (*httpapi.Response[VersionResponse], error) {
+	return httpapi.OK(VersionResponse{
+		Version:     config.GetVersion(),
+		BuildDate:   config.GetBuiltDate(),
+		BuildCommit: config.GetBuiltCommit(),
+		BuiltBy:     config.GetBuiltBy(),
+	}), nil
+}
+
+// HealthResponse reports that the web engine is serving requests.
+type HealthResponse struct {
+	Message string `json:"message" doc:"A status line including the server time" example:"Web Engine Running. Time: 2024-01-10 22:32:59.637471175 +0000 UTC m=+35.515010725"`
+}
+
+var healthRoute = httpapi.Define[struct{}, httpapi.Response[HealthResponse]](huma.Operation{
+	OperationID: "getWebEngineHealth",
+	Method:      http.MethodGet,
+	Path:        "/api/v1.0/health",
+	Tags:        []string{httpapi.TagCommon},
+	Summary:     "Health check endpoint for server Web engine",
+})
+
+func getHealthHandler(context.Context, *struct{}) (*httpapi.Response[HealthResponse], error) {
+	return httpapi.OK(HealthResponse{Message: fmt.Sprintf("Web Engine Running. Time: %s", time.Now().String())}), nil
 }
 
 func handleGlobusPages(ctx *gin.Context) {
@@ -683,8 +740,8 @@ func configureWebResource(engine *gin.Engine) {
 func registerCommonEndpoints(routerGroup *gin.RouterGroup) error {
 
 	// Singleton routes
-	routerGroup.POST("/restart", AuthHandler, AdminAuthHandler, hotRestartServer)
-	routerGroup.GET("/servers", getEnabledServers)
+	restartRoute.Mount(routerGroup, hotRestartServer, AuthHandler, AdminAuthHandler)
+	enabledServersRoute.Mount(routerGroup, getEnabledServers)
 	routerGroup.GET("/federation", AuthHandler, HandleGetFederationInfo)
 
 	// TODO: Move this to the Origin or Cache specific API group
@@ -694,12 +751,10 @@ func registerCommonEndpoints(routerGroup *gin.RouterGroup) error {
 	}
 
 	// Health check endpoint for web routerGroup
-	routerGroup.GET("/health", func(ctx *gin.Context) {
-		ctx.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("Web Engine Running. Time: %s", time.Now().String())})
-	})
+	healthRoute.Mount(routerGroup, getHealthHandler)
 
 	// Version endpoint
-	routerGroup.GET("/version", getVersionHandler)
+	versionRoute.Mount(routerGroup, getVersionHandler)
 
 	// Config management endpoints
 	configAPIGroup := routerGroup.Group("/config", AuthHandler, AdminAuthHandler)

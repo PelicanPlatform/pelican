@@ -537,7 +537,7 @@ func TestRejectInvalidPathMiddleware(t *testing.T) {
 func TestServerHostRestart(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	route := gin.New()
-	route.POST("/api/v1.0/restart", AuthHandler, AdminAuthHandler, hotRestartServer)
+	restartRoute.Mount(route, hotRestartServer, AuthHandler, AdminAuthHandler)
 	require.NoError(t, param.IssuerKey.Set(filepath.Join(t.TempDir(), "issuer.jwk")))
 	// AuthHandler now requires the cookie's issuer/audience to match
 	// Server.ExternalWebUrl. Tokens minted below use https://example.com,
@@ -606,7 +606,7 @@ func TestServerHostRestart(t *testing.T) {
 		go func() {
 			defer close(done)
 			// Call the handler directly with the context
-			hotRestartServer(c)
+			restartRoute.GinHandler(hotRestartServer)(c)
 		}()
 
 		// Wait for either the handler to complete or context to timeout

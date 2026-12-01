@@ -32,7 +32,7 @@ type (
 	// or
 	// {"status": "success"}
 	SimpleApiResp struct {
-		Status SimpleRespStatus `json:"status"`
+		Status SimpleRespStatus `json:"status" enum:"success,error,timeout"`
 		Msg    string           `json:"msg,omitempty"`
 	}
 
