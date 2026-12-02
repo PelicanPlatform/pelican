@@ -47,6 +47,7 @@ func TestHandleWildcard(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	// Set up the router
 	r := gin.New()
+	r.Use(test_utils.FailOnSecondResponse(t))
 	group := r.Group("/registry")
 
 	group.GET("/*wildcard", wildcardHandler)
@@ -335,6 +336,7 @@ func TestCheckNamespaceCompleteHandler(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	setupMockRegistryDB(t)
 	router := gin.New()
+	router.Use(test_utils.FailOnSecondResponse(t))
 	router.POST("/namespaces/check/status", checkStatusHandler)
 
 	t.Cleanup(func() {

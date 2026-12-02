@@ -502,7 +502,7 @@ func keySignChallenge(ctx *gin.Context, data *registrationData) (bool, map[strin
 func cliRegisterNamespace(ctx *gin.Context) {
 
 	var reqData registrationData
-	if err := ctx.BindJSON(&reqData); err != nil {
+	if err := ctx.ShouldBindJSON(&reqData); err != nil {
 		log.Errorln("Bad request: ", err)
 		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -783,6 +783,7 @@ func deleteNamespaceHandler(ctx *gin.Context) {
 			Status: server_structs.RespFailed,
 			Msg:    "the prefix does not exist so it cannot be deleted"})
 		log.Errorln("prefix could not be deleted because it does not exist")
+		return
 	}
 
 	/*
@@ -962,6 +963,9 @@ func wildcardHandler(ctx *gin.Context) {
 		configUrl, err := url.Parse(param.Server_ExternalWebUrl.GetString())
 		if err != nil {
 			log.Errorf("Failed to parse configured external web URL while constructing namespace jwks location: %v", err)
+			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+				Status: server_structs.RespFailed,
+				Msg:    "Server encountered an error while constructing the namespace's jwks location"})
 			return
 		}
 
@@ -969,6 +973,9 @@ func wildcardHandler(ctx *gin.Context) {
 		configUrl.Path, err = url.JoinPath("api", "v1.0", "registry", path, "issuer.jwks")
 		if err != nil {
 			log.Errorf("Failed to construct namespace jwks URL: %v", err)
+			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+				Status: server_structs.RespFailed,
+				Msg:    "Server encountered an error while constructing the namespace's jwks location"})
 			return
 		}
 
@@ -1192,9 +1199,10 @@ func checkStatusHandler(ctx *gin.Context) {
 	nssReq := server_structs.CheckNamespaceCompleteReq{}
 	results := map[string]server_structs.NamespaceCompletenessResult{}
 
-	err := ctx.BindJSON(&nssReq)
+	err := ctx.ShouldBindJSON(&nssReq)
 	if err != nil {
 		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "failed to parse request body: " + err.Error()})
+		return
 	}
 	for _, prefix := range nssReq.Prefixes {
 		complete := server_structs.NamespaceCompletenessResult{}
@@ -1222,6 +1230,7 @@ func checkStatusHandler(ctx *gin.Context) {
 				Status: server_structs.RespFailed,
 				Msg:    "Server error when getting federation information: " + err.Error(),
 			})
+			return
 		}
 		if ns.AdminMetadata.UserID == "" {
 			// Unowned registrations go through the claim page first, which

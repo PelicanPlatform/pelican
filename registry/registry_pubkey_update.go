@@ -262,7 +262,7 @@ func updateNsKeySignChallenge(data *RegisteredPrefixUpdate) (map[string]interfac
 func updateNamespacesPubKey(ctx *gin.Context) {
 
 	var reqData RegisteredPrefixUpdate
-	if err := ctx.BindJSON(&reqData); err != nil {
+	if err := ctx.ShouldBindJSON(&reqData); err != nil {
 		log.Errorln("Bad request: ", err)
 		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
