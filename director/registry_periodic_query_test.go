@@ -275,6 +275,24 @@ func TestIngestRegistryNamespaceAds(t *testing.T) {
 		}
 	})
 
+	t.Run("paths-are-cleaned", func(t *testing.T) {
+		got := ingestRegistryNamespaceAds([]server_structs.NamespaceAd{
+			registryAd(t, "/trailing/", public, ""),
+			registryAd(t, "/double//slash", public, ""),
+			registryAd(t, "/dot/./segment", public, ""),
+			registryAd(t, "/up/../level", public, ""),
+		})
+		assert.Equal(t, []string{"/trailing", "/double/slash", "/dot/segment", "/level"}, adPaths(got))
+	})
+
+	t.Run("a-dot-segment-cannot-hide-a-server-registration", func(t *testing.T) {
+		got := ingestRegistryNamespaceAds([]server_structs.NamespaceAd{
+			registryAd(t, "/ns/../origins/origin.example.org", public, ""),
+			registryAd(t, "/caches/./cache.example.org", public, ""),
+		})
+		assert.Empty(t, got)
+	})
+
 	t.Run("nil-input-gives-an-empty-non-nil-list", func(t *testing.T) {
 		got := ingestRegistryNamespaceAds(nil)
 		assert.NotNil(t, got)

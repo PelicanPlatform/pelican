@@ -328,21 +328,22 @@ func TestListNamespacesFromRegistry(t *testing.T) {
 	ns := func(path string) server_structs.NamespaceAd {
 		return server_structs.NamespaceAd{Path: path, Caps: public}
 	}
-	// What the poller stores for three registry-backed namespaces
+	// What the poller stores for three registry-backed namespaces; the ingest
+	// cleans the trailing slash off the third
 	registry := ingestRegistryNamespaceAds([]server_structs.NamespaceAd{ns("/foo"), ns("/foo/bar"), ns("/baz/")})
-	all := []string{"/foo", "/foo/bar", "/baz/"}
+	expected := []string{"/foo", "/foo/bar", "/baz"}
 
 	tests := []struct {
 		name    string
 		origins []server_structs.NamespaceAd
 		want    []string
 	}{
-		{name: "no-origins-lists-every-registry-namespace", want: all},
-		{name: "a-live-origin-shadows-its-path", origins: []server_structs.NamespaceAd{ns("/foo")}, want: []string{"/foo/bar", "/baz/"}},
+		{name: "no-origins-lists-every-registry-namespace", want: expected},
+		{name: "a-live-origin-shadows-its-path", origins: []server_structs.NamespaceAd{ns("/foo")}, want: []string{"/foo/bar", "/baz"}},
 		{name: "a-trailing-slash-on-either-side-still-shadows", origins: []server_structs.NamespaceAd{ns("/foo/"), ns("/baz")}, want: []string{"/foo/bar"}},
-		{name: "a-parent-or-child-path-is-a-different-namespace", origins: []server_structs.NamespaceAd{ns("/foo/bar")}, want: []string{"/foo", "/baz/"}},
-		{name: "an-unrelated-origin-shadows-nothing", origins: []server_structs.NamespaceAd{ns("/other")}, want: all},
-		{name: "two-origins-with-the-same-path-shadow-it-once", origins: []server_structs.NamespaceAd{ns("/foo"), ns("/foo")}, want: []string{"/foo/bar", "/baz/"}},
+		{name: "a-parent-or-child-path-is-a-different-namespace", origins: []server_structs.NamespaceAd{ns("/foo/bar")}, want: []string{"/foo", "/baz"}},
+		{name: "an-unrelated-origin-shadows-nothing", origins: []server_structs.NamespaceAd{ns("/other")}, want: expected},
+		{name: "two-origins-with-the-same-path-shadow-it-once", origins: []server_structs.NamespaceAd{ns("/foo"), ns("/foo")}, want: []string{"/foo/bar", "/baz"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -356,7 +357,7 @@ func TestListNamespacesFromRegistry(t *testing.T) {
 				assert.True(t, ad.FromRegistry, "%s keeps its provenance", ad.Path)
 			}
 			assert.Equal(t, tt.origins, origins, "the origin list is left untouched")
-			assert.Equal(t, all, adPaths(getRegistryNamespaceAds()), "the snapshot is left untouched")
+			assert.Equal(t, expected, adPaths(getRegistryNamespaceAds()), "the snapshot is left untouched")
 		})
 	}
 

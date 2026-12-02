@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -220,7 +221,7 @@ func fetchRegistryNamespaceAds(ctx context.Context) ([]server_structs.NamespaceA
 
 // ingestRegistryNamespaceAds prepares the ads the registry served for use as
 // the director's namespace ads. This duplicates the registry’s validation as
-// a second line of defense.
+// a second line of defense. It cleans each path, then drops:
 //   - a path that is not absolute or that names a server registration
 //     (/origins/<host>, /caches/<host>), which is not a namespace.
 //   - an entry that requires a token (reads without public reads, or writes)
@@ -228,6 +229,7 @@ func fetchRegistryNamespaceAds(ctx context.Context) ([]server_structs.NamespaceA
 func ingestRegistryNamespaceAds(ads []server_structs.NamespaceAd) []server_structs.NamespaceAd {
 	kept := make([]server_structs.NamespaceAd, 0, len(ads))
 	for _, ad := range ads {
+		ad.Path = path.Clean(ad.Path)
 		if !strings.HasPrefix(ad.Path, "/") || server_structs.IsServerPrefix(ad.Path) {
 			log.Warningf("Ignoring a namespace advertised by the registry with the invalid path %q", ad.Path)
 			continue
