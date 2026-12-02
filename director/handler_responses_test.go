@@ -25,12 +25,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/pelican_url"
 	"github.com/pelicanplatform/pelican/server_structs"
+	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/test_utils"
 )
 
@@ -155,4 +159,40 @@ func TestForwardedServiceAdSendsOneResponse(t *testing.T) {
 		requireSimpleResp(t, w, http.StatusOK, server_structs.RespOK, "Ad OK")
 		assert.Len(t, getServerAdsSnapshot(), 1)
 	})
+}
+
+// A request for a configured origin/cache response hostname is answered by
+// checkHostnameRedirects; ShortcutMiddleware must not go on to answer it again,
+// as it did for a directread request by redirecting to an origin a second time.
+func TestShortcutMiddlewareHostnameRedirectSendsOneResponse(t *testing.T) {
+	setGinTestMode()
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
+	serverAds.DeleteAll()
+	t.Cleanup(serverAds.DeleteAll)
+
+	origStartup := startupTime
+	t.Cleanup(func() { SetStartupTime(origStartup) })
+	SetStartupTime(time.Now().Add(-time.Hour))
+
+	require.NoError(t, param.Director_OriginResponseHostnames.Set([]string{"origin-hostname.com"}))
+	require.NoError(t, param.Director_CacheResponseHostnames.Set([]string{"cache-hostname.com"}))
+
+	const requestId = "11111111-2222-3333-4444-555555555555"
+	for _, host := range []string{"origin-hostname.com", "cache-hostname.com"} {
+		t.Run(host, func(t *testing.T) {
+			router := gin.New()
+			router.Use(test_utils.FailOnSecondResponse(t), ShortcutMiddleware("cache"))
+
+			req := httptest.NewRequest(http.MethodGet, "/foo/bar?"+pelican_url.QueryDirectRead, nil)
+			req.Header.Set("X-Forwarded-Host", host)
+			req.Header.Set("X-Pelican-JobId", requestId)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			requireSimpleResp(t, w, http.StatusNotFound, server_structs.RespFailed,
+				"No sources found for the requested path: no origins found for the requested namespace '/foo/bar': Request ID: "+requestId)
+		})
+	}
 }

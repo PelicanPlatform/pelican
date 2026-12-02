@@ -969,7 +969,10 @@ func redirectToOrigin(ginCtx *gin.Context) {
 	generateRedirectResponse(ginCtx, chosenServers, oServers, oAds[0].NamespaceAd, requestId)
 }
 
-func checkHostnameRedirects(c *gin.Context, incomingHost string) {
+// checkHostnameRedirects answers the request with an origin or cache redirect
+// when incomingHost is one of the configured response hostnames, and reports
+// whether it did.
+func checkHostnameRedirects(c *gin.Context, incomingHost string) (handled bool) {
 	oRedirectHosts := param.Director_OriginResponseHostnames.GetStringSlice()
 	cRedirectHosts := param.Director_CacheResponseHostnames.GetStringSlice()
 
@@ -980,7 +983,7 @@ func checkHostnameRedirects(c *gin.Context, incomingHost string) {
 				redirectToOrigin(c)
 				c.Abort()
 				log.Debugln("Director is serving an origin based on incoming 'Host' header value of '" + hostname + "'")
-				return
+				return true
 			}
 		}
 	}
@@ -991,10 +994,11 @@ func checkHostnameRedirects(c *gin.Context, incomingHost string) {
 				redirectToCache(c)
 				c.Abort()
 				log.Debugln("Director is serving a cache based on incoming 'Host' header value of '" + hostname + "'")
-				return
+				return true
 			}
 		}
 	}
+	return false
 }
 
 // Middleware sends GET /foo/bar to the RedirectToCache function, as if the
@@ -1033,10 +1037,16 @@ func ShortcutMiddleware(defaultResponse string) gin.HandlerFunc {
 		host, hostPresent := c.Request.Header["Host"]
 		xForwardedHost, xForwardedHostPresent := c.Request.Header["X-Forwarded-Host"]
 
+		// checkHostnameRedirects may write the HTTP response. If it did,
+		// return early to prevent a second body.
+		var handled bool
 		if hostPresent {
-			checkHostnameRedirects(c, host[0])
+			handled = checkHostnameRedirects(c, host[0])
 		} else if xForwardedHostPresent {
-			checkHostnameRedirects(c, xForwardedHost[0])
+			handled = checkHostnameRedirects(c, xForwardedHost[0])
+		}
+		if handled {
+			return
 		}
 
 		// If we are doing a PROPFIND, we should always redirect to the origin
