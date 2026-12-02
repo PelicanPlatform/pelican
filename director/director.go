@@ -1802,6 +1802,7 @@ func getHealthTestFile(ctx *gin.Context) {
 				Status: server_structs.RespFailed,
 				Msg:    errors.Wrapf(err, "Unable to properly escape XML content for path: %s", cleanedPath).Error(),
 			})
+			return
 		}
 
 		// Respond with the special Multi Status 207 code. Technically we're only sending a
