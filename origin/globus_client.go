@@ -554,6 +554,7 @@ func handleGlobusAuth(ctx *gin.Context) {
 				Status: server_structs.RespFailed,
 				Msg:    "Collection ID is a required path parameter",
 			})
+		return
 	}
 	req := server_structs.OAuthLoginRequest{}
 	if ctx.ShouldBindQuery(&req) != nil {
@@ -562,6 +563,7 @@ func handleGlobusAuth(ctx *gin.Context) {
 				Status: server_structs.RespFailed,
 				Msg:    "Failed to bind next url",
 			})
+		return
 	}
 
 	// CSRF token is required, embed next URL to the state
