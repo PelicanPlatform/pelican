@@ -362,6 +362,26 @@ func TestValidatePrefix(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "/caches/192.168.5.21", got)
 	})
+
+	t.Run("reserved-first-components-are-rejected", func(t *testing.T) {
+		// /namespaces holds the registry's own listings under /api/v1.0/registry
+		// (getAdvertisedNamespacesHandler); the others belong to the web UI and API
+		for _, reserved := range []string{"api", "view", "pelican", "namespaces"} {
+			wantErr := "Cannot register a prefix starting with '/" + reserved + "'"
+			_, err := validatePrefix("/" + reserved)
+			require.Error(t, err)
+			assert.Equal(t, wantErr, err.Error())
+
+			_, err = validatePrefix("/" + reserved + "/advertised")
+			require.Error(t, err)
+			assert.Equal(t, wantErr, err.Error())
+		}
+
+		// Sharing the string is not the same as starting with the component
+		got, err := validatePrefix("/namespaces-of-mine")
+		require.NoError(t, err)
+		assert.Equal(t, "/namespaces-of-mine", got)
+	})
 }
 
 func TestValidateAuthState(t *testing.T) {
@@ -381,7 +401,7 @@ func TestValidateAuthState(t *testing.T) {
 	manyRestrictedPaths := func(n int) *server_structs.NamespaceAuthState {
 		paths := make([]string, n)
 		for i := range paths {
-			paths[i] = fmt.Sprintf("/foo/bar/restricted-path-number-%04d", i)
+			paths[i] = fmt.Sprintf("/bar/restricted-path-number-%04d", i)
 		}
 		return &server_structs.NamespaceAuthState{
 			Capabilities: readOnly,
@@ -444,7 +464,7 @@ func TestValidateAuthState(t *testing.T) {
 			state: &server_structs.NamespaceAuthState{
 				Capabilities:    readOnly,
 				TokenGeneration: []server_structs.TokenGenResponse{oauth(exampleIssuer)},
-				TokenIssuer:     []server_structs.TokenIssuerResponse{issuer(exampleIssuer, []string{"/foo"}, []string{"/foo/bar"})},
+				TokenIssuer:     []server_structs.TokenIssuerResponse{issuer(exampleIssuer, []string{"/foo"}, []string{"/bar"})},
 			},
 		},
 		{
@@ -455,6 +475,23 @@ func TestValidateAuthState(t *testing.T) {
 			prefix:  "/foo",
 			state:   &server_structs.NamespaceAuthState{Capabilities: readOnly},
 			wantErr: "the namespace requires a token to read, so the state needs at least one token issuer",
+		},
+		{
+			// The state serves reads only, so one that allows none would be
+			// stored and advertised while authorizing nothing
+			name:    "all-false-capabilities-are-rejected",
+			prefix:  "/foo",
+			state:   &server_structs.NamespaceAuthState{},
+			wantErr: "capabilities: reads must be allowed",
+		},
+		{
+			name:   "reads-are-required-even-with-an-issuer",
+			prefix: "/foo",
+			state: &server_structs.NamespaceAuthState{
+				Capabilities: server_structs.Capabilities{Listings: true},
+				TokenIssuer:  []server_structs.TokenIssuerResponse{issuer(exampleIssuer, []string{"/foo"}, nil)},
+			},
+			wantErr: "capabilities: reads must be allowed",
 		},
 		{
 			// A write needs an origin, and the state is used only while none
@@ -661,41 +698,62 @@ func TestValidateAuthState(t *testing.T) {
 			},
 		},
 		{
-			name:   "restricted-path-must-be-absolute",
+			// A restricted path is relative to each base path, as the Go cache
+			// applies it (calcResourceScopes in local_cache/cache_authz.go):
+			// /baz under /foo/bar restricts the issuer to /foo/bar/baz
+			name:   "restricted-path-is-relative-to-the-base-path",
 			prefix: "/foo",
 			state: &server_structs.NamespaceAuthState{
 				Capabilities: readOnly,
-				TokenIssuer:  []server_structs.TokenIssuerResponse{issuer(exampleIssuer, []string{"/foo"}, []string{"foo/bar"})},
+				TokenIssuer:  []server_structs.TokenIssuerResponse{issuer(exampleIssuer, []string{"/foo/bar"}, []string{"/baz"})},
 			},
-			wantErr: "tokenIssuer[0].restrictedPaths[0]: Path prefix must be absolute",
 		},
 		{
-			name:   "restricted-path-outside-every-base-path",
+			name:   "restricted-path-must-start-with-a-slash",
 			prefix: "/foo",
 			state: &server_structs.NamespaceAuthState{
 				Capabilities: readOnly,
-				TokenIssuer:  []server_structs.TokenIssuerResponse{issuer(exampleIssuer, []string{"/foo/bar"}, []string{"/foo/baz"})},
+				TokenIssuer:  []server_structs.TokenIssuerResponse{issuer(exampleIssuer, []string{"/foo"}, []string{"bar"})},
 			},
-			wantErr: `tokenIssuer[0].restrictedPaths[0]: restricted path "/foo/baz" is not under any base path of issuer https://issuer.example.org`,
+			wantErr: "tokenIssuer[0].restrictedPaths[0]: restricted path must start with '/'",
 		},
 		{
-			name:   "restricted-path-equal-to-a-base-path-is-accepted",
+			name:   "empty-restricted-path-is-rejected",
 			prefix: "/foo",
 			state: &server_structs.NamespaceAuthState{
 				Capabilities: readOnly,
-				TokenIssuer:  []server_structs.TokenIssuerResponse{issuer(exampleIssuer, []string{"/foo/bar"}, []string{"/foo/bar"})},
+				TokenIssuer:  []server_structs.TokenIssuerResponse{issuer(exampleIssuer, []string{"/foo"}, []string{""})},
 			},
+			wantErr: "tokenIssuer[0].restrictedPaths[0]: restricted path may not be empty",
+		},
+		{
+			name:   "restricted-path-of-slash-is-rejected",
+			prefix: "/foo",
+			state: &server_structs.NamespaceAuthState{
+				Capabilities: readOnly,
+				TokenIssuer:  []server_structs.TokenIssuerResponse{issuer(exampleIssuer, []string{"/foo"}, []string{"/"})},
+			},
+			wantErr: "tokenIssuer[0].restrictedPaths[0]: restricted path '/' restricts nothing",
+		},
+		{
+			name:   "restricted-path-with-a-dot-dot-component-is-rejected",
+			prefix: "/foo",
+			state: &server_structs.NamespaceAuthState{
+				Capabilities: readOnly,
+				TokenIssuer:  []server_structs.TokenIssuerResponse{issuer(exampleIssuer, []string{"/foo"}, []string{"/../etc"})},
+			},
+			wantErr: "tokenIssuer[0].restrictedPaths[0]: Path component cannot be '..'",
 		},
 		{
 			name:   "restricted-paths-are-normalized-like-a-prefix",
 			prefix: "/foo",
 			state: &server_structs.NamespaceAuthState{
 				Capabilities: readOnly,
-				TokenIssuer:  []server_structs.TokenIssuerResponse{issuer(exampleIssuer, []string{"/foo"}, []string{"/foo/bar/"})},
+				TokenIssuer:  []server_structs.TokenIssuerResponse{issuer(exampleIssuer, []string{"/foo"}, []string{"/bar/", "//baz/x"})},
 			},
 			want: &server_structs.NamespaceAuthState{
 				Capabilities: readOnly,
-				TokenIssuer:  []server_structs.TokenIssuerResponse{issuer(exampleIssuer, []string{"/foo"}, []string{"/foo/bar"})},
+				TokenIssuer:  []server_structs.TokenIssuerResponse{issuer(exampleIssuer, []string{"/foo"}, []string{"/bar", "/baz/x"})},
 			},
 		},
 		{

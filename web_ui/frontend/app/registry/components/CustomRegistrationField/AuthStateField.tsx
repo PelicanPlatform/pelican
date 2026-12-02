@@ -14,7 +14,7 @@ import {
   Typography,
 } from '@mui/material';
 import { Add, Delete } from '@mui/icons-material';
-import React, { useMemo } from 'react';
+import React, { useMemo, useRef } from 'react';
 
 import { createId } from '@/components/configuration/util';
 import type {
@@ -28,18 +28,27 @@ import type { BaseCustomRegistrationFieldProps } from './index';
 // One checkbox per capability flag, keyed and labelled the way the director's
 // namespace view shows them so a state can be copied across by eye. Writes is
 // not offered, and the registry refuses a state that allows it: the state is
-// used only while no origin is online, and a cache cannot take a write.
+// used only while no origin is online, and a cache cannot take a write. Reads
+// is always on, for the same reason: the state only ever serves reads, and the
+// registry refuses one without them.
 const CAPABILITY_FLAGS: {
   key: keyof Capabilities;
   label: string;
   hint: string;
+  // Shown checked and cannot be cleared
+  locked?: boolean;
 }[] = [
   {
     key: 'PublicRead',
     label: 'Public reads',
     hint: 'Objects can be read without a token (implies reads)',
   },
-  { key: 'Read', label: 'Reads', hint: 'Objects can be read with a token' },
+  {
+    key: 'Read',
+    label: 'Reads',
+    hint: 'Objects can be read with a token',
+    locked: true,
+  },
   { key: 'Listing', label: 'Listings', hint: 'Collections can be listed' },
   {
     key: 'FallBackRead',
@@ -74,7 +83,36 @@ const emptyGeneration = (): TokenGeneration => ({
 });
 
 /**
- * A list of absolute paths entered one at a time, shown as chips
+ * Stable React keys for the rows of a list the owner can add to and remove
+ * from. The index is not one: when a row is removed, the component after it
+ * would take over the removed row's position and inherit its uncommitted
+ * input (text still in a path box, which only becomes a chip on blur), so each
+ * row keeps its own id for as long as it exists.
+ */
+const useRowKeys = (length: number) => {
+  const nextId = useRef(0);
+  const ids = useRef<number[]>([]);
+  // The value can be replaced wholesale (the registration arriving from the
+  // API, or the state being switched on), so keep one id per row: rows added
+  // at the end get fresh ids, surplus ids are dropped
+  while (ids.current.length < length) {
+    ids.current.push(nextId.current++);
+  }
+  if (ids.current.length > length) {
+    ids.current.length = length;
+  }
+  return {
+    at: (index: number) => ids.current[index],
+    // Call before removing the row from the value, so the rows after it keep
+    // their ids
+    remove: (index: number) => {
+      ids.current.splice(index, 1);
+    },
+  };
+};
+
+/**
+ * A list of paths entered one at a time, shown as chips
  */
 const PathListInput = ({
   label,
@@ -135,16 +173,23 @@ const AuthStateField = ({
   const state: NamespaceAuthState = enabled ? value : emptyAuthState();
   const issuers = state.tokenIssuer ?? [];
   const generations = state.tokenGeneration ?? [];
+  const issuerKeys = useRowKeys(issuers.length);
+  const generationKeys = useRowKeys(generations.length);
 
-  const update = (patch: Partial<NamespaceAuthState>) =>
-    onChange({ ...state, ...patch });
+  // Reads stays on whatever the stored state says (see CAPABILITY_FLAGS)
+  const update = (patch: Partial<NamespaceAuthState>) => {
+    const next = { ...state, ...patch };
+    onChange({ ...next, capabilities: { ...next.capabilities, Read: true } });
+  };
 
   const setIssuer = (index: number, issuer: TokenIssuer) =>
     update({
       tokenIssuer: issuers.map((it, i) => (i === index ? issuer : it)),
     });
-  const removeIssuer = (index: number) =>
+  const removeIssuer = (index: number) => {
+    issuerKeys.remove(index);
     update({ tokenIssuer: issuers.filter((_, i) => i !== index) });
+  };
 
   const setGeneration = (index: number, generation: TokenGeneration) =>
     update({
@@ -152,8 +197,10 @@ const AuthStateField = ({
         i === index ? generation : it
       ),
     });
-  const removeGeneration = (index: number) =>
+  const removeGeneration = (index: number) => {
+    generationKeys.remove(index);
     update({ tokenGeneration: generations.filter((_, i) => i !== index) });
+  };
 
   return (
     <Box>
@@ -191,8 +238,10 @@ const AuthStateField = ({
                   control={
                     <Checkbox
                       size='small'
-                      checked={state.capabilities?.[flag.key] ?? false}
-                      disabled={disabled}
+                      checked={
+                        flag.locked || (state.capabilities?.[flag.key] ?? false)
+                      }
+                      disabled={disabled || flag.locked}
                       onChange={(e) =>
                         update({
                           capabilities: {
@@ -214,12 +263,14 @@ const AuthStateField = ({
           <FormHelperText>
             The issuers whose tokens caches accept for this namespace. At least
             one is required unless reads are public. Each base path must be the
-            registered prefix or lie under it; a restricted path must lie under
-            one of the base paths.
+            registered prefix or lie under it. A restricted path is relative to
+            each base path, the way an origin&apos;s
+            Origin.ScitokensRestrictedPaths is: /private limits the issuer to
+            /private under every base path.
           </FormHelperText>
           {issuers.map((issuer, index) => (
             <Stack
-              key={index}
+              key={issuerKeys.at(index)}
               direction={{ xs: 'column', md: 'row' }}
               spacing={1}
               alignItems={'flex-start'}
@@ -251,8 +302,8 @@ const AuthStateField = ({
               />
               <PathListInput
                 label={'Restricted paths'}
-                helperText={'Optional'}
-                placeholder={'/foo/bar/private'}
+                helperText={'Optional, relative to each base path'}
+                placeholder={'/private'}
                 value={issuer.restrictedPaths ?? []}
                 disabled={disabled}
                 onChange={(restrictedPaths) =>
@@ -292,7 +343,7 @@ const AuthStateField = ({
           {generations.map((generation, index) => {
             return (
               <Stack
-                key={index}
+                key={generationKeys.at(index)}
                 direction={{ xs: 'column', md: 'row' }}
                 spacing={1}
                 alignItems={'flex-start'}
