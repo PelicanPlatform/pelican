@@ -196,7 +196,7 @@ pelican object copy pelican://<federation-url>/<namespace>/source pelican://<fed
 ```
 
 ## Utilizing Queries with your URL
-The Pelican client allows users to modify the behavior of requests by passing URL query parameters in the remote path of an object. Currently supported queries include: `?pack`, `?recursive`, and `?directread`.
+The Pelican client allows users to modify the behavior of requests by passing URL query parameters in the remote path of an object. Currently supported queries include: `?pack`, `?recursive`, `?directread`, and `?skipexisting`.
 
 ### Packing Objects with the `?pack` Query
 The Pelican client has the ability to automatically compress/unpack tarballs when uploading and downloading to and from a federation. The user just needs to supply their request URL with a query. For example, to automatically unpack a tarball on downloading, run:
@@ -234,6 +234,26 @@ pelican object put <local/path/to/directory> pelican://<federation-url></namespa
 
 >**Note:** This query functions the same as specifying the `-r` flag described below.
 
+### Skip Uploads of Existing Objects with the `?skipexisting` Query
+By default, an upload fails if the object already exists at the destination.
+The `?skipexisting` query tells Pelican to leave an existing object alone and report the upload as successful instead.
+To use this query, run:
+
+```bash
+pelican object put <local/path/to/file> pelican://<federation-url></namespace-prefix></path/to/file>?skipexisting
+```
+
+Pelican only checks that an object exists at the destination; it does not compare the existing object against the local file.
+In a recursive upload, objects that already exist are skipped and the rest are uploaded.
+An upload is still refused if the destination names an existing collection rather than an object.
+The query cannot be combined with the `Client.EnableOverwrites` configuration parameter; an upload that asks for both fails.
+Because the query is part of the URL, it also works for uploads performed by the Pelican HTCondor plugin, such as a URL given in `output_destination` or `transfer_output_remaps`.
+
+The query only applies to uploads.
+On a download or a copy it has no effect, and Pelican logs a warning saying so.
+
+>**Note:** This query functions the same as specifying the `--skip-existing` flag of `pelican object put`.
+
 ### Bypass Caches for Downloads with the `?directread` Query
 The `?directread` query is used if you would like to download an object without utilizing a cache. This way, the object will come directly from the origin each time and never use the cache. To use this query, you can run:
 
@@ -244,7 +264,7 @@ This query does not make sense to use for uploads since uploads go directly to t
 
 ### Note about Queries
 
-The `?recursive` and the `?directread` queries do **not** require any sort of values assigned to them (e.g. pelican://some/object?recursive=true). If a value is assigned to these queries, that value will be ignored and Pelican will act as if there was no value assigned to that query (e.g. `pelican://some/object?recursive=false` acts the same as `pelican://some/object?recursive` meaning the recursive query **will** be set even if the value is set to false).
+The `?recursive`, `?directread`, and `?skipexisting` queries do **not** require any sort of values assigned to them (e.g. pelican://some/object?recursive=true). If a value is assigned to these queries, that value will be ignored and Pelican will act as if there was no value assigned to that query (e.g. `pelican://some/object?recursive=false` acts the same as `pelican://some/object?recursive` meaning the recursive query **will** be set even if the value is set to false).
 
 ## Additional Flags
 

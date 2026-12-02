@@ -76,6 +76,8 @@ Uploads a single object or a directory tree from the local filesystem to the fed
 | P3-lib | a file          | an existing remote collection | `client.DoPut` infers nothing and surfaces the origin's `already exists`. Library callers get an error rather than a silent rewrite of the path they passed; the inference is a CLI affordance, not a library one. |
 | P4     | a directory     | any                           | Client library error: `local object %q is a directory but recursive is not enabled`.                                                                                                                               |
 
+**Skipping existing objects:** `--skip-existing`, the `?skipexisting` query on the destination, or `client.WithSkipExisting(true)` turns row P2 into a success that transfers nothing; the result carries `Skipped: true` and no attempts. The decision rests on existence alone, with no comparison of size or contents. It applies per object in a recursive upload (P5, P6), where existing objects are skipped and the rest are uploaded. Only an existing object is skipped: a destination that is an existing collection still fails as in row P3-lib. It cannot be combined with `Client.EnableOverwrites`; an upload that asks for both is refused before anything is transferred. A destination that cannot be stat'ed is not treated as existing: the upload proceeds, and a refusal from the origin is still an error.
+
 ### Single source, `--recursive=true`
 
 | #   | Local source is | Remote destination            | Behavior                                                                                                                                                                                                                                                                                                                                                                                                                   |
@@ -168,15 +170,16 @@ A third-party copy asks for the same two token operations a get and a put do: `c
 
 Subtests are named after the row IDs above, so a failure points directly at a documented expectation. Coverage is split by where the behavior is implemented:
 
-| Test                                                                              | Rows covered                                                                                                   |
-| --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `cmd/object_transfer_semantics_test.go`: `TestObjectTransferSemantics`            | G1-G6, P1, P2, P3-lib, P4, P5, P6 — the library-level rows, against one POSIXv2-backed federation              |
-| `cmd/object_put_test.go`: `TestObjectPutSemanticsCLI`                             | P3-cli, P6 (via `?recursive`, and with several sources), P8, P9, P10 — the rows `cmd/object_put.go` implements |
-| `cmd/object_put_test.go`: `TestInferRemoteObjectName`                             | The destination rewrite in isolation, including the sources it refuses                                         |
-| `cmd/object_put_test.go`: `TestObjectPutToDirectoryInfersFilename`                | P3-cli end to end through an authenticated XRootD-backed origin                                                |
-| `cmd/object_copy_test.go`: `TestInferCopyObjectName`                              | The copy destination rewrite in isolation, for both local and remote sources, including the sources it refuses |
-| `cmd/object_copy_test.go`: `TestObjectCopyToCollectionInfersObjectName`           | C3-cli end to end: a third-party copy into an existing collection through an authenticated POSIXv2 origin      |
-| `client/acquire_token_test.go`: `TestCopyTokenOperationsAcceptPrefixScopedTokens` | That a copy's token operations accept an ordinary prefix-scoped credential, and that the `Shared*` ones do not |
+| Test                                                                              | Rows covered                                                                                                                                                  |
+| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cmd/object_transfer_semantics_test.go`: `TestObjectTransferSemantics`            | G1-G6, P1, P2, P3-lib, P4, P5, P6 — the library-level rows, against one POSIXv2-backed federation                                                             |
+| `cmd/object_put_test.go`: `TestObjectPutSemanticsCLI`                             | P3-cli, P6 (via `?recursive`, and with several sources), P8, P9, P10 — the rows `cmd/object_put.go` implements — plus P2 and P6 with existing objects skipped |
+| `cmd/object_put_test.go`: `TestInferRemoteObjectName`                             | The destination rewrite in isolation, including the sources it refuses                                                                                        |
+| `cmd/object_put_test.go`: `TestObjectPutToDirectoryInfersFilename`                | P3-cli end to end through an authenticated XRootD-backed origin                                                                                               |
+| `cmd/object_copy_test.go`: `TestInferCopyObjectName`                              | The copy destination rewrite in isolation, for both local and remote sources, including the sources it refuses                                                |
+| `cmd/object_copy_test.go`: `TestObjectCopyToCollectionInfersObjectName`           | C3-cli end to end: a third-party copy into an existing collection through an authenticated POSIXv2 origin                                                     |
+| `cmd/plugin_test.go`: `TestPluginUploadSkipExisting`                              | P2 through the HTCondor plugin, with and without `?skipexisting`                                                                                              |
+| `client/acquire_token_test.go`: `TestCopyTokenOperationsAcceptPrefixScopedTokens` | That a copy's token operations accept an ordinary prefix-scoped credential, and that the `Shared*` ones do not                                                |
 
 Rows **G7**, **G8**, **G9**, **G10**, and **P7** are documented but not yet asserted anywhere; G9 and G10 are `os.Exit` paths in `cmd/object_get.go`, which cannot be driven through `rootCmd` in-process. Adding coverage for them is welcome.
 
