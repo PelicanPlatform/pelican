@@ -20,6 +20,10 @@ package registry
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +33,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -37,17 +42,19 @@ import (
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/pelican_url"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/test_utils"
 )
 
 // newSingleResponseRouter returns a Gin engine that fails t if any handler
-// starts a second response.
+// starts a second response. Like the production engine, it turns a handler
+// panic into an empty 500.
 func newSingleResponseRouter(t *testing.T) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.Use(test_utils.FailOnSecondResponse(t))
+	router.Use(test_utils.FailOnSecondResponse(t), gin.Recovery())
 	return router
 }
 
@@ -206,4 +213,93 @@ func TestRegistryUIErrorPathsSendOneResponse(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, exists, "the injected failure should have kept the registration")
 	})
+}
+
+// TestRegistrationLookupsReturnErrorWhenMissing checks the guarantee that
+// checkApprovalHandler and updateRegistration rely on: a lookup that finds no
+// registration returns an error, never a nil registration with a nil error.
+// Both callers used to also test for a nil registration, and
+// checkApprovalHandler then called err.Error() on the nil error.
+func TestRegistrationLookupsReturnErrorWhenMissing(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
+	setupMockRegistryDB(t)
+	t.Cleanup(func() { teardownMockRegistryDB(t) })
+
+	ns, err := getRegistrationByPrefix("/no/such/prefix")
+	assert.Error(t, err)
+	assert.Nil(t, ns)
+
+	ns, err = getRegistrationByIdTx(database.ServerDatabase, 12345)
+	assert.ErrorIs(t, err, errRegistrationNotFound)
+	assert.Nil(t, ns)
+}
+
+// TestKeySignChallengeRejectsNonECDSAKeys checks that the key-sign challenge
+// answers a JWKS whose first key is not an ECDSA public key with a 400. The
+// handlers used to assert the key's type without checking, which panicked
+// and reached the client as an empty 500.
+func TestKeySignChallengeRejectsNonECDSAKeys(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	t.Cleanup(func() {
+		server_utils.ResetTestState()
+		config.ResetFederationForTest()
+	})
+	setupMockRegistryDB(t)
+	t.Cleanup(func() { teardownMockRegistryDB(t) })
+	config.SetFederation(pelican_url.FederationDiscovery{
+		DiscoveryEndpoint: "https://registry.example.com",
+		RegistryEndpoint:  "https://registry.example.com",
+	})
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	jwksOf := func(t *testing.T, raw interface{}) json.RawMessage {
+		key, err := jwk.FromRaw(raw)
+		require.NoError(t, err)
+		set := jwk.NewSet()
+		require.NoError(t, set.AddKey(key))
+		buf, err := json.Marshal(set)
+		require.NoError(t, err)
+		return buf
+	}
+
+	keys := []struct {
+		name     string
+		raw      interface{}
+		typeName string
+	}{
+		{name: "rsa-public-key", raw: &rsaKey.PublicKey, typeName: "*rsa.PublicKey"},
+		{name: "ecdsa-private-key", raw: ecKey, typeName: "*ecdsa.PrivateKey"},
+	}
+	routes := []string{"/api/v1.0/registry", "/api/v1.0/registry/updateNamespacesPubKey"}
+
+	for _, key := range keys {
+		for _, route := range routes {
+			t.Run(key.name+route, func(t *testing.T) {
+				// Every challenge field is set, so the handler goes straight
+				// to verifying the commit.
+				body, err := json.Marshal(map[string]interface{}{
+					"client_nonce":     "aa",
+					"client_payload":   "aa",
+					"client_signature": "00",
+					"server_nonce":     "bb",
+					"server_payload":   "00",
+					"server_signature": "00",
+					"pubkey":           jwksOf(t, key.raw),
+					"prefix":           "/rejects/non/ecdsa",
+					"prefixes":         []string{"/rejects/non/ecdsa"},
+				})
+				require.NoError(t, err)
+				req := httptest.NewRequest(http.MethodPost, route, strings.NewReader(string(body)))
+				assertSingleResponse(t, newRegistryAPIRouter(t), req, http.StatusBadRequest,
+					failedResp(t, "Bad request for key-sign challenge: the key at index 0 of the submitted JWKS must be an ECDSA public key, not "+key.typeName))
+			})
+		}
+	}
 }

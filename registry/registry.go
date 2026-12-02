@@ -238,6 +238,21 @@ func verifyServerOwnership(existingServer *server_structs.ServerRegistration, da
 	return false, nil
 }
 
+// clientECDSAPublicKey returns the ECDSA public key a client signed its
+// key-sign challenge with. Any other kind of key (RSA, or a private key the
+// client sent by mistake) is a bad request, not a server error.
+func clientECDSAPublicKey(key jwk.Key) (*ecdsa.PublicKey, error) {
+	var rawkey interface{} // This is the raw key, like *rsa.PublicKey or *ecdsa.PublicKey
+	if err := key.Raw(&rawkey); err != nil {
+		return nil, errors.Wrap(err, "failed to generate raw pubkey from jwks")
+	}
+	pubkey, ok := rawkey.(*ecdsa.PublicKey)
+	if !ok {
+		return nil, badRequestError{Message: fmt.Sprintf("the key at index 0 of the submitted JWKS must be an ECDSA public key, not %T", rawkey)}
+	}
+	return pubkey, nil
+}
+
 // Generate server nonce for key-sign challenge
 func keySignChallengeInit(data *registrationData) (map[string]interface{}, error) {
 	serverNonce, err := utils.GenerateNonce()
@@ -280,9 +295,9 @@ func keySignChallengeCommit(ctx *gin.Context, data *registrationData) (bool, map
 	}
 	registryUrl := fedInfo.RegistryEndpoint
 
-	var rawkey interface{} // This is the raw key, like *rsa.PrivateKey or *ecdsa.PrivateKey
-	if err := key.Raw(&rawkey); err != nil {
-		return false, nil, errors.Wrap(err, "failed to generate raw pubkey from jwks")
+	clientPubkey, err := clientECDSAPublicKey(key)
+	if err != nil {
+		return false, nil, err
 	}
 
 	clientPayload := []byte(data.ClientNonce + data.ServerNonce)
@@ -290,7 +305,7 @@ func keySignChallengeCommit(ctx *gin.Context, data *registrationData) (bool, map
 	if err != nil {
 		return false, nil, errors.Wrap(err, "Failed to decode the client's signature")
 	}
-	clientVerified := utils.VerifySignature(clientPayload, clientSignature, (rawkey).(*ecdsa.PublicKey))
+	clientVerified := utils.VerifySignature(clientPayload, clientSignature, clientPubkey)
 	serverPayload, err := hex.DecodeString(data.ServerPayload)
 	if err != nil {
 		return false, nil, errors.Wrap(err, "Failed to decode the server's payload")
@@ -1155,7 +1170,7 @@ func checkApprovalHandler(ctx *gin.Context) {
 	}
 
 	ns, err := getRegistrationByPrefix(req.Prefix)
-	if err != nil || ns == nil {
+	if err != nil {
 		log.Errorf("Error in getRegistrationByPrefix with prefix %s. %v", req.Prefix, err)
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
