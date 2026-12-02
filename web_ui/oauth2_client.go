@@ -148,6 +148,7 @@ func handleOAuthLogin(ctx *gin.Context) {
 				Status: server_structs.RespFailed,
 				Msg:    "Failed to bind next url",
 			})
+		return
 	}
 
 	// CSRF token is required, embed next URL to the state

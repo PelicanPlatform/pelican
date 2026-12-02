@@ -223,3 +223,32 @@ func TestOAuthCallbackStopsWhenLoginCookieFails(t *testing.T) {
 		assert.False(t, hasLoginCookie(recorder))
 	})
 }
+
+// handleOAuthLogin answers with exactly one response. Its bind-failure
+// branch (which used to fall through to the redirect) cannot be reached
+// over HTTP, because OAuthLoginRequest has only an unvalidated string
+// field, so this pins the reachable path through the same detector.
+func TestOAuthLoginSendsOneResponse(t *testing.T) {
+	setupLoginResponseTest(t)
+	mockOAuthProvider(t)
+
+	r := gin.New()
+	r.Use(test_utils.FailOnSecondResponse(t))
+	r.GET(oauthLoginPath,
+		sessions.Sessions("pelican-session", cookie.NewStore([]byte("test-session-secret"))),
+		handleOAuthLogin)
+
+	req, err := http.NewRequest(http.MethodGet, oauthLoginPath+"?nextUrl=/view/", nil)
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	r.ServeHTTP(recorder, req)
+
+	require.Equal(t, http.StatusTemporaryRedirect, recorder.Code, recorder.Body.String())
+	location, err := url.Parse(recorder.Header().Get("Location"))
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(location.String(), oauthConfig.Endpoint.AuthURL), location.String())
+	state, err := ParseOAuthState(location.Query().Get("state"))
+	require.NoError(t, err)
+	assert.Equal(t, "/view/", state["nextUrl"])
+	assert.NotEmpty(t, state["pkce"])
+}
