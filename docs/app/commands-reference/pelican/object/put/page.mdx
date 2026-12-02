@@ -25,6 +25,7 @@ pelican object put {source ...} {destination} [flags]
       --pack string                    Package transfer using remote packing functionality (same as '?pack=' query). Options: auto, tar, tar.gz, tar.xz, zip. Default: auto when flag is provided without an explicit value
   -r, --recursive                      Recursively upload a collection.  Forces methods to only be http to get the freshest collection contents
       --require-checksum               Require the server to return a checksum for the uploaded file (uses crc32c algorithm if no specific algorithm is specified)
+      --skip-existing                  Skip, rather than fail, the upload of any object that already exists at the destination (same as the '?skipexisting' query). The existing object is not compared against the local one
   -t, --token string                   Token file to use for transfer
       --transfer-stats string          File to write transfer stats to
       --wait                           When used with --async, wait for the job to complete before returning

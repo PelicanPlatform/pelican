@@ -75,6 +75,7 @@ func init() {
 	flagSet.String("dest-token", "", "Token file for the destination (overrides --token for writes)")
 	flagSet.BoolP("recursive", "r", false, "Recursively upload a collection.  Forces methods to only be http to get the freshest collection contents")
 	flagSet.Bool("dry-run", false, "Show what would be uploaded without actually uploading")
+	flagSet.Bool("skip-existing", false, "Skip, rather than fail, the upload of any object that already exists at the destination (same as the '?skipexisting' query). The existing object is not compared against the local one")
 	flagSet.String("checksum-algorithm", "",
 		fmt.Sprintf("Checksum algorithm to use for upload and validation. Available algorithms are: %s",
 			strings.Join(client.KnownChecksumTypesAsHttpDigest(), ", ")))
@@ -231,6 +232,10 @@ func putMain(cmd *cobra.Command, args []string) {
 				log.Errorf("--%s is not yet supported with --async", f)
 				os.Exit(1)
 			}
+		}
+		if skipExisting, _ := cmd.Flags().GetBool("skip-existing"); skipExisting {
+			log.Errorln("--skip-existing is not yet supported with --async")
+			os.Exit(1)
 		}
 		// Validate arguments
 		if len(args) < 2 {
@@ -470,6 +475,9 @@ func putMain(cmd *cobra.Command, args []string) {
 
 	dryRun, _ := cmd.Flags().GetBool("dry-run")
 	options = append(options, client.WithCallback(pb.callback), client.WithDryRun(dryRun))
+	if skipExisting, _ := cmd.Flags().GetBool("skip-existing"); skipExisting {
+		options = append(options, client.WithSkipExisting(true))
+	}
 	options = append(options, tokenOpts...)
 
 	var finalResults [][]client.TransferResults

@@ -229,7 +229,7 @@ func TestObjectPutSemanticsCLI(t *testing.T) {
 		// Not "pack": Set marks a flag as Changed, and putMain reads
 		// Changed("pack") to mean "an archive was requested".
 		for name, value := range map[string]string{
-			"token": "", "dest-token": "", "recursive": "false", "dry-run": "false",
+			"token": "", "dest-token": "", "recursive": "false", "dry-run": "false", "skip-existing": "false",
 		} {
 			require.NoError(t, putCmd.Flags().Set(name, value))
 		}
@@ -252,6 +252,52 @@ func TestObjectPutSemanticsCLI(t *testing.T) {
 		require.NoError(t, os.WriteFile(p, []byte(contents), 0o644))
 		return p
 	}
+
+	// The second upload of each pair would fail with "already exists" (row
+	// P2) and take the test binary down through os.Exit, so returning at all
+	// shows the skip; the unchanged contents show nothing was written.
+	t.Run("P2_skip_put_file_to_existing_object_is_skipped", func(t *testing.T) {
+		for name, second := range map[string]func(src, dest string) []string{
+			"flag":  func(src, dest string) []string { return []string{"--skip-existing", src, dest} },
+			"query": func(src, dest string) []string { return []string{src, dest + "?skipexisting"} },
+		} {
+			t.Run(name, func(t *testing.T) {
+				dir := t.TempDir()
+				dest := remoteBase + "/public/p2-skip-" + name + ".txt"
+				stored := filepath.Join(publicStorage, "p2-skip-"+name+".txt")
+
+				// Nothing is there yet, so the option must not get in the way.
+				runPut(t, second(writeLocal(t, dir, "first.txt", "first body"), dest)...)
+				got, err := os.ReadFile(stored)
+				require.NoError(t, err)
+				assert.Equal(t, "first body", string(got))
+
+				runPut(t, second(writeLocal(t, dir, "second.txt", "second body"), dest)...)
+				got, err = os.ReadFile(stored)
+				require.NoError(t, err)
+				assert.Equal(t, "first body", string(got), "an existing object must be left as it was")
+			})
+		}
+	})
+
+	t.Run("P6_skip_recursive_put_uploads_only_missing_objects", func(t *testing.T) {
+		require.NoError(t, os.MkdirAll(filepath.Join(publicStorage, "p6-skip"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(publicStorage, "p6-skip", "old.txt"), []byte("old remote"), 0o644))
+
+		tree := filepath.Join(t.TempDir(), "tree")
+		require.NoError(t, os.MkdirAll(tree, 0o755))
+		writeLocal(t, tree, "old.txt", "old local")
+		writeLocal(t, tree, "new.txt", "new local")
+
+		runPut(t, "--skip-existing", "-r", tree, remoteBase+"/public/p6-skip")
+
+		got, err := os.ReadFile(filepath.Join(publicStorage, "p6-skip", "old.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, "old remote", string(got), "an existing object must be left as it was")
+		got, err = os.ReadFile(filepath.Join(publicStorage, "p6-skip", "new.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, "new local", string(got))
+	})
 
 	t.Run("P3_cli_put_file_to_existing_collection_infers_object_name", func(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Join(publicStorage, "p3-cli"), 0o755))
