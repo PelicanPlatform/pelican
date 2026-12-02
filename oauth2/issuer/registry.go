@@ -94,22 +94,15 @@ const providerContextKey = "issuerProvider"
 // registryContextKey is the gin context key for the ProviderRegistry.
 const registryContextKey = "issuerRegistry"
 
-// NamespaceMiddleware returns a Gin middleware that extracts the namespace
-// from the URL path and resolves the corresponding OIDCProvider.
+// namespaceMiddleware returns a Gin middleware that resolves the OIDCProvider
+// for a request on a /*path catch-all route.
 //
-// The route must contain a wildcard parameter named "namespace" that captures
-// the federation prefix (e.g. /api/v1.0/issuer/ns/*namespace/token).
-// The middleware strips any trailing action component (e.g. "/token") before
-// looking up the provider, but the full namespace is on the *namespace param.
-//
-// Actually: the middleware uses the gin wildcard and the registry to find the
-// matching namespace by longest-prefix match, since the wildcard captures
-// everything after /ns/ (both namespace and action).
-func NamespaceMiddleware(registry *ProviderRegistry) gin.HandlerFunc {
+// The catch-all captures everything after /ns/: the namespace followed by the
+// endpoint's sub-path (e.g. "/data/analysis/token"). The provider is the
+// registered namespace that is the longest prefix of it.
+func namespaceMiddleware(registry *ProviderRegistry) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
-		// The *namespace wildcard captures e.g. "/data/analysis/token"
-		// We need to find which registered namespace prefix matches.
-		fullPath := ctx.Param("namespace")
+		fullPath := ctx.Param("path")
 		if fullPath == "" {
 			ctx.JSON(http.StatusNotFound, gin.H{"error": "namespace required"})
 			ctx.Abort()
@@ -156,7 +149,7 @@ func resolveProvider(registry *ProviderRegistry, path string) *OIDCProvider {
 }
 
 // GetProvider extracts the OIDCProvider from the Gin context (set by
-// NamespaceMiddleware).
+// namespaceMiddleware).
 func GetProvider(ctx *gin.Context) *OIDCProvider {
 	v, _ := ctx.Get(providerContextKey)
 	if v == nil {
@@ -184,7 +177,7 @@ func GetRegistry(ctx *gin.Context) *ProviderRegistry {
 // "/data/analysis/token", the action is "/token".
 func ActionSuffix(ctx *gin.Context) string {
 	ns := GetNamespace(ctx)
-	full := ctx.Param("namespace")
+	full := ctx.Param("path")
 	if ns == "" || full == "" {
 		return full
 	}

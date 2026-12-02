@@ -456,3 +456,130 @@ func TestDispatchClientConfigurationID(t *testing.T) {
 		})
 	}
 }
+
+func TestNewSubRouterRejectsBadTables(t *testing.T) {
+	noop := func(*gin.Context) {}
+	tests := []struct {
+		name    string
+		routes  []subRoute
+		wantErr string
+	}{
+		{name: "nil-handler", routes: []subRoute{{http.MethodGet, "a", nil}}, wantErr: "nil handler"},
+		{name: "param-not-final", routes: []subRoute{{http.MethodGet, "a/{id...}/b", noop}}, wantErr: "final"},
+		{name: "param-not-rest", routes: []subRoute{{http.MethodGet, "a/{id}", noop}}, wantErr: "final"},
+		{name: "param-mid-segment", routes: []subRoute{{http.MethodGet, "a{id...}", noop}}, wantErr: "final"},
+		{name: "param-unnamed", routes: []subRoute{{http.MethodGet, "a/{...}", noop}}, wantErr: "invalid parameter name"},
+		{name: "param-namespace", routes: []subRoute{{http.MethodGet, "a/{namespace...}", noop}}, wantErr: "reserved"},
+		{name: "param-path", routes: []subRoute{{http.MethodGet, "a/{path...}", noop}}, wantErr: "reserved"},
+		{name: "leading-slash", routes: []subRoute{{http.MethodGet, "/a", noop}}, wantErr: "must not start"},
+		{name: "stray-brace", routes: []subRoute{{http.MethodGet, "a}", noop}}, wantErr: "unbalanced"},
+		{name: "stray-brace-before-param", routes: []subRoute{{http.MethodGet, "a}/{id...}", noop}}, wantErr: "unbalanced"},
+		{name: "duplicate-literal", routes: []subRoute{
+			{http.MethodGet, "a", noop}, {http.MethodGet, "a", noop}}, wantErr: "overlaps"},
+		{name: "literal-under-param", routes: []subRoute{
+			{http.MethodGet, "a/{id...}", noop}, {http.MethodGet, "a/b", noop}}, wantErr: "overlaps"},
+		{name: "nested-params", routes: []subRoute{
+			{http.MethodGet, "a/{id...}", noop}, {http.MethodGet, "a/b/{id...}", noop}}, wantErr: "overlaps"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := newSubRouter(tc.routes)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+
+	// Distinct methods, and a literal beside a parameter route on the same
+	// prefix without its slash, do not overlap.
+	_, err := newSubRouter([]subRoute{
+		{http.MethodGet, "a", noop},
+		{http.MethodPost, "a", noop},
+		{http.MethodGet, "a/{id...}", noop},
+		{http.MethodPut, "a/{id...}", noop},
+	})
+	require.NoError(t, err)
+}
+
+// TestSubRouterSetsPathParams checks that a dispatched handler sees the
+// resolved namespace and the captured sub-path parameter through ctx.Param,
+// as it would on a dedicated Gin route.
+func TestSubRouterSetsPathParams(t *testing.T) {
+	type seen struct {
+		namespace   string
+		clientID    string
+		hasClientID bool
+		other       string
+	}
+	var got seen
+	record := func(ctx *gin.Context) {
+		clientID, hasClientID := ctx.Params.Get("clientId")
+		got = seen{ctx.Param("namespace"), clientID, hasClientID, ctx.Param("other")}
+		ctx.Status(http.StatusNoContent)
+	}
+	router := mustSubRouter([]subRoute{
+		{http.MethodGet, "items", record},
+		{http.MethodGet, "items/{clientId...}", record},
+	})
+
+	registry := NewProviderRegistry()
+	registry.Register("/a/b", &OIDCProvider{Namespace: "/a/b"})
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(test_utils.FailOnSecondResponse(t))
+	router.mount(engine.Group("/ns", namespaceMiddleware(registry)))
+
+	tests := []struct {
+		target string
+		want   seen
+	}{
+		{"/ns/a/b/items", seen{namespace: "/a/b"}},
+		{"/ns/a/b/items/x", seen{namespace: "/a/b", clientID: "x", hasClientID: true}},
+		{"/ns/a/b/items/x/y/", seen{namespace: "/a/b", clientID: "x/y/", hasClientID: true}},
+		// An empty capture is still set, unlike the literal "items" route.
+		{"/ns/a/b/items/", seen{namespace: "/a/b", hasClientID: true}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.target, func(t *testing.T) {
+			got = seen{other: "not called"}
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.target, nil))
+			require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ns/a/b/nothing", nil))
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+	assert.Equal(t, `{"error":"not_found"}`, rec.Body.String())
+}
+
+// TestSubRouterMountRegistersTableMethods checks that mount registers the
+// catch-all for exactly the methods in the table: an entry for any method is
+// reachable, and a method no entry uses is never routed to the subRouter.
+func TestSubRouterMountRegistersTableMethods(t *testing.T) {
+	ok := func(ctx *gin.Context) { ctx.Status(http.StatusNoContent) }
+	router := mustSubRouter([]subRoute{
+		{http.MethodGet, "items", ok},
+		{http.MethodPatch, "items", ok},
+	})
+
+	registry := NewProviderRegistry()
+	registry.Register("/a", &OIDCProvider{Namespace: "/a"})
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.HandleMethodNotAllowed = true
+	engine.Use(test_utils.FailOnSecondResponse(t))
+	router.mount(engine.Group("/ns", namespaceMiddleware(registry)))
+
+	for method, want := range map[string]int{
+		http.MethodGet:    http.StatusNoContent,
+		http.MethodPatch:  http.StatusNoContent,
+		http.MethodPut:    http.StatusMethodNotAllowed,
+		http.MethodDelete: http.StatusMethodNotAllowed,
+	} {
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, httptest.NewRequest(method, "/ns/a/items", nil))
+		assert.Equal(t, want, rec.Code, method)
+	}
+}

@@ -646,7 +646,7 @@ func configureEmbeddedIssuer(ctx context.Context, egrp *errgroup.Group, engine *
 	})
 
 	// Register admin client-management endpoints behind full admin auth.
-	// Admin routes live under /api/v1.0/issuer/admin/ns/*namespace so that
+	// Admin routes live under /api/v1.0/issuer/admin/ns/*path so that
 	// Gin route groups apply the middleware natively.
 	issuer.RegisterAdminRoutes(engine, registry, web_ui.AuthHandler, web_ui.AdminAuthHandler)
 

@@ -99,7 +99,7 @@ func LocalIssuerServiceURL() string {
 // This allows callers to inject user-identity-populating middleware (e.g. one
 // that extracts a login cookie) without the issuer package importing web_ui.
 //
-// Routes are registered under /api/v1.0/issuer/ns/*namespace so that each
+// Routes are registered under /api/v1.0/issuer/ns/*path so that each
 // federation namespace gets its own OIDC issuer with isolated clients and tokens.
 func RegisterRoutesWithMiddleware(engine *gin.Engine, registry *ProviderRegistry, middleware ...gin.HandlerFunc) {
 	// corsMiddleware runs first so that CORS headers (and preflight responses)
@@ -107,21 +107,21 @@ func RegisterRoutesWithMiddleware(engine *gin.Engine, registry *ProviderRegistry
 	// followed by the caller's middleware and the namespace-resolution
 	// middleware.
 	allMiddleware := append([]gin.HandlerFunc{corsMiddleware}, middleware...)
-	allMiddleware = append(allMiddleware, NamespaceMiddleware(registry))
+	allMiddleware = append(allMiddleware, namespaceMiddleware(registry))
 	issuerGroup := engine.Group("/api/v1.0/issuer/ns", allMiddleware...)
 	{
 		// Gin's wildcard parameter captures everything after /ns, e.g.
-		// "/data/analysis/token" → *namespace="/data/analysis/token".
-		// NamespaceMiddleware resolves the provider; the dispatch handler
+		// "/data/analysis/token" → *path="/data/analysis/token".
+		// namespaceMiddleware resolves the provider; the dispatch handler
 		// routes to the correct action based on the suffix.
-		issuerGroup.POST("/*namespace", handleDispatch)
-		issuerGroup.GET("/*namespace", handleDispatch)
-		issuerGroup.PUT("/*namespace", handleDispatchPut)
-		issuerGroup.DELETE("/*namespace", handleDispatchDelete)
+		issuerGroup.POST("/*path", handleDispatch)
+		issuerGroup.GET("/*path", handleDispatch)
+		issuerGroup.PUT("/*path", handleDispatchPut)
+		issuerGroup.DELETE("/*path", handleDispatchDelete)
 		// Register OPTIONS so browser CORS preflights are routed through the
 		// group middleware; corsMiddleware answers them and aborts before this
 		// handler runs.
-		issuerGroup.OPTIONS("/*namespace", func(ctx *gin.Context) {})
+		issuerGroup.OPTIONS("/*path", func(ctx *gin.Context) {})
 	}
 }
 
@@ -130,14 +130,10 @@ func RegisterRoutesWithMiddleware(engine *gin.Engine, registry *ProviderRegistry
 // authorization) is applied through Gin's native route-group mechanism
 // rather than being invoked manually inside the dispatch handler.
 //
-// URL scheme: /api/v1.0/issuer/admin/ns/*namespace/clients[/{id}]
+// URL scheme: /api/v1.0/issuer/admin/ns/<namespace>/clients[/<client ID>]
 func RegisterAdminRoutes(engine *gin.Engine, registry *ProviderRegistry, middleware ...gin.HandlerFunc) {
-	allMiddleware := append([]gin.HandlerFunc{NamespaceMiddleware(registry)}, middleware...)
-	adminGroup := engine.Group("/api/v1.0/issuer/admin/ns", allMiddleware...)
-	adminGroup.GET("/*namespace", handleAdminDispatch)
-	adminGroup.POST("/*namespace", handleAdminDispatch)
-	adminGroup.PUT("/*namespace", handleAdminDispatch)
-	adminGroup.DELETE("/*namespace", handleAdminDispatch)
+	allMiddleware := append([]gin.HandlerFunc{namespaceMiddleware(registry)}, middleware...)
+	adminRouter.mount(engine.Group("/api/v1.0/issuer/admin/ns", allMiddleware...))
 }
 
 // handleDispatch is the catch-all handler for GET and POST requests.
@@ -1495,42 +1491,6 @@ func deviceViewURL(namespace, userCode string) string {
 }
 
 // Helpers
-
-// handleAdminDispatch is the dispatcher for admin client-management
-// endpoints registered via RegisterAdminRoutes.  It is reached through
-// a Gin route group that already applied namespace resolution and admin
-// authentication middleware.
-func handleAdminDispatch(ctx *gin.Context) {
-	provider := GetProvider(ctx)
-	if provider == nil {
-		ctx.JSON(http.StatusNotFound, gin.H{"error": "no provider"})
-		return
-	}
-
-	action := strings.TrimPrefix(ActionSuffix(ctx), "/")
-
-	switch {
-	case action == "clients" && ctx.Request.Method == http.MethodGet:
-		handleAdminListClients(provider)(ctx)
-	case action == "clients" && ctx.Request.Method == http.MethodPost:
-		handleAdminCreateClient(provider)(ctx)
-	case strings.HasPrefix(action, "clients/"):
-		clientID := strings.TrimPrefix(action, "clients/")
-		ctx.Params = append(ctx.Params, gin.Param{Key: "id", Value: clientID})
-		switch ctx.Request.Method {
-		case http.MethodGet:
-			handleAdminGetClient(provider)(ctx)
-		case http.MethodPut:
-			handleAdminUpdateClient(provider)(ctx)
-		case http.MethodDelete:
-			handleAdminDeleteClient(provider)(ctx)
-		default:
-			ctx.JSON(http.StatusMethodNotAllowed, gin.H{"error": "method_not_allowed"})
-		}
-	default:
-		ctx.JSON(http.StatusNotFound, gin.H{"error": "not_found"})
-	}
-}
 
 // isStandardScope returns true for OIDC/WLCG protocol-level scopes
 // that are not governed by per-user data authorization rules.
