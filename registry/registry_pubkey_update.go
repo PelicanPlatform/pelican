@@ -122,9 +122,9 @@ func updateNsKeySignChallengeCommit(data *RegisteredPrefixUpdate) (map[string]in
 	if err != nil {
 		return nil, badRequestError{Message: err.Error()}
 	}
-	var rawkey interface{} // This is the raw key, like *ecdsa.PrivateKey
-	if err := key.Raw(&rawkey); err != nil {
-		return nil, errors.Wrap(err, "failed to generate raw pubkey from jwks")
+	clientPubkey, err := clientECDSAPublicKey(key)
+	if err != nil {
+		return nil, err
 	}
 
 	// Verify the Proof of Possession of the client and server's active private keys
@@ -133,7 +133,7 @@ func updateNsKeySignChallengeCommit(data *RegisteredPrefixUpdate) (map[string]in
 	if err != nil {
 		return nil, errors.Wrap(err, "Failed to decode the client's signature")
 	}
-	clientVerified := utils.VerifySignature(clientPayload, clientSignature, (rawkey).(*ecdsa.PublicKey))
+	clientVerified := utils.VerifySignature(clientPayload, clientSignature, clientPubkey)
 	serverPayload, err := hex.DecodeString(data.ServerPayload)
 	if err != nil {
 		return nil, errors.Wrap(err, "Failed to decode the server's payload")
@@ -262,7 +262,7 @@ func updateNsKeySignChallenge(data *RegisteredPrefixUpdate) (map[string]interfac
 func updateNamespacesPubKey(ctx *gin.Context) {
 
 	var reqData RegisteredPrefixUpdate
-	if err := ctx.BindJSON(&reqData); err != nil {
+	if err := ctx.ShouldBindJSON(&reqData); err != nil {
 		log.Errorln("Bad request: ", err)
 		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,

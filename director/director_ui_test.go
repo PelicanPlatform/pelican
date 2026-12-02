@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jellydator/ttlcache/v3"
@@ -53,7 +54,7 @@ func TestListServers(t *testing.T) {
 	}
 	mockCacheServerAd.Initialize("test-cache-server")
 
-	router := gin.Default()
+	router := newTestRouter(t)
 
 	router.GET("/servers", listServers)
 
@@ -211,7 +212,7 @@ func TestGetServer(t *testing.T) {
 	}
 	mockCacheServerAd.Initialize("test-cache-server")
 
-	router := gin.Default()
+	router := newTestRouter(t)
 
 	router.GET("/servers/:name", getServerHandler)
 	router.GET("/servers/:name/namespaces", listServerNamespaces)
@@ -365,7 +366,7 @@ func TestGetNamespaces(t *testing.T) {
 	}
 	mockCacheServerAd.Initialize("test-cache-server")
 
-	router := gin.Default()
+	router := newTestRouter(t)
 
 	router.GET("/namespaces", listNamespacesHandler)
 
@@ -467,4 +468,56 @@ func TestGetNamespaces(t *testing.T) {
 			assert.Contains(t, got, ns, "Response data does not match expected")
 		}
 	})
+}
+
+// A path no origin serves makes getSortedAds fail; queryOrigins must answer with
+// that error alone rather than also running the stat query and writing its result.
+func TestQueryOriginsSortErrorSendsOneResponse(t *testing.T) {
+	setGinTestMode()
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	serverAds.DeleteAll()
+	t.Cleanup(serverAds.DeleteAll)
+
+	origStartup := startupTime
+	t.Cleanup(func() { SetStartupTime(origStartup) })
+
+	const requestId = "11111111-2222-3333-4444-555555555555"
+	tests := []struct {
+		name       string
+		startup    time.Time
+		wantStatus int
+		wantMsg    string
+	}{
+		{
+			name:       "no-origins",
+			startup:    time.Now().Add(-time.Hour),
+			wantStatus: http.StatusNotFound,
+			wantMsg:    "No origins found for the requested path: no origins found for the requested namespace '/no/such/object': Request ID: " + requestId,
+		},
+		{
+			name:       "director-starting-up",
+			startup:    time.Now(),
+			wantStatus: http.StatusTooManyRequests,
+			wantMsg:    directorStartupErr{"/no/such/object"}.Error() + ": Request ID: " + requestId,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// A router per subtest, so a second response fails this subtest.
+			router := gin.New()
+			router.Use(test_utils.FailOnSecondResponse(t))
+			router.GET("/api/v1.0/director_ui/servers/origins/stat/*path", queryOrigins)
+
+			SetStartupTime(tc.startup)
+			req := httptest.NewRequest(http.MethodGet, "/api/v1.0/director_ui/servers/origins/stat/no/such/object", nil)
+			req.Header.Set("X-Pelican-JobId", requestId)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			assert.Equal(t, tc.wantStatus, w.Code)
+			want, err := json.Marshal(server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: tc.wantMsg})
+			require.NoError(t, err)
+			assert.Equal(t, string(want), w.Body.String())
+		})
+	}
 }

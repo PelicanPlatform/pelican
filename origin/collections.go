@@ -74,6 +74,31 @@ func RegisterCollectionsAPI(group *gin.RouterGroup) {
 	group.POST("/:id/shares", web_ui.AuthHandler, handleCreateCollectionShare)
 }
 
+// collectionCaller resolves the identity of the caller of a collection
+// handler. When the identity cannot be resolved it writes the 500 error
+// response itself and returns ok == false; the handler must then return
+// without writing anything else. Keeping both checks and their responses in
+// one place stops handlers from writing the first error and falling through
+// to a second response.
+func collectionCaller(ctx *gin.Context) (user, userId string, groups []string, ok bool) {
+	user, userId, groups, err := web_ui.GetUserGroups(ctx)
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
+		})
+		return "", "", nil, false
+	}
+	if user == "" {
+		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "Failed to get user from context",
+		})
+		return "", "", nil, false
+	}
+	return user, userId, groups, true
+}
+
 // callerIsCollectionAdmin reports whether the cookie/bearer-bound
 // caller's effective scope set contains server.admin or
 // server.collection_admin. Used as the authorization step on
@@ -594,19 +619,8 @@ func handleListCollections(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
-	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
-		})
-		return
-	}
-	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
+	user, userId, groups, ok := collectionCaller(ctx)
+	if !ok {
 		return
 	}
 
@@ -790,18 +804,8 @@ func handleCreateCollection(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, _, err := web_ui.GetUserGroups(ctx)
-	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
-		})
-	}
-	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
+	_, userId, _, ok := collectionCaller(ctx)
+	if !ok {
 		return
 	}
 
@@ -862,18 +866,8 @@ func handleUpdateCollection(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
-	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
-		})
-	}
-	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
+	user, userId, groups, ok := collectionCaller(ctx)
+	if !ok {
 		return
 	}
 
@@ -1211,18 +1205,8 @@ func handleGetCollectionMetadata(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
-	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
-		})
-	}
-	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
+	user, userId, groups, ok := collectionCaller(ctx)
+	if !ok {
 		return
 	}
 
@@ -1289,18 +1273,8 @@ func handlePutCollectionMetadata(ctx *gin.Context) {
 		value = string(bodyBytes)
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
-	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
-		})
-	}
-	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
+	user, userId, groups, ok := collectionCaller(ctx)
+	if !ok {
 		return
 	}
 
@@ -1351,18 +1325,8 @@ func handleDeleteCollectionMetadata(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
-	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
-		})
-	}
-	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
+	user, userId, groups, ok := collectionCaller(ctx)
+	if !ok {
 		return
 	}
 
@@ -1404,18 +1368,8 @@ func handleGetCollection(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
-	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
-		})
-	}
-	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
+	user, userId, groups, ok := collectionCaller(ctx)
+	if !ok {
 		return
 	}
 
@@ -1517,20 +1471,8 @@ func handleDeleteCollection(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
-	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
-		})
-		return
-	}
-
-	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
+	user, userId, groups, ok := collectionCaller(ctx)
+	if !ok {
 		return
 	}
 
@@ -2039,18 +1981,8 @@ func handleGetCollectionAcls(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
-	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
-		})
-	}
-	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
+	user, userId, groups, ok := collectionCaller(ctx)
+	if !ok {
 		return
 	}
 
@@ -2138,18 +2070,8 @@ func handleGrantCollectionAcl(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
-	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
-		})
-	}
-	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
+	user, userId, groups, ok := collectionCaller(ctx)
+	if !ok {
 		return
 	}
 
@@ -2243,18 +2165,8 @@ func handleRevokeCollectionAcl(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
-	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
-		})
-	}
-	if user == "" {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Failed to get user from context",
-		})
+	user, userId, groups, ok := collectionCaller(ctx)
+	if !ok {
 		return
 	}
 

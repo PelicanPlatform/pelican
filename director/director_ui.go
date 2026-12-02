@@ -425,6 +425,7 @@ func queryOrigins(ctx *gin.Context) {
 				Msg:    fmt.Sprintf("Failed to get/sort origin ads for the requested path: %v: Request ID: %s", err, requestId.String()),
 			})
 		}
+		return
 	}
 
 	origins := make([]server_structs.ServerAd, 0, len(oAds))
@@ -459,6 +460,7 @@ func queryOrigins(ctx *gin.Context) {
 			Status: server_structs.RespFailed,
 			Msg:    "Server error with stat call. A failed stat call doesn't contain error.",
 		})
+		return
 	}
 	switch qr.ErrorType {
 	case queryNoPrefixMatchErr:

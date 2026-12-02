@@ -416,8 +416,12 @@ func GetUserGroups(ctx *gin.Context) (user string, userId string, groups []strin
 	return
 }
 
-// Create a JWT and set the "login" cookie to store that JWT
-func setLoginCookie(ctx *gin.Context, userRecord *database.User, groups []string) {
+// Create a JWT and set the "login" cookie to store that JWT.
+//
+// On failure it has already written a 500 response and returns the error;
+// the caller must then return without writing anything else, or the client
+// receives the 500 status with a second (success) body appended to it.
+func setLoginCookie(ctx *gin.Context, userRecord *database.User, groups []string) error {
 
 	// Lifetime of the login token and the cookie that stores it
 	loginLifetime := 16 * time.Hour
@@ -474,7 +478,7 @@ func setLoginCookie(ctx *gin.Context, userRecord *database.User, groups []string
 				Status: server_structs.RespFailed,
 				Msg:    "Unable to create login cookies",
 			})
-		return
+		return errors.Wrap(err, "failed to create login cookie token")
 	}
 
 	// One cookie should be used for all path.
@@ -508,6 +512,7 @@ func setLoginCookie(ctx *gin.Context, userRecord *database.User, groups []string
 			log.Warnf("Failed to update last login time for user %s: %v", userRecord.ID, err)
 		}
 	}
+	return nil
 }
 
 // isSameOriginRequest is the CSRF guard for cookie-authenticated,
@@ -1235,7 +1240,9 @@ func loginHandler(ctx *gin.Context) {
 		RecordAssertedGroups(database.ConfiguredGroupSource(), userRecord.ID, userRecord.Username, groups)
 	}
 
-	setLoginCookie(ctx, userRecord, groups)
+	if err := setLoginCookie(ctx, userRecord, groups); err != nil {
+		return
+	}
 
 	// Return nextUrl in the response so clients can redirect after login.
 	// The frontend login page sends nextUrl when it wants the user redirected
@@ -1327,7 +1334,10 @@ func initLoginHandler(ctx *gin.Context) {
 		RecordAssertedGroups(database.ConfiguredGroupSource(), userRecord.ID, userRecord.Username, groups)
 	}
 
-	setLoginCookie(ctx, userRecord, groups)
+	// On failure setLoginCookie has already responded; on success gin sends
+	// an empty 200 with the cookie. Nothing follows, so the error needs no
+	// handling here.
+	_ = setLoginCookie(ctx, userRecord, groups)
 }
 
 // Handle reset password

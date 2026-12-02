@@ -261,6 +261,7 @@ func listNamespaces(ctx *gin.Context) {
 				ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
 					Status: server_structs.RespFailed,
 					Msg:    fmt.Sprintf("Invalid query parameters %s: status must be one of 'Incomplete', 'Pending', 'Approved', 'Denied', 'Unknown'", queryParams.Status)})
+				return
 			}
 		}
 	} else {
@@ -314,6 +315,7 @@ func listNamespacesForUser(ctx *gin.Context) {
 			ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
 				Msg:    fmt.Sprintf("Invalid query parameters %s: status must be one of 'Incomplete', 'Pending', 'Approved', 'Denied', 'Unknown'", queryParams.Status)})
+			return
 		}
 	}
 
@@ -1290,6 +1292,7 @@ func deleteNamespace(ctx *gin.Context) {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Error deleting the namespace"})
+		return
 	}
 	ctx.JSON(http.StatusOK,
 		server_structs.SimpleApiResp{

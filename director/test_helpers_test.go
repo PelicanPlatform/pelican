@@ -20,11 +20,37 @@ package director
 
 import (
 	"context"
+	"net/http"
 	"testing"
+
+	"github.com/gin-gonic/gin"
 
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/server_structs"
+	"github.com/pelicanplatform/pelican/test_utils"
 )
+
+// newTestRouter returns an engine set up like gin.Default that also fails t
+// when a handler starts a second response. Director handler tests use it in
+// place of gin.Default so every test guards against that class of bug.
+func newTestRouter(t testing.TB) *gin.Engine {
+	r := gin.Default()
+	r.Use(test_utils.FailOnSecondResponse(t))
+	return r
+}
+
+// newTestContext is gin.CreateTestContext for tests that call a handler
+// directly: a second response started on the returned context fails t, as does
+// one started while serving a request through the returned engine.
+func newTestContext(t testing.TB, w http.ResponseWriter) (*gin.Context, *gin.Engine) {
+	c, r := gin.CreateTestContext(w)
+	r.Use(test_utils.FailOnSecondResponse(t))
+	// Running the middleware on c wraps c.Writer. Its ctx.Next also moves c's
+	// handler index from -1 to 0, which is harmless here: c has no handlers,
+	// and tests call handlers on c directly.
+	test_utils.FailOnSecondResponse(t)(c)
+	return c, r
+}
 
 // initServerForTest wraps config.InitServer and restores the previous log level
 // after the test to avoid leaking debug logging into subsequent tests.

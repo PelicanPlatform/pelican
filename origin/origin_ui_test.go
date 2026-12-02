@@ -170,6 +170,7 @@ func TestCollectionsAPI(t *testing.T) {
 	require.NoError(t, err, "failed to init server config")
 
 	router = gin.Default()
+	router.Use(test_utils.FailOnSecondResponse(t))
 
 	// Configure Web API
 	err = web_ui.ConfigureServerWebAPI(ctx, router, egrp)
@@ -1189,4 +1190,6 @@ func TestCollectionsAPI(t *testing.T) {
 			"the owner must be able to delete their collection (body: %s)",
 			recorder.Body.String())
 	})
+
+	t.Run("unresolved-caller-gets-one-response", testUnresolvedCollectionCallerGetsOneResponse)
 }

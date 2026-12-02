@@ -238,6 +238,21 @@ func verifyServerOwnership(existingServer *server_structs.ServerRegistration, da
 	return false, nil
 }
 
+// clientECDSAPublicKey returns the ECDSA public key a client signed its
+// key-sign challenge with. Any other kind of key (RSA, or a private key the
+// client sent by mistake) is a bad request, not a server error.
+func clientECDSAPublicKey(key jwk.Key) (*ecdsa.PublicKey, error) {
+	var rawkey interface{} // This is the raw key, like *rsa.PublicKey or *ecdsa.PublicKey
+	if err := key.Raw(&rawkey); err != nil {
+		return nil, errors.Wrap(err, "failed to generate raw pubkey from jwks")
+	}
+	pubkey, ok := rawkey.(*ecdsa.PublicKey)
+	if !ok {
+		return nil, badRequestError{Message: fmt.Sprintf("the key at index 0 of the submitted JWKS must be an ECDSA public key, not %T", rawkey)}
+	}
+	return pubkey, nil
+}
+
 // Generate server nonce for key-sign challenge
 func keySignChallengeInit(data *registrationData) (map[string]interface{}, error) {
 	serverNonce, err := utils.GenerateNonce()
@@ -280,9 +295,9 @@ func keySignChallengeCommit(ctx *gin.Context, data *registrationData) (bool, map
 	}
 	registryUrl := fedInfo.RegistryEndpoint
 
-	var rawkey interface{} // This is the raw key, like *rsa.PrivateKey or *ecdsa.PrivateKey
-	if err := key.Raw(&rawkey); err != nil {
-		return false, nil, errors.Wrap(err, "failed to generate raw pubkey from jwks")
+	clientPubkey, err := clientECDSAPublicKey(key)
+	if err != nil {
+		return false, nil, err
 	}
 
 	clientPayload := []byte(data.ClientNonce + data.ServerNonce)
@@ -290,7 +305,7 @@ func keySignChallengeCommit(ctx *gin.Context, data *registrationData) (bool, map
 	if err != nil {
 		return false, nil, errors.Wrap(err, "Failed to decode the client's signature")
 	}
-	clientVerified := utils.VerifySignature(clientPayload, clientSignature, (rawkey).(*ecdsa.PublicKey))
+	clientVerified := utils.VerifySignature(clientPayload, clientSignature, clientPubkey)
 	serverPayload, err := hex.DecodeString(data.ServerPayload)
 	if err != nil {
 		return false, nil, errors.Wrap(err, "Failed to decode the server's payload")
@@ -502,7 +517,7 @@ func keySignChallenge(ctx *gin.Context, data *registrationData) (bool, map[strin
 func cliRegisterNamespace(ctx *gin.Context) {
 
 	var reqData registrationData
-	if err := ctx.BindJSON(&reqData); err != nil {
+	if err := ctx.ShouldBindJSON(&reqData); err != nil {
 		log.Errorln("Bad request: ", err)
 		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -752,15 +767,12 @@ func cliRegisterNamespace(ctx *gin.Context) {
 	}
 }
 
+// deleteNamespaceHandler deletes the registration of the namespace prefix in
+// the "prefix" path parameter, given a deletion token signed by its key.
+//
+// DELETE /api/v1.0/registry{prefix}
 func deleteNamespaceHandler(ctx *gin.Context) {
-	/*
-		A weird feature of gin is that wildcards always
-		add a preceding /. Since the URL parsing that happens
-		upstream removes the prefixed / that gets sent, we
-		can just leave the one that's added back by the wildcard
-		because that reflects the path that's getting stored.
-	*/
-	prefix := ctx.Param("wildcard")
+	prefix := ctx.Param("prefix")
 	log.Debug("Attempting to delete namespace prefix ", prefix)
 	if prefix == "" {
 		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
@@ -783,6 +795,7 @@ func deleteNamespaceHandler(ctx *gin.Context) {
 			Status: server_structs.RespFailed,
 			Msg:    "the prefix does not exist so it cannot be deleted"})
 		log.Errorln("prefix could not be deleted because it does not exist")
+		return
 	}
 
 	/*
@@ -859,147 +872,133 @@ func getAllNamespacesHandler(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, nss)
 }
 
-// Gin requires no wildcard match and exact match fall under the same
-// parent path, so we need to handle all routing under "/" route ourselves.
+// getNamespaceIssuerJWKSHandler serves the public keys registered for the
+// namespace prefix in the "prefix" path parameter.
 //
-// See https://github.com/PelicanPlatform/pelican/issues/566
-func wildcardHandler(ctx *gin.Context) {
-	// A weird feature of gin is that wildcards always
-	// add a preceding /. Since the prefix / was trimmed
-	// out during the url parsing, we can just leave the
-	// new / here!
-	path := ctx.Param("wildcard")
+// GET /api/v1.0/registry{prefix}/.well-known/issuer.jwks
+func getNamespaceIssuerJWKSHandler(ctx *gin.Context) {
+	prefix := ctx.Param("prefix")
+	found, err := registrationExistsByPrefix(prefix)
+	if err != nil {
+		log.Error("Error checking if prefix ", prefix, " exists: ", err)
+		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "server encountered an error trying to check if the namespace exists"})
+		return
+	}
+	if !found {
+		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    fmt.Sprintf("namespace prefix '%s', was not found", prefix)})
+		return
+	}
 
-	// Get the prefix's JWKS
-	// Avoid using filepath.Base for path matching, as filepath format depends on OS
-	// while HTTP path is always slash (/)
-	if strings.HasSuffix(path, "/.well-known/issuer.jwks") {
-		prefix := strings.TrimSuffix(path, "/.well-known/issuer.jwks")
-		found, err := registrationExistsByPrefix(prefix)
-		if err != nil {
-			log.Error("Error checking if prefix ", prefix, " exists: ", err)
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "server encountered an error trying to check if the namespace exists"})
-			return
-		}
-		if !found {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("namespace prefix '%s', was not found", prefix)})
-			return
-		}
-
-		jwks, adminMetadata, err := getRegistrationJwksByPrefix(prefix)
-		if err != nil {
-			log.Errorf("Failed to load jwks for prefix %s: %v", prefix, err)
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "server encountered an error trying to get jwks for prefix"})
-			return
-		}
-		if adminMetadata != nil && adminMetadata.Status != server_structs.RegApproved {
-			if server_structs.IsCacheNS(prefix) { // Caches
-				if param.Registry_RequireCacheApproval.GetBool() {
+	jwks, adminMetadata, err := getRegistrationJwksByPrefix(prefix)
+	if err != nil {
+		log.Errorf("Failed to load jwks for prefix %s: %v", prefix, err)
+		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "server encountered an error trying to get jwks for prefix"})
+		return
+	}
+	if adminMetadata != nil && adminMetadata.Status != server_structs.RegApproved {
+		if server_structs.IsCacheNS(prefix) { // Caches
+			if param.Registry_RequireCacheApproval.GetBool() {
+				// Use 403 to distinguish between server error
+				ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
+					Status: server_structs.RespFailed,
+					Msg:    "The cache has not been approved by federation administrator"})
+				return
+			}
+		} else { // Origins, including both /origins prefix and namespace prefixes
+			if param.Registry_RequireOriginApproval.GetBool() {
+				if server_structs.IsOriginNS(prefix) { // Origin prefix
 					// Use 403 to distinguish between server error
 					ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
 						Status: server_structs.RespFailed,
-						Msg:    "The cache has not been approved by federation administrator"})
+						Msg:    "The origin has not been approved by a federation administrator"})
 					return
-				}
-			} else { // Origins, including both /origins prefix and namespace prefixes
-				if param.Registry_RequireOriginApproval.GetBool() {
-					if server_structs.IsOriginNS(prefix) { // Origin prefix
-						// Use 403 to distinguish between server error
-						ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-							Status: server_structs.RespFailed,
-							Msg:    "The origin has not been approved by a federation administrator"})
-						return
-					} else { // Namespace prefixes
-						ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
-							Status: server_structs.RespFailed,
-							Msg:    "The namespace has not been approved by a federation administrator"})
-						return
-					}
+				} else { // Namespace prefixes
+					ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
+						Status: server_structs.RespFailed,
+						Msg:    "The namespace has not been approved by a federation administrator"})
+					return
 				}
 			}
 		}
-		// Registry-stored keys should already be public, but sanitize
-		// best-effort so a single malformed stored key is skipped rather
-		// than turning this federation-critical endpoint into a 500. Serve
-		// inline: the consumers here are machines, not browsers. If every
-		// stored key is unpublishable, fail loudly rather than serve an empty
-		// JWKS that would silently break token verification.
-		pub, err := publicJWKSForServing(jwks)
-		if err != nil {
-			log.Errorf("Refusing to serve JWKS for prefix %s: %v", prefix, err)
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "server has no publishable keys for this namespace"})
-			return
-		}
-		server_utils.WriteJWKS(ctx, pub)
-		return
-	} else if strings.HasSuffix(path, "/.well-known/openid-configuration") {
-		// Check that the namespace exists before constructing config JSON
-		prefix := strings.TrimSuffix(path, "/.well-known/openid-configuration")
-		exists, err := registrationExistsByPrefix(prefix)
-		if err != nil {
-			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Server encountered an error while checking if the prefix exists"})
-			log.Errorf("Error while checking for existence of prefix %s: %v", prefix, err)
-			return
-		}
-		if !exists {
-			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    fmt.Sprintf("The requested prefix %s does not exist in the registry's database", prefix)})
-			return
-		}
-		// Construct the openid-configuration JSON and return to the requester
-		// For a given namespace "foo", the jwks should be located at <registry url>/api/v1.0/registry/foo/.well-known/issuer.jwks
-		configUrl, err := url.Parse(param.Server_ExternalWebUrl.GetString())
-		if err != nil {
-			log.Errorf("Failed to parse configured external web URL while constructing namespace jwks location: %v", err)
-			return
-		}
-
-		path := strings.TrimSuffix(path, "/openid-configuration")
-		configUrl.Path, err = url.JoinPath("api", "v1.0", "registry", path, "issuer.jwks")
-		if err != nil {
-			log.Errorf("Failed to construct namespace jwks URL: %v", err)
-			return
-		}
-
-		nsCfg := NamespaceConfig{
-			JwksUri: configUrl.String(),
-		}
-
-		ctx.JSON(http.StatusOK, nsCfg)
-		return
-	} else if path == "/namespaces/advertised" {
-		getAdvertisedNamespacesHandler(ctx)
-		return
-	} else if strings.HasSuffix(path, "/caches/allowedPrefixes") {
-		getAllowedPrefixesForCachesHandler(ctx)
-		return
-	} else if strings.HasPrefix(path, "/server/") {
-		// Extract the prefix after "/server"
-		prefix := strings.TrimPrefix(path, "/server")
-		ctx.Set("prefix", prefix)
-		getServerByPrefixHandler(ctx)
-		return
-	} else {
-		// Default to get the namespace by its prefix
-		getNamespaceHandler(ctx)
+	}
+	// Registry-stored keys should already be public, but sanitize
+	// best-effort so a single malformed stored key is skipped rather
+	// than turning this federation-critical endpoint into a 500. Serve
+	// inline: the consumers here are machines, not browsers. If every
+	// stored key is unpublishable, fail loudly rather than serve an empty
+	// JWKS that would silently break token verification.
+	pub, err := publicJWKSForServing(jwks)
+	if err != nil {
+		log.Errorf("Refusing to serve JWKS for prefix %s: %v", prefix, err)
+		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "server has no publishable keys for this namespace"})
 		return
 	}
+	server_utils.WriteJWKS(ctx, pub)
 }
 
+// getNamespaceOpenIDConfigHandler serves an OpenID configuration for the
+// namespace prefix in the "prefix" path parameter, pointing at its issuer
+// JWKS.
+//
+// GET /api/v1.0/registry{prefix}/.well-known/openid-configuration
+func getNamespaceOpenIDConfigHandler(ctx *gin.Context) {
+	prefix := ctx.Param("prefix")
+	// Check that the namespace exists before constructing config JSON
+	exists, err := registrationExistsByPrefix(prefix)
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "Server encountered an error while checking if the prefix exists"})
+		log.Errorf("Error while checking for existence of prefix %s: %v", prefix, err)
+		return
+	}
+	if !exists {
+		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    fmt.Sprintf("The requested prefix %s does not exist in the registry's database", prefix)})
+		return
+	}
+	// Construct the openid-configuration JSON and return to the requester
+	// For a given namespace "foo", the jwks should be located at <registry url>/api/v1.0/registry/foo/.well-known/issuer.jwks
+	configUrl, err := url.Parse(param.Server_ExternalWebUrl.GetString())
+	if err != nil {
+		log.Errorf("Failed to parse configured external web URL while constructing namespace jwks location: %v", err)
+		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "Server encountered an error while constructing the namespace's jwks location"})
+		return
+	}
+
+	configUrl.Path, err = url.JoinPath("api", "v1.0", "registry", prefix+"/.well-known", "issuer.jwks")
+	if err != nil {
+		log.Errorf("Failed to construct namespace jwks URL: %v", err)
+		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "Server encountered an error while constructing the namespace's jwks location"})
+		return
+	}
+
+	nsCfg := NamespaceConfig{
+		JwksUri: configUrl.String(),
+	}
+
+	ctx.JSON(http.StatusOK, nsCfg)
+}
+
+// getNamespaceHandler serves the registration of the namespace prefix in the
+// "prefix" path parameter, after path.Clean.
+//
+// GET /api/v1.0/registry{prefix}
 func getNamespaceHandler(ctx *gin.Context) {
-	param := ctx.Param("wildcard")
-	prefix := path.Clean(param)
+	prefix := path.Clean(ctx.Param("prefix"))
 	exists, err := registrationExistsByPrefix(prefix)
 	if err != nil {
 		log.Error("Error checking if prefix ", prefix, " exists: ", err)
@@ -1148,7 +1147,7 @@ func checkApprovalHandler(ctx *gin.Context) {
 	}
 
 	ns, err := getRegistrationByPrefix(req.Prefix)
-	if err != nil || ns == nil {
+	if err != nil {
 		log.Errorf("Error in getRegistrationByPrefix with prefix %s. %v", req.Prefix, err)
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -1192,9 +1191,10 @@ func checkStatusHandler(ctx *gin.Context) {
 	nssReq := server_structs.CheckNamespaceCompleteReq{}
 	results := map[string]server_structs.NamespaceCompletenessResult{}
 
-	err := ctx.BindJSON(&nssReq)
+	err := ctx.ShouldBindJSON(&nssReq)
 	if err != nil {
 		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "failed to parse request body: " + err.Error()})
+		return
 	}
 	for _, prefix := range nssReq.Prefixes {
 		complete := server_structs.NamespaceCompletenessResult{}
@@ -1222,6 +1222,7 @@ func checkStatusHandler(ctx *gin.Context) {
 				Status: server_structs.RespFailed,
 				Msg:    "Server error when getting federation information: " + err.Error(),
 			})
+			return
 		}
 		if ns.AdminMetadata.UserID == "" {
 			// Unowned registrations go through the claim page first, which
@@ -1287,19 +1288,13 @@ func getAllowedPrefixesForCachesHandler(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, allowedPrefixesForCachesData)
 }
 
-// getServerByPrefixHandler returns server details for a given namespace prefix
+// getServerByPrefixHandler returns the details of the server that registered
+// the namespace prefix in the "prefix" path parameter.
+//
+// GET /api/v1.0/registry/server{prefix}
 func getServerByPrefixHandler(ctx *gin.Context) {
-	// Get prefix from context (set by wildcardHandler)
-	prefixVal, exists := ctx.Get("prefix")
-	if !exists {
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    "Invalid prefix. Prefix cannot be empty",
-		})
-		return
-	}
-	prefix, ok := prefixVal.(string)
-	if !ok || prefix == "" {
+	prefix := ctx.Param("prefix")
+	if prefix == "" {
 		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Invalid prefix. Prefix cannot be empty",
@@ -1336,20 +1331,19 @@ func getServerByPrefixHandler(ctx *gin.Context) {
 func RegisterRegistryAPI(router *gin.RouterGroup) {
 	registryAPI := router.Group("/api/v1.0/registry")
 
-	// DO NOT add any other GET route with path starts with "/" to registryAPI
-	// It will cause duplicated route error. Use wildcardHandler to handle such
-	// routing if needed.
+	// DO NOT add any other GET or DELETE route under "/" to registryAPI: Gin
+	// refuses a route next to a catch-all. Add a route to registryGetWildcard
+	// or registryDeleteWildcard instead.
 	{
 		registryAPI.POST("", cliRegisterNamespace)
 		registryAPI.GET("", getAllNamespacesHandler)
 
-		// Handle everything under "/" route with GET method
-		registryAPI.GET("/*wildcard", wildcardHandler)
+		registryAPI.GET("/*wildcard", registryGetWildcard)
 		registryAPI.POST("/checkNamespaceExists", checkNamespaceExistsHandler)
 		registryAPI.POST("/checkNamespaceStatus", checkApprovalHandler)
 		registryAPI.POST("/updateNamespacesPubKey", updateNamespacesPubKey)
 
-		registryAPI.DELETE("/*wildcard", deleteNamespaceHandler)
+		registryAPI.DELETE("/*wildcard", registryDeleteWildcard)
 	}
 
 	checkApis := registryAPI.Group("/namespaces/check")

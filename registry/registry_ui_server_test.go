@@ -85,6 +85,7 @@ func TestListServersHandler(t *testing.T) {
 	// Set up Gin router
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
+	router.Use(test_utils.FailOnSecondResponse(t))
 	router.GET("/servers", listServersHandler)
 
 	t.Run("SuccessfulListServers", func(t *testing.T) {
@@ -144,6 +145,7 @@ func TestGetServerHandler(t *testing.T) {
 	// Set up Gin router
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
+	router.Use(test_utils.FailOnSecondResponse(t))
 	router.GET("/servers/:id", getServerHandler)
 
 	t.Run("SuccessfulGetServer", func(t *testing.T) {
@@ -198,6 +200,7 @@ func TestServerAPIResponseFormats(t *testing.T) {
 	// Set up Gin router
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
+	router.Use(test_utils.FailOnSecondResponse(t))
 	router.GET("/servers", listServersHandler)
 
 	t.Run("JSONResponseStructure", func(t *testing.T) {
@@ -269,6 +272,7 @@ func TestServerEndpointValidation(t *testing.T) {
 	// Set up Gin router
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
+	router.Use(test_utils.FailOnSecondResponse(t))
 	router.GET("/servers/:id", getServerHandler)
 
 	t.Run("InvalidServerIDFormat", func(t *testing.T) {
@@ -311,6 +315,7 @@ func TestServerAPIErrorHandling(t *testing.T) {
 	// Set up Gin router
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
+	router.Use(test_utils.FailOnSecondResponse(t))
 	router.GET("/servers", listServersHandler)
 	router.GET("/servers/:id", getServerHandler)
 
@@ -346,6 +351,7 @@ func TestServerIntegrationWithNamespaceOperations(t *testing.T) {
 	// Set up Gin router
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
+	router.Use(test_utils.FailOnSecondResponse(t))
 	router.GET("/servers", listServersHandler)
 
 	t.Run("ServerCreatedWhenNamespaceAdded", func(t *testing.T) {
@@ -485,6 +491,7 @@ func TestDeleteServerHandler_RemovesDowntimes(t *testing.T) {
 
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
+	router.Use(test_utils.FailOnSecondResponse(t))
 	router.DELETE("/servers/:id", deleteServerHandler)
 
 	w := httptest.NewRecorder()

@@ -455,6 +455,9 @@ func getRegistrationById(id int) (*server_structs.Registration, error) {
 // admin_metadata writer (claimRegistration, an ownership-transfer
 // redemption) commit between the read and the write and be silently
 // overwritten with the stale pinned values.
+//
+// It returns either the registration or an error, never neither; a missing
+// row is errRegistrationNotFound.
 func getRegistrationByIdTx(db *gorm.DB, id int) (*server_structs.Registration, error) {
 	if id < 1 {
 		return nil, errors.New("Invalid id. id must be a positive number")
@@ -480,7 +483,10 @@ func getRegistrationByIdTx(db *gorm.DB, id int) (*server_structs.Registration, e
 	return &ns, nil
 }
 
-// Get an entry from the registrations table based on the prefix
+// Get an entry from the registrations table based on the prefix.
+//
+// It returns either the registration or an error, never neither; a missing
+// row is an error.
 func getRegistrationByPrefix(prefix string) (*server_structs.Registration, error) {
 	if prefix == "" {
 		return nil, errors.New("invalid prefix. Prefix must not be empty")
@@ -995,7 +1001,7 @@ func updateRegistration(ns *server_structs.Registration, ownerEditOfApproved boo
 	// reverted.
 	return database.ServerDatabase.Transaction(func(tx *gorm.DB) error {
 		existingNs, err := getRegistrationByIdTx(tx, ns.ID)
-		if err != nil || existingNs == nil {
+		if err != nil {
 			return errors.Wrap(err, "Failed to get registration")
 		}
 		if !existingNs.AdminMetadata.UpdatedAt.Equal(observedUpdatedAt) {
