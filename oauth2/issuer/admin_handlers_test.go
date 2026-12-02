@@ -171,6 +171,21 @@ func TestAdminCreateClientAPI(t *testing.T) {
 		grantTypes, ok := result["grant_types"].([]interface{})
 		require.True(t, ok)
 		assert.Len(t, grantTypes, 2)
+
+		// created_at is the stored creation time, the same value the get
+		// endpoint reports.
+		createdAt, ok := result["created_at"].(string)
+		require.True(t, ok)
+		_, err = time.Parse(time.RFC3339, createdAt)
+		require.NoError(t, err, "created_at %q is not RFC 3339", createdAt)
+
+		getResp, err := httpClient.Get(ts.URL + "/api/v1.0/issuer/admin/ns/test/ns/clients/" + result["client_id"].(string))
+		require.NoError(t, err)
+		defer getResp.Body.Close()
+		require.Equal(t, http.StatusOK, getResp.StatusCode)
+		var detail map[string]interface{}
+		require.NoError(t, json.NewDecoder(getResp.Body).Decode(&detail))
+		assert.Equal(t, createdAt, detail["created_at"])
 	})
 
 	t.Run("create-with-invalid-grant-type", func(t *testing.T) {
