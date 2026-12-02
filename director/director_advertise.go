@@ -674,4 +674,12 @@ func ResetState() {
 	// can't leak across test federations that reuse a prefix (e.g. a fixed cache
 	// sitename), which would otherwise silently disable downtime-name checks.
 	registeredNameCache.DeleteAll()
+	// The director's name comes from the configuration, which tests change
+	// between federations, so look it up again. Otherwise every later
+	// federation in the process reuses the first name looked up, or the
+	// error from looking it up before the configuration was set, and
+	// silently stops forwarding ads to peer directors.
+	directorNameOnce = sync.Once{}
+	directorName = ""
+	directorNameError = nil
 }
