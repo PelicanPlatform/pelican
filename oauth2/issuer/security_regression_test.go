@@ -50,6 +50,7 @@ import (
 	dbutils "github.com/pelicanplatform/pelican/database/utils"
 	"github.com/pelicanplatform/pelican/oa4mp"
 	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/test_utils"
 )
 
 // --- Admin routes middleware bypass ---
@@ -91,6 +92,7 @@ func TestAdminMiddlewareEnforced(t *testing.T) {
 
 		gin.SetMode(gin.TestMode)
 		engine := gin.New()
+		engine.Use(test_utils.FailOnSecondResponse(t))
 		engine.Use(func(c *gin.Context) {
 			c.Set("User", "admin")
 			c.Next()
@@ -965,6 +967,7 @@ func TestSharedRateLimiterAcrossNamespaces(t *testing.T) {
 
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
+	engine.Use(test_utils.FailOnSecondResponse(t))
 	engine.Use(func(c *gin.Context) {
 		c.Set("User", testUser)
 		c.Set("UserId", testUserID)

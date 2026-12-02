@@ -95,6 +95,7 @@ func TestListNamespaces(t *testing.T) {
 	require.NoError(t, err)
 
 	router := gin.Default()
+	router.Use(test_utils.FailOnSecondResponse(t))
 
 	router.GET("/namespaces", listNamespaces)
 
@@ -398,6 +399,7 @@ func TestListNamespacesForUser(t *testing.T) {
 			req, _ := http.NewRequest("GET", requestURL, nil)
 			if tc.authUser {
 				router := gin.Default()
+				router.Use(test_utils.FailOnSecondResponse(t))
 				router.GET("/namespaces/user", func(ctx *gin.Context) {
 					ctx.Set("User", "mockUser")
 					ctx.Set("UserId", "u-mock-id")
@@ -405,6 +407,7 @@ func TestListNamespacesForUser(t *testing.T) {
 				router.ServeHTTP(w, req)
 			} else {
 				router := gin.Default()
+				router.Use(test_utils.FailOnSecondResponse(t))
 				router.GET("/namespaces/user", listNamespacesForUser)
 				router.ServeHTTP(w, req)
 			}
@@ -533,6 +536,7 @@ func TestGetNamespace(t *testing.T) {
 
 			if tc.checkAdmin {
 				router := gin.Default()
+				router.Use(test_utils.FailOnSecondResponse(t))
 				router.GET("/test/:id", func(ctx *gin.Context) {
 					ctx.Set("User", tc.userName)
 					// Ownership is matched on the Pelican user ID, never the username
@@ -545,6 +549,7 @@ func TestGetNamespace(t *testing.T) {
 				router.ServeHTTP(w, req)
 			} else {
 				router := gin.Default()
+				router.Use(test_utils.FailOnSecondResponse(t))
 				router.GET("/test/:id", getNamespace)
 				router.ServeHTTP(w, req)
 			}
@@ -581,6 +586,7 @@ func TestGetNamespaceJWKS(t *testing.T) {
 	defer teardownMockRegistryDB(t)
 
 	router := gin.Default()
+	router.Use(test_utils.FailOnSecondResponse(t))
 
 	router.GET("/test/:id/pubkey", getNamespaceJWKS)
 
@@ -688,6 +694,7 @@ func TestGetNamespaceJWKSStripsPrivateKey(t *testing.T) {
 	defer resetMockRegistryDB(t)
 
 	router := gin.New()
+	router.Use(test_utils.FailOnSecondResponse(t))
 	router.GET("/test/:id/pubkey", getNamespaceJWKS)
 
 	w := httptest.NewRecorder()
@@ -733,6 +740,7 @@ func TestGetNamespaceJWKSAllKeysUnpublishable(t *testing.T) {
 	defer resetMockRegistryDB(t)
 
 	router := gin.New()
+	router.Use(test_utils.FailOnSecondResponse(t))
 	router.GET("/test/:id/pubkey", getNamespaceJWKS)
 
 	w := httptest.NewRecorder()
@@ -815,6 +823,7 @@ func TestUpdateNamespaceStatus(t *testing.T) {
 			defer resetMockRegistryDB(t)
 
 			router := gin.Default()
+			router.Use(test_utils.FailOnSecondResponse(t))
 			router.PATCH("/test/:id/approve", func(ctx *gin.Context) {
 				ctx.Set("User", "admin")
 				updateNamespaceStatus(ctx, server_structs.RegApproved)
@@ -979,6 +988,7 @@ func TestCreateNamespace(t *testing.T) {
 	defer teardownMockRegistryDB(t)
 
 	router := gin.Default()
+	router.Use(test_utils.FailOnSecondResponse(t))
 	router.POST("/namespaces", func(ctx *gin.Context) {
 		ctx.Set("User", "admin")
 		ctx.Set("UserId", "u-admin-id")
@@ -989,6 +999,7 @@ func TestCreateNamespace(t *testing.T) {
 		resetMockRegistryDB(t)
 
 		router := gin.Default()
+		router.Use(test_utils.FailOnSecondResponse(t))
 		router.POST("/namespaces", func(ctx *gin.Context) {
 			createUpdateNamespace(ctx, false)
 		})
@@ -1456,6 +1467,7 @@ func TestUpdateNamespaceHandler(t *testing.T) {
 	defer teardownMockRegistryDB(t)
 
 	router := gin.Default()
+	router.Use(test_utils.FailOnSecondResponse(t))
 	router.PUT("/namespaces/:id", func(ctx *gin.Context) {
 		ctx.Set("User", "mockUser")
 		ctx.Set("UserId", "u-mock-id")
@@ -1888,6 +1900,7 @@ func TestUpdateNamespaceHandler(t *testing.T) {
 		require.NoError(t, err)
 
 		router := gin.Default()
+		router.Use(test_utils.FailOnSecondResponse(t))
 		router.PUT("/namespaces/:id", func(ctx *gin.Context) {
 			ctx.Set("User", "admin")
 			createUpdateNamespace(ctx, true)
@@ -2043,6 +2056,7 @@ func TestUpdateNamespaceAccessTokenProofOfPossession(t *testing.T) {
 	require.NoError(t, param.Registry_Institutions.Set(mockInsts))
 
 	router := gin.Default()
+	router.Use(test_utils.FailOnSecondResponse(t))
 	router.PUT("/namespaces/:id", func(ctx *gin.Context) {
 		ctx.Set("User", "mockUser")
 		ctx.Set("UserId", "u-mock-id")
@@ -2220,6 +2234,7 @@ func TestUpdateNamespaceOwnerNeverFromBody(t *testing.T) {
 
 	newRouter := func(user, userId string) *gin.Engine {
 		router := gin.Default()
+		router.Use(test_utils.FailOnSecondResponse(t))
 		router.PUT("/namespaces/:id", func(ctx *gin.Context) {
 			ctx.Set("User", user)
 			ctx.Set("UserId", userId)
@@ -2349,6 +2364,7 @@ func TestUpdateNamespaceAdminAssignsOwner(t *testing.T) {
 
 	newRouter := func(user, userId string) *gin.Engine {
 		router := gin.Default()
+		router.Use(test_utils.FailOnSecondResponse(t))
 		router.PUT("/namespaces/:id", func(ctx *gin.Context) {
 			ctx.Set("User", user)
 			ctx.Set("UserId", userId)
@@ -2522,6 +2538,7 @@ func TestClaimNamespaceHandler(t *testing.T) {
 
 	newRouter := func(user, userId string) *gin.Engine {
 		router := gin.Default()
+		router.Use(test_utils.FailOnSecondResponse(t))
 		router.POST("/namespaces/:id/claim", func(ctx *gin.Context) {
 			if user != "" {
 				ctx.Set("User", user)
@@ -2680,6 +2697,7 @@ func TestListInstitutions(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	server_utils.ResetTestState()
 	router := gin.Default()
+	router.Use(test_utils.FailOnSecondResponse(t))
 	router.GET("/institutions", listInstitutions)
 
 	t.Run("nil-cache-with-nil-config-returns-error", func(t *testing.T) {
@@ -2821,6 +2839,7 @@ func TestDeleteNamespaceDeletesServerWhenSingleService(t *testing.T) {
 
 	// Set up router for delete and get server endpoints
 	router := gin.Default()
+	router.Use(test_utils.FailOnSecondResponse(t))
 	router.DELETE("/namespaces/:id", deleteNamespace)
 	router.GET("/servers/:id", getServerHandler)
 
@@ -2881,6 +2900,7 @@ func TestDeleteNamespaceKeepsServerWhenMultipleServices(t *testing.T) {
 
 	// Set up router for delete and get server endpoints
 	router := gin.Default()
+	router.Use(test_utils.FailOnSecondResponse(t))
 	router.DELETE("/namespaces/:id", deleteNamespace)
 	router.GET("/servers/:id", getServerHandler)
 
@@ -2934,6 +2954,7 @@ func TestClaimNamespace(t *testing.T) {
 
 	newClaimRouter := func(user, userId string) *gin.Engine {
 		router := gin.Default()
+		router.Use(test_utils.FailOnSecondResponse(t))
 		router.POST("/test/:id/claim", func(ctx *gin.Context) {
 			ctx.Set("User", user)
 			if userId != "" {
@@ -3063,6 +3084,7 @@ func TestClaimNamespace(t *testing.T) {
 		require.NoError(t, err)
 
 		router := gin.Default()
+		router.Use(test_utils.FailOnSecondResponse(t))
 		router.POST("/test/:id/claim", claimNamespace)
 		w := httptest.NewRecorder()
 		reqUrl := fmt.Sprintf("/test/%d/claim?access_token=%s", id, url.QueryEscape(mintClaimToken(t, privKey)))

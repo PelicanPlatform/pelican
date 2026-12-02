@@ -969,7 +969,10 @@ func redirectToOrigin(ginCtx *gin.Context) {
 	generateRedirectResponse(ginCtx, chosenServers, oServers, oAds[0].NamespaceAd, requestId)
 }
 
-func checkHostnameRedirects(c *gin.Context, incomingHost string) {
+// checkHostnameRedirects answers the request with an origin or cache redirect
+// when incomingHost is one of the configured response hostnames, and reports
+// whether it did.
+func checkHostnameRedirects(c *gin.Context, incomingHost string) (handled bool) {
 	oRedirectHosts := param.Director_OriginResponseHostnames.GetStringSlice()
 	cRedirectHosts := param.Director_CacheResponseHostnames.GetStringSlice()
 
@@ -980,7 +983,7 @@ func checkHostnameRedirects(c *gin.Context, incomingHost string) {
 				redirectToOrigin(c)
 				c.Abort()
 				log.Debugln("Director is serving an origin based on incoming 'Host' header value of '" + hostname + "'")
-				return
+				return true
 			}
 		}
 	}
@@ -991,10 +994,11 @@ func checkHostnameRedirects(c *gin.Context, incomingHost string) {
 				redirectToCache(c)
 				c.Abort()
 				log.Debugln("Director is serving a cache based on incoming 'Host' header value of '" + hostname + "'")
-				return
+				return true
 			}
 		}
 	}
+	return false
 }
 
 // Middleware sends GET /foo/bar to the RedirectToCache function, as if the
@@ -1033,10 +1037,16 @@ func ShortcutMiddleware(defaultResponse string) gin.HandlerFunc {
 		host, hostPresent := c.Request.Header["Host"]
 		xForwardedHost, xForwardedHostPresent := c.Request.Header["X-Forwarded-Host"]
 
+		// checkHostnameRedirects may write the HTTP response. If it did,
+		// return early to prevent a second body.
+		var handled bool
 		if hostPresent {
-			checkHostnameRedirects(c, host[0])
+			handled = checkHostnameRedirects(c, host[0])
 		} else if xForwardedHostPresent {
-			checkHostnameRedirects(c, xForwardedHost[0])
+			handled = checkHostnameRedirects(c, xForwardedHost[0])
+		}
+		if handled {
+			return
 		}
 
 		// If we are doing a PROPFIND, we should always redirect to the origin
@@ -1471,8 +1481,9 @@ func registerServerAd(engineCtx context.Context, ctx *gin.Context, sType server_
 		ad.Downtimes = nil
 	}
 
-	// Forward to other directors, if applicable
-	forwardServiceAd(engineCtx, &ad, sType, nil)
+	// Save the received ad so we can forward it with an undoctored ad.Now
+	// value after validation in buildServerAd.
+	received := ad
 
 	// Correct any clock skews detected in the client
 	now := time.Now()
@@ -1484,12 +1495,30 @@ func registerServerAd(engineCtx context.Context, ctx *gin.Context, sType server_
 	}
 	ad.Now = time.Time{}
 
-	finishRegisterServeAd(engineCtx, ctx, &ad, sType)
+	sAd, err := buildServerAd(&ad, sType)
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    err.Error(),
+		})
+		return
+	}
+
+	// Forward to other directors, if applicable
+	forwardServiceAd(engineCtx, &received, sType, nil)
+
+	recordAd(engineCtx, sAd, &ad.Namespaces)
+
+	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{Status: server_structs.RespOK, Msg: "Successful registration"})
 }
 
-// Finish registering the provided service ad (cache or origin) after authorization was completed.
-func finishRegisterServeAd(engineCtx context.Context, ctx *gin.Context, ad *server_structs.OriginAdvertise, sType server_structs.ServerType) {
-	log.Debugf("finishRegisterServeAd received %+v", ad)
+// buildServerAd validates a service ad (cache or origin) that a server
+// advertised, or that a peer director forwarded, and converts it to the
+// ServerAd the director records. It neither records the ad nor answers the
+// request. The error's message is meant for the advertiser, in a 400
+// response.
+func buildServerAd(ad *server_structs.OriginAdvertise, sType server_structs.ServerType) (server_structs.ServerAd, error) {
+	log.Debugf("buildServerAd received %+v", ad)
 	st := ad.StorageType
 	// Defaults to POSIX
 	if st == "" {
@@ -1498,45 +1527,35 @@ func finishRegisterServeAd(engineCtx context.Context, ctx *gin.Context, ad *serv
 	// Disable director test if the server isn't POSIX-like (posix / posixv2).
 	// Remote-protocol backends (S3, HTTPS, Globus, etc.) cannot accept the
 	// probe-file write/read that the director test relies on.
-	if !st.SupportsSelfTest() && !ad.DisableDirectorTest {
+	disableDirectorTest := ad.DisableDirectorTest
+	if !st.SupportsSelfTest() && !disableDirectorTest {
 		log.Warningf("%s server '%s' with storage type '%s' enabled director test. This is not supported.", sType, ad.Name, string(st))
-		ad.DisableDirectorTest = true
+		disableDirectorTest = true
 	}
 
 	adUrl, err := url.Parse(ad.DataURL)
 	if err != nil {
 		log.Warningf("Failed to parse %s URL %v: %v\n", sType, ad.DataURL, err)
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Invalid %s registration. %s.URL %s is not a valid URL", sType, sType, ad.DataURL), // Origin.URL / Cache.URL
-		})
-		return
+		return server_structs.ServerAd{}, errors.Errorf("Invalid %s registration. %s.URL %s is not a valid URL", sType, sType, ad.DataURL) // Origin.URL / Cache.URL
 	}
 
 	adWebUrl, err := url.Parse(ad.WebURL)
 	if err != nil && ad.WebURL != "" { // We allow empty WebURL string for backward compatibility
 		log.Warningf("Failed to parse server Web URL %v: %v\n", ad.WebURL, err)
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Invalid %s registration. %s %s is not a valid URL", param.Server_ExternalWebUrl.GetName(), sType, ad.WebURL),
-		})
-		return
+		return server_structs.ServerAd{}, errors.Errorf("Invalid %s registration. %s %s is not a valid URL", param.Server_ExternalWebUrl.GetName(), sType, ad.WebURL)
 	}
 
 	brokerUrl, err := url.Parse(ad.BrokerURL)
 	if err != nil {
 		log.Warningf("Failed to parse broker URL %s: %s", ad.BrokerURL, err)
-		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Invalid %s registration. BrokerURL %s is not a valid URL", sType, ad.BrokerURL),
-		})
+		return server_structs.ServerAd{}, errors.Errorf("Invalid %s registration. BrokerURL %s is not a valid URL", sType, ad.BrokerURL)
 	}
 
 	sAd := server_structs.ServerAd{
 		ServerID:            ad.ServerID,
 		RegistryPrefix:      ad.RegistryPrefix,
 		StorageType:         st,
-		DisableDirectorTest: ad.DisableDirectorTest,
+		DisableDirectorTest: disableDirectorTest,
 		URL:                 *adUrl,
 		WebURL:              *adWebUrl,
 		BrokerURL:           *brokerUrl,
@@ -1552,10 +1571,7 @@ func finishRegisterServeAd(engineCtx context.Context, ctx *gin.Context, ad *serv
 		sAd.Coordinate = *ad.Coordinate
 	}
 	sAd.CopyFrom(ad)
-
-	recordAd(engineCtx, sAd, &ad.Namespaces)
-
-	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{Status: server_structs.RespOK, Msg: "Successful registration"})
+	return sAd, nil
 }
 
 func serverAdMetricMiddleware(ctx *gin.Context) {
@@ -1786,6 +1802,7 @@ func getHealthTestFile(ctx *gin.Context) {
 				Status: server_structs.RespFailed,
 				Msg:    errors.Wrapf(err, "Unable to properly escape XML content for path: %s", cleanedPath).Error(),
 			})
+			return
 		}
 
 		// Respond with the special Multi Status 207 code. Technically we're only sending a

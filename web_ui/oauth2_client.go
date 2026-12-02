@@ -148,6 +148,7 @@ func handleOAuthLogin(ctx *gin.Context) {
 				Status: server_structs.RespFailed,
 				Msg:    "Failed to bind next url",
 			})
+		return
 	}
 
 	// CSRF token is required, embed next URL to the state
@@ -870,7 +871,9 @@ func handleOAuthCallback(ctx *gin.Context) {
 	}
 
 	// Issue our own JWT for web UI access
-	setLoginCookie(ctx, userRecord, groups)
+	if err := setLoginCookie(ctx, userRecord, groups); err != nil {
+		return
+	}
 
 	// Redirect user to where they were or root path
 	ctx.Redirect(http.StatusTemporaryRedirect, redirectLocation)

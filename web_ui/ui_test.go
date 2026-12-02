@@ -133,6 +133,7 @@ func setupWebUIEnv(t *testing.T) {
 		t.Fatal("Error issuing jwks:", err)
 	}
 	router = gin.Default()
+	router.Use(test_utils.FailOnSecondResponse(t))
 
 	//Configure Web API
 	err = ConfigureServerWebAPI(ctx, router, egrp)

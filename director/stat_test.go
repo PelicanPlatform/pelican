@@ -1058,7 +1058,7 @@ func TestGenerateAvailabilityMaps(t *testing.T) {
 
 	makeCtx := func(method, reqPath string) *gin.Context {
 		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
+		c, _ := newTestContext(t, w)
 		c.Request = httptest.NewRequest(method, reqPath, nil)
 		return c
 	}

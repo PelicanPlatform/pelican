@@ -25,7 +25,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -53,7 +52,7 @@ const (
 func TestFederationDiscoveryHandler(t *testing.T) {
 	setGinTestMode()
 	t.Cleanup(test_utils.SetupTestLogging(t))
-	router := gin.Default()
+	router := newTestRouter(t)
 	router.GET("/test", federationDiscoveryHandler)
 
 	tests := []struct {
@@ -157,7 +156,7 @@ func TestFederationDiscoveryHandler(t *testing.T) {
 func TestOidcDiscoveryHandler(t *testing.T) {
 	setGinTestMode()
 	t.Cleanup(test_utils.SetupTestLogging(t))
-	router := gin.Default()
+	router := newTestRouter(t)
 	server_utils.RegisterOIDCAPI(router.Group("/test"), true)
 
 	tests := []struct {

@@ -31,6 +31,31 @@ import (
 	"github.com/pelicanplatform/pelican/test_utils"
 )
 
+// TestResetStateLooksUpDirectorNameAgain verifies that ResetState drops the
+// cached director name. The federation tests in package director_test run
+// after every test in this package and call ResetState when they start;
+// before it cleared the name, a test here that looked the name up without
+// Server.ExternalWebUrl left them a cached error, and their directors
+// stopped forwarding ads to peer directors.
+func TestResetStateLooksUpDirectorNameAgain(t *testing.T) {
+	config.ResetConfig()
+	t.Cleanup(config.ResetConfig)
+	ResetState()
+	t.Cleanup(ResetState)
+
+	_, err := getMyName(context.Background())
+	require.Error(t, err, "without Server.ExternalWebUrl the director has no name")
+
+	require.NoError(t, param.Server_ExternalWebUrl.Set("https://director.example.com:8444"))
+	_, err = getMyName(context.Background())
+	require.Error(t, err, "the failed lookup is cached until ResetState")
+
+	ResetState()
+	name, err := getMyName(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "director.example.com:8444", name)
+}
+
 // TestSendMyAdInsertsIntoDirectorAds verifies that sendMyAd inserts the
 // local director's own entry into directorAds without requiring a gossip
 // round-trip from a peer.
@@ -41,11 +66,12 @@ func TestSendMyAdInsertsIntoDirectorAds(t *testing.T) {
 	const selfName = "test-self-director"
 	require.NoError(t, param.Server_ExternalWebUrl.Set("http://self.example.com"))
 
-	setupForwardingState(t)
-	directorName = selfName
-
+	// ResetState clears the director's name, so call it before pinning one.
 	ResetState()
 	t.Cleanup(ResetState)
+
+	setupForwardingState(t)
+	directorName = selfName
 
 	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
 	// Cancel and wait for the ad-forwarding goroutines to exit before the test
@@ -78,11 +104,12 @@ func TestListDirectorsReturnsSelfAfterPeerExpires(t *testing.T) {
 	const selfName = "test-self-director"
 	require.NoError(t, param.Server_ExternalWebUrl.Set("http://self.example.com"))
 
-	setupForwardingState(t)
-	directorName = selfName
-
+	// ResetState clears the director's name, so call it before pinning one.
 	ResetState()
 	t.Cleanup(ResetState)
+
+	setupForwardingState(t)
+	directorName = selfName
 
 	// Register a peer with a very short TTL to simulate it expiring.
 	makeTestDirector(t, "peer-director", 1*time.Millisecond)

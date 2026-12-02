@@ -50,6 +50,7 @@ func registryMockup(ctx context.Context, t *testing.T, testName string) *httptes
 	// Set up a server to use for testing
 	gin.SetMode(gin.TestMode)
 	engine := gin.Default()
+	engine.Use(test_utils.FailOnSecondResponse(t))
 	svr := httptest.NewServer(engine)
 
 	fedInfo := pelican_url.FederationDiscovery{RegistryEndpoint: svr.URL}

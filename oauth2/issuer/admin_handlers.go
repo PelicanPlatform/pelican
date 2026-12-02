@@ -222,6 +222,18 @@ func handleAdminCreateClient(provider *OIDCProvider) gin.HandlerFunc {
 
 		log.Infof("Embedded issuer admin: created client %s with grant_types=%v", clientID, req.GrantTypes)
 
+		// The creation time is assigned when the row is written, so read it
+		// back to report the same value the list and get endpoints return.
+		// The client exists either way, and the plaintext secret is shown only
+		// in this response, so a failed read leaves created_at empty rather
+		// than failing the request.
+		var createdAt string
+		if detail, err := provider.Storage().GetClientDetail(ctx, clientID); err != nil {
+			log.WithError(err).Warnf("Embedded issuer admin: failed to read back created client %s", clientID)
+		} else {
+			createdAt = detail.CreatedAt
+		}
+
 		resp := AdminCreateClientResponse{
 			AdminClientResponse: AdminClientResponse{
 				ClientID:      clientID,
@@ -230,6 +242,7 @@ func handleAdminCreateClient(provider *OIDCProvider) gin.HandlerFunc {
 				ResponseTypes: req.ResponseTypes,
 				Scopes:        req.Scopes,
 				Public:        req.Public,
+				CreatedAt:     createdAt,
 			},
 			ClientSecret: clientSecret,
 		}
