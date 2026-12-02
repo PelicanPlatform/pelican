@@ -19,6 +19,7 @@
 package director
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -46,15 +47,62 @@ func requireSimpleResp(t *testing.T, w *httptest.ResponseRecorder, code int, sta
 	assert.Equal(t, string(want), w.Body.String())
 }
 
-// An ad whose broker URL does not parse must be rejected with 400 alone. The
-// handler used to carry on past the error and dereference the nil URL; the
-// panic unwound through the handler chain and Gin's recovery tried to send a
-// 500 on top of the 400 already sent.
-func TestFinishRegisterServeAdRejectsBadBrokerURL(t *testing.T) {
+func TestBuildServerAd(t *testing.T) {
+	t.Run("valid", func(t *testing.T) {
+		ad := server_structs.OriginAdvertise{
+			ServerBaseAd: server_structs.ServerBaseAd{Name: "good-server"},
+			DataURL:      "https://good-server.example.com:8443",
+			WebURL:       "https://good-server.example.com:8444",
+			BrokerURL:    "https://broker.example.com",
+			StorageType:  server_structs.OriginStorageS3,
+		}
+		sAd, err := buildServerAd(&ad, server_structs.OriginType)
+		require.NoError(t, err)
+		assert.Equal(t, "good-server", sAd.Name)
+		assert.Equal(t, "good-server.example.com:8443", sAd.URL.Host)
+		assert.Equal(t, "good-server.example.com:8444", sAd.WebURL.Host)
+		assert.Equal(t, "broker.example.com", sAd.BrokerURL.Host)
+		assert.Equal(t, server_structs.OriginType.String(), sAd.Type)
+		assert.True(t, sAd.DisableDirectorTest, "a non-POSIX origin cannot run the director test")
+		assert.False(t, ad.DisableDirectorTest, "buildServerAd must not modify the advertisement")
+	})
+
+	invalid := []struct {
+		name string
+		ad   server_structs.OriginAdvertise
+		msg  string
+	}{
+		{"data URL", server_structs.OriginAdvertise{DataURL: "://no-scheme"},
+			"Invalid Cache registration. Cache.URL ://no-scheme is not a valid URL"},
+		{"web URL", server_structs.OriginAdvertise{DataURL: "https://a.example.com", WebURL: "://no-scheme"},
+			"Invalid Server.ExternalWebUrl registration. Cache ://no-scheme is not a valid URL"},
+		// The handlers used to carry on past this error and dereference the
+		// nil broker URL.
+		{"broker URL", server_structs.OriginAdvertise{DataURL: "https://a.example.com", BrokerURL: "https://[::1"},
+			"Invalid Cache registration. BrokerURL https://[::1 is not a valid URL"},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid "+tc.name, func(t *testing.T) {
+			_, err := buildServerAd(&tc.ad, server_structs.CacheType)
+			require.Error(t, err)
+			assert.Equal(t, tc.msg, err.Error())
+		})
+	}
+}
+
+// A forwarded origin/cache ad gets one answer: "Ad OK" when it is recorded,
+// or a 400 when it is invalid, in which case it is not recorded.
+func TestForwardedServiceAdSendsOneResponse(t *testing.T) {
 	setGinTestMode()
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	serverAds.DeleteAll()
 	t.Cleanup(serverAds.DeleteAll)
+	// A recorded ad is forwarded to peer directors, which needs this
+	// director's name. ResetState clears the peers, so nothing is sent.
+	ResetState()
+	t.Cleanup(ResetState)
+	setupForwardingState(t)
+	directorName = "test-director"
 
 	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
 	t.Cleanup(func() {
@@ -62,26 +110,49 @@ func TestFinishRegisterServeAdRejectsBadBrokerURL(t *testing.T) {
 		require.NoError(t, egrp.Wait())
 	})
 
-	for _, sType := range []server_structs.ServerType{server_structs.OriginType, server_structs.CacheType} {
-		t.Run(sType.String(), func(t *testing.T) {
-			ad := server_structs.OriginAdvertise{
-				ServerBaseAd: server_structs.ServerBaseAd{Name: "bad-broker-server"},
-				DataURL:      "https://bad-broker-server.example.com:8443",
-				BrokerURL:    "https://[::1",
-			}
-			router := gin.New()
-			// Recovery, as on the real engine, turns a panic into a 500.
-			router.Use(test_utils.FailOnSecondResponse(t), gin.Recovery())
-			router.POST("/register", func(gctx *gin.Context) {
-				finishRegisterServeAd(ctx, gctx, &ad, sType)
-			})
+	router := gin.New()
+	// Recovery, as on the real engine, turns a panic into a 500.
+	router.Use(test_utils.FailOnSecondResponse(t), gin.Recovery())
+	router.POST("/registerDirector", func(gctx *gin.Context) { handleForwardedAd(ctx, egrp, gctx) })
 
-			w := httptest.NewRecorder()
-			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/register", nil))
-
-			requireSimpleResp(t, w, http.StatusBadRequest, server_structs.RespFailed,
-				"Invalid "+sType.String()+" registration. BrokerURL https://[::1 is not a valid URL")
-			assert.Empty(t, getServerAdsSnapshot(), "an ad with an invalid broker URL must not be recorded")
-		})
+	post := func(t *testing.T, ad server_structs.OriginAdvertise) *httptest.ResponseRecorder {
+		body, err := json.Marshal(forwardAd{AdType: server_structs.OriginType.String(), ServiceAd: &ad})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/registerDirector", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
 	}
+
+	t.Run("invalid-data-url", func(t *testing.T) {
+		w := post(t, server_structs.OriginAdvertise{
+			ServerBaseAd: server_structs.ServerBaseAd{Name: "forwarded-origin"},
+			DataURL:      "://no-scheme",
+		})
+		requireSimpleResp(t, w, http.StatusBadRequest, server_structs.RespFailed,
+			"Invalid Origin registration. Origin.URL ://no-scheme is not a valid URL")
+		assert.Empty(t, getServerAdsSnapshot())
+	})
+
+	t.Run("invalid-broker-url", func(t *testing.T) {
+		w := post(t, server_structs.OriginAdvertise{
+			ServerBaseAd: server_structs.ServerBaseAd{Name: "forwarded-origin"},
+			DataURL:      "https://forwarded-origin.example.com:8443",
+			BrokerURL:    "https://[::1",
+		})
+		requireSimpleResp(t, w, http.StatusBadRequest, server_structs.RespFailed,
+			"Invalid Origin registration. BrokerURL https://[::1 is not a valid URL")
+		assert.Empty(t, getServerAdsSnapshot())
+	})
+
+	t.Run("valid-ad", func(t *testing.T) {
+		w := post(t, server_structs.OriginAdvertise{
+			ServerBaseAd: server_structs.ServerBaseAd{Name: "forwarded-origin"},
+			DataURL:      "https://forwarded-origin.example.com:8443",
+			WebURL:       "https://forwarded-origin.example.com:8444",
+		})
+		requireSimpleResp(t, w, http.StatusOK, server_structs.RespOK, "Ad OK")
+		assert.Len(t, getServerAdsSnapshot(), 1)
+	})
 }

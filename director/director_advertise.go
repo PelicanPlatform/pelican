@@ -180,8 +180,15 @@ func registerDirectorAd(appCtx context.Context, egrp *errgroup.Group, ctx *gin.C
 		return
 	}
 
+	handleForwardedAd(appCtx, egrp, ctx)
+}
+
+// handleForwardedAd records an ad that a peer director forwarded and answers
+// the request. The caller must already have verified the peer's director
+// advertise token.
+func handleForwardedAd(appCtx context.Context, egrp *errgroup.Group, ctx *gin.Context) {
 	fAd := forwardAd{}
-	if err = ctx.MustBindWith(&fAd, binding.JSON); err != nil {
+	if err := ctx.MustBindWith(&fAd, binding.JSON); err != nil {
 		log.Errorln("Failed to bind JSON:", err)
 		return
 	}
@@ -196,7 +203,8 @@ func registerDirectorAd(appCtx context.Context, egrp *errgroup.Group, ctx *gin.C
 		fAd.ServiceAd.Expiration = CorrectTimeSkew(fAd.Now, fAd.ServiceAd.Expiration, now)
 	}
 
-	if fAd.AdType == server_structs.DirectorType.String() {
+	switch fAd.AdType {
+	case server_structs.DirectorType.String():
 		if directorAd.Name != "" {
 			func() {
 				directorAdMutex.Lock()
@@ -204,7 +212,8 @@ func registerDirectorAd(appCtx context.Context, egrp *errgroup.Group, ctx *gin.C
 				updateInternalDirectorCache(ctx, egrp, directorAd)
 			}()
 		}
-	} else if fAd.AdType == server_structs.CacheType.String() || fAd.AdType == server_structs.OriginType.String() {
+
+	case server_structs.CacheType.String(), server_structs.OriginType.String():
 		if fAd.ServiceAd == nil {
 			log.Debugln("Received registration of type", fAd.AdType, "with missing service ad")
 			ctx.AbortWithStatusJSON(http.StatusBadRequest, server_structs.SimpleApiResp{
@@ -217,14 +226,18 @@ func registerDirectorAd(appCtx context.Context, egrp *errgroup.Group, ctx *gin.C
 		if fAd.AdType == server_structs.OriginType.String() {
 			sType = server_structs.OriginType
 		}
-		finishRegisterServeAd(appCtx, ctx, fAd.ServiceAd, sType)
-		if ctx.IsAborted() {
+		sAd, err := buildServerAd(fAd.ServiceAd, sType)
+		if err != nil {
+			ctx.AbortWithStatusJSON(http.StatusBadRequest, server_structs.SimpleApiResp{
+				Status: server_structs.RespFailed,
+				Msg:    err.Error(),
+			})
 			return
 		}
-
+		recordAd(appCtx, sAd, &fAd.ServiceAd.Namespaces)
 		forwardServiceAd(appCtx, fAd.ServiceAd, sType, fAd.SeenBy)
 
-	} else {
+	default:
 		log.Debugln("Received registration of unrecognized type", fAd.AdType)
 		ctx.AbortWithStatusJSON(http.StatusBadRequest, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -232,6 +245,7 @@ func registerDirectorAd(appCtx context.Context, egrp *errgroup.Group, ctx *gin.C
 		})
 		return
 	}
+
 	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
 		Status: server_structs.RespOK,
 		Msg:    "Ad OK",
