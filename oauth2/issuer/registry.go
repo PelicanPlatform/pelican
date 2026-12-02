@@ -85,9 +85,6 @@ func (r *ProviderRegistry) First() *OIDCProvider {
 	return nil
 }
 
-// namespaceContextKey is the gin context key for the resolved namespace.
-const namespaceContextKey = "issuerNamespace"
-
 // providerContextKey is the gin context key for the resolved OIDCProvider.
 const providerContextKey = "issuerProvider"
 
@@ -120,7 +117,6 @@ func namespaceMiddleware(registry *ProviderRegistry) gin.HandlerFunc {
 			return
 		}
 
-		ctx.Set(namespaceContextKey, provider.Namespace)
 		ctx.Set(providerContextKey, provider)
 		ctx.Set(registryContextKey, registry)
 		ctx.Next()
@@ -158,11 +154,6 @@ func GetProvider(ctx *gin.Context) *OIDCProvider {
 	return v.(*OIDCProvider)
 }
 
-// GetNamespace extracts the resolved namespace from the Gin context.
-func GetNamespace(ctx *gin.Context) string {
-	return ctx.GetString(namespaceContextKey)
-}
-
 // GetRegistry extracts the ProviderRegistry from the Gin context.
 func GetRegistry(ctx *gin.Context) *ProviderRegistry {
 	v, _ := ctx.Get(registryContextKey)
@@ -170,16 +161,4 @@ func GetRegistry(ctx *gin.Context) *ProviderRegistry {
 		return nil
 	}
 	return v.(*ProviderRegistry)
-}
-
-// ActionSuffix returns the portion of the wildcard path after the namespace
-// prefix. For example, if namespace is "/data/analysis" and the wildcard is
-// "/data/analysis/token", the action is "/token".
-func ActionSuffix(ctx *gin.Context) string {
-	ns := GetNamespace(ctx)
-	full := ctx.Param("path")
-	if ns == "" || full == "" {
-		return full
-	}
-	return strings.TrimPrefix(full, ns)
 }

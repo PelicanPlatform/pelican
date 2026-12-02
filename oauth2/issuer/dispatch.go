@@ -221,6 +221,28 @@ func (sr *subRouter) handle(ctx *gin.Context) {
 	route.handler(ctx)
 }
 
+// issuerRouter serves the OIDC endpoints under /api/v1.0/issuer/ns/*path.
+var issuerRouter = mustSubRouter([]subRoute{
+	{http.MethodGet, strings.TrimPrefix(oidcDiscoverySuffix, "/"), handleIssuerDiscovery},
+	{http.MethodPost, strings.TrimPrefix(oidcDiscoverySuffix, "/"), handleIssuerDiscovery},
+	{http.MethodGet, strings.TrimPrefix(oidcJWKSSuffix, "/"), handleNamespaceJWKS},
+	{http.MethodPost, "token", handleToken},
+	{http.MethodGet, "authorize", handleAuthorize},
+	{http.MethodPost, "authorize", handleAuthorize},
+	{http.MethodPost, "device_authorization", handleDeviceAuthorization},
+	{http.MethodGet, "device", handleDeviceVerify},
+	{http.MethodPost, "device", handleDeviceVerifySubmit},
+	{http.MethodGet, "userinfo", handleUserInfo},
+	{http.MethodPost, "revoke", handleRevoke},
+	{http.MethodPost, "introspect", handleIntrospect},
+	// RFC 7591 dynamic client registration and RFC 7592 client
+	// configuration.
+	{http.MethodPost, "oidc-cm", handleDynamicClientRegistration},
+	{http.MethodGet, "oidc-cm/{clientId...}", handleClientConfigurationRead},
+	{http.MethodPut, "oidc-cm/{clientId...}", handleClientConfigurationUpdate},
+	{http.MethodDelete, "oidc-cm/{clientId...}", handleClientConfigurationDelete},
+})
+
 // adminRouter serves the admin client-management endpoints under
 // /api/v1.0/issuer/admin/ns/*path.
 var adminRouter = mustSubRouter([]subRoute{

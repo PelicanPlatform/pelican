@@ -112,12 +112,9 @@ func RegisterRoutesWithMiddleware(engine *gin.Engine, registry *ProviderRegistry
 	{
 		// Gin's wildcard parameter captures everything after /ns, e.g.
 		// "/data/analysis/token" → *path="/data/analysis/token".
-		// namespaceMiddleware resolves the provider; the dispatch handler
-		// routes to the correct action based on the suffix.
-		issuerGroup.POST("/*path", handleDispatch)
-		issuerGroup.GET("/*path", handleDispatch)
-		issuerGroup.PUT("/*path", handleDispatchPut)
-		issuerGroup.DELETE("/*path", handleDispatchDelete)
+		// namespaceMiddleware resolves the provider; issuerRouter routes
+		// the rest of the path ("token") to its endpoint.
+		issuerRouter.mount(issuerGroup)
 		// Register OPTIONS so browser CORS preflights are routed through the
 		// group middleware; corsMiddleware answers them and aborts before this
 		// handler runs.
@@ -130,95 +127,11 @@ func RegisterRoutesWithMiddleware(engine *gin.Engine, registry *ProviderRegistry
 // authorization) is applied through Gin's native route-group mechanism
 // rather than being invoked manually inside the dispatch handler.
 //
-// URL scheme: /api/v1.0/issuer/admin/ns/<namespace>/clients[/<client ID>]
+// URL scheme: /api/v1.0/issuer/admin/ns/<namespace>/clients[/<client ID>];
+// adminRouter lists the endpoints.
 func RegisterAdminRoutes(engine *gin.Engine, registry *ProviderRegistry, middleware ...gin.HandlerFunc) {
 	allMiddleware := append([]gin.HandlerFunc{namespaceMiddleware(registry)}, middleware...)
 	adminRouter.mount(engine.Group("/api/v1.0/issuer/admin/ns", allMiddleware...))
-}
-
-// handleDispatch is the catch-all handler for GET and POST requests.
-// It determines the action from the URL suffix after the namespace prefix.
-func handleDispatch(ctx *gin.Context) {
-	provider := GetProvider(ctx)
-	if provider == nil {
-		ctx.JSON(http.StatusNotFound, gin.H{"error": "no provider"})
-		return
-	}
-
-	action := ActionSuffix(ctx)
-	// Normalize: strip leading slash
-	action = strings.TrimPrefix(action, "/")
-
-	switch {
-	case action == "token" && ctx.Request.Method == http.MethodPost:
-		handleToken(provider)(ctx)
-	case action == "authorize":
-		handleAuthorize(provider)(ctx)
-	case action == "device_authorization" && ctx.Request.Method == http.MethodPost:
-		handleDeviceAuthorization(provider)(ctx)
-	case action == "device" && ctx.Request.Method == http.MethodGet:
-		handleDeviceVerify(provider)(ctx)
-	case action == "device" && ctx.Request.Method == http.MethodPost:
-		handleDeviceVerifySubmit(provider)(ctx)
-	case action == "userinfo" && ctx.Request.Method == http.MethodGet:
-		handleUserInfo(provider)(ctx)
-	case action == "revoke" && ctx.Request.Method == http.MethodPost:
-		handleRevoke(provider)(ctx)
-	case action == "introspect" && ctx.Request.Method == http.MethodPost:
-		handleIntrospect(provider)(ctx)
-	case action == "oidc-cm" && ctx.Request.Method == http.MethodPost:
-		handleDynamicClientRegistration(provider)(ctx)
-	case strings.HasPrefix(action, "oidc-cm/") && ctx.Request.Method == http.MethodGet:
-		clientID := strings.TrimPrefix(action, "oidc-cm/")
-		ctx.Params = append(ctx.Params, gin.Param{Key: "id", Value: clientID})
-		handleClientConfigurationRead(provider)(ctx)
-	case action == strings.TrimPrefix(oidcJWKSSuffix, "/") && ctx.Request.Method == http.MethodGet:
-		handleNamespaceJWKS(provider)(ctx)
-	case action == strings.TrimPrefix(oidcDiscoverySuffix, "/"):
-		handleIssuerDiscovery(provider)(ctx)
-	default:
-		ctx.JSON(http.StatusNotFound, gin.H{"error": "not_found"})
-	}
-}
-
-// handleDispatchPut handles PUT requests for the namespace dispatch.
-func handleDispatchPut(ctx *gin.Context) {
-	provider := GetProvider(ctx)
-	if provider == nil {
-		ctx.JSON(http.StatusNotFound, gin.H{"error": "no provider"})
-		return
-	}
-
-	action := strings.TrimPrefix(ActionSuffix(ctx), "/")
-
-	switch {
-	case strings.HasPrefix(action, "oidc-cm/"):
-		clientID := strings.TrimPrefix(action, "oidc-cm/")
-		ctx.Params = append(ctx.Params, gin.Param{Key: "id", Value: clientID})
-		handleClientConfigurationUpdate(provider)(ctx)
-	default:
-		ctx.JSON(http.StatusNotFound, gin.H{"error": "not_found"})
-	}
-}
-
-// handleDispatchDelete handles DELETE requests for the namespace dispatch.
-func handleDispatchDelete(ctx *gin.Context) {
-	provider := GetProvider(ctx)
-	if provider == nil {
-		ctx.JSON(http.StatusNotFound, gin.H{"error": "no provider"})
-		return
-	}
-
-	action := strings.TrimPrefix(ActionSuffix(ctx), "/")
-
-	switch {
-	case strings.HasPrefix(action, "oidc-cm/"):
-		clientID := strings.TrimPrefix(action, "oidc-cm/")
-		ctx.Params = append(ctx.Params, gin.Param{Key: "id", Value: clientID})
-		handleClientConfigurationDelete(provider)(ctx)
-	default:
-		ctx.JSON(http.StatusNotFound, gin.H{"error": "not_found"})
-	}
 }
 
 // NamespaceJWKS returns the public key set this provider's JWKS endpoint
@@ -271,144 +184,141 @@ func (p *OIDCProvider) NamespaceJWKS() (jwk.Set, error) {
 // handleNamespaceJWKS serves the public-key JWKS for a per-namespace
 // issuer endpoint; see OIDCProvider.NamespaceJWKS for what it contains and
 // how its failures are reported.
-func handleNamespaceJWKS(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		key, err := provider.NamespaceJWKS()
-		if err != nil {
-			ctx.AbortWithStatusJSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-				Status: server_structs.RespFailed,
-				Msg:    "Failed to load public key",
-			})
-			return
-		}
-		// This endpoint is what the per-namespace discovery document advertises
-		// as its jwks_uri, so a browser-based OIDC client fetches it right
-		// after reading discovery. The key material is public, so any origin
-		// may read it, matching the discovery action above and the server-level
-		// JWKS endpoint in server_utils/oidc.go. Without this, those clients
-		// fail on the fetch that follows discovery. Set here rather than in
-		// corsMiddleware so only the genuinely-dispatched JWKS action gets the
-		// wildcard: a credentialed endpoint can be reached via a URL that also
-		// ends in this suffix (e.g. a client-configuration read for an id
-		// ending in ".well-known/issuer.jwks").
-		ctx.Header("Access-Control-Allow-Origin", "*")
-
-		// NamespaceJWKS already returns public keys, and this is a
-		// machine-facing endpoint, so serve the body inline.
-		server_utils.WriteJWKS(ctx, key)
+func handleNamespaceJWKS(ctx *gin.Context) {
+	provider := GetProvider(ctx)
+	key, err := provider.NamespaceJWKS()
+	if err != nil {
+		ctx.AbortWithStatusJSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "Failed to load public key",
+		})
+		return
 	}
+	// This endpoint is what the per-namespace discovery document advertises
+	// as its jwks_uri, so a browser-based OIDC client fetches it right
+	// after reading discovery. The key material is public, so any origin
+	// may read it, matching the discovery action above and the server-level
+	// JWKS endpoint in server_utils/oidc.go. Without this, those clients
+	// fail on the fetch that follows discovery. Set here rather than in
+	// corsMiddleware so only the genuinely-dispatched JWKS action gets the
+	// wildcard: a credentialed endpoint can be reached via a URL that also
+	// ends in this suffix (e.g. a client-configuration read for an id
+	// ending in ".well-known/issuer.jwks").
+	ctx.Header("Access-Control-Allow-Origin", "*")
+
+	// NamespaceJWKS already returns public keys, and this is a
+	// machine-facing endpoint, so serve the body inline.
+	server_utils.WriteJWKS(ctx, key)
 }
 
 // handleIssuerDiscovery returns the OIDC discovery document scoped to the issuer
 // prefix so that the health-check in launcher.go works identically for both
 // OA4MP and the embedded issuer.
-func handleIssuerDiscovery(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		issuerURL := provider.Issuer()
-		serviceURI := ServiceURIForNamespace(IssuerURL(), provider.Namespace)
+func handleIssuerDiscovery(ctx *gin.Context) {
+	provider := GetProvider(ctx)
+	issuerURL := provider.Issuer()
+	serviceURI := ServiceURIForNamespace(IssuerURL(), provider.Namespace)
 
-		// The discovery document is public, non-sensitive metadata, so any
-		// browser origin may read it (matching the server-level discovery
-		// endpoint in server_utils/oidc.go). This is set here rather than in
-		// corsMiddleware so that only the genuinely-dispatched discovery
-		// action gets the wildcard -- other credentialed endpoints can be
-		// reached via URLs that also end in the discovery suffix (e.g. a
-		// client-configuration read for an id ending in ".well-known/...").
-		ctx.Header("Access-Control-Allow-Origin", "*")
+	// The discovery document is public, non-sensitive metadata, so any
+	// browser origin may read it (matching the server-level discovery
+	// endpoint in server_utils/oidc.go). This is set here rather than in
+	// corsMiddleware so that only the genuinely-dispatched discovery
+	// action gets the wildcard -- other credentialed endpoints can be
+	// reached via URLs that also end in the discovery suffix (e.g. a
+	// client-configuration read for an id ending in ".well-known/...").
+	ctx.Header("Access-Control-Allow-Origin", "*")
 
-		ctx.JSON(http.StatusOK, gin.H{
-			"issuer":                        issuerURL,
-			"token_endpoint":                serviceURI + "/token",
-			"authorization_endpoint":        serviceURI + "/authorize",
-			"userinfo_endpoint":             serviceURI + "/userinfo",
-			"revocation_endpoint":           serviceURI + "/revoke",
-			"introspection_endpoint":        serviceURI + "/introspect",
-			"device_authorization_endpoint": serviceURI + "/device_authorization",
-			"registration_endpoint":         serviceURI + "/oidc-cm",
-			"jwks_uri":                      serviceURI + oidcJWKSSuffix,
-			"grant_types_supported": []string{
-				"authorization_code",
-				"refresh_token",
-				"urn:ietf:params:oauth:grant-type:device_code",
-				"urn:ietf:params:oauth:grant-type:token-exchange",
-			},
-			"scopes_supported": []string{
-				"openid", "offline_access", "wlcg",
-				"storage.read:/", "storage.modify:/", "storage.create:/",
-			},
-			"token_endpoint_auth_methods_supported": []string{
-				"client_secret_basic", "client_secret_post", "none",
-			},
-			"response_types_supported":              []string{"code"},
-			"subject_types_supported":               []string{"public"},
-			"id_token_signing_alg_values_supported": []string{provider.signingAlgorithm()},
-		})
-	}
+	ctx.JSON(http.StatusOK, gin.H{
+		"issuer":                        issuerURL,
+		"token_endpoint":                serviceURI + "/token",
+		"authorization_endpoint":        serviceURI + "/authorize",
+		"userinfo_endpoint":             serviceURI + "/userinfo",
+		"revocation_endpoint":           serviceURI + "/revoke",
+		"introspection_endpoint":        serviceURI + "/introspect",
+		"device_authorization_endpoint": serviceURI + "/device_authorization",
+		"registration_endpoint":         serviceURI + "/oidc-cm",
+		"jwks_uri":                      serviceURI + oidcJWKSSuffix,
+		"grant_types_supported": []string{
+			"authorization_code",
+			"refresh_token",
+			"urn:ietf:params:oauth:grant-type:device_code",
+			"urn:ietf:params:oauth:grant-type:token-exchange",
+		},
+		"scopes_supported": []string{
+			"openid", "offline_access", "wlcg",
+			"storage.read:/", "storage.modify:/", "storage.create:/",
+		},
+		"token_endpoint_auth_methods_supported": []string{
+			"client_secret_basic", "client_secret_post", "none",
+		},
+		"response_types_supported":              []string{"code"},
+		"subject_types_supported":               []string{"public"},
+		"id_token_signing_alg_values_supported": []string{provider.signingAlgorithm()},
+	})
 }
 
 // handleToken handles the /token endpoint for all grant types:
 // authorization_code, refresh_token, urn:ietf:params:oauth:grant-type:device_code
-func handleToken(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		r := ctx.Request
-		w := ctx.Writer
-		rCtx := r.Context()
+func handleToken(ctx *gin.Context) {
+	provider := GetProvider(ctx)
+	r := ctx.Request
+	w := ctx.Writer
+	rCtx := r.Context()
 
-		grantType := r.FormValue("grant_type")
+	grantType := r.FormValue("grant_type")
 
-		// Handle device code grant type specially
-		if grantType == "urn:ietf:params:oauth:grant-type:device_code" {
-			handleDeviceTokenExchange(ctx, provider)
-			return
-		}
-
-		// Handle RFC 8693 token exchange
-		if grantType == tokenExchangeGrantType {
-			handleTokenExchange(ctx, provider)
-			return
-		}
-
-		// Handle client_credentials as a validity check ("ping").
-		// RFC 7592 does not define this, but it is useful for clients to
-		// verify whether their credentials are still valid.
-		// - Unknown client → 401 invalid_client
-		// - Known client   → 400 unauthorized_client (grant not supported)
-		if grantType == "client_credentials" {
-			handleClientCredentialsPing(ctx, provider)
-			return
-		}
-
-		session := DefaultOIDCSession("", provider.Issuer(), nil, nil)
-
-		ar, err := provider.Provider().NewAccessRequest(rCtx, r, session)
-		if err != nil {
-			log.WithError(err).Warn("Embedded issuer: failed to create access request")
-			provider.Provider().WriteAccessError(rCtx, w, ar, err)
-			return
-		}
-
-		// For refresh token grants, preserve the session claims
-		if grantType == "refresh_token" {
-			for _, scope := range ar.GetGrantedScopes() {
-				ar.GrantScope(scope)
-			}
-		}
-
-		response, err := provider.Provider().NewAccessResponse(rCtx, ar)
-		if err != nil {
-			log.WithError(err).Warn("Embedded issuer: failed to create access response")
-			provider.Provider().WriteAccessError(rCtx, w, ar, err)
-			return
-		}
-
-		// Update last_used_at on refresh so the client doesn't age out
-		// while it is actively refreshing tokens.
-		if grantType == "refresh_token" {
-			_ = provider.storage.TouchClientLastUsed(rCtx, ar.GetClient().GetID())
-		}
-
-		provider.Provider().WriteAccessResponse(rCtx, w, ar, response)
+	// Handle device code grant type specially
+	if grantType == "urn:ietf:params:oauth:grant-type:device_code" {
+		handleDeviceTokenExchange(ctx, provider)
+		return
 	}
+
+	// Handle RFC 8693 token exchange
+	if grantType == tokenExchangeGrantType {
+		handleTokenExchange(ctx, provider)
+		return
+	}
+
+	// Handle client_credentials as a validity check ("ping").
+	// RFC 7592 does not define this, but it is useful for clients to
+	// verify whether their credentials are still valid.
+	// - Unknown client → 401 invalid_client
+	// - Known client   → 400 unauthorized_client (grant not supported)
+	if grantType == "client_credentials" {
+		handleClientCredentialsPing(ctx, provider)
+		return
+	}
+
+	session := DefaultOIDCSession("", provider.Issuer(), nil, nil)
+
+	ar, err := provider.Provider().NewAccessRequest(rCtx, r, session)
+	if err != nil {
+		log.WithError(err).Warn("Embedded issuer: failed to create access request")
+		provider.Provider().WriteAccessError(rCtx, w, ar, err)
+		return
+	}
+
+	// For refresh token grants, preserve the session claims
+	if grantType == "refresh_token" {
+		for _, scope := range ar.GetGrantedScopes() {
+			ar.GrantScope(scope)
+		}
+	}
+
+	response, err := provider.Provider().NewAccessResponse(rCtx, ar)
+	if err != nil {
+		log.WithError(err).Warn("Embedded issuer: failed to create access response")
+		provider.Provider().WriteAccessError(rCtx, w, ar, err)
+		return
+	}
+
+	// Update last_used_at on refresh so the client doesn't age out
+	// while it is actively refreshing tokens.
+	if grantType == "refresh_token" {
+		_ = provider.storage.TouchClientLastUsed(rCtx, ar.GetClient().GetID())
+	}
+
+	provider.Provider().WriteAccessResponse(rCtx, w, ar, response)
 }
 
 // handleClientCredentialsPing handles the client_credentials grant type as a
@@ -470,393 +380,389 @@ func handleClientCredentialsPing(ctx *gin.Context, provider *OIDCProvider) {
 
 // handleAuthorize handles the /authorize endpoint for the authorization code flow.
 // It requires authentication via Pelican's auth middleware (applied at the route level).
-func handleAuthorize(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		user := ctx.GetString("User")
-		userID := ctx.GetString("UserId")
-		groups := ctx.GetStringSlice("Groups")
-		if user == "" {
-			// Not authenticated - redirect to login
-			origPath := ctx.Request.URL.RequestURI()
-			redirUrl := url.URL{
-				Path:     "/view/login",
-				RawQuery: "nextUrl=" + url.QueryEscape(origPath),
-			}
-			ctx.Redirect(http.StatusTemporaryRedirect, redirUrl.String())
-			ctx.Abort()
-			return
+func handleAuthorize(ctx *gin.Context) {
+	provider := GetProvider(ctx)
+	user := ctx.GetString("User")
+	userID := ctx.GetString("UserId")
+	groups := ctx.GetStringSlice("Groups")
+	if user == "" {
+		// Not authenticated - redirect to login
+		origPath := ctx.Request.URL.RequestURI()
+		redirUrl := url.URL{
+			Path:     "/view/login",
+			RawQuery: "nextUrl=" + url.QueryEscape(origPath),
 		}
-
-		r := ctx.Request
-		w := ctx.Writer
-		rCtx := r.Context()
-
-		ar, err := provider.Provider().NewAuthorizeRequest(rCtx, r)
-		if err != nil {
-			log.WithError(err).Debug("Embedded issuer: failed to create authorize request")
-			provider.Provider().WriteAuthorizeError(rCtx, w, ar, err)
-			return
-		}
-
-		// Calculate allowed scopes for this user using per-namespace rules
-		// when available, falling back to the global rules.
-		var allowedScopes []string
-		var matchedGroups []string
-		if len(provider.AuthzRules) > 0 {
-			allowedScopes, matchedGroups = oa4mp.CalculateAllowedScopesWithRules(provider.AuthzRules, user, userID, groups)
-		} else {
-			allowedScopes, matchedGroups = oa4mp.CalculateAllowedScopes(user, userID, groups)
-		}
-		serverDB := database.ServerDatabase
-		if serverDB == nil {
-			serverDB = provider.storage.db
-		}
-		collectionScopes, collectionGroups, colErr := oa4mp.GetUserCollectionScopes(serverDB, user, userID, groups, provider.Namespace)
-		if colErr != nil {
-			log.WithError(colErr).Warn("Embedded issuer: failed to get collection scopes")
-		} else {
-			allowedScopes = append(allowedScopes, collectionScopes...)
-			matchedGroups = oa4mp.MergeGroups(matchedGroups, collectionGroups)
-		}
-
-		// Filter requested scopes to what the user is allowed.
-		// When a requested scope is broader than what's permitted,
-		// substitute in all narrower allowed scopes that fall under it.
-		//
-		// Standard OIDC scopes (openid, offline_access, wlcg, profile,
-		// email) are protocol-level and not governed by the user's data
-		// authorization rules. They bypass the user-authorization check
-		// but are still subject to the client's configured scope list so
-		// that operators can restrict which clients receive them.
-		clientScopes := ar.GetClient().GetScopes()
-		for _, scope := range ar.GetRequestedScopes() {
-			scope = cleanScopePath(scope)
-			var candidates []string
-			switch {
-			case scope == "pelican.transfer":
-				// Authorization-gated, not a free standard scope: granted only
-				// to users permitted to use the transfer API.
-				if transferAccessAllowed(serverDB, userID, groups) {
-					candidates = []string{scope}
-				}
-			case isStandardScope(scope) || scopeAllowed(scope, allowedScopes):
-				candidates = []string{scope}
-			default:
-				candidates = collectNarrowerScopes(scope, allowedScopes)
-			}
-			for _, s := range candidates {
-				if scopeAllowed(s, clientScopes) {
-					ar.GrantScope(s)
-				}
-			}
-		}
-
-		// Grant the WLCG wildcard audience so that caches (and any
-		// other WLCG service) accept the resulting token.
-		ar.GrantAudience(WLCGAudienceAny)
-
-		issuerURL := provider.Issuer()
-		session := DefaultOIDCSession(user, issuerURL, matchedGroups, ar.GetGrantedScopes())
-
-		response, err := provider.Provider().NewAuthorizeResponse(rCtx, ar, session)
-		if err != nil {
-			log.WithError(err).Debug("Embedded issuer: failed to create authorize response")
-			provider.Provider().WriteAuthorizeError(rCtx, w, ar, err)
-			return
-		}
-
-		provider.Provider().WriteAuthorizeResponse(rCtx, w, ar, response)
+		ctx.Redirect(http.StatusTemporaryRedirect, redirUrl.String())
+		ctx.Abort()
+		return
 	}
+
+	r := ctx.Request
+	w := ctx.Writer
+	rCtx := r.Context()
+
+	ar, err := provider.Provider().NewAuthorizeRequest(rCtx, r)
+	if err != nil {
+		log.WithError(err).Debug("Embedded issuer: failed to create authorize request")
+		provider.Provider().WriteAuthorizeError(rCtx, w, ar, err)
+		return
+	}
+
+	// Calculate allowed scopes for this user using per-namespace rules
+	// when available, falling back to the global rules.
+	var allowedScopes []string
+	var matchedGroups []string
+	if len(provider.AuthzRules) > 0 {
+		allowedScopes, matchedGroups = oa4mp.CalculateAllowedScopesWithRules(provider.AuthzRules, user, userID, groups)
+	} else {
+		allowedScopes, matchedGroups = oa4mp.CalculateAllowedScopes(user, userID, groups)
+	}
+	serverDB := database.ServerDatabase
+	if serverDB == nil {
+		serverDB = provider.storage.db
+	}
+	collectionScopes, collectionGroups, colErr := oa4mp.GetUserCollectionScopes(serverDB, user, userID, groups, provider.Namespace)
+	if colErr != nil {
+		log.WithError(colErr).Warn("Embedded issuer: failed to get collection scopes")
+	} else {
+		allowedScopes = append(allowedScopes, collectionScopes...)
+		matchedGroups = oa4mp.MergeGroups(matchedGroups, collectionGroups)
+	}
+
+	// Filter requested scopes to what the user is allowed.
+	// When a requested scope is broader than what's permitted,
+	// substitute in all narrower allowed scopes that fall under it.
+	//
+	// Standard OIDC scopes (openid, offline_access, wlcg, profile,
+	// email) are protocol-level and not governed by the user's data
+	// authorization rules. They bypass the user-authorization check
+	// but are still subject to the client's configured scope list so
+	// that operators can restrict which clients receive them.
+	clientScopes := ar.GetClient().GetScopes()
+	for _, scope := range ar.GetRequestedScopes() {
+		scope = cleanScopePath(scope)
+		var candidates []string
+		switch {
+		case scope == "pelican.transfer":
+			// Authorization-gated, not a free standard scope: granted only
+			// to users permitted to use the transfer API.
+			if transferAccessAllowed(serverDB, userID, groups) {
+				candidates = []string{scope}
+			}
+		case isStandardScope(scope) || scopeAllowed(scope, allowedScopes):
+			candidates = []string{scope}
+		default:
+			candidates = collectNarrowerScopes(scope, allowedScopes)
+		}
+		for _, s := range candidates {
+			if scopeAllowed(s, clientScopes) {
+				ar.GrantScope(s)
+			}
+		}
+	}
+
+	// Grant the WLCG wildcard audience so that caches (and any
+	// other WLCG service) accept the resulting token.
+	ar.GrantAudience(WLCGAudienceAny)
+
+	issuerURL := provider.Issuer()
+	session := DefaultOIDCSession(user, issuerURL, matchedGroups, ar.GetGrantedScopes())
+
+	response, err := provider.Provider().NewAuthorizeResponse(rCtx, ar, session)
+	if err != nil {
+		log.WithError(err).Debug("Embedded issuer: failed to create authorize response")
+		provider.Provider().WriteAuthorizeError(rCtx, w, ar, err)
+		return
+	}
+
+	provider.Provider().WriteAuthorizeResponse(rCtx, w, ar, response)
 }
 
 // handleDeviceAuthorization handles the /device_authorization endpoint (RFC 8628).
-func handleDeviceAuthorization(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		r := ctx.Request
+func handleDeviceAuthorization(ctx *gin.Context) {
+	provider := GetProvider(ctx)
+	r := ctx.Request
 
-		// Authenticate client
-		clientID, clientSecret, hasAuth := r.BasicAuth()
-		if !hasAuth {
-			clientID = r.FormValue("client_id")
-			clientSecret = r.FormValue("client_secret")
-		}
-
-		if clientID == "" {
-			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_client", "error_description": "Client authentication required"})
-			return
-		}
-
-		client, err := provider.Storage().GetClient(ctx, clientID)
-		if err != nil {
-			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_client", "error_description": "Unknown client"})
-			return
-		}
-
-		// Verify client secret (public clients don't need one)
-		dc := client.(*fosite.DefaultClient)
-		if !dc.Public {
-			if err := bcrypt.CompareHashAndPassword(dc.Secret, []byte(clientSecret)); err != nil {
-				ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_client", "error_description": "Invalid client credentials"})
-				return
-			}
-		}
-
-		// Verify client is authorized for the device_code grant type
-		hasDeviceGrant := false
-		for _, gt := range dc.GrantTypes {
-			if gt == "urn:ietf:params:oauth:grant-type:device_code" {
-				hasDeviceGrant = true
-				break
-			}
-		}
-		if !hasDeviceGrant {
-			ctx.JSON(http.StatusBadRequest, gin.H{
-				"error":             "unauthorized_client",
-				"error_description": "This client is not authorized for the device_code grant type",
-			})
-			return
-		}
-
-		// Parse requested scopes
-		scopeStr := r.FormValue("scope")
-		var scopes []string
-		if scopeStr != "" {
-			scopes = strings.Split(scopeStr, " ")
-		}
-
-		resp, err := provider.DeviceCodeHandler.HandleDeviceAuthorizationRequest(ctx, client, scopes)
-		if err != nil {
-			log.WithError(err).Debug("Embedded issuer: device authorization failed")
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error", "error_description": err.Error()})
-			return
-		}
-
-		// Override the verification URIs to point to the Next.js UI page
-		// instead of the API endpoint.
-		baseURL := param.Server_ExternalWebUrl.GetString()
-		viewBase := baseURL + "/view/issuer/device?namespace=" + url.QueryEscape(provider.Namespace)
-		resp.VerificationURI = viewBase
-		resp.VerificationURIComplete = viewBase + "&user_code=" + url.QueryEscape(resp.UserCode)
-
-		ctx.JSON(http.StatusOK, resp)
+	// Authenticate client
+	clientID, clientSecret, hasAuth := r.BasicAuth()
+	if !hasAuth {
+		clientID = r.FormValue("client_id")
+		clientSecret = r.FormValue("client_secret")
 	}
+
+	if clientID == "" {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_client", "error_description": "Client authentication required"})
+		return
+	}
+
+	client, err := provider.Storage().GetClient(ctx, clientID)
+	if err != nil {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_client", "error_description": "Unknown client"})
+		return
+	}
+
+	// Verify client secret (public clients don't need one)
+	dc := client.(*fosite.DefaultClient)
+	if !dc.Public {
+		if err := bcrypt.CompareHashAndPassword(dc.Secret, []byte(clientSecret)); err != nil {
+			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_client", "error_description": "Invalid client credentials"})
+			return
+		}
+	}
+
+	// Verify client is authorized for the device_code grant type
+	hasDeviceGrant := false
+	for _, gt := range dc.GrantTypes {
+		if gt == "urn:ietf:params:oauth:grant-type:device_code" {
+			hasDeviceGrant = true
+			break
+		}
+	}
+	if !hasDeviceGrant {
+		ctx.JSON(http.StatusBadRequest, gin.H{
+			"error":             "unauthorized_client",
+			"error_description": "This client is not authorized for the device_code grant type",
+		})
+		return
+	}
+
+	// Parse requested scopes
+	scopeStr := r.FormValue("scope")
+	var scopes []string
+	if scopeStr != "" {
+		scopes = strings.Split(scopeStr, " ")
+	}
+
+	resp, err := provider.DeviceCodeHandler.HandleDeviceAuthorizationRequest(ctx, client, scopes)
+	if err != nil {
+		log.WithError(err).Debug("Embedded issuer: device authorization failed")
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error", "error_description": err.Error()})
+		return
+	}
+
+	// Override the verification URIs to point to the Next.js UI page
+	// instead of the API endpoint.
+	baseURL := param.Server_ExternalWebUrl.GetString()
+	viewBase := baseURL + "/view/issuer/device?namespace=" + url.QueryEscape(provider.Namespace)
+	resp.VerificationURI = viewBase
+	resp.VerificationURIComplete = viewBase + "&user_code=" + url.QueryEscape(resp.UserCode)
+
+	ctx.JSON(http.StatusOK, resp)
 }
 
 // handleDeviceVerify redirects the browser to the Next.js device verification page.
 // The actual UI is served by the frontend; this API endpoint only generates a
 // CSRF token and redirects.
-func handleDeviceVerify(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		user := ctx.GetString("User")
-		if user == "" {
-			// Redirect to login, but point nextUrl at the Next.js page.
-			viewURL := deviceViewURL(provider.Namespace, ctx.Query("user_code"))
-			redirUrl := url.URL{
-				Path:     "/view/login",
-				RawQuery: "returnURL=" + url.QueryEscape(viewURL),
-			}
-			ctx.Redirect(http.StatusTemporaryRedirect, redirUrl.String())
-			ctx.Abort()
-			return
+func handleDeviceVerify(ctx *gin.Context) {
+	provider := GetProvider(ctx)
+	user := ctx.GetString("User")
+	if user == "" {
+		// Redirect to login, but point nextUrl at the Next.js page.
+		viewURL := deviceViewURL(provider.Namespace, ctx.Query("user_code"))
+		redirUrl := url.URL{
+			Path:     "/view/login",
+			RawQuery: "returnURL=" + url.QueryEscape(viewURL),
 		}
-
-		// Generate CSRF token and set it in a cookie scoped to the API path.
-		csrfToken, err := generateSecureToken(32)
-		if err != nil {
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate CSRF token"})
-			return
-		}
-		ctx.SetCookie("csrf_token", csrfToken, 600, "/api/v1.0/issuer/ns"+provider.Namespace+"/device", "", true, true)
-
-		resp := gin.H{
-			"csrf_token": csrfToken,
-			"namespace":  provider.Namespace,
-		}
-
-		// If user_code is provided, look up the device code session so we
-		// can show the requested scopes and client info on the consent page.
-		if userCode := ctx.Query("user_code"); userCode != "" {
-			userCode = strings.ToUpper(strings.TrimSpace(userCode))
-			if dc, err := provider.Storage().GetDeviceCodeSessionByUserCode(ctx, userCode); err == nil {
-				var scopes []string
-				if jsonErr := json.Unmarshal([]byte(dc.Scopes), &scopes); jsonErr == nil {
-					resp["scopes"] = scopes
-				}
-				resp["client_id"] = dc.ClientID
-				if rec, err := provider.Storage().GetClientRecord(ctx, dc.ClientID); err == nil && rec.ClientName != "" {
-					resp["client_name"] = rec.ClientName
-				}
-			}
-		}
-
-		ctx.JSON(http.StatusOK, resp)
+		ctx.Redirect(http.StatusTemporaryRedirect, redirUrl.String())
+		ctx.Abort()
+		return
 	}
+
+	// Generate CSRF token and set it in a cookie scoped to the API path.
+	csrfToken, err := generateSecureToken(32)
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate CSRF token"})
+		return
+	}
+	ctx.SetCookie("csrf_token", csrfToken, 600, "/api/v1.0/issuer/ns"+provider.Namespace+"/device", "", true, true)
+
+	resp := gin.H{
+		"csrf_token": csrfToken,
+		"namespace":  provider.Namespace,
+	}
+
+	// If user_code is provided, look up the device code session so we
+	// can show the requested scopes and client info on the consent page.
+	if userCode := ctx.Query("user_code"); userCode != "" {
+		userCode = strings.ToUpper(strings.TrimSpace(userCode))
+		if dc, err := provider.Storage().GetDeviceCodeSessionByUserCode(ctx, userCode); err == nil {
+			var scopes []string
+			if jsonErr := json.Unmarshal([]byte(dc.Scopes), &scopes); jsonErr == nil {
+				resp["scopes"] = scopes
+			}
+			resp["client_id"] = dc.ClientID
+			if rec, err := provider.Storage().GetClientRecord(ctx, dc.ClientID); err == nil && rec.ClientName != "" {
+				resp["client_name"] = rec.ClientName
+			}
+		}
+	}
+
+	ctx.JSON(http.StatusOK, resp)
 }
 
 // handleDeviceVerifySubmit processes the device code verification submission (POST).
 // It accepts either form-encoded or JSON request bodies and always returns JSON.
-func handleDeviceVerifySubmit(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		user := ctx.GetString("User")
-		if user == "" {
-			ctx.JSON(http.StatusUnauthorized, gin.H{"status": "error", "error": "Not authenticated"})
-			ctx.Abort()
-			return
-		}
-
-		// Accept CSRF token from form data or JSON body
-		var userCode, action, csrfForm string
-		if strings.Contains(ctx.GetHeader("Content-Type"), "application/json") {
-			var body struct {
-				UserCode  string `json:"user_code"`
-				Action    string `json:"action"`
-				CSRFToken string `json:"csrf_token"`
-			}
-			if err := ctx.ShouldBindJSON(&body); err != nil {
-				ctx.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Invalid request body"})
-				return
-			}
-			userCode = body.UserCode
-			action = body.Action
-			csrfForm = body.CSRFToken
-		} else {
-			userCode = ctx.PostForm("user_code")
-			action = ctx.PostForm("action")
-			csrfForm = ctx.PostForm("csrf_token")
-		}
-
-		// Validate CSRF token
-		csrfCookie, err := ctx.Cookie("csrf_token")
-		if err != nil || csrfCookie == "" || csrfForm == "" || csrfCookie != csrfForm {
-			ctx.JSON(http.StatusForbidden, gin.H{"status": "error", "error": "CSRF validation failed"})
-			return
-		}
-		// Clear the CSRF cookie after validation
-		ctx.SetCookie("csrf_token", "", -1, "/api/v1.0/issuer/ns"+provider.Namespace+"/device", "", true, true)
-
-		userID := ctx.GetString("UserId")
-		groups := ctx.GetStringSlice("Groups")
-
-		if userCode == "" {
-			ctx.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "No user code provided"})
-			return
-		}
-
-		// Normalize user code
-		userCode = strings.ToUpper(strings.TrimSpace(userCode))
-
-		if action == "deny" {
-			if err := provider.Storage().DenyDeviceCodeSession(ctx, userCode); err != nil {
-				log.WithError(err).Warn("Embedded issuer: failed to deny device code")
-			}
-			ctx.JSON(http.StatusOK, gin.H{"status": "denied"})
-			return
-		}
-
-		// Look up the device code
-		dc, err := provider.Storage().GetDeviceCodeSessionByUserCode(ctx, userCode)
-		if err != nil {
-			ctx.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Invalid or expired user code"})
-			return
-		}
-
-		if dc.Status != "pending" {
-			ctx.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "This code has already been used"})
-			return
-		}
-
-		if time.Now().After(dc.ExpiresAt) {
-			ctx.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "This code has expired"})
-			return
-		}
-
-		// For dynamically registered clients, enforce single-user binding.
-		// The first user to approve a device code for this client becomes the
-		// only user who can ever use it.  For statically registered clients
-		// BindClientToUser is a no-op.
-		if err := provider.Storage().BindClientToUser(ctx, dc.ClientID, user); err != nil {
-			log.WithError(err).Warnf("Embedded issuer: user %s cannot use client %s (bound to different user)", user, dc.ClientID)
-			ctx.JSON(http.StatusForbidden, gin.H{"status": "error", "error": "This client is registered to a different user"})
-			return
-		}
-
-		// Calculate allowed scopes using per-namespace rules when available
-		var allowedScopes []string
-		var matchedGroups []string
-		if len(provider.AuthzRules) > 0 {
-			allowedScopes, matchedGroups = oa4mp.CalculateAllowedScopesWithRules(provider.AuthzRules, user, userID, groups)
-		} else {
-			allowedScopes, matchedGroups = oa4mp.CalculateAllowedScopes(user, userID, groups)
-		}
-		serverDB := database.ServerDatabase
-		if serverDB == nil {
-			serverDB = provider.storage.db
-		}
-		collectionScopes, collectionGroups, colErr := oa4mp.GetUserCollectionScopes(serverDB, user, userID, groups, provider.Namespace)
-		if colErr == nil {
-			allowedScopes = append(allowedScopes, collectionScopes...)
-			matchedGroups = oa4mp.MergeGroups(matchedGroups, collectionGroups)
-		}
-
-		// Parse requested scopes from the device code session
-		var requestedScopes []string
-		if err := json.Unmarshal([]byte(dc.Scopes), &requestedScopes); err != nil {
-			requestedScopes = []string{}
-		}
-
-		// Filter scopes — when a requested scope is broader than what's
-		// permitted, substitute in all narrower allowed scopes.
-		// Standard OIDC scopes (openid, offline_access, etc.) bypass
-		// the user-authorization check (they are protocol-level, not
-		// data-access scopes) but are still filtered against the
-		// client's configured scope list in the second pass below.
-		grantedScopes := make([]string, 0)
-		for _, scope := range requestedScopes {
-			scope = cleanScopePath(scope)
-			switch {
-			case scope == "pelican.transfer":
-				// Authorization-gated, not a free standard scope: granted only
-				// to users permitted to use the transfer API.
-				if transferAccessAllowed(serverDB, userID, groups) {
-					grantedScopes = append(grantedScopes, scope)
-				}
-			case isStandardScope(scope) || scopeAllowed(scope, allowedScopes):
-				grantedScopes = append(grantedScopes, scope)
-			default:
-				grantedScopes = append(grantedScopes, collectNarrowerScopes(scope, allowedScopes)...)
-			}
-		}
-
-		// Also enforce the client's configured scope allow-list: a device
-		// client limited to certain scopes must not obtain broader scopes
-		// even if the user's authorization rules would permit them.
-		clientObj, clientErr := provider.Storage().GetClient(ctx, dc.ClientID)
-		if clientErr != nil {
-			log.WithError(clientErr).Warn("Embedded issuer: failed to load client for scope filtering")
-			ctx.JSON(http.StatusInternalServerError, gin.H{"status": "error", "error": "Failed to load client"})
-			return
-		}
-		clientScopes := clientObj.GetScopes()
-		filteredScopes := make([]string, 0, len(grantedScopes))
-		for _, scope := range grantedScopes {
-			if scopeAllowed(scope, clientScopes) {
-				filteredScopes = append(filteredScopes, scope)
-			}
-		}
-		grantedScopes = filteredScopes
-
-		issuerURL := provider.Issuer()
-		session := DefaultOIDCSession(user, issuerURL, matchedGroups, grantedScopes)
-		sessionData, _ := json.Marshal(session)
-
-		if err := provider.Storage().ApproveDeviceCodeSession(ctx, userCode, user, grantedScopes, sessionData); err != nil {
-			log.WithError(err).Warn("Embedded issuer: failed to approve device code")
-			ctx.JSON(http.StatusInternalServerError, gin.H{"status": "error", "error": "Failed to approve device code"})
-			return
-		}
-
-		ctx.JSON(http.StatusOK, gin.H{"status": "approved"})
+func handleDeviceVerifySubmit(ctx *gin.Context) {
+	provider := GetProvider(ctx)
+	user := ctx.GetString("User")
+	if user == "" {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"status": "error", "error": "Not authenticated"})
+		ctx.Abort()
+		return
 	}
+
+	// Accept CSRF token from form data or JSON body
+	var userCode, action, csrfForm string
+	if strings.Contains(ctx.GetHeader("Content-Type"), "application/json") {
+		var body struct {
+			UserCode  string `json:"user_code"`
+			Action    string `json:"action"`
+			CSRFToken string `json:"csrf_token"`
+		}
+		if err := ctx.ShouldBindJSON(&body); err != nil {
+			ctx.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Invalid request body"})
+			return
+		}
+		userCode = body.UserCode
+		action = body.Action
+		csrfForm = body.CSRFToken
+	} else {
+		userCode = ctx.PostForm("user_code")
+		action = ctx.PostForm("action")
+		csrfForm = ctx.PostForm("csrf_token")
+	}
+
+	// Validate CSRF token
+	csrfCookie, err := ctx.Cookie("csrf_token")
+	if err != nil || csrfCookie == "" || csrfForm == "" || csrfCookie != csrfForm {
+		ctx.JSON(http.StatusForbidden, gin.H{"status": "error", "error": "CSRF validation failed"})
+		return
+	}
+	// Clear the CSRF cookie after validation
+	ctx.SetCookie("csrf_token", "", -1, "/api/v1.0/issuer/ns"+provider.Namespace+"/device", "", true, true)
+
+	userID := ctx.GetString("UserId")
+	groups := ctx.GetStringSlice("Groups")
+
+	if userCode == "" {
+		ctx.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "No user code provided"})
+		return
+	}
+
+	// Normalize user code
+	userCode = strings.ToUpper(strings.TrimSpace(userCode))
+
+	if action == "deny" {
+		if err := provider.Storage().DenyDeviceCodeSession(ctx, userCode); err != nil {
+			log.WithError(err).Warn("Embedded issuer: failed to deny device code")
+		}
+		ctx.JSON(http.StatusOK, gin.H{"status": "denied"})
+		return
+	}
+
+	// Look up the device code
+	dc, err := provider.Storage().GetDeviceCodeSessionByUserCode(ctx, userCode)
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Invalid or expired user code"})
+		return
+	}
+
+	if dc.Status != "pending" {
+		ctx.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "This code has already been used"})
+		return
+	}
+
+	if time.Now().After(dc.ExpiresAt) {
+		ctx.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "This code has expired"})
+		return
+	}
+
+	// For dynamically registered clients, enforce single-user binding.
+	// The first user to approve a device code for this client becomes the
+	// only user who can ever use it.  For statically registered clients
+	// BindClientToUser is a no-op.
+	if err := provider.Storage().BindClientToUser(ctx, dc.ClientID, user); err != nil {
+		log.WithError(err).Warnf("Embedded issuer: user %s cannot use client %s (bound to different user)", user, dc.ClientID)
+		ctx.JSON(http.StatusForbidden, gin.H{"status": "error", "error": "This client is registered to a different user"})
+		return
+	}
+
+	// Calculate allowed scopes using per-namespace rules when available
+	var allowedScopes []string
+	var matchedGroups []string
+	if len(provider.AuthzRules) > 0 {
+		allowedScopes, matchedGroups = oa4mp.CalculateAllowedScopesWithRules(provider.AuthzRules, user, userID, groups)
+	} else {
+		allowedScopes, matchedGroups = oa4mp.CalculateAllowedScopes(user, userID, groups)
+	}
+	serverDB := database.ServerDatabase
+	if serverDB == nil {
+		serverDB = provider.storage.db
+	}
+	collectionScopes, collectionGroups, colErr := oa4mp.GetUserCollectionScopes(serverDB, user, userID, groups, provider.Namespace)
+	if colErr == nil {
+		allowedScopes = append(allowedScopes, collectionScopes...)
+		matchedGroups = oa4mp.MergeGroups(matchedGroups, collectionGroups)
+	}
+
+	// Parse requested scopes from the device code session
+	var requestedScopes []string
+	if err := json.Unmarshal([]byte(dc.Scopes), &requestedScopes); err != nil {
+		requestedScopes = []string{}
+	}
+
+	// Filter scopes — when a requested scope is broader than what's
+	// permitted, substitute in all narrower allowed scopes.
+	// Standard OIDC scopes (openid, offline_access, etc.) bypass
+	// the user-authorization check (they are protocol-level, not
+	// data-access scopes) but are still filtered against the
+	// client's configured scope list in the second pass below.
+	grantedScopes := make([]string, 0)
+	for _, scope := range requestedScopes {
+		scope = cleanScopePath(scope)
+		switch {
+		case scope == "pelican.transfer":
+			// Authorization-gated, not a free standard scope: granted only
+			// to users permitted to use the transfer API.
+			if transferAccessAllowed(serverDB, userID, groups) {
+				grantedScopes = append(grantedScopes, scope)
+			}
+		case isStandardScope(scope) || scopeAllowed(scope, allowedScopes):
+			grantedScopes = append(grantedScopes, scope)
+		default:
+			grantedScopes = append(grantedScopes, collectNarrowerScopes(scope, allowedScopes)...)
+		}
+	}
+
+	// Also enforce the client's configured scope allow-list: a device
+	// client limited to certain scopes must not obtain broader scopes
+	// even if the user's authorization rules would permit them.
+	clientObj, clientErr := provider.Storage().GetClient(ctx, dc.ClientID)
+	if clientErr != nil {
+		log.WithError(clientErr).Warn("Embedded issuer: failed to load client for scope filtering")
+		ctx.JSON(http.StatusInternalServerError, gin.H{"status": "error", "error": "Failed to load client"})
+		return
+	}
+	clientScopes := clientObj.GetScopes()
+	filteredScopes := make([]string, 0, len(grantedScopes))
+	for _, scope := range grantedScopes {
+		if scopeAllowed(scope, clientScopes) {
+			filteredScopes = append(filteredScopes, scope)
+		}
+	}
+	grantedScopes = filteredScopes
+
+	issuerURL := provider.Issuer()
+	session := DefaultOIDCSession(user, issuerURL, matchedGroups, grantedScopes)
+	sessionData, _ := json.Marshal(session)
+
+	if err := provider.Storage().ApproveDeviceCodeSession(ctx, userCode, user, grantedScopes, sessionData); err != nil {
+		log.WithError(err).Warn("Embedded issuer: failed to approve device code")
+		ctx.JSON(http.StatusInternalServerError, gin.H{"status": "error", "error": "Failed to approve device code"})
+		return
+	}
+
+	ctx.JSON(http.StatusOK, gin.H{"status": "approved"})
 }
 
 // handleDeviceTokenExchange handles the token exchange for device code grant type.
@@ -1032,77 +938,74 @@ func handleDeviceTokenExchange(ctx *gin.Context, provider *OIDCProvider) {
 }
 
 // handleUserInfo handles the /userinfo endpoint.
-func handleUserInfo(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		r := ctx.Request
-		rCtx := r.Context()
+func handleUserInfo(ctx *gin.Context) {
+	provider := GetProvider(ctx)
+	r := ctx.Request
+	rCtx := r.Context()
 
-		authHeader := r.Header.Get("Authorization")
-		if authHeader == "" {
-			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token"})
-			return
-		}
-
-		parts := strings.SplitN(authHeader, " ", 2)
-		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token"})
-			return
-		}
-
-		token := parts[1]
-		issuerURL := provider.Issuer()
-		session := DefaultOIDCSession("", issuerURL, nil, nil)
-
-		_, ar, err := provider.Provider().IntrospectToken(rCtx, token, fosite.AccessToken, session)
-		if err != nil {
-			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token"})
-			return
-		}
-
-		subject := ar.GetSession().GetSubject()
-		ctx.JSON(http.StatusOK, gin.H{
-			"sub":  subject,
-			"name": subject,
-		})
+	authHeader := r.Header.Get("Authorization")
+	if authHeader == "" {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token"})
+		return
 	}
+
+	parts := strings.SplitN(authHeader, " ", 2)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token"})
+		return
+	}
+
+	token := parts[1]
+	issuerURL := provider.Issuer()
+	session := DefaultOIDCSession("", issuerURL, nil, nil)
+
+	_, ar, err := provider.Provider().IntrospectToken(rCtx, token, fosite.AccessToken, session)
+	if err != nil {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token"})
+		return
+	}
+
+	subject := ar.GetSession().GetSubject()
+	ctx.JSON(http.StatusOK, gin.H{
+		"sub":  subject,
+		"name": subject,
+	})
 }
 
 // handleRevoke handles the /revoke endpoint (RFC 7009).
-func handleRevoke(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		r := ctx.Request
-		w := ctx.Writer
-		rCtx := r.Context()
+func handleRevoke(ctx *gin.Context) {
+	provider := GetProvider(ctx)
+	r := ctx.Request
+	w := ctx.Writer
+	rCtx := r.Context()
 
-		err := provider.Provider().NewRevocationRequest(rCtx, r)
-		if err != nil {
-			provider.Provider().WriteRevocationResponse(rCtx, w, err)
-			return
-		}
-
-		provider.Provider().WriteRevocationResponse(rCtx, w, nil)
+	err := provider.Provider().NewRevocationRequest(rCtx, r)
+	if err != nil {
+		provider.Provider().WriteRevocationResponse(rCtx, w, err)
+		return
 	}
+
+	provider.Provider().WriteRevocationResponse(rCtx, w, nil)
 }
 
 // handleIntrospect handles the /introspect endpoint (RFC 7662).
-func handleIntrospect(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		r := ctx.Request
-		w := ctx.Writer
-		rCtx := r.Context()
+func handleIntrospect(ctx *gin.Context) {
+	provider := GetProvider(ctx)
+	r := ctx.Request
+	w := ctx.Writer
+	rCtx := r.Context()
 
-		issuerURL := provider.Issuer()
-		session := DefaultOIDCSession("", issuerURL, nil, nil)
+	issuerURL := provider.Issuer()
+	session := DefaultOIDCSession("", issuerURL, nil, nil)
 
-		ir, err := provider.Provider().NewIntrospectionRequest(rCtx, r, session)
-		if err != nil {
-			log.WithError(err).Debug("Embedded issuer: introspection failed")
-			provider.Provider().WriteIntrospectionError(rCtx, w, err)
-			return
-		}
-
-		provider.Provider().WriteIntrospectionResponse(rCtx, w, ir)
+	ir, err := provider.Provider().NewIntrospectionRequest(rCtx, r, session)
+	if err != nil {
+		log.WithError(err).Debug("Embedded issuer: introspection failed")
+		provider.Provider().WriteIntrospectionError(rCtx, w, err)
+		return
 	}
+
+	provider.Provider().WriteIntrospectionResponse(rCtx, w, ir)
 }
 
 // isLoopbackURI returns true if the parsed URL points to a loopback address
@@ -1161,145 +1064,144 @@ func validateDynamicRedirectURIs(uris []string) (string, string) {
 //     code approval, preventing use by other users.
 //  4. A background janitor deletes dynamically registered clients that are
 //     never used within a configurable window.
-func handleDynamicClientRegistration(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		// ---- Rate limit ----
-		// Use the shared registry-level rate limiter to prevent attackers
-		// from multiplying the per-IP limit by cycling through namespaces.
-		clientIP := ctx.ClientIP()
-		registry := GetRegistry(ctx)
-		if registry != nil && !registry.RegistrationLimiter.Allow(clientIP) {
-			ctx.JSON(http.StatusTooManyRequests, gin.H{
-				"error":             "rate_limit_exceeded",
-				"error_description": "Too many client registrations from this address; try again later",
-			})
-			return
-		} else if registry == nil && !provider.RegistrationLimiter.Allow(clientIP) {
-			// Fallback to per-provider limiter if registry is not in context
-			ctx.JSON(http.StatusTooManyRequests, gin.H{
-				"error":             "rate_limit_exceeded",
-				"error_description": "Too many client registrations from this address; try again later",
-			})
-			return
-		}
-
-		var req struct {
-			RedirectURIs  []string `json:"redirect_uris"`
-			GrantTypes    []string `json:"grant_types"`
-			ResponseTypes []string `json:"response_types"`
-			ClientName    string   `json:"client_name"`
-			Scope         string   `json:"scope"`
-		}
-
-		if err := ctx.ShouldBindJSON(&req); err != nil {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid_client_metadata"})
-			return
-		}
-
-		if len(req.ClientName) > maxClientNameLen {
-			ctx.JSON(http.StatusBadRequest, gin.H{
-				"error":             "invalid_client_metadata",
-				"error_description": "client_name too long; maximum length is 128 bytes",
-			})
-			return
-		}
-
-		// Validate redirect URIs against server policy.
-		if badURI, reason := validateDynamicRedirectURIs(req.RedirectURIs); badURI != "" {
-			ctx.JSON(http.StatusForbidden, gin.H{
-				"error":             "invalid_redirect_uri",
-				"error_description": reason,
-			})
-			return
-		}
-
-		// Generate client credentials
-		clientID, err := generateSecureToken(16)
-		if err != nil {
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
-			return
-		}
-		clientSecret, err := generateSecureToken(32)
-		if err != nil {
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
-			return
-		}
-
-		hashedSecret, err := bcrypt.GenerateFromPassword([]byte(clientSecret), bcrypt.DefaultCost)
-		if err != nil {
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
-			return
-		}
-
-		// Generate a registration access token (RFC 7592) so the client
-		// can manage its own registration after creation.
-		registrationAccessToken, err := generateSecureToken(32)
-		if err != nil {
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
-			return
-		}
-		hashedRAT, err := bcrypt.GenerateFromPassword([]byte(registrationAccessToken), bcrypt.DefaultCost)
-		if err != nil {
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
-			return
-		}
-
-		// Dynamically registered clients are restricted to the device code
-		// grant (+ refresh) — the minimal set needed for CLI bootstrap.
-		// Callers may request a subset, but we never grant authorization_code.
-		grantTypes := []string{
-			"urn:ietf:params:oauth:grant-type:device_code",
-			"refresh_token",
-		}
-		responseTypes := []string{} // no interactive response types
-
-		// pelican.transfer and the collection.* management scopes are
-		// authorization-gated (transferAccessAllowed / GetUserCollectionScopes
-		// decide at issuance whether the user actually gets them), but they must
-		// appear in the client's scope list so dynamically-registered CLIs — the
-		// transfer CLI and the collections CLI — can carry them: the device-code
-		// grant's client-scope filter strips any scope the client isn't
-		// registered for, even when the user's authorization would grant it.
-		// The collection.* scopes are namespace-agnostic control-plane scopes
-		// (the collections API is gated by the local issuer, not per data export).
-		scopes := []string{"openid", "offline_access", "wlcg", "pelican.transfer",
-			"storage.read:/", "storage.modify:/", "storage.create:/",
-			"collection.read:/", "collection.create:/", "collection.modify:/", "collection.delete:/"}
-
-		client := &fosite.DefaultClient{
-			ID:            clientID,
-			Secret:        hashedSecret,
-			RedirectURIs:  req.RedirectURIs,
-			GrantTypes:    grantTypes,
-			ResponseTypes: responseTypes,
-			Scopes:        scopes,
-			Audience:      fosite.Arguments{WLCGAudienceAny},
-			Public:        false,
-		}
-
-		if err := provider.Storage().CreateDynamicClient(ctx, client, clientIP, hashedRAT, req.ClientName); err != nil {
-			log.WithError(err).Warn("Embedded issuer: failed to register client")
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
-			return
-		}
-
-		// Build the client configuration URI (RFC 7592 §3)
-		serviceURI := ServiceURIForNamespace(IssuerURL(), provider.Namespace)
-		registrationClientURI := serviceURI + "/oidc-cm/" + clientID
-
-		ctx.JSON(http.StatusCreated, gin.H{
-			"client_id":                 clientID,
-			"client_secret":             clientSecret,
-			"client_name":               req.ClientName,
-			"redirect_uris":             req.RedirectURIs,
-			"grant_types":               grantTypes,
-			"response_types":            responseTypes,
-			"scope":                     strings.Join(scopes, " "),
-			"client_secret_expires_at":  0,
-			"registration_access_token": registrationAccessToken,
-			"registration_client_uri":   registrationClientURI,
+func handleDynamicClientRegistration(ctx *gin.Context) {
+	provider := GetProvider(ctx)
+	// ---- Rate limit ----
+	// Use the shared registry-level rate limiter to prevent attackers
+	// from multiplying the per-IP limit by cycling through namespaces.
+	clientIP := ctx.ClientIP()
+	registry := GetRegistry(ctx)
+	if registry != nil && !registry.RegistrationLimiter.Allow(clientIP) {
+		ctx.JSON(http.StatusTooManyRequests, gin.H{
+			"error":             "rate_limit_exceeded",
+			"error_description": "Too many client registrations from this address; try again later",
 		})
+		return
+	} else if registry == nil && !provider.RegistrationLimiter.Allow(clientIP) {
+		// Fallback to per-provider limiter if registry is not in context
+		ctx.JSON(http.StatusTooManyRequests, gin.H{
+			"error":             "rate_limit_exceeded",
+			"error_description": "Too many client registrations from this address; try again later",
+		})
+		return
 	}
+
+	var req struct {
+		RedirectURIs  []string `json:"redirect_uris"`
+		GrantTypes    []string `json:"grant_types"`
+		ResponseTypes []string `json:"response_types"`
+		ClientName    string   `json:"client_name"`
+		Scope         string   `json:"scope"`
+	}
+
+	if err := ctx.ShouldBindJSON(&req); err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid_client_metadata"})
+		return
+	}
+
+	if len(req.ClientName) > maxClientNameLen {
+		ctx.JSON(http.StatusBadRequest, gin.H{
+			"error":             "invalid_client_metadata",
+			"error_description": "client_name too long; maximum length is 128 bytes",
+		})
+		return
+	}
+
+	// Validate redirect URIs against server policy.
+	if badURI, reason := validateDynamicRedirectURIs(req.RedirectURIs); badURI != "" {
+		ctx.JSON(http.StatusForbidden, gin.H{
+			"error":             "invalid_redirect_uri",
+			"error_description": reason,
+		})
+		return
+	}
+
+	// Generate client credentials
+	clientID, err := generateSecureToken(16)
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
+		return
+	}
+	clientSecret, err := generateSecureToken(32)
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
+		return
+	}
+
+	hashedSecret, err := bcrypt.GenerateFromPassword([]byte(clientSecret), bcrypt.DefaultCost)
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
+		return
+	}
+
+	// Generate a registration access token (RFC 7592) so the client
+	// can manage its own registration after creation.
+	registrationAccessToken, err := generateSecureToken(32)
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
+		return
+	}
+	hashedRAT, err := bcrypt.GenerateFromPassword([]byte(registrationAccessToken), bcrypt.DefaultCost)
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
+		return
+	}
+
+	// Dynamically registered clients are restricted to the device code
+	// grant (+ refresh) — the minimal set needed for CLI bootstrap.
+	// Callers may request a subset, but we never grant authorization_code.
+	grantTypes := []string{
+		"urn:ietf:params:oauth:grant-type:device_code",
+		"refresh_token",
+	}
+	responseTypes := []string{} // no interactive response types
+
+	// pelican.transfer and the collection.* management scopes are
+	// authorization-gated (transferAccessAllowed / GetUserCollectionScopes
+	// decide at issuance whether the user actually gets them), but they must
+	// appear in the client's scope list so dynamically-registered CLIs — the
+	// transfer CLI and the collections CLI — can carry them: the device-code
+	// grant's client-scope filter strips any scope the client isn't
+	// registered for, even when the user's authorization would grant it.
+	// The collection.* scopes are namespace-agnostic control-plane scopes
+	// (the collections API is gated by the local issuer, not per data export).
+	scopes := []string{"openid", "offline_access", "wlcg", "pelican.transfer",
+		"storage.read:/", "storage.modify:/", "storage.create:/",
+		"collection.read:/", "collection.create:/", "collection.modify:/", "collection.delete:/"}
+
+	client := &fosite.DefaultClient{
+		ID:            clientID,
+		Secret:        hashedSecret,
+		RedirectURIs:  req.RedirectURIs,
+		GrantTypes:    grantTypes,
+		ResponseTypes: responseTypes,
+		Scopes:        scopes,
+		Audience:      fosite.Arguments{WLCGAudienceAny},
+		Public:        false,
+	}
+
+	if err := provider.Storage().CreateDynamicClient(ctx, client, clientIP, hashedRAT, req.ClientName); err != nil {
+		log.WithError(err).Warn("Embedded issuer: failed to register client")
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
+		return
+	}
+
+	// Build the client configuration URI (RFC 7592 §3)
+	serviceURI := ServiceURIForNamespace(IssuerURL(), provider.Namespace)
+	registrationClientURI := serviceURI + "/oidc-cm/" + clientID
+
+	ctx.JSON(http.StatusCreated, gin.H{
+		"client_id":                 clientID,
+		"client_secret":             clientSecret,
+		"client_name":               req.ClientName,
+		"redirect_uris":             req.RedirectURIs,
+		"grant_types":               grantTypes,
+		"response_types":            responseTypes,
+		"scope":                     strings.Join(scopes, " "),
+		"client_secret_expires_at":  0,
+		"registration_access_token": registrationAccessToken,
+		"registration_client_uri":   registrationClientURI,
+	})
 }
 
 // ---- RFC 7592: Client Configuration Endpoint ----
@@ -1316,168 +1218,165 @@ func extractRegistrationAccessToken(ctx *gin.Context) string {
 // handleClientConfigurationRead implements GET on the client configuration
 // endpoint (RFC 7592 §2.1). The client presents its registration access token
 // and receives its current metadata.
-func handleClientConfigurationRead(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		clientID := ctx.Param("id")
-		rat := extractRegistrationAccessToken(ctx)
-		if rat == "" {
-			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token", "error_description": "Missing registration access token"})
-			return
-		}
-
-		record, err := provider.Storage().ValidateRegistrationAccessToken(ctx, clientID, rat)
-		if err != nil {
-			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token", "error_description": "Invalid registration access token"})
-			return
-		}
-
-		var redirectURIs []string
-		var grantTypes []string
-		var responseTypes []string
-		var scopes []string
-		_ = json.Unmarshal([]byte(record.RedirectURIs), &redirectURIs)
-		_ = json.Unmarshal([]byte(record.GrantTypes), &grantTypes)
-		_ = json.Unmarshal([]byte(record.ResponseTypes), &responseTypes)
-		_ = json.Unmarshal([]byte(record.Scopes), &scopes)
-
-		ctx.JSON(http.StatusOK, gin.H{
-			"client_id":                clientID,
-			"client_name":              record.ClientName,
-			"redirect_uris":            redirectURIs,
-			"grant_types":              grantTypes,
-			"response_types":           responseTypes,
-			"scope":                    strings.Join(scopes, " "),
-			"client_secret_expires_at": 0,
-			"registration_client_uri":  ServiceURIForNamespace(IssuerURL(), provider.Namespace) + "/oidc-cm/" + clientID,
-		})
+func handleClientConfigurationRead(ctx *gin.Context) {
+	provider := GetProvider(ctx)
+	clientID := ctx.Param("clientId")
+	rat := extractRegistrationAccessToken(ctx)
+	if rat == "" {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token", "error_description": "Missing registration access token"})
+		return
 	}
+
+	record, err := provider.Storage().ValidateRegistrationAccessToken(ctx, clientID, rat)
+	if err != nil {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token", "error_description": "Invalid registration access token"})
+		return
+	}
+
+	var redirectURIs []string
+	var grantTypes []string
+	var responseTypes []string
+	var scopes []string
+	_ = json.Unmarshal([]byte(record.RedirectURIs), &redirectURIs)
+	_ = json.Unmarshal([]byte(record.GrantTypes), &grantTypes)
+	_ = json.Unmarshal([]byte(record.ResponseTypes), &responseTypes)
+	_ = json.Unmarshal([]byte(record.Scopes), &scopes)
+
+	ctx.JSON(http.StatusOK, gin.H{
+		"client_id":                clientID,
+		"client_name":              record.ClientName,
+		"redirect_uris":            redirectURIs,
+		"grant_types":              grantTypes,
+		"response_types":           responseTypes,
+		"scope":                    strings.Join(scopes, " "),
+		"client_secret_expires_at": 0,
+		"registration_client_uri":  ServiceURIForNamespace(IssuerURL(), provider.Namespace) + "/oidc-cm/" + clientID,
+	})
 }
 
 // handleClientConfigurationUpdate implements PUT on the client configuration
 // endpoint (RFC 7592 §2.2). Dynamically registered clients can update their
 // redirect_uris and client_name.
-func handleClientConfigurationUpdate(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		clientID := ctx.Param("id")
-		rat := extractRegistrationAccessToken(ctx)
-		if rat == "" {
-			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token", "error_description": "Missing registration access token"})
-			return
-		}
+func handleClientConfigurationUpdate(ctx *gin.Context) {
+	provider := GetProvider(ctx)
+	clientID := ctx.Param("clientId")
+	rat := extractRegistrationAccessToken(ctx)
+	if rat == "" {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token", "error_description": "Missing registration access token"})
+		return
+	}
 
-		record, err := provider.Storage().ValidateRegistrationAccessToken(ctx, clientID, rat)
-		if err != nil {
-			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token", "error_description": "Invalid registration access token"})
-			return
-		}
+	record, err := provider.Storage().ValidateRegistrationAccessToken(ctx, clientID, rat)
+	if err != nil {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token", "error_description": "Invalid registration access token"})
+		return
+	}
 
-		if !record.DynamicallyRegistered {
-			ctx.JSON(http.StatusForbidden, gin.H{"error": "invalid_request", "error_description": "Only dynamically registered clients may be updated via this endpoint"})
-			return
-		}
+	if !record.DynamicallyRegistered {
+		ctx.JSON(http.StatusForbidden, gin.H{"error": "invalid_request", "error_description": "Only dynamically registered clients may be updated via this endpoint"})
+		return
+	}
 
-		var req struct {
-			RedirectURIs *[]string `json:"redirect_uris"`
-			ClientName   *string   `json:"client_name"`
-		}
-		if err := ctx.ShouldBindJSON(&req); err != nil {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid_client_metadata"})
-			return
-		}
+	var req struct {
+		RedirectURIs *[]string `json:"redirect_uris"`
+		ClientName   *string   `json:"client_name"`
+	}
+	if err := ctx.ShouldBindJSON(&req); err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid_client_metadata"})
+		return
+	}
 
-		updates := make(map[string]interface{})
+	updates := make(map[string]interface{})
 
-		if req.ClientName != nil && len(*req.ClientName) > maxClientNameLen {
+	if req.ClientName != nil && len(*req.ClientName) > maxClientNameLen {
+		ctx.JSON(http.StatusBadRequest, gin.H{
+			"error":             "invalid_client_metadata",
+			"error_description": "client_name too long; maximum length is 128 bytes",
+		})
+		return
+	}
+
+	if req.RedirectURIs != nil {
+		if badURI, reason := validateDynamicRedirectURIs(*req.RedirectURIs); badURI != "" {
 			ctx.JSON(http.StatusBadRequest, gin.H{
-				"error":             "invalid_client_metadata",
-				"error_description": "client_name too long; maximum length is 128 bytes",
+				"error":             "invalid_redirect_uri",
+				"error_description": reason,
 			})
 			return
 		}
+		redirectJSON, _ := json.Marshal(*req.RedirectURIs)
+		updates["redirect_uris"] = string(redirectJSON)
+	}
+	if req.ClientName != nil {
+		updates["client_name"] = *req.ClientName
+	}
 
-		if req.RedirectURIs != nil {
-			if badURI, reason := validateDynamicRedirectURIs(*req.RedirectURIs); badURI != "" {
-				ctx.JSON(http.StatusBadRequest, gin.H{
-					"error":             "invalid_redirect_uri",
-					"error_description": reason,
-				})
-				return
-			}
-			redirectJSON, _ := json.Marshal(*req.RedirectURIs)
-			updates["redirect_uris"] = string(redirectJSON)
-		}
-		if req.ClientName != nil {
-			updates["client_name"] = *req.ClientName
-		}
-
-		if len(updates) > 0 {
-			if err := provider.Storage().UpdateDynamicClient(ctx, clientID, updates); err != nil {
-				log.WithError(err).Warn("Embedded issuer: failed to update dynamic client")
-				ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
-				return
-			}
-		}
-
-		// Re-read and return updated metadata
-		updated, err := provider.Storage().GetClientRecord(ctx, clientID)
-		if err != nil {
+	if len(updates) > 0 {
+		if err := provider.Storage().UpdateDynamicClient(ctx, clientID, updates); err != nil {
+			log.WithError(err).Warn("Embedded issuer: failed to update dynamic client")
 			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
 			return
 		}
-
-		var redirectURIs []string
-		var grantTypes []string
-		var responseTypes []string
-		var scopes []string
-		_ = json.Unmarshal([]byte(updated.RedirectURIs), &redirectURIs)
-		_ = json.Unmarshal([]byte(updated.GrantTypes), &grantTypes)
-		_ = json.Unmarshal([]byte(updated.ResponseTypes), &responseTypes)
-		_ = json.Unmarshal([]byte(updated.Scopes), &scopes)
-
-		ctx.JSON(http.StatusOK, gin.H{
-			"client_id":                clientID,
-			"client_name":              updated.ClientName,
-			"redirect_uris":            redirectURIs,
-			"grant_types":              grantTypes,
-			"response_types":           responseTypes,
-			"scope":                    strings.Join(scopes, " "),
-			"client_secret_expires_at": 0,
-			"registration_client_uri":  ServiceURIForNamespace(IssuerURL(), provider.Namespace) + "/oidc-cm/" + clientID,
-		})
 	}
+
+	// Re-read and return updated metadata
+	updated, err := provider.Storage().GetClientRecord(ctx, clientID)
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
+		return
+	}
+
+	var redirectURIs []string
+	var grantTypes []string
+	var responseTypes []string
+	var scopes []string
+	_ = json.Unmarshal([]byte(updated.RedirectURIs), &redirectURIs)
+	_ = json.Unmarshal([]byte(updated.GrantTypes), &grantTypes)
+	_ = json.Unmarshal([]byte(updated.ResponseTypes), &responseTypes)
+	_ = json.Unmarshal([]byte(updated.Scopes), &scopes)
+
+	ctx.JSON(http.StatusOK, gin.H{
+		"client_id":                clientID,
+		"client_name":              updated.ClientName,
+		"redirect_uris":            redirectURIs,
+		"grant_types":              grantTypes,
+		"response_types":           responseTypes,
+		"scope":                    strings.Join(scopes, " "),
+		"client_secret_expires_at": 0,
+		"registration_client_uri":  ServiceURIForNamespace(IssuerURL(), provider.Namespace) + "/oidc-cm/" + clientID,
+	})
 }
 
 // handleClientConfigurationDelete implements DELETE on the client configuration
 // endpoint (RFC 7592 §2.3). A dynamically registered client can delete itself.
-func handleClientConfigurationDelete(provider *OIDCProvider) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		clientID := ctx.Param("id")
-		rat := extractRegistrationAccessToken(ctx)
-		if rat == "" {
-			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token", "error_description": "Missing registration access token"})
-			return
-		}
-
-		record, err := provider.Storage().ValidateRegistrationAccessToken(ctx, clientID, rat)
-		if err != nil {
-			ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token", "error_description": "Invalid registration access token"})
-			return
-		}
-
-		if !record.DynamicallyRegistered {
-			ctx.JSON(http.StatusForbidden, gin.H{"error": "invalid_request", "error_description": "Only dynamically registered clients may be deleted via this endpoint"})
-			return
-		}
-
-		deleted, err := provider.Storage().DeleteClient(ctx, clientID)
-		if err != nil || !deleted {
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
-			return
-		}
-
-		log.Infof("Embedded issuer: client %s deleted via RFC 7592", clientID)
-		ctx.Status(http.StatusNoContent)
+func handleClientConfigurationDelete(ctx *gin.Context) {
+	provider := GetProvider(ctx)
+	clientID := ctx.Param("clientId")
+	rat := extractRegistrationAccessToken(ctx)
+	if rat == "" {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token", "error_description": "Missing registration access token"})
+		return
 	}
+
+	record, err := provider.Storage().ValidateRegistrationAccessToken(ctx, clientID, rat)
+	if err != nil {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_token", "error_description": "Invalid registration access token"})
+		return
+	}
+
+	if !record.DynamicallyRegistered {
+		ctx.JSON(http.StatusForbidden, gin.H{"error": "invalid_request", "error_description": "Only dynamically registered clients may be deleted via this endpoint"})
+		return
+	}
+
+	deleted, err := provider.Storage().DeleteClient(ctx, clientID)
+	if err != nil || !deleted {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
+		return
+	}
+
+	log.Infof("Embedded issuer: client %s deleted via RFC 7592", clientID)
+	ctx.Status(http.StatusNoContent)
 }
 
 // renderDeviceResult renders the appropriate device flow result page.
