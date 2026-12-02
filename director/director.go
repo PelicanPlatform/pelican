@@ -1530,6 +1530,7 @@ func finishRegisterServeAd(engineCtx context.Context, ctx *gin.Context, ad *serv
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Invalid %s registration. BrokerURL %s is not a valid URL", sType, ad.BrokerURL),
 		})
+		return
 	}
 
 	sAd := server_structs.ServerAd{
