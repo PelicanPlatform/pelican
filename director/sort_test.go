@@ -1311,6 +1311,25 @@ func TestOriginlessRedirect(t *testing.T) {
 		assert.Contains(t, err.Error(), "1 of the 1 cache(s) asked denied access to the object")
 	})
 
+	t.Run("a-denial-beside-a-cache-that-does-not-hold-the-object", func(t *testing.T) {
+		// One cache answers 200 with no Age header: it does not hold the object
+		// and would fetch it on demand. The other answers 403. The 200 makes the
+		// presence check count as successful, and the 403 must still be reported
+		// to the client as a denial rather than lost in a "no copy" 404
+		notHolding := newCacheAnswering(t, "not-holding", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "10")
+			w.WriteHeader(http.StatusOK)
+		})
+		seed(gated, notHolding, newDenyingCache(t, "denying"))
+		setRegistry(gated)
+		before := count(metrics.OriginlessDenied)
+
+		_, _, _, err := getSortedAds(request(http.MethodGet, object, map[string]string{"Authorization": "Bearer rejected-by-one-cache"}), uuid.New())
+		require.IsType(t, deniedInOutageErr{}, err)
+		assert.Contains(t, err.Error(), "1 of the 2 cache(s) asked rejected the request's token")
+		assert.Equal(t, before+1, count(metrics.OriginlessDenied))
+	})
+
 	// The test client gets a random coordinate inside the United States, so
 	// a cache placed there is always closer than one at the South Pole
 	t.Run("a-copy-beyond-the-closest-caches-is-found-in-a-second-round", func(t *testing.T) {

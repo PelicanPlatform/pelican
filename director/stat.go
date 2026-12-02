@@ -518,9 +518,31 @@ func (stat *ObjectStat) queryServersForObject(ctx context.Context, objectName st
 		}(adExt)
 	}
 
+	// recordServers lists the servers whose answer was not a success, so the
+	// caller can tell a denial from a missing copy. Every outcome records them:
+	// a query one server satisfied may still have been refused by another.
+	recordServers := func() {
+		serverIssuers := make([]string, len(deniedResult))
+		for idx, dErr := range deniedResult {
+			serverIssuers[idx] = dErr.IssuerUrl
+		}
+		qResult.DeniedServers = serverIssuers
+		serverIssuers = make([]string, len(notFoundResult))
+		for idx, nErr := range notFoundResult {
+			serverIssuers[idx] = nErr.ServerUrl
+		}
+		qResult.NotFoundServers = serverIssuers
+		serverIssuers = make([]string, len(otherErrResult))
+		for idx, oErr := range otherErrResult {
+			serverIssuers[idx] = oErr.ServerUrl
+		}
+		qResult.OtherErrorServers = serverIssuers
+	}
+
 	for {
 		if numTotalReq == len(ads) {
 			maxCancel()
+			recordServers()
 			if len(successResult) == 0 && numFileNotFound > 0 && numFileNotFound >= minReq && numTotalReq == numFileNotFound {
 				// In this case, we had a quorum of origins indicating this object didn't exist, no servers
 				// showing an unknown status (HTTP 500, HTTP 403, etc).  We're fairly sure the object doesn't exist.
@@ -532,21 +554,6 @@ func (stat *ObjectStat) queryServersForObject(ctx context.Context, objectName st
 				qResult.Status = queryFailed
 				qResult.ErrorType = queryInsufficientResErr
 				qResult.Msg = fmt.Sprintf("Number of success response: %d is less than MinStatResponse (%d) required.", len(successResult), minReq)
-				serverIssuers := make([]string, len(deniedResult))
-				for idx, dErr := range deniedResult {
-					serverIssuers[idx] = dErr.IssuerUrl
-				}
-				qResult.DeniedServers = serverIssuers
-				serverIssuers = make([]string, len(notFoundResult))
-				for idx, nErr := range notFoundResult {
-					serverIssuers[idx] = nErr.ServerUrl
-				}
-				qResult.NotFoundServers = serverIssuers
-				serverIssuers = make([]string, len(otherErrResult))
-				for idx, oErr := range otherErrResult {
-					serverIssuers[idx] = oErr.ServerUrl
-				}
-				qResult.OtherErrorServers = serverIssuers
 				return
 			}
 			qResult.Status = querySuccessful
@@ -573,7 +580,8 @@ func (stat *ObjectStat) queryServersForObject(ctx context.Context, objectName st
 			successResult = append(successResult, metaRes)
 			if len(successResult) >= maxReq {
 				maxCancel()
-				// Reach the max
+				// Reach the max; the servers that answered before the cut are recorded
+				recordServers()
 				qResult.Status = querySuccessful
 				qResult.Objects = successResult
 				qResult.Msg = "Maximum responses reached for stat. Return result and cancel ongoing requests."
@@ -753,28 +761,33 @@ func generateAvailabilityMaps(ctx *gin.Context, origins, caches []server_structs
 		}
 	}
 
-	// Handle denied servers
-	for _, ds := range qr.DeniedServers {
-		if addExtraOrigins {
-			for _, origin := range origins {
-				if origin.AuthURL.String() == ds {
-					foundOrigins = true
-					originAvailabilityMap[origin.URL.String()] = true
+	// Only a query that fell short brings the inconclusive servers back. On a
+	// successful one the servers that answered carry the decision; the lists
+	// are recorded on success as well, for callers that count denials.
+	if qr.Status == queryFailed {
+		// Handle denied servers
+		for _, ds := range qr.DeniedServers {
+			if addExtraOrigins {
+				for _, origin := range origins {
+					if origin.AuthURL.String() == ds {
+						foundOrigins = true
+						originAvailabilityMap[origin.URL.String()] = true
+					}
+				}
+			}
+			for _, cache := range caches {
+				if cache.AuthURL.String() == ds {
+					cacheAvailabilityMap[cache.URL.String()] = true
 				}
 			}
 		}
-		for _, cache := range caches {
-			if cache.AuthURL.String() == ds {
-				cacheAvailabilityMap[cache.URL.String()] = true
-			}
-		}
-	}
-	if addExtraOrigins {
-		for _, es := range qr.OtherErrorServers {
-			for _, origin := range origins {
-				if origin.AuthURL.String() == es {
-					foundOrigins = true
-					originAvailabilityMap[origin.URL.String()] = true
+		if addExtraOrigins {
+			for _, es := range qr.OtherErrorServers {
+				for _, origin := range origins {
+					if origin.AuthURL.String() == es {
+						foundOrigins = true
+						originAvailabilityMap[origin.URL.String()] = true
+					}
 				}
 			}
 		}

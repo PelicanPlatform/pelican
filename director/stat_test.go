@@ -707,6 +707,43 @@ func TestQueryServersForObject(t *testing.T) {
 		assert.Nil(t, result.Objects)
 	})
 
+	t.Run("denied-servers-are-recorded-on-a-successful-query", func(t *testing.T) {
+		// One server answers and the other refuses: the query succeeds, and the
+		// refusal is still listed, so a caller can tell a denial from a missing
+		// copy (sortCachesHoldingObject counts them)
+		oldHandler := stat.ReqHandler
+		defer func() {
+			stat.ReqHandler = oldHandler
+		}()
+		stat.ReqHandler = func(maxCancelCtx context.Context, objectName string, dataUrl url.URL, digest bool, token string, timeout time.Duration) (*objectMetadata, error) {
+			if dataUrl.Host == "mock-origin-3.com" {
+				return nil, &headReqForbiddenErr{"denied", ""}
+			}
+			return &objectMetadata{URL: *dataUrl.JoinPath(objectName)}, nil
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		mockTTLCache()
+		initMockStatUtils()
+		defer cleanupMock()
+
+		oAds, _ := getAdsForPath("/foo/bar/test.txt")
+		oServerAds := make([]server_structs.ServerAd, 0, len(oAds))
+		for _, ad := range oAds {
+			oServerAds = append(oServerAds, ad.ServerAd)
+		}
+		result := stat.queryServersForObject(ctx, "/foo/bar/test.txt", server_structs.OriginType, 1, len(oServerAds), withOriginAds(oServerAds))
+
+		assert.Equal(t, querySuccessful, result.Status)
+		require.Len(t, result.Objects, 1)
+		assert.Equal(t, "https://mock-origin-2.com/foo/bar/test.txt", result.Objects[0].URL.String())
+		assert.Equal(t, []string{"https://mock-origin-3-auth.com:8444"}, result.DeniedServers)
+		assert.Empty(t, result.NotFoundServers)
+		assert.Empty(t, result.OtherErrorServers)
+	})
+
 	t.Run("private-topo-origin-uses-authurl", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
