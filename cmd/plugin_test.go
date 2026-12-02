@@ -756,6 +756,137 @@ func TestPluginDirectRead(t *testing.T) {
 	}
 }
 
+// TestPluginUploadSkipExisting uploads to an object that is already at the
+// origin: with `?skipexisting` the plugin reports a successful zero-byte
+// transfer and leaves the object alone, and without it the upload fails.
+func TestPluginUploadSkipExisting(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	defer server_utils.ResetTestState()
+
+	fed := fed_test_utils.NewFedTest(t, putSemanticsCLIOriginConfig)
+	host := param.Server_Hostname.GetString() + ":" + strconv.Itoa(param.Server_WebPort.GetInt())
+
+	// The plugin never acquires a token itself, so hand it one to discover
+	tempToken, tkn := getTempTokenForTest(t)
+	require.NoError(t, tempToken.Close())
+	t.Setenv("BEARER_TOKEN", tkn)
+
+	stored := filepath.Join(fed.Exports[0].StoragePrefix, "existing.txt")
+	require.NoError(t, os.WriteFile(stored, []byte("remote content"), fs.FileMode(0644)))
+	localPath := filepath.Join(t.TempDir(), "existing.txt")
+	require.NoError(t, os.WriteFile(localPath, []byte("local content"), fs.FileMode(0644)))
+
+	require.NoError(t, os.Mkdir(filepath.Join(fed.Exports[0].StoragePrefix, "existing-dir"), 0o755))
+
+	uploadFrom := func(t *testing.T, local, remotePath, query string) []*classad.ClassAd {
+		uploadUrl := url.URL{Scheme: "pelican", Host: host, Path: remotePath, RawQuery: query}
+		workChan := make(chan PluginTransfer, 1)
+		workChan <- PluginTransfer{url: &uploadUrl, localFile: local}
+		close(workChan)
+
+		results := make(chan *classad.ClassAd, 5)
+		egrp, ctx := errgroup.WithContext(fed.Ctx)
+		egrp.Go(func() error {
+			return runPluginWorker(ctx, true, workChan, results)
+		})
+		var ads []*classad.ClassAd
+		for resultAd := range results {
+			ads = append(ads, resultAd)
+		}
+		require.NoError(t, egrp.Wait())
+		return ads
+	}
+	upload := func(t *testing.T, remotePath, query string) *classad.ClassAd {
+		ads := uploadFrom(t, localPath, remotePath, query)
+		require.Len(t, ads, 1)
+		return ads[0]
+	}
+
+	t.Run("skipexisting", func(t *testing.T) {
+		resultAd := upload(t, "/public/existing.txt", pelican_url.QuerySkipExisting)
+		transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
+		require.True(t, ok)
+		assert.True(t, transferSuccess)
+		fileBytes, ok := classad.GetAs[int64](resultAd, "TransferFileBytes")
+		require.True(t, ok)
+		assert.Zero(t, fileBytes)
+	})
+
+	t.Run("default", func(t *testing.T) {
+		resultAd := upload(t, "/public/existing.txt", "")
+		transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
+		require.True(t, ok)
+		assert.False(t, transferSuccess)
+		transferError, ok := classad.GetAs[string](resultAd, "TransferError")
+		require.True(t, ok)
+		assert.Contains(t, transferError, "already exists")
+	})
+
+	// Uploading a collection skips the objects already in it and uploads the rest
+	t.Run("skipexisting_recursive", func(t *testing.T) {
+		remoteDir := filepath.Join(fed.Exports[0].StoragePrefix, "partial-dir")
+		require.NoError(t, os.Mkdir(remoteDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(remoteDir, "old.txt"), []byte("old remote"), 0o644))
+
+		tree := filepath.Join(t.TempDir(), "tree")
+		require.NoError(t, os.Mkdir(tree, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(tree, "old.txt"), []byte("old local"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(tree, "new.txt"), []byte("new local"), 0o644))
+
+		ads := uploadFrom(t, tree, "/public/partial-dir", pelican_url.QueryRecursive+"&"+pelican_url.QuerySkipExisting)
+		require.Len(t, ads, 2)
+		for _, resultAd := range ads {
+			transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
+			require.True(t, ok)
+			assert.True(t, transferSuccess)
+		}
+
+		got, err := os.ReadFile(filepath.Join(remoteDir, "old.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, "old remote", string(got))
+		got, err = os.ReadFile(filepath.Join(remoteDir, "new.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, "new local", string(got))
+	})
+
+	// A collection at the destination is not the object being uploaded, so there is nothing to skip
+	t.Run("skipexisting_collection", func(t *testing.T) {
+		resultAd := upload(t, "/public/existing-dir", pelican_url.QuerySkipExisting)
+		transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
+		require.True(t, ok)
+		assert.False(t, transferSuccess)
+		transferError, ok := classad.GetAs[string](resultAd, "TransferError")
+		require.True(t, ok)
+		assert.Contains(t, transferError, "already exists")
+	})
+
+	// The query means nothing for a download, which carries on as usual even over an existing local file
+	t.Run("skipexisting_download_is_ignored", func(t *testing.T) {
+		dest := filepath.Join(t.TempDir(), "existing.txt")
+		require.NoError(t, os.WriteFile(dest, []byte("stale local"), 0o644))
+
+		_, err := client.DoGet(fed.Ctx, "pelican://"+host+"/public/existing.txt?skipexisting", dest, false)
+		require.NoError(t, err)
+		got, err := os.ReadFile(dest)
+		require.NoError(t, err)
+		assert.Equal(t, "remote content", string(got))
+	})
+
+	t.Run("skipexisting_with_overwrites_is_refused", func(t *testing.T) {
+		require.NoError(t, param.Client_EnableOverwrites.Set(true))
+		t.Cleanup(func() { require.NoError(t, param.Client_EnableOverwrites.Set(false)) })
+
+		_, err := client.DoPut(fed.Ctx, localPath, "pelican://"+host+"/public/existing.txt?skipexisting", false,
+			client.WithToken(tkn))
+		require.ErrorContains(t, err, "cannot be combined with Client.EnableOverwrites")
+	})
+
+	got, err := os.ReadFile(stored)
+	require.NoError(t, err)
+	assert.Equal(t, "remote content", string(got))
+}
+
 // We ran into a bug where the start time for the transfer was not recorded correctly and was almost always the same as the end time
 // (since they were set at similar sections of code). This test ensures that they are different and that the start time is before the end time.
 func TestPluginCorrectStartAndEndTime(t *testing.T) {
