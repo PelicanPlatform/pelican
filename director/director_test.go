@@ -198,10 +198,10 @@ func TestDirectorRegistration(t *testing.T) {
 		RegistryEndpoint: ts.URL,
 	}, nil)
 
-	setupContext := func() (*gin.Context, *gin.Engine, *httptest.ResponseRecorder) {
+	setupContext := func(t *testing.T) (*gin.Context, *gin.Engine, *httptest.ResponseRecorder) {
 		// Setup httptest recorder and context for the the unit test
 		w := httptest.NewRecorder()
-		c, r := gin.CreateTestContext(w)
+		c, r := newTestContext(t, w)
 		return c, r, w
 	}
 
@@ -287,7 +287,7 @@ func TestDirectorRegistration(t *testing.T) {
 	}
 
 	t.Run("valid-token-V2", func(t *testing.T) {
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -329,7 +329,7 @@ func TestDirectorRegistration(t *testing.T) {
 	})
 
 	t.Run("invalid-token-V2", func(t *testing.T) {
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		wrongPrivateKey, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
 		assert.NoError(t, err, "Error creating another private key")
 		_, token, _ := generateToken()
@@ -365,7 +365,7 @@ func TestDirectorRegistration(t *testing.T) {
 	})
 
 	t.Run("valid-token-with-web-url-V2", func(t *testing.T) {
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -394,7 +394,7 @@ func TestDirectorRegistration(t *testing.T) {
 	})
 
 	t.Run("valid-token-without-web-url-V2", func(t *testing.T) {
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -422,7 +422,7 @@ func TestDirectorRegistration(t *testing.T) {
 
 	// Determines if the broker URL set in the advertisement is the same one received on redirect
 	t.Run("broker-url-redirect", func(t *testing.T) {
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -458,7 +458,7 @@ func TestDirectorRegistration(t *testing.T) {
 		// Check to see that the code exits with status code 200 after given it a good token
 		require.Equal(t, 200, w.Result().StatusCode, "Expected status code of 200")
 
-		c, r, w = setupContext()
+		c, r, w = setupContext(t)
 		token = generateReadToken(pKey, "/foo/bar", isurl.String())
 		// Since we didn't set up any real server for the test
 		// skip the stat for get a 307
@@ -476,7 +476,7 @@ func TestDirectorRegistration(t *testing.T) {
 	})
 
 	t.Run("cache-with-registryname", func(t *testing.T) {
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -514,7 +514,7 @@ func TestDirectorRegistration(t *testing.T) {
 	// Verify if the prefixes in the cache server ad are correctly filtered
 	// based on the allowed prefix for caches data.
 	t.Run("cache-with-not-allowed-prefix-in-ad", func(t *testing.T) {
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -582,7 +582,7 @@ func TestDirectorRegistration(t *testing.T) {
 	})
 
 	t.Run("origin-with-registryname", func(t *testing.T) {
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -619,7 +619,7 @@ func TestDirectorRegistration(t *testing.T) {
 		// Pelican servers < 7.9.0 don't send a RegistryPrefix; such ads used to be
 		// accepted (with weakened or skipped verification) but are now rejected as
 		// those versions are no longer supported.
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -700,7 +700,7 @@ func TestDirectorRegistration(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				c, r, w := setupContext()
+				c, r, w := setupContext(t)
 				pKey, token, _ := generateToken()
 				publicKey, err := jwk.PublicKeyOf(pKey)
 				assert.NoError(t, err, "Error creating public key from private key")
@@ -746,7 +746,7 @@ func TestDirectorRegistration(t *testing.T) {
 		// none of the filter-mutating parts take effect: no shutdownFiltered entry,
 		// no serverDowntimes entry, and the recorded ad carries no downtimes. This
 		// exercises the else (unauthorized) branch of the downtime-name gate.
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -797,7 +797,7 @@ func TestDirectorRegistration(t *testing.T) {
 	})
 
 	t.Run("origin-s3-type-and-disable-test", func(t *testing.T) {
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -838,7 +838,7 @@ func TestDirectorRegistration(t *testing.T) {
 	})
 
 	t.Run("origin-s3-type-and-enable-test", func(t *testing.T) {
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -878,7 +878,7 @@ func TestDirectorRegistration(t *testing.T) {
 	})
 
 	t.Run("origin-POSIX-type-and-enable-test", func(t *testing.T) {
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -918,7 +918,7 @@ func TestDirectorRegistration(t *testing.T) {
 	})
 
 	t.Run("origin-POSIX-type-and-disable-test", func(t *testing.T) {
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -959,7 +959,7 @@ func TestDirectorRegistration(t *testing.T) {
 	})
 
 	t.Run("origin-advertise-with-version-and-ua-test", func(t *testing.T) {
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -998,7 +998,7 @@ func TestDirectorRegistration(t *testing.T) {
 
 	})
 	t.Run("origin-advertise-with-ua-version-test", func(t *testing.T) {
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -1037,7 +1037,7 @@ func TestDirectorRegistration(t *testing.T) {
 	})
 
 	t.Run("origin-advertise-with-no-version-info-test", func(t *testing.T) {
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -1078,7 +1078,7 @@ func TestDirectorRegistration(t *testing.T) {
 	})
 
 	t.Run("origin-advertise-with-mismatch-versions", func(t *testing.T) {
-		c, r, w := setupContext()
+		c, r, w := setupContext(t)
 		pKey, token, _ := generateToken()
 		publicKey, err := jwk.PublicKeyOf(pKey)
 		assert.NoError(t, err, "Error creating public key from private key")
@@ -1175,7 +1175,7 @@ func TestDirectorRegistration(t *testing.T) {
 
 		t.Run("active-downtime-sets-filter", func(t *testing.T) {
 			teardown()
-			c, r, w := setupContext()
+			c, r, w := setupContext(t)
 
 			pKey, token, _ := generateToken()
 			pub, err := jwk.PublicKeyOf(pKey)
@@ -1205,7 +1205,7 @@ func TestDirectorRegistration(t *testing.T) {
 
 		t.Run("future-downtime-clears-filter", func(t *testing.T) {
 			teardown()
-			c, r, w := setupContext()
+			c, r, w := setupContext(t)
 
 			pKey, token, _ := generateToken()
 			pub, err := jwk.PublicKeyOf(pKey)
@@ -1240,7 +1240,7 @@ func TestDirectorRegistration(t *testing.T) {
 
 		t.Run("future-to-active-toggle", func(t *testing.T) {
 			teardown()
-			c, r, w := setupContext()
+			c, r, w := setupContext(t)
 			now := time.Now().UTC().UnixMilli()
 
 			pKey, token, _ := generateToken()
@@ -1646,7 +1646,7 @@ func TestDiscoverOriginCache(t *testing.T) {
 		return true
 	}
 
-	r := gin.Default()
+	r := newTestRouter(t)
 	r.GET("/test", discoverOriginCache)
 
 	t.Run("no-token-should-give-403", func(t *testing.T) {
@@ -1840,7 +1840,7 @@ func TestRedirectCheckHostnames(t *testing.T) {
 		serverAds.DeleteAll()
 	})
 
-	router := gin.Default()
+	router := newTestRouter(t)
 	router.GET("/api/v1.0/director/origin/*any", redirectToOrigin)
 
 	// Check that the checkHostnameRedirects uses the pre-configured hostnames to redirect
@@ -1886,7 +1886,7 @@ func TestRedirectCheckHostnames(t *testing.T) {
 	for _, tc := range hostnamesTestCases {
 		t.Run(tc.desc, func(t *testing.T) {
 			t.Cleanup(test_utils.SetupTestLogging(t))
-			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c, _ := newTestContext(t, httptest.NewRecorder())
 			req := httptest.NewRequest("GET", tc.requestPath, nil)
 			c.Request = req
 			checkHostnameRedirects(c, tc.host)
@@ -1913,7 +1913,7 @@ func TestRedirectMiddleware(t *testing.T) {
 		serverAds.DeleteAll()
 	})
 
-	router := gin.Default()
+	router := newTestRouter(t)
 	router.GET("/api/v1.0/director/origin/*any", redirectToOrigin)
 
 	type testCase struct {
@@ -1931,7 +1931,7 @@ func TestRedirectMiddleware(t *testing.T) {
 			t.Cleanup(test_utils.SetupTestLogging(t))
 
 			req := httptest.NewRequest(tc.method, tc.path, nil)
-			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c, _ := newTestContext(t, httptest.NewRecorder())
 			c.Request = req
 
 			// Set headers if any
@@ -2015,7 +2015,7 @@ func TestRedirects(t *testing.T) {
 	err := AdvertiseOSDF(ctx)
 	require.NoError(t, err)
 
-	router := gin.Default()
+	router := newTestRouter(t)
 	router.GET("/api/v1.0/director/origin/*any", redirectToOrigin)
 
 	t.Run("cache-test-file-redirect", func(t *testing.T) {
@@ -2038,7 +2038,7 @@ func TestRedirects(t *testing.T) {
 		req.Header.Add("X-Real-Ip", "128.104.153.60")
 
 		recorder := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(recorder)
+		c, _ := newTestContext(t, recorder)
 		c.Request = req
 
 		redirectToCache(c)
@@ -2051,6 +2051,7 @@ func TestRedirects(t *testing.T) {
 		req, _ = http.NewRequest("GET", "/my/server/2", nil)
 		req.Header.Add("User-Agent", "pelican-client/7.6.1")
 		req.Header.Add("X-Real-Ip", "128.104.153.60")
+		c, _ = newTestContext(t, httptest.NewRecorder())
 		c.Request = req
 
 		redirectToCache(c)
@@ -2089,7 +2090,7 @@ func TestRedirects(t *testing.T) {
 		recordAd(context.Background(), pelCacheAd, &cSlice)
 
 		recorder := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(recorder)
+		c, _ := newTestContext(t, recorder)
 		c.Request = req
 
 		redirectToCache(c)
@@ -2105,7 +2106,7 @@ func TestRedirects(t *testing.T) {
 		req.Header.Add("X-Real-Ip", "128.104.153.60")
 
 		recorder := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(recorder)
+		c, _ := newTestContext(t, recorder)
 		c.Request = req
 
 		redirectToCache(c)
@@ -2121,7 +2122,7 @@ func TestRedirects(t *testing.T) {
 		req.Header.Add("User-Agent", "pelican-client/7.6.1")
 		req.Header.Add("X-Real-Ip", "128.104.153.60")
 		recorder := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(recorder)
+		c, _ := newTestContext(t, recorder)
 		c.Request = req
 		redirectToCache(c)
 		assert.Contains(t, c.Writer.Header().Get("X-Pelican-Namespace"), "collections-url=https://origin1-auth-endpoint.com")
@@ -2130,6 +2131,7 @@ func TestRedirects(t *testing.T) {
 		req, _ = http.NewRequest("GET", "/my/server/2", nil)
 		req.Header.Add("User-Agent", "pelican-client/7.6.1")
 		req.Header.Add("X-Real-Ip", "128.104.153.60")
+		c, _ = newTestContext(t, httptest.NewRecorder())
 		c.Request = req
 		redirectToCache(c)
 		assert.NotContains(t, c.Writer.Header().Get("X-Pelican-Namespace"), "collections-url")
@@ -2140,7 +2142,7 @@ func TestRedirects(t *testing.T) {
 		req.Header.Add("User-Agent", "pelican-v7.999.999")
 		req.Header.Add("X-Real-Ip", "128.104.153.60")
 		recorder := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(recorder)
+		c, _ := newTestContext(t, recorder)
 		c.Request = req
 		redirectToOrigin(c)
 
@@ -2198,14 +2200,14 @@ func TestHeaderGenFuncs(t *testing.T) {
 	// recorder := httptest.NewRecorder()
 	t.Run("test-x-pel-auth", func(t *testing.T) {
 		authedRecorder := httptest.NewRecorder()
-		cAuth, _ := gin.CreateTestContext(authedRecorder)
+		cAuth, _ := newTestContext(t, authedRecorder)
 		cAuth.Request = authReq
 		generateXAuthHeader(cAuth, authedNamespaceAd)
 		assert.NotEmpty(t, cAuth.Writer.Header().Get("X-Pelican-Authorization"))
 		assert.Contains(t, cAuth.Writer.Header().Get("X-Pelican-Authorization"), "issuer=https://my-issuer.com")
 
 		pubRecorder := httptest.NewRecorder()
-		cPub, _ := gin.CreateTestContext(pubRecorder)
+		cPub, _ := newTestContext(t, pubRecorder)
 		cPub.Request = pubReq
 		generateXAuthHeader(cPub, publicNamespaceAd)
 		assert.Empty(t, cPub.Writer.Header().Get("X-Pelican-Authorization"))
@@ -2213,7 +2215,7 @@ func TestHeaderGenFuncs(t *testing.T) {
 
 	t.Run("test-x-pel-tok-gen", func(t *testing.T) {
 		authedRecorder := httptest.NewRecorder()
-		cAuth, _ := gin.CreateTestContext(authedRecorder)
+		cAuth, _ := newTestContext(t, authedRecorder)
 		cAuth.Request = authReq
 
 		generateXTokenGenHeader(cAuth, authedNamespaceAd)
@@ -2223,7 +2225,7 @@ func TestHeaderGenFuncs(t *testing.T) {
 		assert.Contains(t, cAuth.Writer.Header().Get("X-Pelican-Token-Generation"), "max-scope-depth=3")
 
 		pubRecorder := httptest.NewRecorder()
-		cPub, _ := gin.CreateTestContext(pubRecorder)
+		cPub, _ := newTestContext(t, pubRecorder)
 		cPub.Request = pubReq
 		generateXTokenGenHeader(cPub, publicNamespaceAd)
 		assert.Empty(t, cPub.Writer.Header().Get("X-Pelican-Token-Generation"))
@@ -2231,7 +2233,7 @@ func TestHeaderGenFuncs(t *testing.T) {
 
 	t.Run("test-x-pel-namespace-authed-with-collections", func(t *testing.T) {
 		authedRecorder := httptest.NewRecorder()
-		cAuth, _ := gin.CreateTestContext(authedRecorder)
+		cAuth, _ := newTestContext(t, authedRecorder)
 		cAuth.Request = authReq
 
 		originAds := []server_structs.ServerAd{
@@ -2259,7 +2261,7 @@ func TestHeaderGenFuncs(t *testing.T) {
 
 	t.Run("test-x-pel-namespace-public-no-collections", func(t *testing.T) {
 		pubRecorder := httptest.NewRecorder()
-		cPub, _ := gin.CreateTestContext(pubRecorder)
+		cPub, _ := newTestContext(t, pubRecorder)
 		cPub.Request = pubReq
 
 		originAds := []server_structs.ServerAd{
@@ -2289,7 +2291,7 @@ func TestHeaderGenFuncs(t *testing.T) {
 func TestGetHealthTestFile(t *testing.T) {
 	setGinTestMode()
 	t.Cleanup(test_utils.SetupTestLogging(t))
-	gEngine := gin.Default()
+	gEngine := newTestRouter(t)
 	router := gEngine.Group("/")
 	ctx := context.Background()
 	ctx, cancel, egrp := test_utils.TestContext(ctx, t)
@@ -2726,7 +2728,7 @@ func TestNilOrEmptyServerDowntimes(t *testing.T) {
 
 	// Setup Gin context and router
 	w := httptest.NewRecorder()
-	c, r := gin.CreateTestContext(w)
+	c, r := newTestContext(t, w)
 
 	engineCtx := context.Background()
 	r.POST("/", func(gctx *gin.Context) { registerServerAd(engineCtx, gctx, server_structs.OriginType) })
@@ -2769,7 +2771,7 @@ func TestNilOrEmptyServerDowntimes(t *testing.T) {
 
 	// 2) Post an ad with omitted downtimes (nil) -> should clear serverFiltered
 	w = httptest.NewRecorder()
-	c, _ = gin.CreateTestContext(w)
+	c, _ = newTestContext(t, w)
 	adWithoutDowntimes := map[string]interface{}{
 		"name":            serverName,
 		"registry-prefix": registryPrefix,
@@ -2791,7 +2793,7 @@ func TestNilOrEmptyServerDowntimes(t *testing.T) {
 
 	// 3) Re-post active to set again, then post empty array [] to clear
 	w = httptest.NewRecorder()
-	c, _ = gin.CreateTestContext(w)
+	c, _ = newTestContext(t, w)
 	body, _ = json.Marshal(adWithActive)
 	c.Request, _ = http.NewRequest(http.MethodPost, "/", bytes.NewBuffer(body))
 	c.Request.Header.Set("Authorization", "Bearer "+advToken)
@@ -2806,7 +2808,7 @@ func TestNilOrEmptyServerDowntimes(t *testing.T) {
 	require.True(t, exists)
 
 	w = httptest.NewRecorder()
-	c, _ = gin.CreateTestContext(w)
+	c, _ = newTestContext(t, w)
 	adWithEmpty := map[string]interface{}{
 		"name":            serverName,
 		"registry-prefix": registryPrefix,
@@ -2864,7 +2866,7 @@ func TestValidateClientToken(t *testing.T) {
 
 	t.Run("no-token-passes", func(t *testing.T) {
 		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
+		c, _ := newTestContext(t, w)
 		c.Request, _ = http.NewRequest(http.MethodGet, "/test/file", nil)
 
 		status, err := validateClientToken(c, requestId)
@@ -2877,7 +2879,7 @@ func TestValidateClientToken(t *testing.T) {
 		tok := makeToken(t, now.Add(-1*time.Minute), now.Add(10*time.Minute))
 
 		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
+		c, _ := newTestContext(t, w)
 		c.Request, _ = http.NewRequest(http.MethodGet, "/test/file", nil)
 		c.Request.Header.Set("Authorization", "Bearer "+tok)
 
@@ -2891,7 +2893,7 @@ func TestValidateClientToken(t *testing.T) {
 		tok := makeToken(t, now.Add(-10*time.Minute), now.Add(-5*time.Minute))
 
 		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
+		c, _ := newTestContext(t, w)
 		c.Request, _ = http.NewRequest(http.MethodGet, "/test/file", nil)
 		c.Request.Header.Set("Authorization", "Bearer "+tok)
 
@@ -2907,7 +2909,7 @@ func TestValidateClientToken(t *testing.T) {
 		tok := makeToken(t, now.Add(-5*time.Minute), now.Add(3*time.Second))
 
 		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
+		c, _ := newTestContext(t, w)
 		c.Request, _ = http.NewRequest(http.MethodGet, "/test/file", nil)
 		c.Request.Header.Set("Authorization", "Bearer "+tok)
 
@@ -2922,7 +2924,7 @@ func TestValidateClientToken(t *testing.T) {
 		tok := makeToken(t, now.Add(-3*time.Second), now.Add(1*time.Second))
 
 		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
+		c, _ := newTestContext(t, w)
 		c.Request, _ = http.NewRequest(http.MethodGet, "/test/file", nil)
 		c.Request.Header.Set("Authorization", "Bearer "+tok)
 
@@ -2937,7 +2939,7 @@ func TestValidateClientToken(t *testing.T) {
 		tok := makeToken(t, now.Add(-1*time.Minute), now.Add(-2*time.Minute))
 
 		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
+		c, _ := newTestContext(t, w)
 		c.Request, _ = http.NewRequest(http.MethodGet, "/test/file", nil)
 		c.Request.Header.Set("Authorization", "Bearer "+tok)
 
@@ -2951,7 +2953,7 @@ func TestValidateClientToken(t *testing.T) {
 		tok := makeToken(t, now.Add(-10*time.Minute), now.Add(-5*time.Minute))
 
 		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
+		c, _ := newTestContext(t, w)
 		c.Request, _ = http.NewRequest(http.MethodGet, "/test/file?authz="+tok, nil)
 
 		status, err := validateClientToken(c, requestId)
@@ -2962,7 +2964,7 @@ func TestValidateClientToken(t *testing.T) {
 	t.Run("non-jwt-opaque-token-passes", func(t *testing.T) {
 		// Opaque tokens can't be parsed as JWT — should be allowed through
 		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
+		c, _ := newTestContext(t, w)
 		c.Request, _ = http.NewRequest(http.MethodGet, "/test/file", nil)
 		c.Request.Header.Set("Authorization", "Bearer not-a-jwt-token")
 
@@ -2976,7 +2978,7 @@ func TestValidateClientToken(t *testing.T) {
 		tok := makeToken(t, time.Now(), time.Time{})
 
 		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
+		c, _ := newTestContext(t, w)
 		c.Request, _ = http.NewRequest(http.MethodGet, "/test/file", nil)
 		c.Request.Header.Set("Authorization", "Bearer "+tok)
 

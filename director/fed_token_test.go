@@ -130,7 +130,7 @@ func TestValidateRequest(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			c, _ := gin.CreateTestContext(w)
+			c, _ := newTestContext(t, w)
 
 			params := url.Values{}
 			if len(tc.host) > 0 {
@@ -238,7 +238,7 @@ func TestCreateFedTok(t *testing.T) {
 			defer server_utils.ResetTestState()
 
 			w := httptest.NewRecorder()
-			c, _ := gin.CreateTestContext(w)
+			c, _ := newTestContext(t, w)
 
 			confDir := t.TempDir()
 			kDir := filepath.Join(confDir, "keys")

@@ -54,7 +54,7 @@ func TestListServers(t *testing.T) {
 	}
 	mockCacheServerAd.Initialize("test-cache-server")
 
-	router := gin.Default()
+	router := newTestRouter(t)
 
 	router.GET("/servers", listServers)
 
@@ -212,7 +212,7 @@ func TestGetServer(t *testing.T) {
 	}
 	mockCacheServerAd.Initialize("test-cache-server")
 
-	router := gin.Default()
+	router := newTestRouter(t)
 
 	router.GET("/servers/:name", getServerHandler)
 	router.GET("/servers/:name/namespaces", listServerNamespaces)
@@ -366,7 +366,7 @@ func TestGetNamespaces(t *testing.T) {
 	}
 	mockCacheServerAd.Initialize("test-cache-server")
 
-	router := gin.Default()
+	router := newTestRouter(t)
 
 	router.GET("/namespaces", listNamespacesHandler)
 
