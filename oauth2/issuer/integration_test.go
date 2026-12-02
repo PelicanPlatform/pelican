@@ -125,6 +125,7 @@ func setupIntegrationWithRegistry(t *testing.T) (*OIDCProvider, *ProviderRegistr
 	// Build a Gin engine with routes and auth middleware that injects test user
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
+	engine.Use(test_utils.FailOnSecondResponse(t))
 
 	// Middleware that injects the hardcoded test user for auth-protected endpoints
 	engine.Use(func(c *gin.Context) {
@@ -1706,6 +1707,7 @@ func TestPerNamespaceAuthzRules(t *testing.T) {
 	// ---- Wire up Gin + registry ----
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
+	engine.Use(test_utils.FailOnSecondResponse(t))
 	engine.Use(func(c *gin.Context) {
 		c.Set("User", testUser)
 		c.Set("UserId", testUserID)
@@ -1929,6 +1931,7 @@ func TestIntegrationNamespaceJWKSIsolation(t *testing.T) {
 
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
+	engine.Use(test_utils.FailOnSecondResponse(t))
 	registry := NewProviderRegistry()
 	registry.Register(nsAlpha, providerAlpha)
 	registry.Register(nsBeta, providerBeta)

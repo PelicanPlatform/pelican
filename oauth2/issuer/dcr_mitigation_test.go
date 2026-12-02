@@ -34,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/test_utils"
 )
 
 // TestRegistrationRateLimiter tests the token-bucket rate limiter directly.
@@ -280,7 +281,7 @@ func TestSingleUserClientBinding(t *testing.T) {
 	userCode2 := deviceResult2["user_code"].(string)
 
 	// Build a separate test server that injects a *different* user
-	ts2 := setupTestServerWithUser("otheruser", "otheruser", []string{"/collab/analysis"}, provider)
+	ts2 := setupTestServerWithUser(t, "otheruser", "otheruser", []string{"/collab/analysis"}, provider)
 	defer ts2.Close()
 	httpClient2 := newTestClientWithJar(t, ts2)
 
@@ -409,9 +410,10 @@ func TestStaleDynamicClientCleanup(t *testing.T) {
 
 // setupTestServerWithUser creates an httptest.TLS Server with a Gin engine that
 // injects the given user identity and registers all OIDC routes.
-func setupTestServerWithUser(user, userID string, groups []string, provider *OIDCProvider) *httptest.Server {
+func setupTestServerWithUser(t *testing.T, user, userID string, groups []string, provider *OIDCProvider) *httptest.Server {
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
+	engine.Use(test_utils.FailOnSecondResponse(t))
 	engine.Use(func(c *gin.Context) {
 		c.Set("User", user)
 		c.Set("UserId", userID)

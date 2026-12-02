@@ -38,6 +38,7 @@ import (
 
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/test_utils"
 )
 
 // ---- Storage: Admin Client CRUD ----
@@ -101,6 +102,7 @@ func setupAdminTestServer(t *testing.T) (*OIDCProvider, *httptest.Server) {
 
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
+	engine.Use(test_utils.FailOnSecondResponse(t))
 
 	// Fake user auth middleware (applied globally)
 	engine.Use(func(c *gin.Context) {
