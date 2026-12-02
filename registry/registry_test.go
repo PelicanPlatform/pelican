@@ -43,14 +43,14 @@ import (
 	"github.com/pelicanplatform/pelican/test_utils"
 )
 
-func TestHandleWildcard(t *testing.T) {
+func TestRegistryGetWildcard(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	// Set up the router
 	r := gin.New()
 	r.Use(test_utils.FailOnSecondResponse(t))
 	group := r.Group("/registry")
 
-	group.GET("/*wildcard", wildcardHandler)
+	group.GET("/*wildcard", registryGetWildcard)
 
 	t.Run("match-prefix-returns-404-for-prefix-dne", func(t *testing.T) {
 		setupMockRegistryDB(t)
