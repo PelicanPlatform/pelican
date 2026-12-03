@@ -5450,6 +5450,13 @@ func uploadObject(transfer *transferFile) (transferResult TransferResults, err e
 			)
 			return transferResult, transferResult.Error
 		} else if !errors.Is(statErr, ErrObjectNotFound) {
+			// Skip-existing promises to leave an existing object alone, so an unknown answer cannot become an upload
+			if job.skipExisting {
+				transferResult.Error = errors.Wrapf(statErr,
+					"cannot tell whether %s already exists, so it was not uploaded (skipping existing objects requires the check to succeed)",
+					remoteUrl.Path)
+				return transferResult, transferResult.Error
+			}
 			// We encountered an unexpected error while checking for object existence.
 			// Log a warning but proceed with the upload; the upload itself may still succeed.
 			log.Warningln("Failed to check if object exists at the origin, proceeding with upload:", statErr)

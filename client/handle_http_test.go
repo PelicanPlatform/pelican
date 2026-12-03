@@ -43,6 +43,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -3406,6 +3407,65 @@ func TestPutOverwrite(t *testing.T) {
 
 		// Ensure the expected warning was logged
 		assert.Contains(t, logBuf.String(), "Failed to check if object exists at the origin, proceeding with upload")
+	})
+
+	// With skip-existing set, an existence check that cannot answer must not turn into an upload
+	t.Run("StatErrorSkipExisting", func(t *testing.T) {
+		var puts atomic.Int32
+		svr := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "PROPFIND" {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			if r.Method == "PUT" {
+				puts.Add(1)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}))
+		defer svr.Close()
+
+		svrURL, err := url.Parse(svr.URL)
+		require.NoError(t, err)
+
+		token := NewTokenGenerator(nil, nil, config.TokenWrite, false)
+		token.SetToken("test-token")
+
+		fname := filepath.Join(t.TempDir(), "test.txt")
+		require.NoError(t, os.WriteFile(fname, []byte("test content"), 0o644))
+
+		transfer := &transferFile{
+			ctx: context.Background(),
+			job: &TransferJob{
+				remoteURL: &pelican_url.PelicanURL{
+					Scheme: "pelican://",
+					Host:   svrURL.Host,
+					Path:   svrURL.Path + "/hello.txt",
+				},
+				dirResp: server_structs.DirectorResponse{
+					XPelNsHdr: server_structs.XPelNs{
+						Namespace:      "/test",
+						RequireToken:   true,
+						CollectionsUrl: svrURL,
+					},
+				},
+				token:        token,
+				skipExisting: true,
+			},
+			remoteURL: svrURL,
+			localPath: fname,
+			token:     token,
+			attempts:  []transferAttemptDetails{{Url: svrURL}},
+		}
+
+		result, err := uploadObject(transfer)
+		require.Error(t, err)
+		require.Error(t, result.Error)
+		assert.False(t, result.Skipped)
+		assert.Contains(t, result.Error.Error(), "cannot tell whether /hello.txt already exists, so it was not uploaded")
+		assert.Zero(t, puts.Load(), "the upload must not be sent when existence is unknown")
+		t.Logf("retryable: %v", ShouldRetry(result.Error))
 	})
 
 	t.Run("OverwriteEnabled", func(t *testing.T) {
