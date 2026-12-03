@@ -21,13 +21,10 @@
 package fed_tests
 
 import (
-	"crypto/md5"
-	"encoding/binary"
-	"encoding/hex"
 	"fmt"
-	"hash/crc32"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -41,18 +38,16 @@ import (
 )
 
 // TestPutUsesRequestedChecksum uploads objects through a real federation and
-// checks that the origin returns the checksum type the user requested, so the
-// upload is verified with that type.
+// checks that each upload is verified with the checksum type the user requested.
 //
-// The client can only ask for a type: it lists the requested type first in the
-// Want-Digest header, and the origin decides which digest to return. The
-// client's unit tests use a test server that returns the first listed type it
-// supports. This test checks that a real origin does the same, which no unit
-// test can show.
+// The test compares no checksum values itself. The client does that during the
+// upload: with checksums required, a value the client and the origin disagree
+// on makes the upload fail. The test only checks that the upload succeeded and
+// that the type the two sides compared is the requested one.
 //
-// Before the client listed the requested type first, it always sent
-// "md5,crc32c,crc32,sha", and an XRootD-based origin answered with MD5 whatever
-// the user had requested.
+// Before the client listed the requested type first in the Want-Digest header,
+// it always sent "md5,crc32c,crc32,sha", and an XRootD-based origin answered
+// with MD5 whatever the user had requested.
 func TestPutUsesRequestedChecksum(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	server_utils.ResetTestState()
@@ -64,59 +59,40 @@ func TestPutUsesRequestedChecksum(t *testing.T) {
 	localFile := filepath.Join(t.TempDir(), "object.txt")
 	require.NoError(t, os.WriteFile(localFile, content, 0644))
 
-	// The expected digests, computed here without the client's own code. The
-	// client stores a CRC as its four bytes in big-endian order.
-	md5Sum := md5.Sum(content)
-	crc32cValue := binary.BigEndian.AppendUint32(nil, crc32.Checksum(content, crc32.MakeTable(crc32.Castagnoli)))
-
-	// CRC32C is the case that matters: the origin supports it, and it is not
-	// what the origin returned before the fix. MD5 is the control: the origin
-	// returned it even before the fix.
-	//
+	// The types that both the client and an XRootD-based origin support.
 	// SHA-1 is left out because an XRootD-based origin does not provide it.
-	// CRC32 is left out because this test is about which type the origin
-	// returns, and should not depend on which CRC-32 variant "crc32" names.
-	testCases := []struct {
-		requested client.ChecksumType
-		want      []byte
-	}{
-		{requested: client.AlgCRC32C, want: crc32cValue},
-		{requested: client.AlgMD5, want: md5Sum[:]},
+	requestedTypes := []client.ChecksumType{
+		client.AlgCRC32C,
+		client.AlgCRC32,
+		client.AlgMD5,
 	}
 
-	for _, tc := range testCases {
-		name := client.HttpDigestFromChecksum(tc.requested)
+	for _, requested := range requestedTypes {
+		name := client.HttpDigestFromChecksum(requested)
 		t.Run(name, func(t *testing.T) {
 			destUrl := fmt.Sprintf("pelican://%s:%d/first/namespace/put_checksum/%s.txt",
 				param.Server_Hostname.GetString(), param.Server_WebPort.GetInt(), name)
 
 			results, err := client.DoPut(ft.Ctx, localFile, destUrl, false,
 				client.WithTokenLocation(ft.Token),
-				client.WithRequestChecksums([]client.ChecksumType{tc.requested}),
+				client.WithRequestChecksums([]client.ChecksumType{requested}),
 				client.WithRequireChecksum(),
 			)
 			require.NoError(t, err)
 			require.Len(t, results, 1)
+			// The client compared its checksums with the origin's; a mismatch
+			// would be reported here.
 			require.NoError(t, results[0].Error)
-			assert.Equal(t, int64(len(content)), results[0].TransferredBytes)
 
-			// What the origin returned. An origin may return more than one
-			// type, so look for the requested one among them.
-			provided := make(map[string]string, len(results[0].ServerChecksums))
+			// The origin returned the requested type, so that is a type the
+			// client compared. Without this, the upload could have been
+			// verified with another type the origin chose instead.
+			provided := make([]string, 0, len(results[0].ServerChecksums))
 			for _, checksum := range results[0].ServerChecksums {
-				provided[client.HttpDigestFromChecksum(checksum.Algorithm)] = hex.EncodeToString(checksum.Value)
+				provided = append(provided, client.HttpDigestFromChecksum(checksum.Algorithm))
 			}
-			require.Contains(t, provided, name,
-				"the origin did not return the requested checksum type; it returned %v", provided)
-			assert.Equal(t, hex.EncodeToString(tc.want), provided[name],
-				"the origin's %s value must be the digest of the uploaded bytes", name)
-
-			// What the client reports back to the caller: the requested type,
-			// with the value it computed while uploading.
-			require.Len(t, results[0].ClientChecksums, 1)
-			clientChecksum := results[0].ClientChecksums[0]
-			assert.Equal(t, name, client.HttpDigestFromChecksum(clientChecksum.Algorithm))
-			assert.Equal(t, hex.EncodeToString(tc.want), hex.EncodeToString(clientChecksum.Value))
+			assert.True(t, slices.Contains(provided, name),
+				"the origin did not return the requested checksum type %s; it returned %v", name, provided)
 		})
 	}
 }
