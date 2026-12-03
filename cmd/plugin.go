@@ -582,11 +582,16 @@ func runPluginWorker(ctx context.Context, upload bool, workChan <-chan PluginTra
 				if err != nil {
 					log.Errorf("Failed to set TransferSuccess: %s", err)
 				}
-				err = resultAd.Set("TransferFileBytes", result.Attempts[len(result.Attempts)-1].TransferFileBytes)
+				// An upload skipped because the object already exists has no attempts
+				var fileBytes int64
+				if len(result.Attempts) > 0 {
+					fileBytes = result.Attempts[len(result.Attempts)-1].TransferFileBytes
+				}
+				err = resultAd.Set("TransferFileBytes", fileBytes)
 				if err != nil {
 					log.Errorf("Failed to set TransferFileBytes: %s", err)
 				}
-				err = resultAd.Set("TransferTotalBytes", result.Attempts[len(result.Attempts)-1].TransferFileBytes)
+				err = resultAd.Set("TransferTotalBytes", fileBytes)
 				if err != nil {
 					log.Errorf("Failed to set TransferTotalBytes: %s", err)
 				}
