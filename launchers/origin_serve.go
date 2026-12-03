@@ -459,24 +459,37 @@ func warnUnusedIssuerLifetimesKnobs() {
 	}
 }
 
-// webUIClientRedirectURI returns the OIDC redirect URI for the origin's
-// web UI object-browser page (app/origin/client/, served under the /view
-// basePath), derived from Server.ExternalWebUrl. It returns "" when the
-// web UI is disabled or no external web URL is configured.
+// webUIObjectBrowserPages are the web UI pages (under the /view basePath)
+// that host the object browser (components/OriginObjectBrowser.tsx). The
+// browser's login uses the page it is on as its OIDC redirect URI, so every
+// page that renders it must be listed here or signing in from that page fails
+// with a redirect_uri mismatch.
+var webUIObjectBrowserPages = []string{
+	"/view/origin/client/", // the Object Browser page
+	"/view/origin/",        // the non-admin home, which embeds the browser
+}
+
+// webUIClientRedirectURIs returns the OIDC redirect URIs for the origin's
+// web UI object-browser pages, derived from Server.ExternalWebUrl. It returns
+// nil when the web UI is disabled or no external web URL is configured.
 //
-// The browser client performs its PKCE login against this exact URI, so
-// the embedded issuer's public client must allow it or the login fails
-// silently — auto-deriving it saves origin admins from having to add it
-// to Issuer.RedirectUris by hand.
-func webUIClientRedirectURI() string {
+// The browser client performs its PKCE login against these exact URIs, so
+// the embedded issuer's public client must allow them or the login fails —
+// auto-deriving them saves origin admins from having to add them to
+// Issuer.RedirectUris by hand.
+func webUIClientRedirectURIs() []string {
 	if !param.Server_EnableUI.GetBool() {
-		return ""
+		return nil
 	}
 	extUrl := param.Server_ExternalWebUrl.GetString()
 	if extUrl == "" {
-		return ""
+		return nil
 	}
-	return strings.TrimRight(extUrl, "/") + "/view/origin/client/"
+	uris := make([]string, 0, len(webUIObjectBrowserPages))
+	for _, page := range webUIObjectBrowserPages {
+		uris = append(uris, strings.TrimRight(extUrl, "/")+page)
+	}
+	return uris
 }
 
 // configureEmbeddedIssuer initializes the fosite-based embedded OIDC issuer,
@@ -508,14 +521,16 @@ func configureEmbeddedIssuer(ctx context.Context, egrp *errgroup.Group, engine *
 	// Redirect URIs allowed for the pre-allocated public client used by
 	// browser-based (PKCE) logins. Start from the admin-configured list
 	// and, when the origin's web UI is enabled, auto-add its
-	// object-browser page so a missing Issuer.RedirectUris entry doesn't
+	// object-browser pages so a missing Issuer.RedirectUris entry doesn't
 	// silently break login. Computed once and shared by every per-export
 	// provider below.
 	publicClientID := param.Issuer_PublicClientID.GetString()
 	redirectURIs := param.Issuer_RedirectUris.GetStringSlice()
-	if uiRedirect := webUIClientRedirectURI(); uiRedirect != "" && !slices.Contains(redirectURIs, uiRedirect) {
-		redirectURIs = append(redirectURIs, uiRedirect)
-		log.Debugf("Auto-added origin web UI redirect URI %q to embedded issuer public client", uiRedirect)
+	for _, uiRedirect := range webUIClientRedirectURIs() {
+		if !slices.Contains(redirectURIs, uiRedirect) {
+			redirectURIs = append(redirectURIs, uiRedirect)
+			log.Debugf("Auto-added origin web UI redirect URI %q to embedded issuer public client", uiRedirect)
+		}
 	}
 
 	for _, export := range originExports {
