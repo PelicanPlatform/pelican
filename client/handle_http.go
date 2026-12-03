@@ -2282,6 +2282,10 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 		err = error_codes.NewParameterError(errors.New("skipping existing objects cannot be combined with Client.EnableOverwrites"))
 		return
 	}
+	// The existence check is a PROPFIND, which origins authorize with storage.read, so prefer a token that can also read
+	if tj.skipExisting {
+		tj.token.Operation.Set(config.TokenRead)
+	}
 
 	// Handle options specific to direct (non-copy) transfers.
 	for _, option := range options {
@@ -5453,7 +5457,8 @@ func uploadObject(transfer *transferFile) (transferResult TransferResults, err e
 			// Skip-existing promises to leave an existing object alone, so an unknown answer cannot become an upload
 			if job.skipExisting {
 				transferResult.Error = errors.Wrapf(statErr,
-					"cannot tell whether %s already exists, so it was not uploaded (skipping existing objects requires the check to succeed)",
+					"cannot tell whether %s already exists, so it was not uploaded (skipping existing objects requires this check to succeed, "+
+						"which needs a token that can read the destination, such as storage.read, as well as write it)",
 					remoteUrl.Path)
 				return transferResult, transferResult.Error
 			}

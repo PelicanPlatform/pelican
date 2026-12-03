@@ -249,7 +249,9 @@ The query cannot be combined with the `Client.EnableOverwrites` configuration pa
 
 To decide whether to skip an object, Pelican has to ask the origin whether it exists.
 If that check fails, for example because the origin returns an error or times out, the object is not uploaded and the upload fails, so an existing object is never replaced by mistake.
-The check needs permission to list the destination, so the query does not work with a token that can only write, or on a namespace that does not allow listings.
+The check needs permission to read the destination, so unless the namespace allows public reads, the upload needs a token that can read as well as write, such as one made with `pelican token create -r -w`.
+When Pelican finds more than one token, it prefers one that can do both.
+The query does not work on a namespace that does not allow listings.
 
 >**Warning:** Pelican only checks that an object exists at the destination.
 >It does not compare the existing object's size or contents against the local file.

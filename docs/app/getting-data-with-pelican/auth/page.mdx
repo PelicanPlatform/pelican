@@ -112,7 +112,7 @@ Before continuing, it's recommended that you have an overview understanding of t
 The `pelican token create` command uses a set capability flags to apply various access permissions to the generated token for a namespaced resource.
 These flags are:
 - `-r, --read`: adds the ability to _read_ the specified resource. All tokens needed for a `pelican object get` should apply this flag.
-- `-w, --write`: adds the ability to _write_ or _create_ the specified resource. Note that this **does not** grant permission to _overwrite_ or _delete_ the resource. All tokens needed for a `pelican object put` should apply this flag.
+- `-w, --write`: adds the ability to _write_ or _create_ the specified resource. Note that this **does not** grant permission to _overwrite_ or _delete_ the resource. All tokens needed for a `pelican object put` should apply this flag. An upload that [skips existing objects](/getting-data-with-pelican/client#skip-uploads-of-existing-objects-with-the-skipexisting-query) also needs `-r`, unless the namespace allows public reads.
 - `-m, --modify`: adds the ability to _modify_ or _delete_ the specified resource, but will also grant the ability to _write_ or _create_. All tokens needed for a `pelican object delete` should apply this flag.
 
 <Callout type="example">

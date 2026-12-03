@@ -887,6 +887,102 @@ func TestPluginUploadSkipExisting(t *testing.T) {
 	assert.Equal(t, "remote content", string(got))
 }
 
+// TestPluginUploadSkipExistingNeedsReadableToken uploads with ?skipexisting
+// to a namespace without public reads, where the existence check needs a
+// token that can read.  When a write-only token is found first, skip-existing
+// passes it over for one that can also read; with only the write-only token,
+// the upload fails rather than going ahead without knowing.
+func TestPluginUploadSkipExistingNeedsReadableToken(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	defer server_utils.ResetTestState()
+
+	fed := fed_test_utils.NewFedTest(t, `
+Origin:
+  StorageType: posixv2
+  Exports:
+    - FederationPrefix: /private
+      Capabilities: ["Reads", "Writes", "Listings"]
+Director:
+  MinStatResponse: 1
+  MaxStatResponse: 1
+`)
+	host := param.Server_Hostname.GetString() + ":" + strconv.Itoa(param.Server_WebPort.GetInt())
+
+	issuer, err := config.GetServerIssuerURL()
+	require.NoError(t, err)
+	makeToken := func(t *testing.T, scopes ...token_scopes.TokenScope) string {
+		tokenConfig := token.NewWLCGToken()
+		tokenConfig.Lifetime = time.Minute
+		tokenConfig.Issuer = issuer
+		tokenConfig.Subject = "origin"
+		tokenConfig.AddAudienceAny()
+		for _, scope := range scopes {
+			resourceScope, err := scope.Path("/")
+			require.NoError(t, err)
+			tokenConfig.AddScopes(resourceScope)
+		}
+		tkn, err := tokenConfig.CreateToken()
+		require.NoError(t, err)
+		return tkn
+	}
+	writeOnly := makeToken(t, token_scopes.Wlcg_Storage_Create)
+	readWrite := makeToken(t, token_scopes.Wlcg_Storage_Read, token_scopes.Wlcg_Storage_Create)
+
+	stored := filepath.Join(fed.Exports[0].StoragePrefix, "existing.txt")
+	require.NoError(t, os.WriteFile(stored, []byte("remote content"), fs.FileMode(0644)))
+	localPath := filepath.Join(t.TempDir(), "existing.txt")
+	require.NoError(t, os.WriteFile(localPath, []byte("local content"), fs.FileMode(0644)))
+
+	upload := func(t *testing.T) *classad.ClassAd {
+		uploadUrl := url.URL{Scheme: "pelican", Host: host, Path: "/private/existing.txt", RawQuery: pelican_url.QuerySkipExisting}
+		workChan := make(chan PluginTransfer, 1)
+		workChan <- PluginTransfer{url: &uploadUrl, localFile: localPath}
+		close(workChan)
+
+		results := make(chan *classad.ClassAd, 5)
+		egrp, ctx := errgroup.WithContext(fed.Ctx)
+		egrp.Go(func() error {
+			return runPluginWorker(ctx, true, workChan, results)
+		})
+		var ads []*classad.ClassAd
+		for resultAd := range results {
+			ads = append(ads, resultAd)
+		}
+		require.NoError(t, egrp.Wait())
+		require.Len(t, ads, 1)
+		return ads[0]
+	}
+
+	// BEARER_TOKEN is discovered before BEARER_TOKEN_FILE, so the write-only token is found first
+	t.Setenv("BEARER_TOKEN", writeOnly)
+
+	t.Run("prefers_token_that_can_read", func(t *testing.T) {
+		tokenFile := filepath.Join(t.TempDir(), "token")
+		require.NoError(t, os.WriteFile(tokenFile, []byte(readWrite), 0o600))
+		t.Setenv("BEARER_TOKEN_FILE", tokenFile)
+
+		resultAd := upload(t)
+		transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
+		require.True(t, ok)
+		assert.True(t, transferSuccess)
+	})
+
+	t.Run("write_only_token_fails_without_uploading", func(t *testing.T) {
+		resultAd := upload(t)
+		transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
+		require.True(t, ok)
+		assert.False(t, transferSuccess)
+		transferError, ok := classad.GetAs[string](resultAd, "TransferError")
+		require.True(t, ok)
+		assert.Contains(t, transferError, "storage.read")
+	})
+
+	got, err := os.ReadFile(stored)
+	require.NoError(t, err)
+	assert.Equal(t, "remote content", string(got))
+}
+
 // We ran into a bug where the start time for the transfer was not recorded correctly and was almost always the same as the end time
 // (since they were set at similar sections of code). This test ensures that they are different and that the start time is before the end time.
 func TestPluginCorrectStartAndEndTime(t *testing.T) {
