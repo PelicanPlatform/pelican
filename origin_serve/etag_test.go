@@ -166,7 +166,7 @@ func newTestGetServer(t *testing.T, storageDir string) *httptest.Server {
 	// a directory here, which is exactly what a POSIX backend is.
 	backend := newLocalBackend(wd.FileSystem, storageDir)
 	r.GET("/test/*path", func(c *gin.Context) {
-		handleGetWithETag(c, wd, c.Request, c.Param("path"), backend, storageDir)
+		handleGetWithETag(c, wd, c.Request, c.Param("path"), backend, storageDir, nil)
 	})
 	return httptest.NewServer(r)
 }

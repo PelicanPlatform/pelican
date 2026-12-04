@@ -34,6 +34,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"hash"
@@ -50,6 +51,8 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/afero"
 	"golang.org/x/net/webdav"
+
+	"github.com/pelicanplatform/pelican/server_utils"
 )
 
 // sha256HasherPool reuses streaming hashers across uploads when
@@ -80,11 +83,19 @@ type PoscMetricsHooks struct {
 
 // poscFileSystem wraps a webdav.FileSystem and provides POSC semantics:
 // creates are redirected to a hidden in-progress file, then renamed into
-// place on a successful Close. Stat/ReadDir/Mkdir/Rename/RemoveAll on
-// any path inside the POSC prefix is hidden from clients.
+// place on a successful Close. Every path inside the POSC prefix -- and
+// inside any other hidden prefix, see SetHiddenPrefixes -- is invisible to
+// clients: Stat/Open/Mkdir/Rename/RemoveAll fail and Readdir omits it.
 type poscFileSystem struct {
 	inner      webdav.FileSystem
 	poscPrefix string // POSC directory, expressed relative to the webdav.FileSystem namespace, eg "/.pelican-posc"
+
+	// hidden lists every prefix clients may not reach: poscPrefix plus
+	// the paths, inside this export, of other exports' staging
+	// directories. hiddenChildren indexes them by parent directory so
+	// Readdir can drop them. Both are fixed before the first request.
+	hidden         []string
+	hiddenChildren map[string]map[string]bool
 
 	// touchFS is an optional sibling of inner that exposes a Chtimes
 	// operation. The webdav.FileSystem interface has no
@@ -160,12 +171,39 @@ func newPoscFileSystem(ctx context.Context, inner webdav.FileSystem, poscPrefix 
 		keepalive:   keepalive,
 		clock:       time.Now,
 	}
+	posc.SetHiddenPrefixes(nil)
 
 	childCtx, cancel := context.WithCancel(ctx)
 	posc.cancel = cancel
 	posc.wg.Add(1)
 	go posc.expireLoop(childCtx)
 	return posc
+}
+
+// SetHiddenPrefixes makes the given paths (relative to the
+// webdav.FileSystem namespace) and everything beneath them invisible, in
+// addition to the POSC prefix itself. It exists for staging directories
+// that belong to another export but are reachable through this one, as
+// when one export's StoragePrefix lies inside another's; see
+// server_utils.Posixv2StagingHidden. Call it before serving requests.
+func (p *poscFileSystem) SetHiddenPrefixes(extra []string) {
+	hidden := []string{p.poscPrefix}
+	for _, h := range extra {
+		if h = cleanPoscPrefix(h); h != p.poscPrefix {
+			hidden = append(hidden, h)
+		}
+	}
+	children := make(map[string]map[string]bool, len(hidden))
+	for _, h := range hidden {
+		dir, name := path.Split(h)
+		dir = path.Clean(dir)
+		if children[dir] == nil {
+			children[dir] = make(map[string]bool)
+		}
+		children[dir][name] = true
+	}
+	p.hidden = hidden
+	p.hiddenChildren = children
 }
 
 // SetCloseHook installs a callback invoked after every successful POSC
@@ -193,24 +231,26 @@ func (p *poscFileSystem) Stop() {
 // cleanPoscPrefix normalizes a configured posc prefix into a clean
 // /-prefixed path within the webdav.FileSystem namespace.
 func cleanPoscPrefix(prefix string) string {
-	prefix = strings.TrimSpace(prefix)
-	if prefix == "" {
-		prefix = ".pelican-posc"
-	}
-	if !strings.HasPrefix(prefix, "/") {
-		prefix = "/" + prefix
-	}
-	return path.Clean(prefix)
+	return server_utils.CleanPosixv2PoscPrefix(prefix)
 }
 
-// inPoscDir reports whether name lies inside the POSC directory.
-// It treats the prefix and prefix/* matches identically: both are hidden.
+// inPoscDir reports whether name must be invisible to clients: it is, or
+// lies inside, the POSC directory or another hidden prefix.
 func (p *poscFileSystem) inPoscDir(name string) bool {
 	cleaned := path.Clean("/" + strings.TrimLeft(name, "/"))
-	if cleaned == p.poscPrefix {
-		return true
+	for _, h := range p.hidden {
+		if cleaned == h || strings.HasPrefix(cleaned, h+"/") {
+			return true
+		}
 	}
-	return strings.HasPrefix(cleaned, p.poscPrefix+"/")
+	return false
+}
+
+// hidesExportPath is inPoscDir for callers outside the webdav.FileSystem
+// stack: the request handler's host-filesystem fast paths, which read the
+// export directly and so never pass through this wrapper.
+func (p *poscFileSystem) hidesExportPath(name string) bool {
+	return p != nil && p.inPoscDir(name)
 }
 
 // Mkdir implements webdav.FileSystem.
@@ -230,9 +270,17 @@ func (p *poscFileSystem) OpenFile(ctx context.Context, name string, flag int, pe
 		return nil, &os.PathError{Op: "open", Path: name, Err: syscall.ENOENT}
 	}
 
-	// Pass through reads / opens that don't request file creation.
+	// Pass through reads / opens that don't request file creation,
+	// filtering hidden entries out of a directory that has some.
 	if flag&(os.O_CREATE|os.O_TRUNC) == 0 {
-		return p.inner.OpenFile(ctx, name, flag, perm)
+		f, err := p.inner.OpenFile(ctx, name, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		if names := p.hiddenChildren[path.Clean("/"+strings.TrimLeft(name, "/"))]; names != nil {
+			return newHidingDir(f, names), nil
+		}
+		return f, nil
 	}
 
 	// Stage the upload at a unique temp filename; rename it into place
@@ -785,3 +833,52 @@ func (p poscDigestFileInfo) ETag(_ context.Context) (string, error) {
 
 // (compile-time assert)
 var _ BackendETager = poscDigestFileInfo{}
+
+// hidingDir wraps a directory handle whose listing would include hidden
+// entries (the POSC directory, or another export's staging directory) and
+// drops them from Readdir.
+type hidingDir struct {
+	webdav.File
+	hidden map[string]bool
+}
+
+// hidingDirWithProps is hidingDir for a handle that also carries WebDAV
+// dead properties; wrapping must not make those disappear from PROPFIND.
+type hidingDirWithProps struct {
+	*hidingDir
+	props webdav.DeadPropsHolder
+}
+
+func (d *hidingDirWithProps) DeadProps() (map[xml.Name]webdav.Property, error) {
+	return d.props.DeadProps()
+}
+
+func (d *hidingDirWithProps) Patch(patches []webdav.Proppatch) ([]webdav.Propstat, error) {
+	return d.props.Patch(patches)
+}
+
+func newHidingDir(f webdav.File, hidden map[string]bool) webdav.File {
+	d := &hidingDir{File: f, hidden: hidden}
+	if props, ok := f.(webdav.DeadPropsHolder); ok {
+		return &hidingDirWithProps{hidingDir: d, props: props}
+	}
+	return d
+}
+
+// Readdir implements http.File. For count > 0 it keeps reading until it
+// has something to return, so a batch made entirely of hidden entries is
+// not mistaken for the end of the directory.
+func (d *hidingDir) Readdir(count int) ([]os.FileInfo, error) {
+	for {
+		entries, err := d.File.Readdir(count)
+		kept := entries[:0]
+		for _, e := range entries {
+			if !d.hidden[e.Name()] {
+				kept = append(kept, e)
+			}
+		}
+		if len(kept) > 0 || err != nil || count <= 0 || len(entries) == 0 {
+			return kept, err
+		}
+	}
+}
