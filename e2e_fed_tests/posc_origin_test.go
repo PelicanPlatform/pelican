@@ -24,6 +24,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -34,6 +35,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pelicanplatform/pelican/client"
+	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/error_codes"
 	"github.com/pelicanplatform/pelican/fed_test_utils"
 	"github.com/pelicanplatform/pelican/param"
@@ -230,4 +232,81 @@ Origin:
 	require.ErrorAs(t, err, &pe)
 	require.Equal(t, "Specification.FileNotFound", pe.ErrorType())
 
+}
+
+/*
+TestPOSCOrigin_TempInsideExport covers an export that is the root of its
+filesystem, where the only place for Origin.UploadTempLocation that rename(2)
+can reach is inside the export itself.  The origin must:
+  - start, rather than reject the layout;
+  - commit uploads through the in-export temp directory;
+  - keep in-progress files invisible through the export's own path to that
+    directory, which is the path POSC is configured to hide.
+*/
+func TestPOSCOrigin_TempInsideExport(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
+
+	originConfig := `
+Origin:
+  StorageType: "posix"
+  EnableAtomicUploads: true
+  Exports:
+    - StoragePrefix: /<SHOULD BE OVERRIDDEN>
+      FederationPrefix: /test-namespace
+      Capabilities: ["PublicReads", "Reads", "Writes", "DirectReads", "Listings"]
+`
+	// An in-progress upload, planted before the origin starts, plus an
+	// ordinary object beside the temp directory.
+	const partial = "staging/in-progress/anonymous/in_progress.1700000000.42"
+	ft := fed_test_utils.NewFedTest(t, originConfig, func(storageDir string) {
+		require.NoError(t, param.Origin_UploadTempLocation.Set(filepath.Join(storageDir, "staging", "in-progress")))
+		require.NoError(t, os.MkdirAll(filepath.Join(storageDir, filepath.Dir(partial)), 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(storageDir, partial), []byte("partial upload"), 0644))
+		require.NoError(t, os.WriteFile(filepath.Join(storageDir, "staging", "neighbor.txt"), []byte("neighbor"), 0644))
+	})
+	storagePrefix := ft.Exports[0].StoragePrefix
+	federationPrefix := ft.Exports[0].FederationPrefix
+
+	discoveryUrl, err := url.Parse(param.Federation_DiscoveryUrl.GetString())
+	require.NoError(t, err)
+	pelicanUrl := func(p string) string {
+		return fmt.Sprintf("pelican://%s%s/%s", discoveryUrl.Host, federationPrefix, p)
+	}
+
+	// Uploads stage inside the export and are renamed into place.
+	localFile := filepath.Join(t.TempDir(), "upload.txt")
+	require.NoError(t, os.WriteFile(localFile, []byte("committed"), 0644))
+	_, err = client.DoPut(ft.Ctx, localFile, pelicanUrl("uploaded.txt"), false, client.WithTokenLocation(""))
+	require.NoError(t, err)
+	content, err := os.ReadFile(filepath.Join(storagePrefix, "uploaded.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "committed", string(content))
+
+	// The rest of the export, including the temp directory's neighbors, is served.
+	_, err = client.DoStat(ft.Ctx, pelicanUrl("staging/neighbor.txt"), client.WithTokenLocation(""))
+	require.NoError(t, err)
+
+	// The temp directory is not listed ...
+	listing, err := client.DoList(ft.Ctx, pelicanUrl("staging"), client.WithTokenLocation(""))
+	require.NoError(t, err)
+	for _, fi := range listing {
+		assert.NotContains(t, fi.Name, "in-progress", "listing of the temp directory's parent")
+	}
+
+	// ... and nothing inside it can be reached, from the federation or
+	// directly from the origin.
+	for _, p := range []string{"staging/in-progress", "staging/in-progress/anonymous", partial} {
+		_, err = client.DoStat(ft.Ctx, pelicanUrl(p), client.WithTokenLocation(""))
+		require.Error(t, err, "stat of %s", p)
+		var pe *error_codes.PelicanError
+		require.ErrorAs(t, err, &pe)
+		assert.Equal(t, "Specification.FileNotFound", pe.ErrorType(), "stat of %s", p)
+	}
+	httpClient := &http.Client{Transport: config.GetTransport()}
+	resp, err := httpClient.Get(param.Origin_Url.GetString() + federationPrefix + "/" + partial)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode, "direct origin GET of an in-progress file")
 }

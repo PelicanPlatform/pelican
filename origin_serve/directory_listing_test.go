@@ -139,7 +139,7 @@ func TestDirectoryListingStreaming(t *testing.T) {
 	c := createMockGinContext(w, req)
 
 	// Call streamDirectoryListing
-	streamDirectoryListing(c, root, ".", "/test/", tmpDir)
+	streamDirectoryListing(c, root, ".", "/test/", tmpDir, nil)
 
 	// Check response
 	resp := w.Result()
@@ -180,7 +180,7 @@ func TestDirectoryListingParentLink(t *testing.T) {
 	w := httptest.NewRecorder()
 	c := createMockGinContext(w, req)
 
-	streamDirectoryListing(c, root, "subdir", "/test/subdir/", tmpDir)
+	streamDirectoryListing(c, root, "subdir", "/test/subdir/", tmpDir, nil)
 
 	body := w.Body.String()
 	assert.Contains(t, body, "..")
@@ -202,7 +202,7 @@ func TestDirectoryListingRootNoParent(t *testing.T) {
 	w := httptest.NewRecorder()
 	c := createMockGinContext(w, req)
 
-	streamDirectoryListing(c, root, ".", "/", tmpDir)
+	streamDirectoryListing(c, root, ".", "/", tmpDir, nil)
 
 	body := w.Body.String()
 	// Root should not have parent link (should not contain ".." except in the path)
@@ -223,7 +223,7 @@ func TestDirectoryListingEmptyDir(t *testing.T) {
 	w := httptest.NewRecorder()
 	c := createMockGinContext(w, req)
 
-	streamDirectoryListing(c, root, ".", "/test/", tmpDir)
+	streamDirectoryListing(c, root, ".", "/test/", tmpDir, nil)
 
 	resp := w.Result()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
@@ -254,7 +254,7 @@ func TestDirectoryListingLargeDirectory(t *testing.T) {
 	w := httptest.NewRecorder()
 	c := createMockGinContext(w, req)
 
-	streamDirectoryListing(c, root, ".", "/test/", tmpDir)
+	streamDirectoryListing(c, root, ".", "/test/", tmpDir, nil)
 
 	resp := w.Result()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)

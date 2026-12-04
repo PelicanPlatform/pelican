@@ -1555,9 +1555,10 @@ description: |+
   A directory where objects being uploaded to the origin are temporarily stored until
   they are committed under the namespace.
 
-  This is only available for origins that have a StorageType of "posix". The configured
-  location must not be equal to or under any export's StoragePrefix, as that would make
-  temporary upload files accessible via the federation namespace.
+  This is only available for origins that have a StorageType of "posix". The location may
+  be inside an export's StoragePrefix, in which case Pelican hides it from that export's
+  namespace; this is the only option when an export is the root of its filesystem. It may be
+  inside at most one export, and it must not be an export's StoragePrefix or contain one.
 
   This location must also reside on the same filesystem as every configured export's
   StoragePrefix, because POSIX filesystems do not support renaming files across filesystem
@@ -2478,6 +2479,8 @@ description: |+
   Path (relative to the export's StoragePrefix) under which POSC stages in-progress uploads.
   Must be on the same filesystem as the export so the final rename is atomic. Default
   ".pelican-posc" creates a hidden directory inside the export root that is invisible to clients.
+  When one export's StoragePrefix lies inside another's, the inner export's staging directory
+  is hidden from the outer export as well.
 type: string
 default: ".pelican-posc"
 components: ["origin"]
