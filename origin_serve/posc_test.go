@@ -793,3 +793,56 @@ func TestSanitizePoscUser(t *testing.T) {
 		}
 	}
 }
+
+// TestPoscReaddirOmitsHiddenEntries checks that directory listings drop the
+// POSC directory and any extra hidden prefix, including when the caller reads
+// in batches small enough that a whole batch is hidden.
+func TestPoscReaddirOmitsHiddenEntries(t *testing.T) {
+	ctx, p, mem, cleanup := newTestPosc(t)
+	defer cleanup()
+	p.SetHiddenPrefixes([]string{"/sub/.pelican-posc"})
+
+	for _, d := range []string{"/.pelican-posc/alice", "/a", "/sub/.pelican-posc/bob", "/sub/b"} {
+		if err := mem.MkdirAll(d, 0755); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+	}
+
+	list := func(dir string, count int) []string {
+		f, err := p.OpenFile(ctx, dir, os.O_RDONLY, 0)
+		if err != nil {
+			t.Fatalf("open %s: %v", dir, err)
+		}
+		defer f.Close()
+		if _, ok := f.(webdav.DeadPropsHolder); !ok {
+			t.Errorf("open %s: handle lost its WebDAV dead properties", dir)
+		}
+		var names []string
+		for {
+			entries, err := f.Readdir(count)
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			if count <= 0 || errors.Is(err, io.EOF) {
+				return names
+			}
+			if err != nil {
+				t.Fatalf("readdir %s: %v", dir, err)
+			}
+		}
+	}
+	for _, count := range []int{0, 1} {
+		if got := strings.Join(list("/", count), ","); got != "a,sub" {
+			t.Errorf("Readdir(%d) of / = %q, want \"a,sub\"", count, got)
+		}
+		if got := strings.Join(list("/sub", count), ","); got != "b" {
+			t.Errorf("Readdir(%d) of /sub = %q, want \"b\"", count, got)
+		}
+	}
+	if _, err := p.Stat(ctx, "/sub/.pelican-posc/bob"); err == nil || !errIsNotExist(err) {
+		t.Errorf("Stat inside extra hidden prefix = %v, want ENOENT-equivalent", err)
+	}
+	if _, err := p.OpenFile(ctx, "/sub/.pelican-posc/bob/x", os.O_CREATE|os.O_WRONLY, 0644); err == nil || !errIsNotExist(err) {
+		t.Errorf("create inside extra hidden prefix = %v, want ENOENT-equivalent", err)
+	}
+}

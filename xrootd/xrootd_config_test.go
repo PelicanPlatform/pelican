@@ -143,6 +143,30 @@ func TestXrootDOriginConfig(t *testing.T) {
 		assert.Contains(t, string(content), "http.exthandler xrdtpc libXrdHttpTPC.so")
 	})
 
+	// POSC hides one namespace prefix. With the upload temp directory outside
+	// the export it is the /in-progress symlink; inside the export it must be
+	// the export's own path to that directory, or clients could reach
+	// in-progress uploads through it.
+	t.Run("TestOriginAtomicUploadsPoscPrefix", func(t *testing.T) {
+		defer server_utils.ResetTestState()
+		setupXrootd(t, ctx, server_structs.OriginType, egrp)
+		require.NoError(t, param.Origin_EnableAtomicUploads.Set(true))
+
+		configPath, err := ConfigXrootd(ctx, true)
+		require.NoError(t, err)
+		content, err := os.ReadFile(configPath)
+		require.NoError(t, err)
+		assert.Regexp(t, `(?m)^posc\.prefix /in-progress$`, string(content))
+
+		tempInside := filepath.Join(param.Origin_StoragePrefix.GetString(), "staging", "temp-location")
+		require.NoError(t, param.Origin_UploadTempLocation.Set(tempInside))
+		configPath, err = ConfigXrootd(ctx, true)
+		require.NoError(t, err)
+		content, err = os.ReadFile(configPath)
+		require.NoError(t, err)
+		assert.Regexp(t, `(?m)^posc\.prefix /staging/temp-location$`, string(content))
+	})
+
 	t.Run("TestOriginTPCDisabledByConfig", func(t *testing.T) {
 		defer server_utils.ResetTestState()
 		setupXrootd(t, ctx, server_structs.OriginType, egrp)
