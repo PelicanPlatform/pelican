@@ -97,7 +97,7 @@ func newFailingS3Engine(t *testing.T, fake *failingS3, cached bool) *gin.Engine 
 	}
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
-	engine.Any("/test/*path", exportRequestHandler(backend, handler, "/test", "/test"))
+	engine.Any("/test/*path", exportRequestHandler(backend, handler, "/test", "/test", nil))
 	return engine
 }
 

@@ -899,6 +899,12 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 		}
 	}
 
+	// stagingHidden maps each local export to the paths in it that hold
+	// POSC staging directories -- its own, and any other export's that is
+	// reachable through it. Computed on first use, since only local
+	// exports have host paths to compare.
+	var stagingHidden map[string][]string
+
 	for _, export := range exports {
 		var backend server_utils.OriginBackend
 
@@ -1154,7 +1160,13 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 				poscPrefix := param.Origin_Posc_Prefix.GetString()
 				poscTimeout := param.Origin_Posc_FileTimeout.GetDuration()
 				poscKA := param.Origin_Posc_KeepaliveInterval.GetDuration()
+				if stagingHidden == nil {
+					if stagingHidden, err = server_utils.Posixv2StagingHidden(poscPrefix, exports); err != nil {
+						return err
+					}
+				}
 				posc := newPoscFileSystem(ctx, fs, poscPrefix, poscTimeout, poscKA)
+				posc.SetHiddenPrefixes(stagingHidden[export.FederationPrefix])
 				// Hand POSC a direct afero.Fs handle so the
 				// keepalive goroutine can Chtimes — webdav.FileSystem
 				// has no utimes-equivalent.
@@ -1267,8 +1279,13 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 // the dispatch it performs -- path cleaning, the capacity and precondition
 // pre-flight, destination validation, and the choice of WebDAV entry point --
 // can be exercised on a test engine without standing up a federation.
+//
+// posc, when non-nil, names the paths in this export that clients may not
+// reach (in-progress uploads). They are refused here, ahead of every method's
+// handling, because several handlers read the host filesystem directly and
+// would otherwise bypass the POSC layer's own hiding.
 func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Handler,
-	federationPrefix, routePrefix string) gin.HandlerFunc {
+	federationPrefix, routePrefix string, posc *poscFileSystem) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// Everything served from an export is stored content, served on the
 		// web UI's host and port; keep a browser from running it as the
@@ -1311,6 +1328,13 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 		relPath := newPath
 		if newPath != "/" && strings.HasSuffix(wildcardPath, "/") {
 			relPath += "/"
+		}
+
+		// Report a hidden path exactly as a missing one, so its
+		// existence is not disclosed either.
+		if posc.hidesExportPath(newPath) {
+			c.AbortWithStatus(http.StatusNotFound)
+			return
 		}
 
 		// Create a shallow copy of the request and modify its URL.
@@ -1388,7 +1412,7 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 			// serveObjectGet turns that into a 409.
 			modifiedReq = modifiedReq.WithContext(contextWithObjectHeaders(modifiedReq.Context(), c.Writer.Header()))
 			// For GET requests, add ETag header based on file metadata
-			handleGetWithETag(c, handler, modifiedReq, relPath, backend, exportPrefixMap[federationPrefix])
+			handleGetWithETag(c, handler, modifiedReq, relPath, backend, exportPrefixMap[federationPrefix], posc)
 		} else if c.Request.Method == http.MethodPut {
 			// Refuse a PUT that cannot fit before the client streams a
 			// body the backend would only discard.  A mid-stream write
@@ -1530,7 +1554,7 @@ func RegisterHandlers(engine *gin.Engine, directorEnabled bool) error {
 		group.Use(listingModeMiddleware())
 
 		// Create a handler function for all requests
-		handleRequest := exportRequestHandler(backend, handler, prefix, routePrefix)
+		handleRequest := exportRequestHandler(backend, handler, prefix, routePrefix, poscFilesystems[prefix])
 
 		// Register handler for standard HTTP methods
 		group.Any("/*path", handleRequest)
@@ -1894,7 +1918,7 @@ func (d *deferredHeaderWriter) Flush() {
 // WebDAV handler, whose findETag already asks the backend for its own entity
 // tag through webdav.ETager.
 func handleGetWithETag(c *gin.Context, handler *webdav.Handler, req *http.Request, relativePath string,
-	backend server_utils.OriginBackend, storagePrefix string) {
+	backend server_utils.OriginBackend, storagePrefix string, posc *poscFileSystem) {
 	// Use os.Root to prevent symlink attacks
 	root, err := openLocalStorageRoot(backend, storagePrefix)
 	if err != nil {
@@ -1926,7 +1950,7 @@ func handleGetWithETag(c *gin.Context, handler *webdav.Handler, req *http.Reques
 	if info.IsDir() {
 		// Check if the client accepts HTML (browser request)
 		if acceptsHTML(req) {
-			streamDirectoryListing(c, root, normalizedPath, relativePath, storagePrefix)
+			streamDirectoryListing(c, root, normalizedPath, relativePath, storagePrefix, posc)
 			return
 		}
 		// Non-browser clients get the standard WebDAV response (405 Method Not Allowed)
@@ -2065,7 +2089,9 @@ func acceptsHTML(r *http.Request) bool {
 // streamDirectoryListing writes an HTML directory listing to the response
 // without buffering the entire response. This handles large directories
 // by streaming entries as they are read.
-func streamDirectoryListing(c *gin.Context, root *os.Root, normalizedPath, relativePath, storagePrefix string) {
+//
+// Entries that posc hides (nil hides nothing) are left out of the listing.
+func streamDirectoryListing(c *gin.Context, root *os.Root, normalizedPath, relativePath, storagePrefix string, posc *poscFileSystem) {
 	// Set headers before writing body
 	c.Header("Content-Type", "text/html; charset=utf-8")
 	c.Header("Cache-Control", "no-store")
@@ -2143,6 +2169,9 @@ func streamDirectoryListing(c *gin.Context, root *os.Root, normalizedPath, relat
 	// Write each entry
 	entryCount := 0
 	for _, entry := range allEntries {
+		if posc.hidesExportPath(path.Join("/", normalizedPath, entry.Name())) {
+			continue
+		}
 		info, err := entry.Info()
 		if err != nil {
 			continue // Skip entries we can't stat

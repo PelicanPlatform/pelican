@@ -56,7 +56,7 @@ func TestExportResponsesAreSandboxed(t *testing.T) {
 		Prefix:     "/test",
 	}
 	engine := gin.New()
-	engine.Any("/test/*path", exportRequestHandler(backend, handler, "/test", "/test"))
+	engine.Any("/test/*path", exportRequestHandler(backend, handler, "/test", "/test", nil))
 
 	for _, tc := range []struct {
 		name, method, path, accept string

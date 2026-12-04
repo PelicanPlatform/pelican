@@ -309,7 +309,7 @@ func TestPutPreconditionsUseTheTagClientsSee(t *testing.T) {
 					req := withReadHint(c.Request.WithContext(t.Context()))
 					c.Request = req
 					if method == http.MethodGet {
-						handleGetWithETag(c, handler, req, object, backend, o.storagePrefix)
+						handleGetWithETag(c, handler, req, object, backend, o.storagePrefix, nil)
 						return rec
 					}
 					cond, ok := checkPutPreconditions(c, backend, object)
