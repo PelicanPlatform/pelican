@@ -154,6 +154,8 @@ func handleDispatch(ctx *gin.Context) {
 	action = strings.TrimPrefix(action, "/")
 
 	switch {
+	case action == "external-trust" && ctx.Request.Method == http.MethodGet:
+		handleExternalTrust(ctx)
 	case action == "token" && ctx.Request.Method == http.MethodPost:
 		handleToken(provider)(ctx)
 	case action == "authorize":
