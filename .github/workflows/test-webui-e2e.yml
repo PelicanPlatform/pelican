@@ -320,9 +320,24 @@ jobs:
             libXtst \
             mesa-libgbm \
             nss \
+            nss-tools \
             nspr \
             pango
           pnpm exec playwright install chromium
+      - name: Trust the Pelican server's CA in Chromium
+        run: |
+          # The server signs its TLS certificate with a CA it generates at
+          # startup. ignoreHTTPSErrors gets pages past the untrusted
+          # certificate, but not service workers: Chromium refuses to register
+          # one from a server it does not trust, and the Object Browser waits
+          # on its service worker before showing anything. Chromium on Linux
+          # trusts the CAs in the user's NSS database, so add the CA there.
+          nssdb="sql:${HOME}/.pki/nssdb"
+          mkdir -p "${HOME}/.pki/nssdb"
+          certutil -d "${nssdb}" -L > /dev/null 2>&1 \
+            || certutil -d "${nssdb}" -N --empty-password
+          certutil -d "${nssdb}" -A -t "C,," -n pelican-e2e-ca \
+            -i /etc/pelican/certificates/tlsca.pem
       - name: Run Playwright e2e tests (${{ matrix.service }})
         working-directory: web_ui/frontend
         env:
