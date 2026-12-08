@@ -4954,3 +4954,151 @@ func TestFetchChecksumParsesMultipleDigests(t *testing.T) {
 	assert.Len(t, byAlg[AlgMD5], 16)
 	assert.Len(t, byAlg[AlgSHA1], 20)
 }
+
+// TestDownloadErrorOmitsFedToken downloads with a federation token from an
+// origin that fails in the six ways that the security advisory lists.
+//
+// testFedToken, testFedTokenParam, assertNoFedToken and closedPort, which
+// this test and the two after it use, are defined in error_helpers_test.go.
+func TestDownloadErrorOmitsFedToken(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	test_utils.InitClient(t, map[param.Param]any{
+		// The untrusted-certificate case needs the client to verify certificates.
+		param.TLSSkipVerify: false,
+		// The stalled-handshake case waits this long.
+		param.Transport_TLSHandshakeTimeout: time.Second,
+	})
+	// After InitClient, which resets the transport.
+	test_utils.FailLookupsOf(t, test_utils.UnresolvableHost)
+
+	plainHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(plainHTTP.Close)
+
+	untrusted := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(untrusted.Close)
+
+	// A server that reads the request and closes the connection.
+	dropper, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { dropper.Close() })
+	go func() {
+		for {
+			conn, err := dropper.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 4096)
+			_, _ = conn.Read(buf)
+			conn.Close()
+		}
+	}()
+
+	// A server that accepts the connection and never answers.
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { silent.Close() })
+	go func() {
+		for {
+			conn, err := silent.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				// Returns when the client gives up and closes the connection.
+				_, _ = io.Copy(io.Discard, conn)
+				conn.Close()
+			}()
+		}
+	}()
+
+	for name, tc := range map[string]struct {
+		origin string // scheme and host
+		reason string // what the error must still say
+	}{
+		"unresolvable-host":     {"https://" + test_utils.UnresolvableHost, "no such host"},
+		"stalled-handshake":     {"https://" + silent.Addr().String(), "TLS handshake timeout"},
+		"refused-connection":    {"http://" + closedPort(t), "connection refused"},
+		"plain-http-answer":     {"https://" + plainHTTP.Listener.Addr().String(), "HTTP response to HTTPS client"},
+		"untrusted-certificate": {"https://" + untrusted.Listener.Addr().String(), "certificate"},
+		"dropped-connection":    {"http://" + dropper.Addr().String(), "EOF"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			originURL, err := url.Parse(tc.origin + "/public/object")
+			require.NoError(t, err)
+
+			transfer := &transferFile{
+				xferType: transferTypeDownload,
+				ctx:      context.Background(),
+				job: &TransferJob{
+					remoteURL: &pelican_url.PelicanURL{
+						Scheme: "pelican://",
+						Host:   originURL.Host,
+						Path:   originURL.Path,
+					},
+				},
+				localPath: os.DevNull,
+				remoteURL: originURL,
+				attempts:  []transferAttemptDetails{{Url: originURL}},
+				fedToken:  &staticTokenProvider{token: testFedToken},
+			}
+			result, err := downloadObject(transfer)
+			require.NoError(t, err)
+			require.Error(t, result.Error)
+
+			// This is the text that a cache passes on to its client.
+			text := result.Error.Error()
+			assertNoFedToken(t, text)
+			assert.Contains(t, text, tc.reason, "the error still says what failed")
+			assert.Contains(t, text, originURL.Host, "the error still names the origin")
+		})
+	}
+}
+
+// TestSizeRequestErrorOmitsFedToken covers the HEAD request that the client
+// sends to the same URL when the GET response does not give the object's size.
+func TestSizeRequestErrorOmitsFedToken(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	test_utils.InitClient(t, nil)
+	ctx, _, _ := test_utils.TestContext(context.Background(), t)
+
+	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			// Fail the HEAD: close the connection without an answer.
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				conn.Close()
+			}
+			return
+		}
+		// No Content-Length, so that the client must ask for the size.
+		w.(http.Flusher).Flush()
+		_, _ = w.Write([]byte("object contents"))
+	}))
+	t.Cleanup(svr.Close)
+
+	attemptURL, err := url.Parse(svr.URL + "/public/object?" + testFedTokenParam + "=" + testFedToken)
+	require.NoError(t, err)
+
+	var body bytes.Buffer
+	_, _, _, _, _, err = downloadHTTP(ctx, nil, nil,
+		transferAttemptDetails{Url: attemptURL, Proxy: false},
+		"dest", &body, 0, -1, -1, "", "", nil, nil,
+	)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "Could not determine the size of the remote object")
+	assertNoFedToken(t, err.Error())
+}
+
+func TestFetchChecksumErrorOmitsFedToken(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	test_utils.InitClient(t, nil)
+	ctx, _, _ := test_utils.TestContext(context.Background(), t)
+
+	target, err := url.Parse("http://" + closedPort(t) + "/public/object?" + testFedTokenParam + "=" + testFedToken)
+	require.NoError(t, err)
+
+	_, err = fetchChecksum(ctx, KnownChecksumTypes(), target, "", "")
+	require.Error(t, err)
+	assertNoFedToken(t, err.Error())
+	assert.Contains(t, err.Error(), target.Host, "the error still names the server")
+}
