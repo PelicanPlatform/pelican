@@ -1,0 +1,301 @@
+import { Callout } from 'nextra/components'
+
+# Migrating to Cache V2 from V1
+
+<Callout type="warning">
+  Cache V2 is an experimental feature, available in `v7.27.0` and later.
+  It remains experimental as long as `Cache.EnableV2` is a hidden configuration parameter, which it is as of this writing.
+  If a migration goes wrong, follow [Rolling Back to Cache V1](#rolling-back-to-cache-v1).
+</Callout>
+
+Pelican has two implementations of the Cache.
+Cache V1 runs [XRootD](https://xrootd.org/), which `pelican-server` launches as a separate process.
+Cache V2 is written in Go and runs within `pelican-server` itself.
+Setting `Cache.EnableV2` to `true` selects Cache V2, and its default, `false`, selects Cache V1.
+
+Cache V2 offers the following over Cache V1:
+
+- It does not start or require XRootD.
+- It encrypts the objects and the metadata that it stores on local disk.
+- It detects corrupt data on disk and downloads that data again from the Origin.
+- It tracks the version of each object by ETag, so it can notice that an object changed at the Origin.
+- It returns the Origin's error messages to the client.
+- It can move objects to remote storage.
+
+## How Cache V2 Differs from V1
+
+This section describes the differences that matter for a migration.
+It is not a complete reference for Cache V2.
+
+### Immutability Model
+
+Cache V1 identifies each object by its name, and treats each object as immutable.
+
+Cache V2 identifies each object by its name and its ETag, and treats each version as immutable.
+Cache V2 asks the Origin for the current ETag once the cached version is older than the lifetime that the Origin set in its `Cache-Control` header, or older than [`LocalCache.DefaultMaxAge`](/parameters#LocalCache-DefaultMaxAge) (24 hours by default) if the Origin set none.
+Until then, and whenever the Origin cannot be reached, Cache V2 serves the version that it has.
+
+### Process Model
+
+Cache V1 consists of two processes: `pelican-server`, and the `xrootd` process that it launches.
+
+Cache V2 consists of the `pelican-server` process alone.
+
+<Callout type="info">
+  When the name of the `pelican-server` binary starts with `osdf` or `stash`, the server runs in OSDF mode.
+  In OSDF mode, some configuration parameters take an OSDF default when they are not set.
+  The OSDF defaults that affect a Cache are:
+
+  - [`Federation.DiscoveryUrl`](/parameters#Federation-DiscoveryUrl): `https://osg-htc.org`
+  - [`Federation.TopologyUrl`](/parameters#Federation-TopologyUrl): `https://topology.opensciencegrid.org`
+  - [`Xrootd.SummaryMonitoringHost`](/parameters#Xrootd-SummaryMonitoringHost): `xrd-report.osgstorage.org`
+  - [`Xrootd.DetailedMonitoringHost`](/parameters#Xrootd-DetailedMonitoringHost): `xrd-mon.osgstorage.org`
+
+  Both Cache V1 and Cache V2 fetch an authorization file for the Cache from `Federation.TopologyUrl` at startup, and neither starts if the fetch fails.
+  Only Cache V1 uses the file, because it configures XRootD.
+  The two monitoring hosts affect only Cache V1, because XRootD sends that monitoring data.
+  Cache V2 sends transfer monitoring data only when [`Shoveler.Enable`](/parameters#Shoveler-Enable) is `true`.
+</Callout>
+
+### Network Port
+
+Cache V1 serves objects on [`Cache.Port`](/parameters#Cache-Port), and serves its web interface and APIs on [`Server.WebPort`](/parameters#Server-WebPort).
+
+Cache V2 serves objects, its web interface and its APIs on `Server.WebPort`, and nothing listens on `Cache.Port`.
+
+### Storage Locations
+
+Cache V1 stores object data, object metadata and symbolic links to objects in [`Cache.DataLocations`](/parameters#Cache-DataLocations), [`Cache.MetaLocations`](/parameters#Cache-MetaLocations) and [`Cache.NamespaceLocation`](/parameters#Cache-NamespaceLocation), respectively.
+
+Cache V2 stores object metadata, and objects smaller than 4 KiB, in a [BadgerDB](https://github.com/dgraph-io/badger) database.
+The database is located at `${Cache.StorageLocation}/persistent-cache/db`.
+By default, Cache V2 stores all other objects under `${Cache.StorageLocation}/persistent-cache/objects`.
+If [`LocalCache.StorageDirs`](/parameters#LocalCache-StorageDirs) is set, Cache V2 stores them under `objects` in each listed directory instead.
+The database and the objects can therefore be on different volumes: for example, the database on fast storage and the objects on larger, slower storage.
+
+### Storage Format
+
+Cache V1 creates a symbolic link for each object in the namespace directory, at the object's own name.
+The directory tree on disk therefore mirrors the namespace.
+
+Cache V2 stores each object as one file of encrypted blocks, and keeps the metadata in the database.
+Each block holds 4080 bytes of data and a 16-byte AES-GCM tag.
+
+Cache V2 names each file by a 64-character hexadecimal hash of the object's URL and ETag.
+For the hash `42561abf...`, the file is `objects/42/56/1abf...`.
+The hash spreads the files evenly across the directories, so the number of entries in a directory does not depend on object names.
+Object names do not appear on disk.
+
+Cache V1 and Cache V2 cannot read each other's data.
+After a migration, Cache V2 therefore starts empty.
+Cache V2 does not delete the data that Cache V1 left behind, so after a rollback Cache V1 starts with that data.
+
+### Storage Space
+
+[`Cache.HighWaterMark`](/parameters#Cache-HighWaterMark) and [`Cache.LowWaterMark`](/parameters#Cache-LowWaterMark) apply to both Cache V1 and Cache V2.
+Cache V2 applies them to the size limit of each storage directory.
+
+To set a fixed size limit for Cache V2, set `MaxSize` on each entry of `LocalCache.StorageDirs`, or set [`LocalCache.Size`](/parameters#LocalCache-Size).
+Otherwise, Cache V2 determines the limit once, at startup, as the free space on the volume plus the space that it already uses.
+Disk space that is freed while Cache V2 runs, such as by deleting Cache V1 data, is not used until Cache V2 restarts.
+
+### Data Integrity and Encryption
+
+Cache V1 stores object data unencrypted.
+
+Cache V2 encrypts the database and the object files that it stores on local disk.
+The AES-GCM tag of each block also acts as a checksum.
+Cache V2 checks the tag each time it reads a block from disk, and downloads the block from the Origin again if the check fails.
+Cache V2 also scans the stored objects periodically, with 24 hours between scans, to find corrupt data before a client requests it.
+[`Cache.DataScanMode`](/parameters#Cache-DataScanMode) controls how much the scan reads again.
+
+### Tiering
+
+Only Cache V2 supports [`Cache.TieringTargets`](/parameters#Cache-TieringTargets), which moves completed objects to remote storage.
+A tiered object is stored on the remote storage unencrypted.
+
+### Error Message Propagation
+
+Cache V1 returns the error message of XRootD to the client, such as `Unable to open /namespace/object; no such file or directory`.
+
+Cache V2 returns a JSON error message that includes the status code and the error message that the Origin returned.
+
+### Features Only Available in Cache V1
+
+Lotman, the Cache self-test and the PKCS#11 helper are available only in Cache V1.
+
+### Configuration Parameters
+
+Cache V1 and Cache V2 use the same configuration file, but many parameters affect only one of them.
+This section lists the parameters to review during a migration.
+It is not a complete list; see the [parameter reference](/parameters) for every parameter.
+
+The following Cache V1 parameters have no effect on how Cache V2 stores or serves objects:
+
+| Parameter | Behavior under Cache V2 | Action |
+|---|---|---|
+| [`Cache.Port`](/parameters#Cache-Port), [`Cache.Url`](/parameters#Cache-Url) | Cache V2 serves objects on [`Server.WebPort`](/parameters#Server-WebPort) and builds its URL from [`Server.ExternalWebUrl`](/parameters#Server-ExternalWebUrl). | Allow clients to reach `Server.WebPort`. Set `Server.ExternalWebUrl` if `Cache.Url` was customized. |
+| [`Cache.DataLocations`](/parameters#Cache-DataLocations), [`Cache.MetaLocations`](/parameters#Cache-MetaLocations), [`Cache.NamespaceLocation`](/parameters#Cache-NamespaceLocation) | Cache V2 stores nothing in these directories. | Set [`LocalCache.StorageDirs`](/parameters#LocalCache-StorageDirs) to store objects on other volumes. |
+| [`Cache.FilesMaxSize`](/parameters#Cache-FilesMaxSize), [`Cache.FilesNominalSize`](/parameters#Cache-FilesNominalSize), [`Cache.FilesBaseSize`](/parameters#Cache-FilesBaseSize) | Cache V2 evicts objects based only on [`Cache.HighWaterMark`](/parameters#Cache-HighWaterMark) and [`Cache.LowWaterMark`](/parameters#Cache-LowWaterMark). | Set `MaxSize` in `LocalCache.StorageDirs`, or [`LocalCache.Size`](/parameters#LocalCache-Size), to limit the size of the stored data. |
+| [`Cache.EnableLotman`](/parameters#Cache-EnableLotman) | Lotman does not start. | Do not migrate a Cache that depends on Lotman. |
+| [`Cache.Concurrency`](/parameters#Cache-Concurrency) | Cache V2 applies no limit on concurrent I/O. | None. |
+| [`Cache.EnableVoms`](/parameters#Cache-EnableVoms), [`Cache.EnableTLSClientAuth`](/parameters#Cache-EnableTLSClientAuth) | Cache V2 does not request client certificates. | Do not migrate a Cache whose clients authenticate with X.509 certificates. |
+| [`Xrootd.ConfigFile`](/parameters#Xrootd-ConfigFile) | The custom XRootD configuration has no effect. | Review what the custom configuration provided. |
+
+The following parameters affect only Cache V2:
+
+| Parameter | Purpose | Why to consider it during a migration |
+|---|---|---|
+| [`LocalCache.StorageDirs`](/parameters#LocalCache-StorageDirs) | The directories that hold object files, each with an optional `MaxSize`. | It is required to use more than one volume, or to keep objects off the volume that holds the database. |
+| [`LocalCache.Size`](/parameters#LocalCache-Size) | The size limit of each storage directory that has no `MaxSize`. | Without a limit, Cache V2 uses the free space that it finds at startup. |
+| [`Cache.DataScanMode`](/parameters#Cache-DataScanMode) | How much of the stored data the periodic integrity scan reads again. | By default, the scan reads every object again once every 24 hours. |
+
+The following parameters affect both Cache V1 and Cache V2:
+
+- [`Cache.StorageLocation`](/parameters#Cache-StorageLocation), [`Cache.HighWaterMark`](/parameters#Cache-HighWaterMark) and [`Cache.LowWaterMark`](/parameters#Cache-LowWaterMark) set the storage root and the eviction thresholds.
+- [`Xrootd.Sitename`](/parameters#Xrootd-Sitename) sets the name under which the Cache is registered, so a migrated Cache keeps its registration.
+- [`Xrootd.ShutdownTimeout`](/parameters#Xrootd-ShutdownTimeout) sets how long the server waits for in-flight transfers when it shuts down.
+
+<Callout type="warning">
+  Cache V2 still checks the Cache V1 parameters at startup, even though it does not use them.
+  Keep the Cache V1 values in the configuration file, and keep them valid; a rollback also needs them.
+  For example, Cache V2 does not start if `Cache.DataLocations` contains nested directories, if only one of `Cache.FilesMaxSize`, `Cache.FilesNominalSize` and `Cache.FilesBaseSize` is set, or if the file named by `Xrootd.ConfigFile` does not exist.
+  Cache V2 also creates the directories named by `Cache.DataLocations`, `Cache.MetaLocations` and `Cache.NamespaceLocation`, and leaves them empty.
+</Callout>
+
+## Migrating to Cache V2
+
+<Callout type="info">
+  These steps assume that the Cache runs as the root user, and that its configuration file is `/etc/pelican/pelican.yaml`.
+  When the Cache runs as root, some parameters use a different default, which the [parameter reference](/parameters) shows as "Root Default".
+  A Cache installed from the `pelican-server` package runs as the systemd service `pelican-cache`, and its configuration file is `/etc/pelican/pelican-cache.yaml`.
+  For any configuration file other than `/etc/pelican/pelican.yaml`, pass its path to `pelican-server` with `--config`.
+</Callout>
+
+1. Confirm that the configuration file selects Cache V1.
+   Run `pelican-server config dump | grep -in 'EnableV2'`.
+   The output should contain `EnableV2: false`.
+   If the output contains `EnableV2: true`, the Cache already runs Cache V2 and needs no migration.
+2. Stop the Cache gracefully.
+   For a Cache that runs as a systemd service, run `systemctl stop pelican-cache`.
+   Otherwise, run `pkill pelican-server`, replacing `pelican-server` with the name of the binary if it was renamed.
+   Do not use `kill -9`, which stops the Cache without a graceful shutdown.
+   The Cache waits for the time set by [`Xrootd.ShutdownTimeout`](/parameters#Xrootd-ShutdownTimeout), 1 minute by default, before it exits.
+   Run `pgrep -a pelican-server` to confirm that the Cache has stopped.
+   The command should produce no output.
+3. Select Cache V2 in the configuration file of the Cache:
+
+   ```yaml
+   Cache:
+     EnableV2: true
+   ```
+
+4. Review the parameters listed in [Configuration Parameters](#configuration-parameters), and adjust the ones that apply to this Cache.
+   Record each change, because a rollback restores them.
+   Leave the Cache V1 parameters in the configuration file, and keep them valid.
+5. Adjust the firewall rules, because Cache V2 serves objects on [`Server.WebPort`](/parameters#Server-WebPort), not on [`Cache.Port`](/parameters#Cache-Port).
+   Allow clients to reach `Server.WebPort`, and close `Cache.Port`.
+6. Start the Cache.
+   For a Cache that runs as a systemd service, run `systemctl start pelican-cache`.
+   Otherwise, start it with the same command as before, such as `pelican-server cache serve`.
+   Follow [Validating Migration](#validating-migration) to confirm that the migration succeeded.
+   The Cache does not need to be registered again, because the migration does not change its identity, which consists of its [`Xrootd.Sitename`](/parameters#Xrootd-Sitename) and its issuer keys.
+7. Optionally, delete the Cache V1 data to free disk space.
+   By default, the Cache V1 data is in the `data`, `meta` and `namespace` directories under [`Cache.StorageLocation`](/parameters#Cache-StorageLocation).
+   If [`Cache.NamespaceLocation`](/parameters#Cache-NamespaceLocation), [`Cache.MetaLocations`](/parameters#Cache-MetaLocations) or [`Cache.DataLocations`](/parameters#Cache-DataLocations) is set, delete the directories that those parameters name instead.
+   Do not delete `${Cache.StorageLocation}/persistent-cache`, which holds the Cache V2 data.
+   Then restart Cache V2, because it does not use the freed space until it restarts, unless a fixed size limit is set (see [Storage Space](#storage-space)).
+   After the Cache V1 data is deleted, Cache V1 starts empty after a rollback.
+
+## Validating Migration
+
+To confirm that the migration succeeded:
+
+1. Confirm that the Cache runs Cache V2.
+   Run `curl https://<cache-hostname>:<Server.WebPort>/api/v1.0/cache/stats`.
+   Cache V2 returns a JSON document, and Cache V1 returns `404`.
+   When the log level is `info` or more verbose, the log of the Cache also contains the line `Using new persistent cache implementation`.
+2. Confirm that `${Cache.StorageLocation}/persistent-cache` exists and contains `db` and `masterkey.json`.
+3. Open the web interface of the Director, and confirm that it lists the Cache without a warning or an error.
+   The Director can take several minutes to show the new address and status of the Cache.
+4. Open the web interface of the Cache, and confirm that no health component shows a warning or an error.
+5. Request an object from the Cache directly:
+
+   ```bash
+   curl -o /dev/null -w '%{http_code}\n' "https://<cache-hostname>:<Server.WebPort>/api/v1.0/cache/data/<discovery-host>/<namespace>/<object>"
+   ```
+
+   Here, `<discovery-host>` is the host name of the federation's discovery URL, such as `osg-htc.org`.
+   If the discovery URL includes a port, include it, such as `director.example.org:8444`.
+   For an object that is not public, add `-H "Authorization: Bearer <token>"`.
+   The command prints `200` when Cache V2 serves the object.
+
+<Callout type="warning">
+  The following open issues affect Cache V2 and can make these checks fail:
+
+  - [#3942](https://github.com/PelicanPlatform/pelican/issues/3942): Cache V2 answers `500` on every cache miss when the Director does not host the federation metadata.
+  - [#3805](https://github.com/PelicanPlatform/pelican/issues/3805): the Director's test of a Cache V2 fails to evict its test file.
+  - [#3807](https://github.com/PelicanPlatform/pelican/issues/3807): the Director's web interface labels the health test of a Cache V2 as an XRootD health test.
+</Callout>
+
+## Rolling Back to Cache V1
+
+The assumptions in [Migrating to Cache V2](#migrating-to-cache-v2) also apply to these steps.
+
+1. Confirm that the configuration file selects Cache V2.
+   Run `pelican-server config dump | grep -in 'EnableV2'`.
+   The output should contain `EnableV2: true`.
+   If the output contains `EnableV2: false`, the Cache already runs Cache V1 and needs no rollback.
+2. Stop the Cache gracefully.
+   For a Cache that runs as a systemd service, run `systemctl stop pelican-cache`.
+   Otherwise, run `pkill pelican-server`, replacing `pelican-server` with the name of the binary if it was renamed.
+   Do not use `kill -9`, which stops the Cache without a graceful shutdown.
+   The Cache waits for the time set by [`Xrootd.ShutdownTimeout`](/parameters#Xrootd-ShutdownTimeout), 1 minute by default, before it exits.
+   Run `pgrep -a pelican-server` to confirm that the Cache has stopped.
+   The command should produce no output.
+3. Select Cache V1 in the configuration file of the Cache:
+
+   ```yaml
+   Cache:
+     EnableV2: false
+   ```
+
+4. Restore the parameters that were changed in step 4 of the migration.
+   The parameters that affect only Cache V2, listed in [Configuration Parameters](#configuration-parameters), can stay in the configuration file, because Cache V1 does not use them.
+5. Adjust the firewall rules, because Cache V1 serves objects on [`Cache.Port`](/parameters#Cache-Port), not on [`Server.WebPort`](/parameters#Server-WebPort).
+   Allow clients to reach `Cache.Port`.
+   Clients no longer need to reach `Server.WebPort`, which still serves the web interface of the Cache and the APIs that the Director uses.
+6. Start the Cache.
+   For a Cache that runs as a systemd service, run `systemctl start pelican-cache`.
+   Otherwise, start it with the same command as before, such as `pelican-server cache serve`.
+   Follow [Validating Rollback](#validating-rollback) to confirm that the rollback succeeded.
+   The Cache does not need to be registered again, because the rollback does not change its identity, which consists of its [`Xrootd.Sitename`](/parameters#Xrootd-Sitename) and its issuer keys.
+7. Optionally, delete the Cache V2 data to free disk space.
+   By default, the Cache V2 data is in `${Cache.StorageLocation}/persistent-cache`.
+   If [`LocalCache.StorageDirs`](/parameters#LocalCache-StorageDirs) is set, also delete the `objects` directory in each listed directory.
+   Do not delete the `data`, `meta` and `namespace` directories, which hold the Cache V1 data.
+   After the Cache V2 data is deleted, Cache V2 starts empty after another migration.
+
+## Validating Rollback
+
+To confirm that the rollback succeeded:
+
+1. Confirm that the Cache runs Cache V1.
+   Run `curl https://<cache-hostname>:<Server.WebPort>/api/v1.0/cache/stats`.
+   Cache V1 returns `404`, and Cache V2 returns a JSON document.
+   When the log level is `info` or more verbose, the log of the Cache also contains the line `Launching cache`.
+2. Run `pgrep -a xrootd` to confirm that the XRootD process is running.
+   The command should print the `xrootd` process.
+3. Open the web interface of the Director, and confirm that it lists the Cache without a warning or an error.
+   The Director can take several minutes to show the new address and status of the Cache.
+4. Open the web interface of the Cache, and confirm that no health component shows a warning or an error.
+5. Request an object from the Cache directly:
+
+   ```bash
+   curl -o /dev/null -w '%{http_code}\n' "https://<cache-hostname>:<Cache.Port>/<namespace>/<object>"
+   ```
+
+   For an object that is not public, add `-H "Authorization: Bearer <token>"`.
+   The command prints `200` when Cache V1 serves the object.
+6. Confirm that Cache V1 stored the object.
+   The namespace directory, which is `${Cache.StorageLocation}/namespace` by default, contains a symbolic link at `<namespace>/<object>`.
