@@ -17,27 +17,38 @@ See [Server Prerequisites](../install.mdx#enable-time-synchronization) for setup
 
 The Pelican registry follows [OIDC](https://openid.net/developers/how-connect-works/) for user authentication, and [CILogon](https://www.cilogon.org/) is our OpenID Provider by default, which enables single sign-on for users with an account associated with an institution that joins CILogon. (Check out [this page](https://cilogon.org) for institutions in CILogon)
 
-For Pelican registry to work, you need to obtain a client id and associated client secret from CILogon. [This page](https://www.cilogon.org/oidc#h.p_ID_38) details how you can request a client credential. You will need to register your client at https://cilogon.org/oauth2/register and wait for approval before proceeding. Below is a guidance on how to fill in the registration form for CILogon.
+**Obtain a client id and associated client secret from CILogon.**
 
-* **`Client Name`**: a human-readable name of your service. For example: Pelican Data Federation
-* **`Callback URLs`**: fill in `https://<hostname>:<server_port>/api/v1.0/auth/oauth/callback` where `<hostname>:<server_port>` is your server's public endpoint. For example, `https://example-origin.org:8444/api/v1.0/auth/oauth/callback`
-* **`Client Type`**: select `Confidential`
-* **`Scopes`**: select `email`, `openid`, `org.cilogon.userinfo`, and `profile`
-* **`Refresh Tokens`**: select `No`
+* Register your client at [https://cilogon.org/oauth2/register](https://cilogon.org/oauth2/register).
+* Below is a guidance on how to fill in the registration form for CILogon.
+	| `Client Name` | a human-readable name of your service. For example: Pelican Data Federation | 
+	| `Contact Email` | Email to the service owner | 
+	| `Home URL` | This link will be added to the client name on the login page | 
+	| `Callback URLs` | fill in `https://<hostname>:<server_port>/api/v1.0/auth/oauth/callback` where `<hostname>:<server_port>` is your server's public endpoint. For example, `https://example-origin.org:8444/api/v1.0/auth/oauth/callback` | 
+	| `Client Type` | select `Confidential` | 
+	| `Scopes` | select `email`, `openid`, `org.cilogon.userinfo`, and `profile` | 	
+	| `Refresh Tokens` | select `No` | 
+* After submitting the registration, wait for approval before proceeding. 
 
-Once approved, you will get your `client_id` and `client_secret` from CILogon. Pass them as configuration parameters and configuration files to Pelican.
+<Callout type="info">
+For more information about the CILogon OIDC registration process, [this page](https://www.cilogon.org/oidc#h.p_ID_38) has additional details. 
+</Callout>
 
-* Set the `OIDC.ClientID` config parameter to your `<client_id>` value.
-* Create a file named `/etc/pelican/oidc-client-secret`
+**Add OIDC configuration**
 
-  ```bash copy
-  touch /etc/pelican/oidc-client-secret
-  ```
+Once approved, you will get your `client_id` and `client_secret` from CILogon and can 
+add them to the service configuration. 
 
-* Copy and paste your `client_secret` into the file you just created. Please don't share your `client_secret`.
-
-If you prefer to store your `client_secret` file in a path different from the default file path, change `OIDC.ClientSecretFile` to your desired file location.
-
+* Create a directory for OIDC configuration files at `/etc/pelican/oidc`
+* Create a file with the client id, at `/etc/pelican/oidc/client.id`
+* Create a file with the client secret, at `/etc/pelican/oidc/client.secret`
+* Pass them as configuration parameters and configuration files to Pelican.
+	```
+	OIDC:
+	 - ClientIDFile: /etc/pelican/oidc/client.id
+	 - ClientSecretFile: /etc/pelican/oidc/client.secret
+	```
+* Restart the service. 
 
 ### Bypass Required Credential Check
 
