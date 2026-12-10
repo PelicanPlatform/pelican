@@ -54,6 +54,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 	"golang.org/x/net/webdav"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/error_codes"
@@ -2898,6 +2899,45 @@ func TestNewTransferEngine(t *testing.T) {
 		_, err = NewTransferEngine(ctx)
 		assert.NoError(t, err)
 	})
+}
+
+// Clients are made and shut down from several goroutines at once.
+// Run with -race: runMux reads the engine's client maps as each client
+// closes, while NewClient writes to them.
+func TestNewClientWhileClientsClose(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	defer server_utils.ResetTestState()
+	require.NoError(t, config.InitClient())
+
+	const (
+		goroutines          = 16
+		clientsPerGoroutine = 200
+	)
+
+	ctx, cancel, _ := test_utils.TestContext(context.Background(), t)
+	defer cancel()
+
+	te, err := NewTransferEngine(ctx)
+	require.NoError(t, err)
+
+	var egrp errgroup.Group
+	for range goroutines {
+		egrp.Go(func() error {
+			for range clientsPerGoroutine {
+				tc, err := te.NewClient()
+				if err != nil {
+					return err
+				}
+				if _, err := tc.Shutdown(); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	require.NoError(t, egrp.Wait())
+	require.NoError(t, te.Shutdown())
 }
 
 func TestListHttp(t *testing.T) {
