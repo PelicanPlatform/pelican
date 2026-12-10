@@ -1905,7 +1905,9 @@ func (te *TransferEngine) runMux() error {
 					te.workMap[id] = nil
 				}()
 				if activeJobs[id] == nil {
+					te.clientLock.RLock()
 					close(te.resultsMap[id])
+					te.clientLock.RUnlock()
 				}
 				continue
 			}
