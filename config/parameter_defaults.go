@@ -306,6 +306,20 @@ func SetParameterDefaults(v *viper.Viper, isRoot bool, isOSDF bool) {
 	v.SetDefault(param.Issuer_DynamicClientStaleTimeout.GetName(), "336h")
 	// Issuer.DynamicClientUnusedTimeout
 	v.SetDefault(param.Issuer_DynamicClientUnusedTimeout.GetName(), "1h")
+	// Issuer.ExternalExchange.AutoCreateUser
+	v.SetDefault(param.Issuer_ExternalExchange_AutoCreateUser.GetName(), false)
+	// Issuer.ExternalExchange.Enabled
+	v.SetDefault(param.Issuer_ExternalExchange_Enabled.GetName(), false)
+	// Issuer.ExternalExchange.RefreshInterval
+	v.SetDefault(param.Issuer_ExternalExchange_RefreshInterval.GetName(), "5m")
+	// Issuer.ExternalExchange.RequireActor
+	v.SetDefault(param.Issuer_ExternalExchange_RequireActor.GetName(), false)
+	// Issuer.ExternalExchange.RequirePelicanClient
+	v.SetDefault(param.Issuer_ExternalExchange_RequirePelicanClient.GetName(), false)
+	// Issuer.ExternalExchange.TrustSource
+	v.SetDefault(param.Issuer_ExternalExchange_TrustSource.GetName(), "local")
+	// Issuer.ExternalExchange.UsernameClaim
+	v.SetDefault(param.Issuer_ExternalExchange_UsernameClaim.GetName(), "sub")
 	// Issuer.GroupFileRefreshInterval
 	v.SetDefault(param.Issuer_GroupFileRefreshInterval.GetName(), "15m")
 	// Issuer.IDTokenLifetime
