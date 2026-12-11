@@ -578,7 +578,24 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 			})
 			return
 		}
-		if err := AddRegistration(&ns); err != nil {
+		// A registration that joins an existing server must come from the user who
+		// owns that server, so the logged-in user's ID is passed for the check. A
+		// registry admin can edit any registration.
+		if isAdmin {
+			err = AddRegistration(&ns)
+		} else {
+			err = AddRegistration(&ns, userId)
+		}
+		if err != nil {
+			if errors.Is(err, errNotServerOwner) {
+				log.Warningf("User %q may not add %q to the existing server %q: %v", user, ns.Prefix, ns.AdminMetadata.SiteName, err)
+				ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
+					Status: server_structs.RespFailed,
+					Msg: fmt.Sprintf("A server with the name %q already exists and you do not own all of its registrations. "+
+						"If it is your server, claim its unclaimed registrations with the registration link the server provides, "+
+						"or ask a registry admin to add this one. Otherwise, choose a different server name.", ns.AdminMetadata.SiteName)})
+				return
+			}
 			log.Errorf("Failed to insert namespace with id %d. %v", ns.ID, err)
 			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
