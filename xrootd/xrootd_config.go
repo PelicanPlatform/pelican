@@ -120,6 +120,9 @@ type (
 		RunLocation         string
 		StorageType         string
 		UploadTempLocation  string
+		// PoscPrefix is the xrootd namespace path the POSC plugin hides
+		// and stages uploads under; see server_utils.XrootdPoscPrefix.
+		PoscPrefix string
 
 		// S3 specific options that are kept top-level because
 		// they aren't specific to each export
@@ -350,12 +353,24 @@ func CheckOriginXrootdEnv(exportPath string, server server_structs.XRootDServer,
 					" to desired daemon user %v", uploadTempDir, username)
 			}
 		}
-		// At this point, the in-progress directory is created and owned by the user specified in the config
-		// We need to symlink the user-specified in-progress directory to the actual in-progress directory
-
-		err = os.Symlink(uploadTempDir, filepath.Join(exportPath, "in-progress"))
-		if err != nil {
-			return errors.Wrapf(err, "failed to create in-progress symlink from %v to %v", uploadTempDir, filepath.Join(exportPath, "in-progress"))
+		// At this point, the in-progress directory is created and owned by the user specified in the config.
+		// When it lies outside every export, POSC reaches it through a symlink at the default prefix.
+		// When it lies inside an export, POSC uses that export's path to it instead (so that is the
+		// path it hides), and a second path through a symlink would only be one more to hide.
+		poscPrefix := server_utils.XrootdDefaultPoscPrefix
+		if param.Origin_EnableAtomicUploads.GetBool() {
+			if poscPrefix, err = server_utils.XrootdPoscPrefix(uploadTempDir, originExports); err != nil {
+				return err
+			}
+		}
+		if poscPrefix == server_utils.XrootdDefaultPoscPrefix {
+			symlinkPath := filepath.Join(exportPath, filepath.FromSlash(server_utils.XrootdDefaultPoscPrefix))
+			if err = os.Symlink(uploadTempDir, symlinkPath); err != nil {
+				return errors.Wrapf(err, "failed to create in-progress symlink from %v to %v", uploadTempDir, symlinkPath)
+			}
+		} else {
+			log.Infof("In-progress directory %v is inside an export; atomic uploads will stage at and hide %v",
+				uploadTempDir, poscPrefix)
 		}
 	}
 
@@ -1301,6 +1316,12 @@ func ConfigXrootd(ctx context.Context, isOrigin bool) (string, error) {
 		xrdConfig.Origin.AllowNonPublicTPC = param.Server_SSRFProtection_Disabled.GetBool() ||
 			param.Server_SSRFProtection_SkipDefaultBlocks.GetBool()
 		xrdConfig.Origin.MonitoringPrefix = server_utils.MonitoringBaseNs
+		if xrdConfig.Origin.EnableAtomicUploads {
+			xrdConfig.Origin.PoscPrefix, err = server_utils.XrootdPoscPrefix(param.Origin_UploadTempLocation.GetString(), originExports)
+			if err != nil {
+				return "", err
+			}
+		}
 
 		switch xrdConfig.Origin.StorageType {
 		case "https":

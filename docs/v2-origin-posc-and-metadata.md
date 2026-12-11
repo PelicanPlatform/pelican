@@ -110,7 +110,7 @@ The V2 implementation mirrors the C++ reference (see `xrootd-s3-http/src/Posc.cc
    1. (Optional) compare actual size to advertised size (`Content-Length`). Mismatch ⇒ unlink + return EIO.
    1. `Rename` temp → final. If rename fails (e.g. EISDIR), unlink and preserve the underlying errno so it maps to a meaningful HTTP status.
    1. (If enabled) call the metadata-publish hook.
-1. **Stat / ReadDir / Open / Rename / Mkdir / Remove** on any path inside the POSC prefix returns `ENOENT` (or `EIO` for `Mkdir`) so the temp area is invisible to clients.
+1. **Stat / ReadDir / Open / Rename / Mkdir / Remove** on any path inside the POSC prefix returns `ENOENT` (or `EIO` for `Mkdir`) so the temp area is invisible to clients. The same applies to every other export's staging directory that is reachable through this export, as happens when one export's StoragePrefix lies inside another's (`server_utils.Posixv2StagingHidden` computes these). Because the request handler serves some requests (browser listings, conditional GETs, `Want-Digest` HEADs) by reading the host filesystem directly, it also refuses hidden paths with a 404 before dispatching, and filters them out of browser listings.
 1. **Background expiry thread** runs every 5s, walks `<PoscPrefix>/<user>/`, and unlinks `in_progress.*` files older than `Origin.Posc.FileTimeout` (default 1h). Long-running active uploads "touch" their temp file periodically (default every 19m) so they are not collected.
 
 Note one V2 simplification: in the C++ implementation `Open` is split across `Create` and `Open`. The Go `webdav.FileSystem` uses a single `OpenFile`, so the staging logic is co-located. The C++ "skip Create when POSC will handle it" logic has no analog and is simply omitted.
