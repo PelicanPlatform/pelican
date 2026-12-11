@@ -3105,6 +3105,11 @@ func TestUnexpectedEOFInTransferStatus(t *testing.T) {
 
 func TestTLSCertificateError(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
+	// Explicitly enable verification; otherwise the result depends on the host's config
+	// (e.g., an /etc/pelican/pelican.yaml that sets TLSSkipVerify: true).
+	test_utils.InitClient(t, map[param.Param]any{
+		param.TLSSkipVerify: false,
+	})
 	// Generate a self-signed certificate
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
