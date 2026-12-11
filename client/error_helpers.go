@@ -21,6 +21,7 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -227,31 +228,24 @@ func isTLSError(err error) bool {
 }
 
 // isTLSCertificateValidationError checks if an error is a TLS certificate validation error
-// (as opposed to a network issue during TLS handshake). Certificate validation errors
-// are not retryable (configuration issue), while handshake network errors might be.
+// (the client could not verify the server's certificate), as opposed to a network issue
+// during the TLS handshake. Certificate validation errors are not retryable (configuration
+// issue), while handshake network errors might be.
 func isTLSCertificateValidationError(err error) bool {
-	// tls.AlertError represents TLS handshake errors (like bad_certificate alert),
-	// which are retryable handshake failures, not certificate validation errors.
-	// Explicitly exclude them from being classified as certificate validation errors.
-	var alertErr tls.AlertError
-	if errors.As(err, &alertErr) {
-		return false
+	// Since Go 1.20, crypto/tls wraps verification failures in *tls.CertificateVerificationError
+	var certVerifyErr *tls.CertificateVerificationError
+	if errors.As(err, &certVerifyErr) {
+		return true
 	}
-	errStr := err.Error()
-	// Certificate validation errors typically mention:
-	// - "certificate" + ("expired", "not valid", "invalid", "hostname", "name", "verify")
-	// - "x509" + ("certificate", "verification")
-	// These are configuration/specification issues, not transient network problems
-	return (strings.Contains(errStr, "certificate") &&
-		(strings.Contains(errStr, "expired") ||
-			strings.Contains(errStr, "not valid") ||
-			strings.Contains(errStr, "invalid") ||
-			strings.Contains(errStr, "hostname") ||
-			strings.Contains(errStr, "name") ||
-			strings.Contains(errStr, "verify"))) ||
-		(strings.Contains(errStr, "x509") &&
-			(strings.Contains(errStr, "certificate") ||
-				strings.Contains(errStr, "verification")))
+	// The underlying x509 verification errors, in case they surface without the tls wrapper
+	var unknownAuthErr x509.UnknownAuthorityError
+	var hostnameErr x509.HostnameError
+	var certInvalidErr x509.CertificateInvalidError
+	var systemRootsErr x509.SystemRootsError
+	return errors.As(err, &unknownAuthErr) ||
+		errors.As(err, &hostnameErr) ||
+		errors.As(err, &certInvalidErr) ||
+		errors.As(err, &systemRootsErr)
 }
 
 // isDialError checks if an error is a dial/connection setup error

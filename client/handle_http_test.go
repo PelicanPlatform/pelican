@@ -3194,6 +3194,41 @@ func TestTLSCertificateError(t *testing.T) {
 	}
 }
 
+// TestIsTLSCertificateValidationError verifies that certificate validation errors are
+// detected by type, and that words in the request URL do not cause false positives.
+func TestIsTLSCertificateValidationError(t *testing.T) {
+	urlErr := func(u string, inner error) error {
+		return &url.Error{Op: "Put", URL: u, Err: inner}
+	}
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"tls verification error", &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, true},
+		{"tls verification error in url.Error",
+			urlErr("https://origin/ns/file", &tls.CertificateVerificationError{Err: x509.HostnameError{}}), true},
+		{"bare x509 unknown authority", x509.UnknownAuthorityError{}, true},
+		{"bare x509 hostname", x509.HostnameError{}, true},
+		{"bare x509 expired", x509.CertificateInvalidError{Reason: x509.Expired}, true},
+		{"system roots", x509.SystemRootsError{}, true},
+		{"tls alert is not a validation error", tls.AlertError(42), false},
+		{"string-only error is not matched", errors.New("x509: certificate signed by unknown authority"), false},
+		{"proxy error with certificate in URL",
+			urlErr("https://origin/ns/certificate_names/file.txt", errors.New("proxyconnect tcp: dial tcp 1.2.3.4:3128: connect: connection refused")), false},
+		{"header timeout with certificate in URL",
+			urlErr("https://origin/ns/certificate_names/file.txt", errors.New("net/http: timeout awaiting response headers")), false},
+		{"dial error with x509 certificates in URL",
+			urlErr("https://cache/ospool/x509_certificates/data.bin", errors.New("dial tcp 1.2.3.4:443: connect: connection refused")), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isTLSCertificateValidationError(tc.err))
+		})
+	}
+}
+
 func TestPutOverwrite(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	test_utils.InitClient(t, map[param.Param]any{
@@ -3975,7 +4010,7 @@ func TestWrapDownloadError(t *testing.T) {
 	})
 
 	t.Run("connectionsetuperror_with_tls_certificate_error", func(t *testing.T) {
-		tlsErr := errors.New("x509: certificate verification failed")
+		tlsErr := &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}
 		cse := &ConnectionSetupError{
 			URL: transferEndpointURL,
 			Err: tlsErr,
