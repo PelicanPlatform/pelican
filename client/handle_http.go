@@ -206,6 +206,7 @@ type (
 		Scheme            string                       `json:"scheme"`
 		Source            string                       `json:"source"`
 		Attempts          []TransferResult             `json:"attempts"`
+		Skipped           bool                         `json:"skipped,omitempty"` // The upload was not attempted because the object already exists at the destination
 		DirectorDecision  *server_structs.RedirectInfo `json:"directorDecision,omitempty"`
 	}
 
@@ -335,6 +336,7 @@ type (
 		rejectCollections  bool // If true, error when the remote path is a collection
 		skipAcquire        bool
 		dryRun             bool                            // Enable dry-run mode to display what would be transferred without actually doing it
+		skipExisting       bool                            // An upload whose destination object already exists succeeds without transferring
 		srcURL             *url.URL                        // When a copy job, this is the source URL
 		srcDirResp         server_structs.DirectorResponse // When a copy job, this represents the source directory information
 		srcToken           *tokenGenerator                 // When a copy job, this represents the source token
@@ -427,6 +429,7 @@ type (
 		fedToken          TokenProvider // Federation token; sent as access_token query param to origins (not to the director)
 		cacheMode         bool          // When true, the client queries the director's origin endpoint (/api/v1.0/director/origin/)
 		dryRun            bool          // Enable dry-run mode to display what would be transferred without actually doing it
+		skipExisting      bool          // An upload whose destination object already exists succeeds without transferring
 		rejectCollections bool          // Reject downloads of collections when not in recursive mode
 		work              chan *TransferJob
 		closed            bool
@@ -463,6 +466,7 @@ type (
 	identTransferOptionReader                   struct{}
 	identTransferOptionInPlace                  struct{}
 	identTransferOptionDryRun                   struct{}
+	identTransferOptionSkipExisting             struct{}
 	identTransferOptionForcePrestageAPI         struct{}
 	identTransferOptionByteRange                struct{}
 	identTransferOptionMetadataChannel          struct{}
@@ -1514,6 +1518,8 @@ func applyJobOptions(tj *TransferJob, options []TransferOption) {
 			tj.skipChecksums = opt.Value().(bool)
 		case identTransferOptionDryRun{}:
 			tj.dryRun = opt.Value().(bool)
+		case identTransferOptionSkipExisting{}:
+			tj.skipExisting = opt.Value().(bool)
 		case identTransferOptionMetadataChannel{}:
 			tj.metadataChan = opt.Value().(chan<- TransferMetadata)
 		case identTransferOptionCacheEmbeddedClientMode{}:
@@ -1584,6 +1590,18 @@ func WithInPlace(inPlace bool) TransferOption {
 // performing actual transfers.
 func WithDryRun(enable bool) TransferOption {
 	return option.New(identTransferOptionDryRun{}, enable)
+}
+
+// Create an option to skip uploads whose destination object already exists
+//
+// When enabled, an upload that finds its destination object already present
+// transfers nothing and reports success, with TransferResults.Skipped set,
+// instead of failing.  The existing object is not compared against the local
+// one.  The `skipexisting` query parameter on the destination URL enables the
+// same behavior.  A destination that is an existing collection is still an
+// error.  This cannot be combined with Client.EnableOverwrites.
+func WithSkipExisting(enable bool) TransferOption {
+	return option.New(identTransferOptionSkipExisting{}, enable)
 }
 
 // Create an option to force use of the Pelican prestage API
@@ -1777,6 +1795,8 @@ func (te *TransferEngine) NewClient(options ...TransferOption) (client *Transfer
 			client.syncLevel = option.Value().(SyncLevel)
 		case identTransferOptionDryRun{}:
 			client.dryRun = option.Value().(bool)
+		case identTransferOptionSkipExisting{}:
+			client.skipExisting = option.Value().(bool)
 		case identTransferOptionCacheEmbeddedClientMode{}:
 			client.cacheMode = option.Value().(bool)
 		case identTransferOptionRejectCollections{}:
@@ -2227,6 +2247,7 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 		callback:          tc.callback,
 		skipAcquire:       tc.skipAcquire,
 		dryRun:            tc.dryRun,
+		skipExisting:      tc.skipExisting,
 		syncLevel:         tc.syncLevel,
 		xferType:          transferTypeDownload,
 		uuid:              id,
@@ -2250,6 +2271,17 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 
 	applyTokenOptions(tj.token, nil, upload, options)
 	applyJobOptions(tj, options)
+	if _, exists := copyUrl.Query()[pelican_url.QuerySkipExisting]; exists {
+		tj.skipExisting = true
+	}
+	if tj.skipExisting && !upload {
+		log.Warningln("Skipping existing objects only applies to uploads; the request to do so has no effect on this download")
+		tj.skipExisting = false
+	}
+	if tj.skipExisting && param.Client_EnableOverwrites.GetBool() {
+		err = error_codes.NewParameterError(errors.New("skipping existing objects cannot be combined with Client.EnableOverwrites"))
+		return
+	}
 
 	// Handle options specific to direct (non-copy) transfers.
 	for _, option := range options {
@@ -2616,6 +2648,10 @@ func (tc *TransferClient) NewCopyJob(ctx context.Context, src *url.URL, dest *ur
 
 	applyTokenOptions(tj.token, tj.srcToken, false, options)
 	applyJobOptions(tj, options)
+	if _, exists := destPUrl.Query()[pelican_url.QuerySkipExisting]; exists || tj.skipExisting {
+		log.Warningln("Skipping existing objects only applies to uploads; the request to do so has no effect on this copy")
+		tj.skipExisting = false
+	}
 
 	// Resolve the destination director information, using the cache when available.
 	// First try COPY verb so the director filters to origins that support TPC.
@@ -5387,14 +5423,27 @@ func uploadObject(transfer *transferFile) (transferResult TransferResults, err e
 		return transferResult, nil
 	}
 
-	// Check if the remote object already exists using statHttp
-	// If the job is recursive, we skip this check as the check is already performed in walkDirUpload
-	// If the job is not recursive, we check if the object exists at the origin
-	// Skip this check if Client.EnableOverwrites is enabled
-	if transfer.remoteURL != nil && transfer.job != nil && transfer.job.syncLevel == SyncNone && !transfer.job.recursive && !param.Client_EnableOverwrites.GetBool() {
-		remoteUrl, dirResp, token := transfer.job.remoteURL, transfer.job.dirResp, transfer.job.token
-		_, statErr := statHttp(transfer.ctx, remoteUrl, dirResp, token, nil)
+	// Check if the remote object already exists using statHttp.
+	// A sync job makes its own decision about existing objects in walkDirUpload.
+	// A recursive job leaves existing objects to the origin unless it was asked to skip them.
+	// Client.EnableOverwrites turns the check off.
+	if job := transfer.job; transfer.remoteURL != nil && job != nil && job.syncLevel == SyncNone &&
+		(job.skipExisting || !job.recursive) && !param.Client_EnableOverwrites.GetBool() {
+		remoteUrl := job.remoteURL
+		if job.recursive {
+			objUrl := *job.remoteURL
+			objUrl.Path = transfer.remoteURL.Path
+			remoteUrl = &objUrl
+		}
+		statInfo, statErr := statHttp(transfer.ctx, remoteUrl, job.dirResp, job.token, nil)
 		if statErr == nil {
+			// Only an existing object is skipped; an existing collection is not the object being uploaded
+			if job.skipExisting && !statInfo.IsCollection {
+				log.Infoln("Skipping upload of object", remoteUrl.Path, "as it already exists at the destination")
+				transferResult.Skipped = true
+				transferResult.TransferStartTime = time.Now()
+				return transferResult, nil
+			}
 			// Object exists, abort upload
 			transferResult.Error = error_codes.NewSpecification_FileAlreadyExistsError(
 				errors.New("remote object already exists, upload aborted"),

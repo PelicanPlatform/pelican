@@ -59,6 +59,13 @@ func TestValidateQueryParams(t *testing.T) {
 			errMsg:       "",
 		},
 		{
+			name:         "test valid skipexisting",
+			pUrl:         "pelican://something/here?skipexisting",
+			allowUnknown: false,
+			expected:     "skipexisting",
+			errMsg:       "",
+		},
+		{
 			name:         "test valid pack auto",
 			pUrl:         "pelican://something/here?pack=auto",
 			allowUnknown: false,

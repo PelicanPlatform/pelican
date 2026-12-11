@@ -196,7 +196,7 @@ pelican object copy pelican://<federation-url>/<namespace>/source pelican://<fed
 ```
 
 ## Utilizing Queries with your URL
-The Pelican client allows users to modify the behavior of requests by passing URL query parameters in the remote path of an object. Currently supported queries include: `?pack`, `?recursive`, and `?directread`.
+The Pelican client allows users to modify the behavior of requests by passing URL query parameters in the remote path of an object. Currently supported queries include: `?pack`, `?recursive`, `?directread`, and `?skipexisting`.
 
 ### Packing Objects with the `?pack` Query
 The Pelican client has the ability to automatically compress/unpack tarballs when uploading and downloading to and from a federation. The user just needs to supply their request URL with a query. For example, to automatically unpack a tarball on downloading, run:
@@ -234,6 +234,38 @@ pelican object put <local/path/to/directory> pelican://<federation-url></namespa
 
 >**Note:** This query functions the same as specifying the `-r` flag described below.
 
+### Skip Uploads of Existing Objects with the `?skipexisting` Query
+By default, an upload fails if the object already exists at the destination.
+The `?skipexisting` query tells Pelican to leave an existing object alone and report the upload as successful instead.
+To use this query, run:
+
+```bash
+pelican object put <local/path/to/file> pelican://<federation-url></namespace-prefix></path/to/file>?skipexisting
+```
+
+In a recursive upload, objects that already exist are skipped and the rest are uploaded.
+An upload is still refused if the destination names an existing collection rather than an object.
+The query cannot be combined with the `Client.EnableOverwrites` configuration parameter; an upload that asks for both fails.
+
+>**Warning:** Pelican only checks that an object exists at the destination.
+>It does not compare the existing object's size or contents against the local file.
+>An upload that was interrupted can leave a truncated object at the origin, unless the origin stages uploads and only publishes complete ones (`Origin.EnableAtomicUploads` or `Origin.Posc.Enabled`, both off by default).
+>A later upload with `?skipexisting` skips that truncated object and reports success.
+>Only use this query when an object that exists at the destination is known to be complete, or when you can check the uploaded objects afterwards.
+>If you are unsure how your origin handles interrupted uploads, ask its administrator.
+
+#### Using `?skipexisting` with HTCondor
+For jobs that upload their outputs with the Pelican HTCondor plugin, put the query on each URL in `transfer_output_remaps`, for example `transfer_output_remaps = "out.txt = pelican://<federation-url></namespace-prefix>/out.txt?skipexisting"`.
+Do **not** put it on `output_destination`.
+HTCondor builds each file's URL by appending `/` and the file name to `output_destination` as plain text, so the file name ends up after the query instead of in the path.
+For example, `output_destination = pelican://<federation-url>/<namespace>/dir?skipexisting` becomes `pelican://<federation-url>/<namespace>/dir?skipexisting/out.txt`, which uploads to `/<namespace>/dir` and does not enable `?skipexisting`.
+The same applies to any other query placed on `output_destination`.
+
+The query only applies to uploads.
+On a download or a copy it has no effect, and Pelican logs a warning saying so.
+
+>**Note:** This query functions the same as specifying the `--skip-existing` flag of `pelican object put`.
+
 ### Bypass Caches for Downloads with the `?directread` Query
 The `?directread` query is used if you would like to download an object without utilizing a cache. This way, the object will come directly from the origin each time and never use the cache. To use this query, you can run:
 
@@ -244,7 +276,7 @@ This query does not make sense to use for uploads since uploads go directly to t
 
 ### Note about Queries
 
-The `?recursive` and the `?directread` queries do **not** require any sort of values assigned to them (e.g. pelican://some/object?recursive=true). If a value is assigned to these queries, that value will be ignored and Pelican will act as if there was no value assigned to that query (e.g. `pelican://some/object?recursive=false` acts the same as `pelican://some/object?recursive` meaning the recursive query **will** be set even if the value is set to false).
+The `?recursive`, `?directread`, and `?skipexisting` queries do **not** require any sort of values assigned to them (e.g. pelican://some/object?recursive=true). If a value is assigned to these queries, that value will be ignored and Pelican will act as if there was no value assigned to that query (e.g. `pelican://some/object?recursive=false` acts the same as `pelican://some/object?recursive` meaning the recursive query **will** be set even if the value is set to false).
 
 ## Additional Flags
 
@@ -268,6 +300,7 @@ The Pelican client supports a variety of command line flags that modify the clie
 - **`--methods`:** Takes a comma separated list of methods to try for downloads/uploads, the default is just http.
 - **`-r` or `--recursive`:** Takes no argument and indicates to Pelican that all sub paths at the level of the provided namespace should be copied recursively. This option is only supported if the origin supports the WebDav protocol.
 - **`-t` or `--token`:** Takes a path to a file containing a signed JWT, and is used to download protected objects.
+- **`--skip-existing`** (`object put` only): Takes no argument and skips, rather than fails, the upload of any object that already exists at the destination. It is the same as the `?skipexisting` query; read the warning in [that section](#skip-uploads-of-existing-objects-with-the-skipexisting-query) before using it.
 
 ## Binary Aliases
 
