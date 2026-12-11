@@ -40,10 +40,12 @@ import (
 	"context"
 	_ "embed"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	_ "github.com/glebarez/sqlite"
@@ -471,4 +473,50 @@ func TestTransferStatus_Failure_OriginChecksumMismatch(t *testing.T) {
 	// should miss (504) rather than serve the bad copy.
 	assert.Equal(t, http.StatusGatewayTimeout, doOnlyIfCached(env.ft.Ctx, cacheURL, env.token),
 		"a verification-failed object must not be retained in the cache")
+}
+
+// TestTransferStatus_Failure_CensorsCredentials verifies that a failure
+// trailer does not carry a whole token.  The object's name has the shape of
+// a token, and the error for a failed fetch quotes it, so the trailer must
+// show the name with its signature redacted.
+func TestTransferStatus_Failure_CensorsCredentials(t *testing.T) {
+	env := setupTSEnv(t)
+
+	const (
+		headerPayload = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzY29wZSI6InN0b3JhZ2UucmVhZDovIn0"
+		signature     = "c2lnbmF0dXJlLXNpZ25hdHVyZS1zaWduYXR1cmUtc2lnbmF0dXJlLXNpZ25hdHVyZS1zaWduYXR1cmU"
+		name          = headerPayload + "." + signature
+	)
+
+	// Cache only the start of the object.
+	writeOriginFile(t, env.ft, name, partialFillObjectSize)
+	cacheURL := waitForCacheRedirectURL(t, env.ft, "/test/"+name, env.token)
+	cacheStart(t, env.ft.Ctx, cacheURL)
+
+	// Refuse every new connection that the servers make, so that the cache
+	// cannot fetch the rest of the object from the origin.
+	dialer := net.Dialer{}
+	config.SetTransportDialer(func(_ context.Context, network, _ string) (net.Conn, error) {
+		return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
+	})
+	t.Cleanup(func() { config.SetTransportDialer(dialer.DialContext) })
+	config.GetClient().CloseIdleConnections()
+	config.GetClientNoProxy().CloseIdleConnections()
+
+	// This test's own request to the cache must still connect.
+	transport := config.GetTransport().Clone()
+	transport.DialContext = dialer.DialContext
+	req, err := http.NewRequestWithContext(env.ft.Ctx, http.MethodGet, cacheURL, nil)
+	require.NoError(t, err)
+	req.Header.Set("X-Transfer-Status", "true")
+	req.Header.Set("TE", "trailers")
+	resp, err := (&http.Client{Transport: transport}).Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	// The trailer arrives after the body.
+	_, _ = io.Copy(io.Discard, resp.Body)
+
+	status := resp.Trailer.Get("X-Transfer-Status")
+	assert.Contains(t, status, headerPayload+".REDACTED")
+	assert.NotContains(t, status, signature)
 }

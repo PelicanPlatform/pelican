@@ -140,6 +140,8 @@ type (
 
 	// ConnectionSetupError is an error that is returned when a connection to the remote server fails
 	ConnectionSetupError struct {
+		// URL is the request URL.  Error() prints it without its query,
+		// which may hold a credential.
 		URL string
 		Err error
 	}
@@ -4335,6 +4337,8 @@ func fetchChecksum(ctx context.Context, types []ChecksumType, url *url.URL, toke
 	client := config.GetClient()
 	response, err := client.Do(request)
 	if err != nil {
+		// The URL may hold a federation token.
+		err = redactRequestError(err)
 		return
 	}
 	// Always ignore any body coming back from a HEAD
@@ -4752,6 +4756,9 @@ func downloadHTTP(ctx context.Context, te *TransferEngine, callback TransferCall
 	downloadStart := time.Now()
 	var resp *http.Response
 	if resp, err = client.Do(req); err != nil {
+		// The URL may hold a federation token.  Redact before the branches
+		// below, because some of them keep the error's text.
+		err = redactRequestError(err)
 		var cam syscall.Errno
 		if errors.As(err, &cam) && cam == syscall.ENOMEM {
 			// ENOMEM is error from os for unable to allocate memory
@@ -4937,7 +4944,7 @@ func downloadHTTP(ctx context.Context, te *TransferEngine, callback TransferCall
 		headResponse, err = client.Do(headRequest)
 		if err != nil {
 			log.WithFields(fields).Errorln("Could not successfully get response for HEAD request")
-			err = errors.Wrap(err, "Could not determine the size of the remote object")
+			err = errors.Wrap(redactRequestError(err), "Could not determine the size of the remote object")
 			return
 		}
 		if _, err := io.Copy(io.Discard, headResponse.Body); err != nil {

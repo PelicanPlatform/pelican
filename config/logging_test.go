@@ -47,6 +47,30 @@ func TestLoggingFilter(t *testing.T) {
 	assert.Equal(t, `time="0001-01-01T00:00:00Z" level=panic msg="240229 14:13:55 18544 XrdPfc_Cache: info Attach() pelican://u221@itb-osdf-director-origins.dev.osgdev.chtc.io:443//ospool/ap20/data/dvp2/singularity_repos/iebe-music_dev.sif?&authz=Bearer%20eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IjhiNjkifQ.eyJzdWIiOiJkdnAyIiwic2NvcGUiOiJyZWFkOi9kYXRhL2R2cDIgd3JpdGU6L2RhdGEvZHZwMiIsInZlciI6InNjaXRva2VuczoyLjAiLCJhdWQiOlsiQU5ZIl0sImlzcyI6Imh0dHBzOi8vYXAyMC51Yy5vc2ctaHRjLm9yZzoxMDk0L29zcG9vbC9hcDIwIiwiZXhwIjoxNzA5MjM4MTk3LCJpYXQiOjE3MDkyMzY5OTcsIm5iZiI6MTcwOTIzNjk5NywianRpIjoiNGNhNGM0NmItZDBiNy00YTFhLTk4NmYtYzk0Mjc1MzAzNDc3In0.REDACTED"`+"\n", result.String())
 }
 
+// TestCensorCredentials checks that CensorCredentials removes a JWT's
+// signature and a macaroon, and still does when the log censor is off.
+func TestCensorCredentials(t *testing.T) {
+	const (
+		headerPayload = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IjhiNjkifQ.eyJzdWIiOiJkdnAyIiwic2NvcGUiOiJyZWFkOi9kYXRhL2R2cDIifQ"
+		signature     = "ImFc2WiTLJDjavsjDQWgVJhASAkmV-XE2LbJkogv_kjxdF0sazTKPPRqaLmQ7_Tab-1nDYixfHT58CmFLHeebQ"
+		macaroon      = "MDAxY2xvY2F0aW9uIE9wdGlvbmFsLmVtcHR5CjAwMThpZGVudGlmaWVy"
+		jwtURL        = "https://origin.example.com/public/object?access_token="
+		macaroonURL   = "https://dcache.example.com/data/object?authz="
+	)
+	text := `Get "` + jwtURL + headerPayload + "." + signature + `": no such host`
+	want := `Get "` + jwtURL + headerPayload + `.REDACTED": no such host`
+
+	assert.Equal(t, want, CensorCredentials(text))
+	assert.Equal(t, macaroonURL+"REDACTED", CensorCredentials(macaroonURL+macaroon))
+
+	t.Run("not-turned-off-with-the-log-censor", func(t *testing.T) {
+		previous := globalTransform.regex.Load()
+		t.Cleanup(func() { globalTransform.regex.Store(previous) })
+		DisableLoggingCensor()
+		assert.Equal(t, want, CensorCredentials(text))
+	})
+}
+
 // TestLoggingFilterMacaroon: a dCache macaroon is not a JWT, but it is just
 // as much a credential when a URL carrying one as ?authz= is logged -- for
 // instance in the error from a client following a cache's redirect.
