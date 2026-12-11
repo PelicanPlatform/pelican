@@ -629,8 +629,7 @@ func TestServerWithMultipleServices(t *testing.T) {
 	})
 
 	// The same public key is not enough to join an existing server when the caller
-	// asks for the ownership check: the new registration's owner has to own every
-	// registration already on that server.
+	// names a requester: that user has to own every service already on that server.
 	t.Run("JoinNeedsServerOwner", func(t *testing.T) {
 		defer resetMockRegistryDB(t)
 
@@ -655,7 +654,7 @@ func TestServerWithMultipleServices(t *testing.T) {
 		// requireRefused checks that reg is refused for its owner and that nothing was written
 		requireRefused := func(reg server_structs.Registration, wantIsOrigin bool, wantRegs int) {
 			t.Helper()
-			err := addRegistration(&reg, true)
+			err := AddRegistration(&reg, reg.AdminMetadata.UserID)
 			require.ErrorIs(t, err, errNotServerOwner)
 			exists, err := registrationExistsByPrefix(reg.Prefix)
 			require.NoError(t, err)
@@ -669,11 +668,11 @@ func TestServerWithMultipleServices(t *testing.T) {
 
 		// A new server name has no owner to compare with
 		cacheReg := newReg("/caches/"+site, serverJWKS, "user1")
-		require.NoError(t, addRegistration(&cacheReg, true))
+		require.NoError(t, AddRegistration(&cacheReg, "user1"))
 
 		// A different public key is a name conflict, whoever asks
 		conflictReg := newReg("/origins/"+site, otherJWKS, "user1")
-		err = addRegistration(&conflictReg, true)
+		err = AddRegistration(&conflictReg, "user1")
 		require.Error(t, err)
 		assert.NotErrorIs(t, err, errNotServerOwner)
 
@@ -681,9 +680,22 @@ func TestServerWithMultipleServices(t *testing.T) {
 		requireRefused(newReg("/origins/"+site, serverJWKS, "user2"), false, 1)
 		requireRefused(newReg("/origins/"+site, serverJWKS, ""), false, 1)
 
+		// The requester is what is checked, not the owner written in the registration
+		spoofReg := newReg("/origins/"+site, serverJWKS, "user1")
+		err = AddRegistration(&spoofReg, "user2")
+		require.ErrorIs(t, err, errNotServerOwner)
+
+		// More than one requester is a mistake by the caller
+		err = AddRegistration(&spoofReg, "user1", "user1")
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, errNotServerOwner)
+		exists, err := registrationExistsByPrefix(spoofReg.Prefix)
+		require.NoError(t, err)
+		assert.False(t, exists, "A refused registration should not be saved")
+
 		// The same public key from the server's owner joins the server
 		ownerReg := newReg("/origins/"+site, serverJWKS, "user1")
-		require.NoError(t, addRegistration(&ownerReg, true))
+		require.NoError(t, AddRegistration(&ownerReg, "user1"))
 		server, err := getServerByName(site)
 		require.NoError(t, err)
 		assert.True(t, server.IsOrigin)

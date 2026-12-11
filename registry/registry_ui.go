@@ -561,9 +561,14 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 			return
 		}
 		// A registration that joins an existing server must come from the user who
-		// owns that server. A registry admin can already edit any registration, so
-		// the check is skipped for one.
-		if err := addRegistration(&ns, !isAdmin); err != nil {
+		// owns that server, so the logged-in user's ID is passed for the check. A
+		// registry admin can edit any registration.
+		if isAdmin {
+			err = AddRegistration(&ns)
+		} else {
+			err = AddRegistration(&ns, userId)
+		}
+		if err != nil {
 			if errors.Is(err, errNotServerOwner) {
 				log.Warningf("User %q may not add %q to the existing server %q: %v", user, ns.Prefix, ns.AdminMetadata.SiteName, err)
 				ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{

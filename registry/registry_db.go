@@ -653,15 +653,15 @@ func getRegistrationsByFilter(filterNs server_structs.Registration, pType prefix
 
 // AddRegistration saves a new registration and, for an origin or cache prefix,
 // its server and service rows.
-func AddRegistration(ns *server_structs.Registration) error {
-	return addRegistration(ns, false)
-}
-
-// addRegistration is AddRegistration with an optional ownership check. When
-// requireServerOwner is true, the registration may join an existing server only
-// if its owner (AdminMetadata.UserID) owns every registration already on that
-// server. Otherwise nothing is written and the error wraps errNotServerOwner.
-func addRegistration(ns *server_structs.Registration, requireServerOwner bool) error {
+func AddRegistration(ns *server_structs.Registration, requester ...string) error {
+	// requester is optional and takes at most one value: the ID of the user asking
+	// for the registration. When it is given, the registration may join an existing
+	// server only if that user owns every origin/cache already on the server.
+	// Otherwise nothing is written and the error wraps errNotServerOwner. An empty
+	// ID never passes. When it is left out, ownership is not checked here.
+	if len(requester) > 1 {
+		return errors.New("at most one requester may be given")
+	}
 	if ns.AdminMetadata.SiteName == "" {
 		return errors.New("Site Name is required")
 	}
@@ -763,8 +763,8 @@ func addRegistration(ns *server_structs.Registration, requireServerOwner bool) e
 				if !compareJwks(existingPubkeySet, inputPubkeySet) {
 					return errors.Errorf("A server with the name %q already exists. Please choose a different server name or prove you have ownership of this server.", ns.AdminMetadata.SiteName)
 				}
-				if requireServerOwner {
-					if err := checkServerOwner(tx, existingServer, ns.AdminMetadata.UserID); err != nil {
+				if len(requester) == 1 {
+					if err := checkServerOwner(tx, existingServer, requester[0]); err != nil {
 						return err
 					}
 				}
