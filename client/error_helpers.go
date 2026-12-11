@@ -21,6 +21,7 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -227,31 +228,39 @@ func isTLSError(err error) bool {
 }
 
 // isTLSCertificateValidationError checks if an error is a TLS certificate validation error
-// (as opposed to a network issue during TLS handshake). Certificate validation errors
-// are not retryable (configuration issue), while handshake network errors might be.
+// (the client could not verify the server's certificate), as opposed to a network issue
+// during the TLS handshake. Certificate validation errors are classified as
+// Contact.TLSVerification, while handshake network errors are classified as
+// Contact.ConnectionSetup.
 func isTLSCertificateValidationError(err error) bool {
-	// tls.AlertError represents TLS handshake errors (like bad_certificate alert),
-	// which are retryable handshake failures, not certificate validation errors.
-	// Explicitly exclude them from being classified as certificate validation errors.
-	var alertErr tls.AlertError
-	if errors.As(err, &alertErr) {
-		return false
+	// Since Go 1.20, crypto/tls wraps verification failures in *tls.CertificateVerificationError
+	var certVerifyErr *tls.CertificateVerificationError
+	if errors.As(err, &certVerifyErr) {
+		return true
 	}
-	errStr := err.Error()
-	// Certificate validation errors typically mention:
-	// - "certificate" + ("expired", "not valid", "invalid", "hostname", "name", "verify")
-	// - "x509" + ("certificate", "verification")
-	// These are configuration/specification issues, not transient network problems
-	return (strings.Contains(errStr, "certificate") &&
-		(strings.Contains(errStr, "expired") ||
-			strings.Contains(errStr, "not valid") ||
-			strings.Contains(errStr, "invalid") ||
-			strings.Contains(errStr, "hostname") ||
-			strings.Contains(errStr, "name") ||
-			strings.Contains(errStr, "verify"))) ||
-		(strings.Contains(errStr, "x509") &&
-			(strings.Contains(errStr, "certificate") ||
-				strings.Contains(errStr, "verification")))
+	// The underlying x509 verification errors, in case they surface without the tls wrapper
+	var unknownAuthErr x509.UnknownAuthorityError
+	var hostnameErr x509.HostnameError
+	var certInvalidErr x509.CertificateInvalidError
+	var systemRootsErr x509.SystemRootsError
+	return errors.As(err, &unknownAuthErr) ||
+		errors.As(err, &hostnameErr) ||
+		errors.As(err, &certInvalidErr) ||
+		errors.As(err, &systemRootsErr)
+}
+
+// classifyClientDoError classifies an error returned by http.Client.Do for a transfer request.
+// TLS certificate validation errors are wrapped as Contact.TLSVerification; connection setup
+// errors (timeout, DNS, TLS handshake, dial) are wrapped in a ConnectionSetupError for the
+// caller to classify further. Any other error is returned unchanged.
+func classifyClientDoError(err error, url string) error {
+	if isTLSCertificateValidationError(err) {
+		return error_codes.NewContact_TLSVerificationError(err)
+	}
+	if isContextDeadlineError(err) || isDNSError(err) || isTLSError(err) || isDialError(err) {
+		return &ConnectionSetupError{URL: url, Err: err}
+	}
+	return err
 }
 
 // isDialError checks if an error is a dial/connection setup error
@@ -694,10 +703,6 @@ func wrapConnectionSetupErrorInner(cse *ConnectionSetupError, originalErr error)
 	if sce, ok := innerErr.(*StatusCodeError); ok {
 		return wrapStatusCodeError(sce)
 	}
-	if isTLSCertificateValidationError(innerErr) {
-		// TLS certificate validation error - wrap as SpecificationError (configuration issue, not retryable)
-		return error_codes.NewSpecificationError(originalErr)
-	}
 	if ue, ok := innerErr.(*url.Error); ok {
 		httpErr := ue.Unwrap()
 		if httpErr.Error() == "net/http: timeout awaiting response headers" {
@@ -802,7 +807,8 @@ func wrapDownloadError(err error, transferEndpointURL string, tokenContents stri
 		return wrapConnectionSetupErrorInner(cse, err), false, ""
 	}
 
-	// Handle connection setup errors (timeout, DNS, TLS handshake, dial)
+	// Handle connection setup errors (timeout, DNS, TLS handshake, dial).
+	// TLS certificate validation errors are excluded: they are not connection setup errors.
 	if isContextDeadlineError(err) || isDNSError(err) || (isTLSError(err) && !isTLSCertificateValidationError(err)) || isDialError(err) {
 		cse := &ConnectionSetupError{URL: transferEndpointURL, Err: err}
 		return error_codes.NewContact_ConnectionSetupError(cse), false, ""

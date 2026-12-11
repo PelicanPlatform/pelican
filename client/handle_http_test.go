@@ -3105,6 +3105,11 @@ func TestUnexpectedEOFInTransferStatus(t *testing.T) {
 
 func TestTLSCertificateError(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
+	// Explicitly enable verification; otherwise the result depends on the host's config
+	// (e.g., an /etc/pelican/pelican.yaml that sets TLSSkipVerify: true).
+	test_utils.InitClient(t, map[param.Param]any{
+		param.TLSSkipVerify: false,
+	})
 	// Generate a self-signed certificate
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
@@ -3176,17 +3181,110 @@ func TestTLSCertificateError(t *testing.T) {
 		require.Error(t, err)
 		t.Logf("error: %v", err)
 		assert.Contains(t, err.Error(), "certificate signed by unknown authority")
-		// runPut returns the underlying TLS validation error; wrapping happens in the upload error handler.
 		require.True(t, isTLSCertificateValidationError(err), "Error should be TLS certificate validation error")
-		// Simulate upload error handler wrapping (TLS certificate validation errors are specification errors,
-		// not retryable)
-		wrappedErr := error_codes.NewSpecificationError(err)
-		assert.False(t, IsRetryable(wrappedErr), "Wrapped TLS certificate validation error should not be retryable")
+		// runPut classifies TLS certificate validation errors as Contact.TLSVerification (retryable)
+		var pe *error_codes.PelicanError
+		require.True(t, errors.As(err, &pe), "runPut should wrap the error as a PelicanError")
+		assert.Equal(t, "Contact.TLSVerification", pe.ErrorType())
+		assert.True(t, IsRetryable(err), "TLS certificate validation error should be retryable")
 	case response := <-responseChan:
 		t.Fatalf("Expected error but got response: %v", response)
 	case <-time.After(time.Second * 2):
 		t.Fatal("Timeout while waiting for response")
 	}
+}
+
+// TestIsTLSCertificateValidationError verifies that certificate validation errors are
+// detected by type, and that words in the request URL do not cause false positives.
+func TestIsTLSCertificateValidationError(t *testing.T) {
+	urlErr := func(u string, inner error) error {
+		return &url.Error{Op: "Put", URL: u, Err: inner}
+	}
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"tls verification error", &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, true},
+		{"tls verification error in url.Error",
+			urlErr("https://origin/ns/file", &tls.CertificateVerificationError{Err: x509.HostnameError{}}), true},
+		{"bare x509 unknown authority", x509.UnknownAuthorityError{}, true},
+		{"bare x509 hostname", x509.HostnameError{}, true},
+		{"bare x509 expired", x509.CertificateInvalidError{Reason: x509.Expired}, true},
+		{"system roots", x509.SystemRootsError{}, true},
+		{"tls alert is not a validation error", tls.AlertError(42), false},
+		{"string-only error is not matched", errors.New("x509: certificate signed by unknown authority"), false},
+		{"proxy error with certificate in URL",
+			urlErr("https://origin/ns/certificate_names/file.txt", errors.New("proxyconnect tcp: dial tcp 1.2.3.4:3128: connect: connection refused")), false},
+		{"header timeout with certificate in URL",
+			urlErr("https://origin/ns/certificate_names/file.txt", errors.New("net/http: timeout awaiting response headers")), false},
+		{"dial error with x509 certificates in URL",
+			urlErr("https://cache/ospool/x509_certificates/data.bin", errors.New("dial tcp 1.2.3.4:443: connect: connection refused")), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isTLSCertificateValidationError(tc.err))
+		})
+	}
+}
+
+// TestUploadTLSCertificateError verifies that an upload to an origin whose certificate
+// cannot be verified is reported as Contact.TLSVerification (retryable), going through
+// the real upload error handler in uploadObject.
+func TestUploadTLSCertificateError(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	test_utils.InitClient(t, map[param.Param]any{
+		param.TLSSkipVerify: false,
+		param.Logging_Level: "debug",
+	})
+
+	testfileLocation := filepath.Join(t.TempDir(), "testfile.txt")
+	require.NoError(t, os.WriteFile(testfileLocation, []byte("Hello, world!\n"), fs.FileMode(0600)))
+
+	// httptest's TLS server uses a certificate signed by a CA the client does not trust
+	svr := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer svr.Close()
+	svrURL, err := url.Parse(svr.URL)
+	require.NoError(t, err)
+
+	transfer := &transferFile{
+		ctx: context.Background(),
+		job: &TransferJob{
+			remoteURL: &pelican_url.PelicanURL{
+				Scheme: "pelican://",
+				Host:   svrURL.Host,
+				Path:   svrURL.Path + "/test.txt",
+			},
+			dirResp: server_structs.DirectorResponse{
+				XPelNsHdr: server_structs.XPelNs{
+					Namespace:      "/test",
+					RequireToken:   false,
+					CollectionsUrl: svrURL,
+				},
+			},
+		},
+		localPath: testfileLocation,
+		remoteURL: svrURL,
+		attempts: []transferAttemptDetails{
+			{
+				Url: svrURL,
+			},
+		},
+	}
+	transferResult, err := uploadObject(transfer)
+	assert.NoError(t, err)
+	err = transferResult.Error
+	require.Error(t, err)
+	t.Logf("error: %v", err)
+
+	var pe *error_codes.PelicanError
+	require.True(t, errors.As(err, &pe), "Upload TLS certificate error should be wrapped as a PelicanError")
+	assert.Equal(t, "Contact.TLSVerification", pe.ErrorType())
+	assert.Equal(t, 3007, pe.Code())
+	assert.True(t, IsRetryable(err), "TLS certificate errors on upload should be retryable (may be local to this host)")
 }
 
 func TestPutOverwrite(t *testing.T) {
@@ -3967,21 +4065,6 @@ func TestWrapDownloadError(t *testing.T) {
 		var pe *error_codes.PelicanError
 		require.True(t, errors.As(wrappedErr, &pe), "Should be wrapped as PelicanError")
 		assert.Equal(t, "Authorization", pe.ErrorType(), "Should be Authorization for 401")
-	})
-
-	t.Run("connectionsetuperror_with_tls_certificate_error", func(t *testing.T) {
-		tlsErr := errors.New("x509: certificate verification failed")
-		cse := &ConnectionSetupError{
-			URL: transferEndpointURL,
-			Err: tlsErr,
-		}
-
-		wrappedErr, _, _ := wrapDownloadError(cse, transferEndpointURL, "", "")
-
-		var pe *error_codes.PelicanError
-		require.True(t, errors.As(wrappedErr, &pe), "Should be wrapped as PelicanError")
-		assert.Equal(t, "Specification", pe.ErrorType(), "Should be Specification error for TLS certificate validation")
-		assert.False(t, pe.IsRetryable(), "TLS certificate errors should not be retryable")
 	})
 
 	t.Run("connectionsetuperror_with_header_timeout", func(t *testing.T) {

@@ -4756,12 +4756,8 @@ func downloadHTTP(ctx context.Context, te *TransferEngine, callback TransferCall
 		if errors.As(err, &cam) && cam == syscall.ENOMEM {
 			// ENOMEM is error from os for unable to allocate memory
 			err = &allocateMemoryError{Err: err}
-		} else if isTLSCertificateValidationError(err) {
-			// TLS certificate validation error - wrap as SpecificationError (configuration issue, not retryable)
-			err = error_codes.NewSpecificationError(err)
-		} else if isContextDeadlineError(err) || isDNSError(err) || (isTLSError(err) && !isTLSCertificateValidationError(err)) || isDialError(err) {
-			// Connection setup errors (timeout, DNS, TLS handshake, dial) - wrap as ConnectionSetupError (retryable)
-			err = &ConnectionSetupError{Err: err}
+		} else {
+			err = classifyClientDoError(err, "")
 		}
 		// Note: Any other errors from client.Do that don't match the above conditions will remain unwrapped for now.
 		// In practice, client.Do primarily returns connection-related errors, so most should be caught above.
@@ -5779,8 +5775,12 @@ Loop:
 			var ope *net.OpError
 			var ue *url.Error
 			var cse *ConnectionSetupError
-			// Check for proxy connection errors first (may be wrapped in url.Error)
-			if errors.As(err, &ue) {
+			var pe *error_codes.PelicanError
+			if errors.As(err, &pe) {
+				// Already classified by runPut (e.g., Contact.TLSVerification); checked first because
+				// the url.Error branch below would otherwise strip the PelicanError wrapper.
+			} else if errors.As(err, &ue) {
+				// Check for proxy connection errors (may be wrapped in url.Error)
 				innerErr := ue.Unwrap()
 				if ope, ok := innerErr.(*net.OpError); ok && ope.Op == "proxyconnect" {
 					// Wrap proxy connection error as Contact.ConnectionSetupError (code 3006, retryable)
@@ -5799,10 +5799,7 @@ Loop:
 			} else if errors.As(err, &cse) {
 				// ConnectionSetupError already created in runPut - only check for special cases
 				innerErr := cse.Unwrap()
-				if isTLSCertificateValidationError(innerErr) {
-					// TLS certificate validation error - wrap as SpecificationError (configuration issue, not retryable)
-					err = error_codes.NewSpecificationError(err)
-				} else if ue, ok := innerErr.(*url.Error); ok {
+				if ue, ok := innerErr.(*url.Error); ok {
 					httpErr := ue.Unwrap()
 					if httpErr.Error() == "net/http: timeout awaiting response headers" {
 						err = error_codes.NewTransfer_HeaderTimeoutError(&HeaderTimeoutError{})
@@ -5814,7 +5811,7 @@ Loop:
 					// All other ConnectionSetupError cases - wrap as ConnectionSetupError (already identified as connection setup error)
 					err = error_codes.NewContact_ConnectionSetupError(cse)
 				}
-			} else if isContextDeadlineError(err) || isDNSError(err) || (isTLSError(err) && !isTLSCertificateValidationError(err)) || isDialError(err) {
+			} else if isContextDeadlineError(err) || isDNSError(err) || isTLSError(err) || isDialError(err) {
 				// Connection setup errors (timeout, DNS, TLS handshake, dial) - wrap as ConnectionSetupError (retryable)
 				cse := &ConnectionSetupError{URL: request.URL.String(), Err: err}
 				err = error_codes.NewContact_ConnectionSetupError(cse)
@@ -5915,13 +5912,7 @@ func runPut(request *http.Request, responseChan chan<- *http.Response, errorChan
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			log.Errorln("Error with PUT:", err)
-			// Wrap connection setup errors (timeout, DNS, TLS handshake, dial) in ConnectionSetupError
-			// Note: TLS certificate validation errors are handled separately (not retryable)
-			if isTLSCertificateValidationError(err) {
-				// TLS certificate validation error - leave unwrapped, will be wrapped as SpecificationError in upload error handler
-			} else if isContextDeadlineError(err) || isDNSError(err) || (isTLSError(err) && !isTLSCertificateValidationError(err)) || isDialError(err) {
-				err = &ConnectionSetupError{URL: request.URL.String(), Err: err}
-			}
+			err = classifyClientDoError(err, request.URL.String())
 		}
 		errorChan <- err
 		close(errorChan)
