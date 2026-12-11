@@ -5185,20 +5185,24 @@ paths:
             $ref: "#/definitions/ErrorModelV2"
   /origin_ui/exports/prefixes:
     get:
-      summary: Slim FederationPrefix list — namespaces the origin exports
+      summary: Public-info slice of the origin's exports
       description: >-
-        `Authentication Required`. Returns just the
-        `FederationPrefix` of each configured export, with no storage
-        paths, S3 credentials, Globus IDs, or registry edit-URL
-        tokens. Reachable by any authenticated caller — the prefixes
-        themselves are advertised to the registry, so listing them
-        leaks nothing the federation can't already see.
+        Returns, for each configured export, its `FederationPrefix` and
+        whether it allows public reads, plus the origin's data URL
+        (`Origin.Url`). It includes no storage paths, S3 credentials,
+        Globus IDs, or registry edit-URL tokens: all of it is already
+        advertised to the federation.
 
 
-        Drives the collection-onboarding form's prefix dropdown so a
-        collection-admin (who isn't a system admin and so can't reach
-        the full /origin_ui/exports response) can still pick an
-        exported prefix. Callers who need the full export details
+        The response depends on the caller. Any signed-in caller, admin
+        or not, gets every export. An anonymous caller gets only the
+        exports that allow public reads, so the web object browser can
+        be used without signing in on an origin that serves public data;
+        when there are none, an anonymous caller gets 401.
+
+
+        Drives the collection-onboarding form's prefix dropdown and the
+        web object browser. Callers who need the full export details
         (storage, credentials) should use /origin_ui/exports.
       tags:
         - "origin_ui"
@@ -5215,8 +5219,22 @@ paths:
                 items:
                   type: string
                 description: FederationPrefix strings, in declaration order.
+              exports:
+                type: array
+                description: One entry per export, in declaration order.
+                items:
+                  type: object
+                  properties:
+                    federationPrefix:
+                      type: string
+                    publicRead:
+                      type: boolean
+                      description: Whether the export can be read without a token.
+              originUrl:
+                type: string
+                description: The origin's data endpoint (`Origin.Url`).
         "401":
-          description: Authentication required to perform this action
+          description: The caller is anonymous and no export allows public reads
           schema:
             $ref: "#/definitions/ErrorModelV2"
         "500":
