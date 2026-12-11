@@ -229,8 +229,9 @@ func isTLSError(err error) bool {
 
 // isTLSCertificateValidationError checks if an error is a TLS certificate validation error
 // (the client could not verify the server's certificate), as opposed to a network issue
-// during the TLS handshake. Certificate validation errors are not retryable (configuration
-// issue), while handshake network errors might be.
+// during the TLS handshake. Certificate validation errors are classified as
+// Contact.TLSVerification, while handshake network errors are classified as
+// Contact.ConnectionSetup.
 func isTLSCertificateValidationError(err error) bool {
 	// Since Go 1.20, crypto/tls wraps verification failures in *tls.CertificateVerificationError
 	var certVerifyErr *tls.CertificateVerificationError
@@ -246,6 +247,20 @@ func isTLSCertificateValidationError(err error) bool {
 		errors.As(err, &hostnameErr) ||
 		errors.As(err, &certInvalidErr) ||
 		errors.As(err, &systemRootsErr)
+}
+
+// classifyClientDoError classifies an error returned by http.Client.Do for a transfer request.
+// TLS certificate validation errors are wrapped as Contact.TLSVerification; connection setup
+// errors (timeout, DNS, TLS handshake, dial) are wrapped in a ConnectionSetupError for the
+// caller to classify further. Any other error is returned unchanged.
+func classifyClientDoError(err error, url string) error {
+	if isTLSCertificateValidationError(err) {
+		return error_codes.NewContact_TLSVerificationError(err)
+	}
+	if isContextDeadlineError(err) || isDNSError(err) || isTLSError(err) || isDialError(err) {
+		return &ConnectionSetupError{URL: url, Err: err}
+	}
+	return err
 }
 
 // isDialError checks if an error is a dial/connection setup error
@@ -688,10 +703,6 @@ func wrapConnectionSetupErrorInner(cse *ConnectionSetupError, originalErr error)
 	if sce, ok := innerErr.(*StatusCodeError); ok {
 		return wrapStatusCodeError(sce)
 	}
-	if isTLSCertificateValidationError(innerErr) {
-		// TLS certificate validation error - wrap as SpecificationError (configuration issue, not retryable)
-		return error_codes.NewSpecificationError(originalErr)
-	}
 	if ue, ok := innerErr.(*url.Error); ok {
 		httpErr := ue.Unwrap()
 		if httpErr.Error() == "net/http: timeout awaiting response headers" {
@@ -796,7 +807,8 @@ func wrapDownloadError(err error, transferEndpointURL string, tokenContents stri
 		return wrapConnectionSetupErrorInner(cse, err), false, ""
 	}
 
-	// Handle connection setup errors (timeout, DNS, TLS handshake, dial)
+	// Handle connection setup errors (timeout, DNS, TLS handshake, dial).
+	// TLS certificate validation errors are excluded: they are not connection setup errors.
 	if isContextDeadlineError(err) || isDNSError(err) || (isTLSError(err) && !isTLSCertificateValidationError(err)) || isDialError(err) {
 		cse := &ConnectionSetupError{URL: transferEndpointURL, Err: err}
 		return error_codes.NewContact_ConnectionSetupError(cse), false, ""
