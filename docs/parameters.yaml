@@ -849,8 +849,8 @@ description: |+
   A skipped object transfers nothing and is reported as a successful upload. In a recursive upload, objects that
   already exist are skipped and the rest are uploaded. This is the same as passing `--skip-existing` to
   `pelican object put` or adding the `?skipexisting` query to every upload URL, including uploads made by the
-  HTCondor plugin. It has no effect on downloads, copies, or uploads whose data is streamed rather than read from a
-  file.
+  HTCondor plugin. It has no effect on downloads, copies, `pelican object sync`, or uploads whose data is streamed
+  rather than read from a file.
 
   The client only checks that the object exists; it does not compare its size or contents with the local file.
   An upload that was interrupted can leave a truncated object at an origin that does not stage uploads, and a later
