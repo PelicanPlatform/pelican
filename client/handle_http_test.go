@@ -3190,6 +3190,24 @@ func TestTLSCertificateError(t *testing.T) {
 	}
 }
 
+// A failed existence check is only worth retrying when trying again could change the answer
+func TestExistenceCheckError(t *testing.T) {
+	const prefix = "cannot tell whether /obj already exists, so it was not uploaded"
+
+	for _, permanent := range []error{errNoStatEndpoint, errStatUnusable} {
+		err := existenceCheckError(errors.Wrap(permanent, "stat"), "/obj")
+		assert.ErrorContains(t, err, prefix)
+		assert.False(t, ShouldRetry(err), "%v", permanent)
+	}
+
+	err := existenceCheckError(errors.New("connection reset by peer"), "/obj")
+	assert.ErrorContains(t, err, prefix)
+	assert.True(t, ShouldRetry(err))
+
+	cancelled := errors.Wrap(context.Canceled, "stat")
+	assert.Equal(t, cancelled, existenceCheckError(cancelled, "/obj"))
+}
+
 func TestPutOverwrite(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	test_utils.InitClient(t, map[param.Param]any{
@@ -3561,6 +3579,78 @@ func TestPutOverwrite(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, result.Skipped)
 		assert.EqualValues(t, 1, puts.Load(), "an existing object must not be uploaded")
+	})
+
+	// A single-object skip-existing upload asks only the origin it uploads to, whatever another origin would say
+	t.Run("SkipExistingAsksOnlyUploadOrigin", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			targetStatus int
+			otherStatus  int
+			uploaded     bool
+		}{
+			{name: "OtherOriginFails", targetStatus: http.StatusNotFound, otherStatus: http.StatusInternalServerError, uploaded: true},
+			{name: "OtherOriginSaysNotFound", targetStatus: http.StatusInternalServerError, otherStatus: http.StatusNotFound, uploaded: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var puts, otherRequests atomic.Int32
+				target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.Method {
+					case "PROPFIND":
+						w.WriteHeader(tc.targetStatus)
+					case "PUT":
+						puts.Add(1)
+						_, _ = io.Copy(io.Discard, r.Body)
+						w.WriteHeader(http.StatusOK)
+					default:
+						w.WriteHeader(http.StatusMethodNotAllowed)
+					}
+				}))
+				defer target.Close()
+				other := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					otherRequests.Add(1)
+					w.WriteHeader(tc.otherStatus)
+				}))
+				defer other.Close()
+
+				targetURL, err := url.Parse(target.URL + "/hello.txt")
+				require.NoError(t, err)
+				otherURL, err := url.Parse(other.URL + "/hello.txt")
+				require.NoError(t, err)
+
+				token := NewTokenGenerator(nil, nil, config.TokenWrite, false)
+				token.SetToken("test-token")
+
+				fname := filepath.Join(t.TempDir(), "test.txt")
+				require.NoError(t, os.WriteFile(fname, []byte("test content"), 0o644))
+
+				result, err := uploadObject(&transferFile{
+					ctx: context.Background(),
+					job: &TransferJob{
+						remoteURL: &pelican_url.PelicanURL{Scheme: "pelican://", Host: targetURL.Host, Path: "/hello.txt"},
+						dirResp: server_structs.DirectorResponse{
+							ObjectServers: []*url.URL{targetURL, otherURL},
+							XPelNsHdr:     server_structs.XPelNs{Namespace: "/", RequireToken: true},
+						},
+						token:        token,
+						skipExisting: true,
+					},
+					remoteURL: &url.URL{Path: "/hello.txt"},
+					localPath: fname,
+					token:     token,
+					attempts:  []transferAttemptDetails{{Url: targetURL}},
+				})
+				assert.False(t, result.Skipped)
+				assert.Zero(t, otherRequests.Load(), "only the origin being uploaded to is asked")
+				if tc.uploaded {
+					require.NoError(t, err)
+					assert.EqualValues(t, 1, puts.Load())
+				} else {
+					require.Error(t, err)
+					assert.Zero(t, puts.Load())
+				}
+			})
+		}
 	})
 
 	// An upload fed by a reader that is refused before reading must release whoever is writing to it

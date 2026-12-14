@@ -2344,8 +2344,13 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 		log.Warningln("Skipping existing objects does not apply to an upload from a reader; the request to do so has no effect")
 		tj.skipExisting = false
 	}
+	// A sync job decides for itself what to do with an existing object
+	if tj.skipExisting && tj.syncLevel != SyncNone {
+		log.Warningln("Skipping existing objects does not apply to a sync upload; the request to do so has no effect")
+		tj.skipExisting = false
+	}
 	// The configuration applies only where skipping does, so it never triggers the warnings above
-	if upload && tj.reader == nil && param.Client_SkipExistingUploads.GetBool() {
+	if upload && tj.reader == nil && tj.syncLevel == SyncNone && param.Client_SkipExistingUploads.GetBool() {
 		tj.skipExisting = true
 	}
 	if tj.skipExisting && param.Client_EnableOverwrites.GetBool() {
@@ -2424,8 +2429,8 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 	}
 
 	// The existence check is a PROPFIND, which needs a token that can read unless the namespace is known to allow public reads.
-	// A token the caller named is the only candidate, so there is nothing to prefer over it.
-	if tj.skipExisting && !tj.token.tokenIsExplicit && (directorFailed || directorless || dirResp.XPelNsHdr.RequireToken) {
+	// A token or token file the caller named is not asked, so that discovery does not pass over it for another.
+	if tj.skipExisting && !tj.token.tokenIsExplicit && tj.token.TokenLocation == "" && (directorFailed || directorless || dirResp.XPelNsHdr.RequireToken) {
 		tj.token.Operation.Set(config.TokenRead)
 	}
 
@@ -5439,11 +5444,22 @@ func closeUnreadUploadReader(reader io.ReadCloser, reason error) {
 	reader.Close()
 }
 
+var (
+	// errNoStatEndpoint reports that the director named nowhere to send a stat.
+	errNoStatEndpoint = errors.New("the director returned no endpoint")
+	// errStatUnusable reports a stat answer that described neither an object nor a collection.
+	errStatUnusable = errors.New("unusable stat response")
+)
+
 // existenceCheckError classifies a failed existence check for an upload that
-// was asked to skip existing objects.  A refused credential is permanent and
-// names what the check needs; a check the origin does not allow is permanent;
-// anything else is presumed transient unless the check already classified it.
+// was asked to skip existing objects.  A cancelled check is passed through.  A
+// refused credential is permanent and names what the check needs; a check the
+// origin cannot answer is permanent; anything else is presumed transient
+// unless the check already classified it.
 func existenceCheckError(statErr error, objectPath string) error {
+	if errors.Is(statErr, context.Canceled) {
+		return statErr
+	}
 	status := 0
 	var pathErr *os.PathError
 	if errors.As(statErr, &pathErr) {
@@ -5462,7 +5478,7 @@ func existenceCheckError(statErr error, objectPath string) error {
 	if errors.As(statErr, &pe) {
 		return wrapped
 	}
-	if status == http.StatusMethodNotAllowed {
+	if status == http.StatusMethodNotAllowed || errors.Is(statErr, errNoStatEndpoint) || errors.Is(statErr, errStatUnusable) {
 		return error_codes.NewSpecificationError(wrapped)
 	}
 	return error_codes.NewTransferError(wrapped)
@@ -5493,13 +5509,13 @@ func uploadObject(transfer *transferFile) (transferResult TransferResults, err e
 			objUrl := *job.remoteURL
 			objUrl.Path = transfer.remoteURL.Path
 			remoteUrl = &objUrl
-			// The director answered for the collection, so ask the origin this object is uploaded to about the object itself
-			if len(transfer.attempts) > 0 && transfer.attempts[0].Url != nil {
-				target := *transfer.attempts[0].Url
-				target.Path = computeUploadDestPath(transfer.remoteURL.Path, target.Path)
-				target.RawQuery = ""
-				statResp.ObjectServers = []*url.URL{&target}
-			}
+		}
+		// Skipping rests on the answer of the origin this object is uploaded to, so only that origin is asked
+		if job.skipExisting && len(transfer.attempts) > 0 && transfer.attempts[0].Url != nil {
+			target := *transfer.attempts[0].Url
+			target.Path = computeUploadDestPath(transfer.remoteURL.Path, target.Path)
+			target.RawQuery = ""
+			statResp.ObjectServers = []*url.URL{&target}
 		}
 		statInfo, statErr := statHttp(transfer.ctx, remoteUrl, statResp, job.token, nil)
 		if statErr == nil {
@@ -6932,7 +6948,7 @@ func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp ser
 	// that is not a collection.  Callers use IsCollection to decide where a
 	// transfer lands, so a fabricated answer is worse than an error.
 	if len(statHosts) == 0 {
-		return FileInfo{}, errors.Errorf("no endpoint available to stat %s: "+
+		return FileInfo{}, errors.Wrapf(errNoStatEndpoint, "no endpoint available to stat %s: "+
 			"the director returned neither object servers nor a collections URL", dest.String())
 	}
 	type statResults struct {
@@ -7030,7 +7046,7 @@ func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp ser
 					// reading one panics, on this goroutine, where nothing
 					// recovers. Treat it as the failure it is.
 					if file, ok := fsinfo.(*gowebdav.File); fsinfo == nil || (ok && file == nil) {
-						err = errors.Errorf("PROPFIND response from %s described nothing usable for %s", endpoint.Host, endpoint.Path)
+						err = errors.Wrapf(errStatUnusable, "PROPFIND response from %s described nothing usable for %s", endpoint.Host, endpoint.Path)
 						resultsChan <- statResults{FileInfo{}, err}
 						return
 					}

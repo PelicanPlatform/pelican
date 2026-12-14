@@ -1612,9 +1612,8 @@ func TestTPCSyncSkip(t *testing.T) {
 	assert.Equal(t, "charlie", string(got))
 }
 
-// A skip-existing upload uses a token the caller named as given, so one that
-// cannot read fails on the existence check rather than on finding a token.
-func TestSkipExistingWithExplicitWriteOnlyToken(t *testing.T) {
+// Skip-existing against a POSIXv2 origin, which refuses the existence check to a token that cannot read
+func TestSkipExistingUploadsFed(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	server_utils.ResetTestState()
 	t.Cleanup(server_utils.ResetTestState)
@@ -1632,27 +1631,68 @@ Director:
 
 	issuer, err := config.GetServerIssuerURL()
 	require.NoError(t, err)
-	tokenConfig := token.NewWLCGToken()
-	tokenConfig.Lifetime = time.Minute
-	tokenConfig.Issuer = issuer
-	tokenConfig.Subject = "origin"
-	tokenConfig.AddAudienceAny()
-	createScope, err := token_scopes.Wlcg_Storage_Create.Path("/")
-	require.NoError(t, err)
-	tokenConfig.AddScopes(createScope)
-	writeOnly, err := tokenConfig.CreateToken()
-	require.NoError(t, err)
+	makeToken := func(scopes ...token_scopes.TokenScope) string {
+		tokenConfig := token.NewWLCGToken()
+		tokenConfig.Lifetime = time.Minute
+		tokenConfig.Issuer = issuer
+		tokenConfig.Subject = "origin"
+		tokenConfig.AddAudienceAny()
+		for _, scope := range scopes {
+			resourceScope, err := scope.Path("/")
+			require.NoError(t, err)
+			tokenConfig.AddScopes(resourceScope)
+		}
+		tkn, err := tokenConfig.CreateToken()
+		require.NoError(t, err)
+		return tkn
+	}
+	writeOnly := makeToken(token_scopes.Wlcg_Storage_Create)
+	readWrite := makeToken(token_scopes.Wlcg_Storage_Read, token_scopes.Wlcg_Storage_Modify)
 
 	stored := filepath.Join(fed.Exports[0].StoragePrefix, "existing.txt")
 	require.NoError(t, os.WriteFile(stored, []byte("remote content"), 0o644))
 	localPath := filepath.Join(t.TempDir(), "existing.txt")
 	require.NoError(t, os.WriteFile(localPath, []byte("local content"), 0o644))
 
-	uploadURL := fmt.Sprintf("pelican://%s:%d%s/existing.txt", param.Server_Hostname.GetString(), param.Server_WebPort.GetInt(),
+	prefixURL := fmt.Sprintf("pelican://%s:%d%s", param.Server_Hostname.GetString(), param.Server_WebPort.GetInt(),
 		fed.Exports[0].FederationPrefix)
-	_, err = client.DoPut(fed.Ctx, localPath, uploadURL, false, client.WithToken(writeOnly), client.WithSkipExisting(true))
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "storage.read")
+	uploadURL := prefixURL + "/existing.txt"
+
+	// A token the caller named is the one sent, so one that cannot read fails on the existence check
+	t.Run("named_write_only_token", func(t *testing.T) {
+		_, err := client.DoPut(fed.Ctx, localPath, uploadURL, false, client.WithToken(writeOnly), client.WithSkipExisting(true))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "storage.read")
+	})
+
+	// A token file the caller named is not passed over for a discovered token that could also read
+	t.Run("named_write_only_token_file", func(t *testing.T) {
+		t.Setenv("BEARER_TOKEN", readWrite)
+		tokenFile := filepath.Join(t.TempDir(), "token")
+		require.NoError(t, os.WriteFile(tokenFile, []byte(writeOnly), 0o600))
+
+		_, err := client.DoPut(fed.Ctx, localPath, uploadURL, false, client.WithTokenLocation(tokenFile), client.WithSkipExisting(true))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "storage.read")
+	})
+
+	// A sync upload is unaffected by the configuration, even alongside overwrites
+	t.Run("sync_ignores_configuration", func(t *testing.T) {
+		require.NoError(t, param.Client_EnableOverwrites.Set(true))
+		require.NoError(t, param.Client_SkipExistingUploads.Set(true))
+		t.Cleanup(func() {
+			require.NoError(t, param.Client_EnableOverwrites.Set(false))
+			require.NoError(t, param.Client_SkipExistingUploads.Set(false))
+		})
+		localDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(localDir, "synced.txt"), []byte("synced"), 0o644))
+
+		_, err := client.DoPut(fed.Ctx, localDir, prefixURL+"/syncdir", true, client.WithToken(readWrite), client.WithSynchronize(client.SyncSize))
+		require.NoError(t, err)
+		got, err := os.ReadFile(filepath.Join(fed.Exports[0].StoragePrefix, "syncdir", "synced.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, "synced", string(got))
+	})
 
 	got, err := os.ReadFile(stored)
 	require.NoError(t, err)
