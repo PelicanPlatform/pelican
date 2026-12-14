@@ -75,7 +75,7 @@ func init() {
 	flagSet.String("dest-token", "", "Token file for the destination (overrides --token for writes)")
 	flagSet.BoolP("recursive", "r", false, "Recursively upload a collection.  Forces methods to only be http to get the freshest collection contents")
 	flagSet.Bool("dry-run", false, "Show what would be uploaded without actually uploading")
-	flagSet.Bool("skip-existing", false, "Skip, rather than fail, the upload of any object that already exists at the destination (same as the '?skipexisting' query). The existing object is not compared against the local one")
+	flagSet.Bool("skip-existing", false, "Skip, rather than fail, the upload of any object that already exists at the destination (same as the '?skipexisting' query). The existing object is not compared against the local one. With --async, skipped objects are not reported")
 	flagSet.String("checksum-algorithm", "",
 		fmt.Sprintf("Checksum algorithm to use for upload and validation. Available algorithms are: %s",
 			strings.Join(client.KnownChecksumTypesAsHttpDigest(), ", ")))
@@ -281,6 +281,7 @@ func putMain(cmd *cobra.Command, args []string) {
 				log.Errorln("Failed to apply --skip-existing to the destination:", err)
 				os.Exit(1)
 			}
+			fmt.Fprintln(os.Stderr, "Note: with --async, objects skipped because they already exist are not reported")
 		}
 
 		// Ensure server is running, starting it if necessary
@@ -623,6 +624,10 @@ func putMain(cmd *cobra.Command, args []string) {
 		lastSrc = source[failedIdx]
 	}
 
+	if skipped, total := countSkipped(finalResults); skipped > 0 {
+		fmt.Fprintf(os.Stderr, "Skipped %d of %d object(s) because they already exist at the destination; they were not compared with the local files\n", skipped, total)
+	}
+
 	// Exit with failure
 	if result != nil {
 		if handleCredentialPasswordError(result) {
@@ -640,10 +645,6 @@ func putMain(cmd *cobra.Command, args []string) {
 			os.Exit(11)
 		}
 		os.Exit(1)
-	}
-
-	if skipped, total := countSkipped(finalResults); skipped > 0 {
-		fmt.Fprintf(os.Stderr, "Skipped %d of %d object(s) because they already exist at the destination; they were not compared with the local files\n", skipped, total)
 	}
 
 	transferStatsFile, _ := cmd.Flags().GetString("transfer-stats")
