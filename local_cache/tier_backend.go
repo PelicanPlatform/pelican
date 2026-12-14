@@ -21,6 +21,7 @@ package local_cache
 import (
 	"context"
 	"io"
+	"net/http"
 	"net/url"
 	"time"
 
@@ -301,12 +302,21 @@ func (b *blobTierBackend) OpenRange(ctx context.Context, key string, offset int6
 	}
 	r, err := b.bucket.NewRangeReader(ctx, key, offset, -1, opts)
 	if err != nil {
-		if gcerrors.Code(err) == gcerrors.FailedPrecondition {
+		if gcerrors.Code(err) == gcerrors.FailedPrecondition || isPreconditionFailedResponse(err) {
 			return nil, errors.Wrapf(ErrTierObjectChanged, "%s on cache tier target %s", key, b.display)
 		}
 		return nil, errors.Wrapf(err, "failed to open %s on cache tier target %s", key, b.display)
 	}
 	return r, nil
+}
+
+// isPreconditionFailedResponse reports whether err carries an HTTP 412 from
+// the service: the copy a read was pinned to is gone.  gocloud's S3 driver
+// sometimes classifies that response as NotFound rather than
+// FailedPrecondition (google/go-cloud#3798), which would hide the change.
+func isPreconditionFailedResponse(err error) bool {
+	var resp interface{ HTTPStatusCode() int }
+	return errors.As(err, &resp) && resp.HTTPStatusCode() == http.StatusPreconditionFailed
 }
 
 func (b *blobTierBackend) Stat(ctx context.Context, key string) (TierObjectInfo, bool, error) {
