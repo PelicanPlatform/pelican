@@ -1611,3 +1611,50 @@ func TestTPCSyncSkip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "charlie", string(got))
 }
+
+// A skip-existing upload uses a token the caller named as given, so one that
+// cannot read fails on the existence check rather than on finding a token.
+func TestSkipExistingWithExplicitWriteOnlyToken(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
+
+	fed := fed_test_utils.NewFedTest(t, `
+Origin:
+  StorageType: posixv2
+  Exports:
+    - FederationPrefix: /private
+      Capabilities: ["Reads", "Writes", "Listings"]
+Director:
+  MinStatResponse: 1
+  MaxStatResponse: 1
+`)
+
+	issuer, err := config.GetServerIssuerURL()
+	require.NoError(t, err)
+	tokenConfig := token.NewWLCGToken()
+	tokenConfig.Lifetime = time.Minute
+	tokenConfig.Issuer = issuer
+	tokenConfig.Subject = "origin"
+	tokenConfig.AddAudienceAny()
+	createScope, err := token_scopes.Wlcg_Storage_Create.Path("/")
+	require.NoError(t, err)
+	tokenConfig.AddScopes(createScope)
+	writeOnly, err := tokenConfig.CreateToken()
+	require.NoError(t, err)
+
+	stored := filepath.Join(fed.Exports[0].StoragePrefix, "existing.txt")
+	require.NoError(t, os.WriteFile(stored, []byte("remote content"), 0o644))
+	localPath := filepath.Join(t.TempDir(), "existing.txt")
+	require.NoError(t, os.WriteFile(localPath, []byte("local content"), 0o644))
+
+	uploadURL := fmt.Sprintf("pelican://%s:%d%s/existing.txt", param.Server_Hostname.GetString(), param.Server_WebPort.GetInt(),
+		fed.Exports[0].FederationPrefix)
+	_, err = client.DoPut(fed.Ctx, localPath, uploadURL, false, client.WithToken(writeOnly), client.WithSkipExisting(true))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "storage.read")
+
+	got, err := os.ReadFile(stored)
+	require.NoError(t, err)
+	assert.Equal(t, "remote content", string(got))
+}

@@ -2423,8 +2423,9 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 		tj.token.SetDirectorResponse(&dirResp)
 	}
 
-	// The existence check is a PROPFIND, which needs a token that can read unless the namespace is known to allow public reads
-	if tj.skipExisting && (directorFailed || directorless || dirResp.XPelNsHdr.RequireToken) {
+	// The existence check is a PROPFIND, which needs a token that can read unless the namespace is known to allow public reads.
+	// A token the caller named is the only candidate, so there is nothing to prefer over it.
+	if tj.skipExisting && !tj.token.tokenIsExplicit && (directorFailed || directorless || dirResp.XPelNsHdr.RequireToken) {
 		tj.token.Operation.Set(config.TokenRead)
 	}
 
