@@ -261,9 +261,22 @@ Origin:
 	// ordinary object beside the temp directory.
 	const partial = "staging/in-progress/anonymous/in_progress.1700000000.42"
 	ft := fed_test_utils.NewFedTest(t, originConfig, func(storageDir string) {
-		require.NoError(t, param.Origin_UploadTempLocation.Set(filepath.Join(storageDir, "staging", "in-progress")))
-		require.NoError(t, os.MkdirAll(filepath.Join(storageDir, filepath.Dir(partial)), 0755))
-		require.NoError(t, os.WriteFile(filepath.Join(storageDir, partial), []byte("partial upload"), 0644))
+		tempDir := filepath.Join(storageDir, "staging", "in-progress")
+		require.NoError(t, param.Origin_UploadTempLocation.Set(tempDir))
+		// Lay the temp directory out as an operator would for the shared
+		// model -- world-writable with the sticky bit -- so the XRootD
+		// daemon, which is unprivileged in CI, can create per-user
+		// subdirectories in it.
+		require.NoError(t, os.MkdirAll(tempDir, 0755))
+		require.NoError(t, os.Chmod(tempDir, 0777|os.ModeSticky))
+		// The planted upload is owned by the daemon user, as a real one is.
+		daemon, err := config.GetDaemonUserInfo()
+		require.NoError(t, err)
+		userDir := filepath.Join(storageDir, filepath.Dir(partial))
+		require.NoError(t, os.MkdirAll(userDir, 0700))
+		require.NoError(t, os.WriteFile(filepath.Join(storageDir, partial), []byte("partial upload"), 0600))
+		require.NoError(t, os.Chown(userDir, daemon.Uid, daemon.Gid))
+		require.NoError(t, os.Chown(filepath.Join(storageDir, partial), daemon.Uid, daemon.Gid))
 		require.NoError(t, os.WriteFile(filepath.Join(storageDir, "staging", "neighbor.txt"), []byte("neighbor"), 0644))
 	})
 	storagePrefix := ft.Exports[0].StoragePrefix
