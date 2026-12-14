@@ -1598,7 +1598,8 @@ func WithDryRun(enable bool) TransferOption {
 // transfers nothing and reports success, with TransferResults.Skipped set,
 // instead of failing.  The existing object is not compared against the local
 // one.  The `skipexisting` query parameter on the destination URL enables the
-// same behavior.  A destination that is an existing collection is still an
+// same behavior, as does the Client.SkipExistingUploads configuration
+// parameter.  A destination that is an existing collection is still an
 // error.  This cannot be combined with Client.EnableOverwrites.
 func WithSkipExisting(enable bool) TransferOption {
 	return option.New(identTransferOptionSkipExisting{}, enable)
@@ -2278,8 +2279,12 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 		log.Warningln("Skipping existing objects only applies to uploads; the request to do so has no effect on this download")
 		tj.skipExisting = false
 	}
+	// The configuration turns skip-existing on for uploads only, so downloads and copies are not warned about it
+	if upload && param.Client_SkipExistingUploads.GetBool() {
+		tj.skipExisting = true
+	}
 	if tj.skipExisting && param.Client_EnableOverwrites.GetBool() {
-		err = error_codes.NewParameterError(errors.New("skipping existing objects cannot be combined with Client.EnableOverwrites"))
+		err = error_codes.NewParameterError(errors.New("skipping existing objects (Client.SkipExistingUploads, --skip-existing or ?skipexisting) cannot be combined with Client.EnableOverwrites"))
 		return
 	}
 	// The existence check is a PROPFIND, which origins authorize with storage.read, so prefer a token that can also read

@@ -813,6 +813,19 @@ func TestPluginUploadSkipExisting(t *testing.T) {
 		assert.Zero(t, fileBytes)
 	})
 
+	t.Run("config_parameter", func(t *testing.T) {
+		require.NoError(t, param.Client_SkipExistingUploads.Set(true))
+		t.Cleanup(func() { require.NoError(t, param.Client_SkipExistingUploads.Set(false)) })
+
+		resultAd := upload(t, "/public/existing.txt", "")
+		transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
+		require.True(t, ok)
+		assert.True(t, transferSuccess)
+		fileBytes, ok := classad.GetAs[int64](resultAd, "TransferFileBytes")
+		require.True(t, ok)
+		assert.Zero(t, fileBytes)
+	})
+
 	t.Run("default", func(t *testing.T) {
 		resultAd := upload(t, "/public/existing.txt", "")
 		transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
@@ -871,6 +884,19 @@ func TestPluginUploadSkipExisting(t *testing.T) {
 		got, err := os.ReadFile(dest)
 		require.NoError(t, err)
 		assert.Equal(t, "remote content", string(got))
+	})
+
+	t.Run("config_parameter_with_overwrites_is_refused", func(t *testing.T) {
+		require.NoError(t, param.Client_SkipExistingUploads.Set(true))
+		require.NoError(t, param.Client_EnableOverwrites.Set(true))
+		t.Cleanup(func() {
+			require.NoError(t, param.Client_SkipExistingUploads.Set(false))
+			require.NoError(t, param.Client_EnableOverwrites.Set(false))
+		})
+
+		_, err := client.DoPut(fed.Ctx, localPath, "pelican://"+host+"/public/existing.txt", false,
+			client.WithToken(tkn))
+		require.ErrorContains(t, err, "cannot be combined with Client.EnableOverwrites")
 	})
 
 	t.Run("skipexisting_with_overwrites_is_refused", func(t *testing.T) {

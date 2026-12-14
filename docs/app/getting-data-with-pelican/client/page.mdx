@@ -262,7 +262,7 @@ The query does not work on a namespace that does not allow listings.
 
 #### Using `?skipexisting` with HTCondor
 For jobs that upload their outputs with the Pelican HTCondor plugin, put the query on each URL in `transfer_output_remaps`, for example `transfer_output_remaps = "out.txt = pelican://<federation-url></namespace-prefix>/out.txt?skipexisting"`.
-Do **not** put it on `output_destination`.
+Do **not** put it on `output_destination`; to skip existing outputs when using `output_destination`, set the `PELICAN_CLIENT_SKIPEXISTINGUPLOADS` environment variable for the job instead, as described in [HTCondor Plugin](/advanced-concepts/plugin).
 HTCondor builds each file's URL by appending `/` and the file name to `output_destination` as plain text, so the file name ends up after the query instead of in the path.
 For example, `output_destination = pelican://<federation-url>/<namespace>/dir?skipexisting` becomes `pelican://<federation-url>/<namespace>/dir?skipexisting/out.txt`, which uploads to `/<namespace>/dir` and does not enable `?skipexisting`.
 The same applies to any other query placed on `output_destination`.
@@ -271,6 +271,7 @@ The query only applies to uploads.
 On a download or a copy it has no effect, and Pelican logs a warning saying so.
 
 >**Note:** This query functions the same as specifying the `--skip-existing` flag of `pelican object put`.
+>To skip existing objects on every upload, set the [`Client.SkipExistingUploads`](/parameters#Client-SkipExistingUploads) configuration parameter.
 
 ### Bypass Caches for Downloads with the `?directread` Query
 The `?directread` query is used if you would like to download an object without utilizing a cache. This way, the object will come directly from the origin each time and never use the cache. To use this query, you can run:
