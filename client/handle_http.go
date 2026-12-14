@@ -2201,6 +2201,12 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 	// Much of what a job reads -- a byte range, in-place writing, checksum
 	// choices, non-interactive token acquisition -- NewClient does not, so
 	// this is what lets a caller give them to NewClient alone.
+	skipExistingAskedOfJob := false
+	for _, option := range options {
+		if option.Ident() == (identTransferOptionSkipExisting{}) {
+			skipExistingAskedOfJob = option.Value().(bool)
+		}
+	}
 	options = append(slices.Clone(tc.options), options...)
 
 	// Checked before anything else, so the refusal costs no discovery or
@@ -2274,6 +2280,7 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 	applyJobOptions(tj, options)
 	if _, exists := copyUrl.Query()[pelican_url.QuerySkipExisting]; exists {
 		tj.skipExisting = true
+		skipExistingAskedOfJob = true
 	}
 
 	// Handle options specific to direct (non-copy) transfers.
@@ -2336,7 +2343,10 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 	}
 
 	if tj.skipExisting && !upload {
-		log.Warningln("Skipping existing objects only applies to uploads; the request to do so has no effect on this download")
+		// A setting the client carries for its uploads is not a request made of this download
+		if skipExistingAskedOfJob {
+			log.Warningln("Skipping existing objects only applies to uploads; the request to do so has no effect on this download")
+		}
 		tj.skipExisting = false
 	}
 	// A reader-fed upload has a writer waiting on it, so reporting success without reading it would lose the data
@@ -2430,7 +2440,7 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 
 	// The existence check is a PROPFIND, which needs a token that can read unless the namespace is known to allow public reads.
 	// A token or token file the caller named is not asked, so that discovery does not pass over it for another.
-	if tj.skipExisting && !tj.token.tokenIsExplicit && tj.token.TokenLocation == "" && (directorFailed || directorless || dirResp.XPelNsHdr.RequireToken) {
+	if tj.skipExisting && !tj.token.tokenIsExplicit && tj.token.TokenLocation == "" && (directorFailed || dirResp.XPelNsHdr.RequireToken) {
 		tj.token.Operation.Set(config.TokenRead)
 	}
 
@@ -5478,7 +5488,8 @@ func existenceCheckError(statErr error, objectPath string) error {
 	if errors.As(statErr, &pe) {
 		return wrapped
 	}
-	if status == http.StatusMethodNotAllowed || errors.Is(statErr, errNoStatEndpoint) || errors.Is(statErr, errStatUnusable) {
+	if status == http.StatusMethodNotAllowed || errors.Is(statErr, errNoStatEndpoint) || errors.Is(statErr, errStatUnusable) ||
+		errors.Is(statErr, errStatOnCollectionAtCache) {
 		return error_codes.NewSpecificationError(wrapped)
 	}
 	return error_codes.NewTransferError(wrapped)
@@ -5515,9 +5526,13 @@ func uploadObject(transfer *transferFile) (transferResult TransferResults, err e
 			target := *transfer.attempts[0].Url
 			target.Path = computeUploadDestPath(transfer.remoteURL.Path, target.Path)
 			target.RawQuery = ""
+			if target.Scheme == "" {
+				target.Scheme = "https"
+			}
 			statResp.ObjectServers = []*url.URL{&target}
 		}
-		statInfo, statErr := statHttp(transfer.ctx, remoteUrl, statResp, job.token, nil)
+		// Under skip-existing a 409 is no answer about the object, so it is not read as a collection
+		statInfo, statErr := statHttpImpl(transfer.ctx, remoteUrl, statResp, job.token, nil, false, false, !job.skipExisting)
 		if statErr == nil {
 			// Only an existing object is skipped; an existing collection is not the object being uploaded
 			if job.skipExisting && !statInfo.IsCollection {
@@ -6913,7 +6928,7 @@ func deleteHttp(ctx context.Context, remoteUrl *pelican_url.PelicanURL, recursiv
 // on the path of every miss it fills.
 func statHttp(ctx context.Context, dest *pelican_url.PelicanURL, dirResp server_structs.DirectorResponse, token *tokenGenerator, fedToken TokenProvider, preferCollectionsUrlOnly ...bool) (info FileInfo, err error) {
 	useCollectionsOnly := len(preferCollectionsUrlOnly) > 0 && preferCollectionsUrlOnly[0]
-	return statHttpImpl(ctx, dest, dirResp, token, fedToken, useCollectionsOnly, false)
+	return statHttpImpl(ctx, dest, dirResp, token, fedToken, useCollectionsOnly, false, true)
 }
 
 // statHttpImpl is the recursion-safe internals of statHttp.  The
@@ -6923,7 +6938,7 @@ func statHttp(ctx context.Context, dest *pelican_url.PelicanURL, dirResp server_
 // triggers back-to-back would otherwise recurse forever.  After a
 // single fallback we have tried both modes and any remaining failure
 // is reported to the caller.
-func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp server_structs.DirectorResponse, token *tokenGenerator, fedToken TokenProvider, useCollectionsOnly bool, alreadyFellBack bool) (info FileInfo, err error) {
+func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp server_structs.DirectorResponse, token *tokenGenerator, fedToken TokenProvider, useCollectionsOnly bool, alreadyFellBack bool, conflictMeansCollection bool) (info FileInfo, err error) {
 	statHosts := make([]url.URL, 0, 3)
 	collectionsUrl := dirResp.XPelNsHdr.CollectionsUrl
 
@@ -7152,14 +7167,14 @@ func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp ser
 		// Retry without preferCollectionsUrlOnly; mark the retry as
 		// already-fell-back so the sibling fallback below cannot then
 		// flip us back to collections-only and ping-pong.
-		return statHttpImpl(ctx, dest, dirResp, token, fedToken, false, true)
+		return statHttpImpl(ctx, dest, dirResp, token, fedToken, false, true, conflictMeansCollection)
 	}
 	// Fallback: if no host succeeded, at least one stat host was a cache
 	// that returned 409 on what is likely a collection, and the director
 	// gave us a collections URL, retry via the collections URL (origin
 	// WebDAV endpoint) which does serve directory listings.
-	if !success && sawConflict && !useCollectionsOnly && collectionsUrl != nil && !alreadyFellBack {
-		return statHttpImpl(ctx, dest, dirResp, token, fedToken, true, true)
+	if !success && sawConflict && conflictMeansCollection && !useCollectionsOnly && collectionsUrl != nil && !alreadyFellBack {
+		return statHttpImpl(ctx, dest, dirResp, token, fedToken, true, true, conflictMeansCollection)
 	}
 	// Past both fallbacks, a 409 is still an answer rather than just a failure:
 	// it is how an XRootD cache says "collection" to a PROPFIND. Reaching here
@@ -7169,7 +7184,7 @@ func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp ser
 	// collection reached through an XRootD cache stats as a plain error, and
 	// the callers that ask "is this a collection" conclude that it is not,
 	// which is how the cache came to store a listing as the object.
-	if !success && sawConflict {
+	if !success && sawConflict && conflictMeansCollection {
 		success = true
 		info = FileInfo{Name: dest.Path, IsCollection: true}
 	}

@@ -3438,6 +3438,7 @@ func TestPutOverwrite(t *testing.T) {
 			{name: "ServerError", status: http.StatusInternalServerError, retryable: true},
 			{name: "Forbidden", status: http.StatusForbidden, blamesToken: true},
 			{name: "NotAllowed", status: http.StatusMethodNotAllowed},
+			{name: "Conflict", status: http.StatusConflict},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var puts atomic.Int32
@@ -3579,6 +3580,43 @@ func TestPutOverwrite(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, result.Skipped)
 		assert.EqualValues(t, 1, puts.Load(), "an existing object must not be uploaded")
+	})
+
+	// The existence check reaches an upload endpoint named without a scheme the same way the upload does
+	t.Run("SkipExistingEndpointWithoutScheme", func(t *testing.T) {
+		svr := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "PROPFIND" {
+				w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+				w.WriteHeader(http.StatusMultiStatus)
+				_, err := w.Write([]byte(`<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/hello.txt</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>10</D:getcontentlength><D:getlastmodified>Wed, 01 Jan 2024 00:00:00 GMT</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`))
+				assert.NoError(t, err)
+				return
+			}
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}))
+		defer svr.Close()
+
+		svrURL, err := url.Parse(svr.URL)
+		require.NoError(t, err)
+
+		token := NewTokenGenerator(nil, nil, config.TokenWrite, false)
+		token.SetToken("test-token")
+
+		result, err := uploadObject(&transferFile{
+			ctx: context.Background(),
+			job: &TransferJob{
+				remoteURL:    &pelican_url.PelicanURL{Scheme: "pelican://", Host: svrURL.Host, Path: "/hello.txt"},
+				dirResp:      server_structs.DirectorResponse{XPelNsHdr: server_structs.XPelNs{Namespace: "/", RequireToken: true}},
+				token:        token,
+				skipExisting: true,
+			},
+			remoteURL: &url.URL{Path: "/hello.txt"},
+			localPath: filepath.Join(t.TempDir(), "unused.txt"),
+			token:     token,
+			attempts:  []transferAttemptDetails{{Url: &url.URL{Host: svrURL.Host, Path: "/hello.txt"}}},
+		})
+		require.NoError(t, err)
+		assert.True(t, result.Skipped)
 	})
 
 	// A single-object skip-existing upload asks only the origin it uploads to, whatever another origin would say

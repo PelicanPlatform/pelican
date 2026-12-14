@@ -37,6 +37,7 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -1692,6 +1693,34 @@ Director:
 		got, err := os.ReadFile(filepath.Join(fed.Exports[0].StoragePrefix, "syncdir", "synced.txt"))
 		require.NoError(t, err)
 		assert.Equal(t, "synced", string(got))
+	})
+
+	// A client-wide setting is dropped quietly on a download; one asked of the download itself is warned about
+	t.Run("download_warning", func(t *testing.T) {
+		te, err := client.NewTransferEngine(fed.Ctx)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, te.Shutdown()) })
+		remote, err := url.Parse(uploadURL)
+		require.NoError(t, err)
+
+		warned := func(clientOptions, jobOptions []client.TransferOption) bool {
+			hook := logrustest.NewLocal(log.StandardLogger())
+			defer hook.Reset()
+			tc, err := te.NewClient(clientOptions...)
+			require.NoError(t, err)
+			_, err = tc.NewTransferJob(fed.Ctx, remote, filepath.Join(t.TempDir(), "out"), false, false,
+				append(jobOptions, client.WithToken(readWrite))...)
+			require.NoError(t, err)
+			for _, entry := range hook.AllEntries() {
+				if strings.Contains(entry.Message, "only applies to uploads") {
+					return true
+				}
+			}
+			return false
+		}
+		skip := []client.TransferOption{client.WithSkipExisting(true)}
+		assert.False(t, warned(skip, nil))
+		assert.True(t, warned(nil, skip))
 	})
 
 	got, err := os.ReadFile(stored)

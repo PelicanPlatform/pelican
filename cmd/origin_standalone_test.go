@@ -33,6 +33,8 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	log "github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -312,6 +314,20 @@ func TestStandaloneOriginServe(t *testing.T) {
 		written, err := os.ReadFile(filepath.Join(storageDir, "client-upload.txt"))
 		require.NoError(t, err)
 		assert.Equal(t, uploaded, string(written))
+
+		// Reads are public here, so skipping an existing object asks nothing
+		// more of a discovered token that can only write.
+		t.Setenv("BEARER_TOKEN", tok)
+		hook := logrustest.NewLocal(log.StandardLogger())
+		skipResults, err := client.DoPut(ctx, srcPath, "pelican://"+host+"/standalone/client-upload.txt", false,
+			client.WithSkipExisting(true))
+		require.NoError(t, err)
+		require.Len(t, skipResults, 1)
+		assert.True(t, skipResults[0].Skipped)
+		for _, entry := range hook.AllEntries() {
+			assert.NotContains(t, entry.Message, "does not appear to be acceptable")
+		}
+		hook.Reset()
 
 		// Stat and list resolve the namespace the same way and then issue HEAD
 		// and PROPFIND against the origin's own WebDAV routes -- the collections
