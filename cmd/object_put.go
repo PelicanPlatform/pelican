@@ -188,6 +188,37 @@ func joinInferredObjectName(destURL *url.URL, name, source string) (string, erro
 	return inferred.String(), nil
 }
 
+// withSkipExistingQuery adds the `skipexisting` query to a destination URL
+// that does not already carry it.
+func withSkipExistingQuery(dest string) (string, error) {
+	destURL, err := url.Parse(dest)
+	if err != nil {
+		return "", err
+	}
+	if _, exists := destURL.Query()[pelican_url.QuerySkipExisting]; exists {
+		return dest, nil
+	}
+	if destURL.RawQuery != "" {
+		destURL.RawQuery += "&"
+	}
+	destURL.RawQuery += pelican_url.QuerySkipExisting
+	return destURL.String(), nil
+}
+
+// countSkipped reports how many of the transfer results were uploads skipped
+// because the object already exists, and how many results there were.
+func countSkipped(results [][]client.TransferResults) (skipped, total int) {
+	for _, perSource := range results {
+		for _, result := range perSource {
+			total++
+			if result.Skipped {
+				skipped++
+			}
+		}
+	}
+	return
+}
+
 // getChecksumOptions add checksum options if requested
 func getChecksumOptions(requireChecksum bool) ([]client.TransferOption, error) {
 	options := make([]client.TransferOption, 0, 10)
@@ -233,10 +264,6 @@ func putMain(cmd *cobra.Command, args []string) {
 				os.Exit(1)
 			}
 		}
-		if skipExisting, _ := cmd.Flags().GetBool("skip-existing"); skipExisting {
-			log.Errorln("--skip-existing is not yet supported with --async")
-			os.Exit(1)
-		}
 		// Validate arguments
 		if len(args) < 2 {
 			log.Errorln("No Source or Destination")
@@ -247,6 +274,14 @@ func putMain(cmd *cobra.Command, args []string) {
 		}
 		source := args[:len(args)-1]
 		dest := args[len(args)-1]
+		// The agent builds its jobs from the destination URL, so the flag travels as the query
+		if skipExisting, _ := cmd.Flags().GetBool("skip-existing"); skipExisting {
+			dest, err = withSkipExistingQuery(dest)
+			if err != nil {
+				log.Errorln("Failed to apply --skip-existing to the destination:", err)
+				os.Exit(1)
+			}
+		}
 
 		// Ensure server is running, starting it if necessary
 		apiClient, err := ensureClientAgentRunning(cmd.Context(), 5)
@@ -605,6 +640,10 @@ func putMain(cmd *cobra.Command, args []string) {
 			os.Exit(11)
 		}
 		os.Exit(1)
+	}
+
+	if skipped, total := countSkipped(finalResults); skipped > 0 {
+		fmt.Fprintf(os.Stderr, "Skipped %d of %d object(s) because they already exist at the destination; they were not compared with the local files\n", skipped, total)
 	}
 
 	transferStatsFile, _ := cmd.Flags().GetString("transfer-stats")

@@ -39,6 +39,7 @@ import (
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/fed_test_utils"
 	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/pelican_url"
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/test_utils"
 	"github.com/pelicanplatform/pelican/token"
@@ -447,6 +448,46 @@ func TestInferRemoteObjectName(t *testing.T) {
 // param.Client_DefaultChecksumAlgo. This test is a well-scoped unit test
 // so it only needs to mint those values instead of caring about how they
 // are populated.
+func TestWithSkipExistingQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		dest string
+		want string
+	}{
+		{name: "no query", dest: "pelican://fed.example/ns/obj", want: "pelican://fed.example/ns/obj?skipexisting"},
+		{name: "other query", dest: "pelican://fed.example/ns/obj?recursive", want: "pelican://fed.example/ns/obj?recursive&skipexisting"},
+		{name: "already set", dest: "pelican://fed.example/ns/obj?skipexisting", want: "pelican://fed.example/ns/obj?skipexisting"},
+		{name: "bare path", dest: "/ns/obj", want: "/ns/obj?skipexisting"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := withSkipExistingQuery(tc.dest)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+
+			gotURL, err := url.Parse(got)
+			require.NoError(t, err)
+			assert.Contains(t, gotURL.Query(), pelican_url.QuerySkipExisting)
+		})
+	}
+
+	_, err := withSkipExistingQuery("pelican://fed.example/%zz")
+	assert.Error(t, err)
+}
+
+func TestCountSkipped(t *testing.T) {
+	skipped, total := countSkipped(nil)
+	assert.Zero(t, skipped)
+	assert.Zero(t, total)
+
+	skipped, total = countSkipped([][]client.TransferResults{
+		{{Skipped: true}, {}},
+		{},
+		{{Skipped: true}},
+	})
+	assert.Equal(t, 2, skipped)
+	assert.Equal(t, 3, total)
+}
+
 func TestGetChecksumOptions(t *testing.T) {
 	// Clean up to ensure no global states leak in/out
 	server_utils.ResetTestState()
