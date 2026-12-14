@@ -1695,6 +1695,21 @@ Director:
 		assert.Equal(t, "synced", string(got))
 	})
 
+	// A job told not to skip is not overruled by the configuration
+	t.Run("option_overrides_configuration", func(t *testing.T) {
+		require.NoError(t, param.Client_SkipExistingUploads.Set(true))
+		t.Cleanup(func() { require.NoError(t, param.Client_SkipExistingUploads.Set(false)) })
+
+		results, err := client.DoPut(fed.Ctx, localPath, uploadURL, false, client.WithToken(readWrite))
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.True(t, results[0].Skipped)
+
+		_, err = client.DoPut(fed.Ctx, localPath, uploadURL, false, client.WithToken(readWrite), client.WithSkipExisting(false))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "remote object already exists")
+	})
+
 	// A client-wide setting is dropped quietly on a download; one asked of the download itself is warned about
 	t.Run("download_warning", func(t *testing.T) {
 		te, err := client.NewTransferEngine(fed.Ctx)

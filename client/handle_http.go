@@ -2208,6 +2208,12 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 		}
 	}
 	options = append(slices.Clone(tc.options), options...)
+	skipExistingOptionGiven := false
+	for _, option := range options {
+		if option.Ident() == (identTransferOptionSkipExisting{}) {
+			skipExistingOptionGiven = true
+		}
+	}
 
 	// Checked before anything else, so the refusal costs no discovery or
 	// director round trip.  A recursive download may also be asked for
@@ -2359,8 +2365,8 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 		log.Warningln("Skipping existing objects does not apply to a sync upload; the request to do so has no effect")
 		tj.skipExisting = false
 	}
-	// The configuration applies only where skipping does, so it never triggers the warnings above
-	if upload && tj.reader == nil && tj.syncLevel == SyncNone && param.Client_SkipExistingUploads.GetBool() {
+	// The configuration is the default for a job not told either way, and applies only where skipping does
+	if !skipExistingOptionGiven && upload && tj.reader == nil && tj.syncLevel == SyncNone && param.Client_SkipExistingUploads.GetBool() {
 		tj.skipExisting = true
 	}
 	if tj.skipExisting && param.Client_EnableOverwrites.GetBool() {
@@ -5456,9 +5462,9 @@ func closeUnreadUploadReader(reader io.ReadCloser, reason error) {
 
 var (
 	// errNoStatEndpoint reports that the director named nowhere to send a stat.
-	errNoStatEndpoint = errors.New("the director returned no endpoint")
+	errNoStatEndpoint = errors.New("the director returned neither object servers nor a collections URL")
 	// errStatUnusable reports a stat answer that described neither an object nor a collection.
-	errStatUnusable = errors.New("unusable stat response")
+	errStatUnusable = errors.New("the PROPFIND response described nothing usable")
 )
 
 // existenceCheckError classifies a failed existence check for an upload that
@@ -6963,8 +6969,7 @@ func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp ser
 	// that is not a collection.  Callers use IsCollection to decide where a
 	// transfer lands, so a fabricated answer is worse than an error.
 	if len(statHosts) == 0 {
-		return FileInfo{}, errors.Wrapf(errNoStatEndpoint, "no endpoint available to stat %s: "+
-			"the director returned neither object servers nor a collections URL", dest.String())
+		return FileInfo{}, errors.Wrapf(errNoStatEndpoint, "no endpoint available to stat %s", dest.String())
 	}
 	type statResults struct {
 		info FileInfo
@@ -7061,7 +7066,7 @@ func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp ser
 					// reading one panics, on this goroutine, where nothing
 					// recovers. Treat it as the failure it is.
 					if file, ok := fsinfo.(*gowebdav.File); fsinfo == nil || (ok && file == nil) {
-						err = errors.Wrapf(errStatUnusable, "PROPFIND response from %s described nothing usable for %s", endpoint.Host, endpoint.Path)
+						err = errors.Wrapf(errStatUnusable, "stat of %s at %s", endpoint.Path, endpoint.Host)
 						resultsChan <- statResults{FileInfo{}, err}
 						return
 					}

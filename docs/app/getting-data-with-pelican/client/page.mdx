@@ -271,7 +271,7 @@ For example, `output_destination = pelican://<federation-url>/<namespace>/dir?sk
 The same applies to any other query placed on `output_destination`.
 
 The query only applies to uploads of local files.
-On a download, a copy, a `pelican object sync`, or an upload whose data is streamed rather than read from a file (such as a write through PelicanFS), it has no effect, and Pelican logs a warning saying so.
+On a download, a third-party copy, a `pelican object sync`, or an upload whose data is streamed rather than read from a file (such as a write through PelicanFS), it has no effect, and Pelican logs a warning saying so.
 
 >**Note:** This query functions the same as specifying the `--skip-existing` flag of `pelican object put`.
 >To skip existing objects on every upload, set the [`Client.SkipExistingUploads`](/parameters#Client-SkipExistingUploads) configuration parameter.
