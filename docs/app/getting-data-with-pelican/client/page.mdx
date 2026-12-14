@@ -244,11 +244,13 @@ pelican object put <local/path/to/file> pelican://<federation-url></namespace-pr
 ```
 
 In a recursive upload, objects that already exist are skipped and the rest are uploaded.
+When any object was skipped, `pelican object put` prints how many.
 An upload is still refused if the destination names an existing collection rather than an object.
 The query cannot be combined with the `Client.EnableOverwrites` configuration parameter; an upload that asks for both fails.
 
 To decide whether to skip an object, Pelican has to ask the origin whether it exists.
 If that check fails, for example because the origin returns an error or times out, the object is not uploaded and the upload fails, so an existing object is never replaced by mistake.
+The check is made at the origin the object would be uploaded to.
 The check needs permission to read the destination, so unless the namespace allows public reads, the upload needs a token that can read as well as write, such as one made with `pelican token create -r -w`.
 When Pelican finds more than one token, it prefers one that can do both.
 The query does not work on a namespace that does not allow listings.
@@ -267,8 +269,8 @@ HTCondor builds each file's URL by appending `/` and the file name to `output_de
 For example, `output_destination = pelican://<federation-url>/<namespace>/dir?skipexisting` becomes `pelican://<federation-url>/<namespace>/dir?skipexisting/out.txt`, which uploads to `/<namespace>/dir` and does not enable `?skipexisting`.
 The same applies to any other query placed on `output_destination`.
 
-The query only applies to uploads.
-On a download or a copy it has no effect, and Pelican logs a warning saying so.
+The query only applies to uploads of local files.
+On a download, a copy, or an upload whose data is streamed rather than read from a file (such as a write through PelicanFS), it has no effect, and Pelican logs a warning saying so.
 
 >**Note:** This query functions the same as specifying the `--skip-existing` flag of `pelican object put`.
 >To skip existing objects on every upload, set the [`Client.SkipExistingUploads`](/parameters#Client-SkipExistingUploads) configuration parameter.
