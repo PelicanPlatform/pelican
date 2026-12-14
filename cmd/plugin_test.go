@@ -44,6 +44,7 @@ import (
 	classad "github.com/PelicanPlatform/classad/classad"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -929,6 +930,8 @@ Origin:
   Exports:
     - FederationPrefix: /private
       Capabilities: ["Reads", "Writes", "Listings"]
+    - FederationPrefix: /public
+      Capabilities: ["PublicReads", "Reads", "Writes", "Listings"]
 Director:
   MinStatResponse: 1
   MaxStatResponse: 1
@@ -955,13 +958,17 @@ Director:
 	writeOnly := makeToken(t, token_scopes.Wlcg_Storage_Create)
 	readWrite := makeToken(t, token_scopes.Wlcg_Storage_Read, token_scopes.Wlcg_Storage_Create)
 
-	stored := filepath.Join(fed.Exports[0].StoragePrefix, "existing.txt")
-	require.NoError(t, os.WriteFile(stored, []byte("remote content"), fs.FileMode(0644)))
+	var stored []string
+	for _, export := range fed.Exports {
+		path := filepath.Join(export.StoragePrefix, "existing.txt")
+		require.NoError(t, os.WriteFile(path, []byte("remote content"), fs.FileMode(0644)))
+		stored = append(stored, path)
+	}
 	localPath := filepath.Join(t.TempDir(), "existing.txt")
 	require.NoError(t, os.WriteFile(localPath, []byte("local content"), fs.FileMode(0644)))
 
-	upload := func(t *testing.T) *classad.ClassAd {
-		uploadUrl := url.URL{Scheme: "pelican", Host: host, Path: "/private/existing.txt", RawQuery: pelican_url.QuerySkipExisting}
+	upload := func(t *testing.T, prefix string) *classad.ClassAd {
+		uploadUrl := url.URL{Scheme: "pelican", Host: host, Path: prefix + "/existing.txt", RawQuery: pelican_url.QuerySkipExisting}
 		workChan := make(chan PluginTransfer, 1)
 		workChan <- PluginTransfer{url: &uploadUrl, localFile: localPath}
 		close(workChan)
@@ -988,25 +995,44 @@ Director:
 		require.NoError(t, os.WriteFile(tokenFile, []byte(readWrite), 0o600))
 		t.Setenv("BEARER_TOKEN_FILE", tokenFile)
 
-		resultAd := upload(t)
+		resultAd := upload(t, "/private")
 		transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
 		require.True(t, ok)
 		assert.True(t, transferSuccess)
 	})
 
 	t.Run("write_only_token_fails_without_uploading", func(t *testing.T) {
-		resultAd := upload(t)
+		resultAd := upload(t, "/private")
 		transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
 		require.True(t, ok)
 		assert.False(t, transferSuccess)
 		transferError, ok := classad.GetAs[string](resultAd, "TransferError")
 		require.True(t, ok)
 		assert.Contains(t, transferError, "storage.read")
+		retryable, ok := classad.GetAs[bool](resultAd, "TransferRetryable")
+		require.True(t, ok)
+		assert.False(t, retryable, "retrying cannot give the token a scope it lacks")
 	})
 
-	got, err := os.ReadFile(stored)
-	require.NoError(t, err)
-	assert.Equal(t, "remote content", string(got))
+	// Anyone may check existence where reads are public, so a token that can only write is all the upload asks for
+	t.Run("write_only_token_suffices_with_public_reads", func(t *testing.T) {
+		hook := logrustest.NewLocal(log.StandardLogger())
+		t.Cleanup(hook.Reset)
+
+		resultAd := upload(t, "/public")
+		transferSuccess, ok := classad.GetAs[bool](resultAd, "TransferSuccess")
+		require.True(t, ok)
+		assert.True(t, transferSuccess)
+		for _, entry := range hook.AllEntries() {
+			assert.NotContains(t, entry.Message, "does not appear to be acceptable")
+		}
+	})
+
+	for _, path := range stored {
+		got, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, "remote content", string(got))
+	}
 }
 
 // We ran into a bug where the start time for the transfer was not recorded correctly and was almost always the same as the end time

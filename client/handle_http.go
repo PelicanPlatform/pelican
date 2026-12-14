@@ -2275,22 +2275,6 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 	if _, exists := copyUrl.Query()[pelican_url.QuerySkipExisting]; exists {
 		tj.skipExisting = true
 	}
-	if tj.skipExisting && !upload {
-		log.Warningln("Skipping existing objects only applies to uploads; the request to do so has no effect on this download")
-		tj.skipExisting = false
-	}
-	// The configuration turns skip-existing on for uploads only, so downloads and copies are not warned about it
-	if upload && param.Client_SkipExistingUploads.GetBool() {
-		tj.skipExisting = true
-	}
-	if tj.skipExisting && param.Client_EnableOverwrites.GetBool() {
-		err = error_codes.NewParameterError(errors.New("skipping existing objects (Client.SkipExistingUploads, --skip-existing or ?skipexisting) cannot be combined with Client.EnableOverwrites"))
-		return
-	}
-	// The existence check is a PROPFIND, which origins authorize with storage.read, so prefer a token that can also read
-	if tj.skipExisting {
-		tj.token.Operation.Set(config.TokenRead)
-	}
 
 	// Handle options specific to direct (non-copy) transfers.
 	for _, option := range options {
@@ -2349,6 +2333,24 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 			}
 			tj.objectMetadataBlob.contentType = ct
 		}
+	}
+
+	if tj.skipExisting && !upload {
+		log.Warningln("Skipping existing objects only applies to uploads; the request to do so has no effect on this download")
+		tj.skipExisting = false
+	}
+	// A reader-fed upload has a writer waiting on it, so reporting success without reading it would lose the data
+	if tj.skipExisting && tj.reader != nil {
+		log.Warningln("Skipping existing objects does not apply to an upload from a reader; the request to do so has no effect")
+		tj.skipExisting = false
+	}
+	// The configuration applies only where skipping does, so it never triggers the warnings above
+	if upload && tj.reader == nil && param.Client_SkipExistingUploads.GetBool() {
+		tj.skipExisting = true
+	}
+	if tj.skipExisting && param.Client_EnableOverwrites.GetBool() {
+		err = error_codes.NewParameterError(errors.New("skipping existing objects (Client.SkipExistingUploads, --skip-existing or ?skipexisting) cannot be combined with Client.EnableOverwrites"))
+		return
 	}
 
 	// Inject the request ID into the job's context so it propagates
@@ -2419,6 +2421,11 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 	} else {
 		tj.dirResp = dirResp
 		tj.token.SetDirectorResponse(&dirResp)
+	}
+
+	// The existence check is a PROPFIND, which needs a token that can read unless the namespace is known to allow public reads
+	if tj.skipExisting && (directorFailed || directorless || dirResp.XPelNsHdr.RequireToken) {
+		tj.token.Operation.Set(config.TokenRead)
 	}
 
 	// For uploads or when director indicates token is required, get a token
@@ -5418,6 +5425,48 @@ func (pw *progressWriter) BytesPerSecond() int64 {
 	return pw.bytesPerSecond.Load()
 }
 
+// closeUnreadUploadReader releases a caller-supplied upload reader that will
+// never be read, so that whoever is feeding it learns why instead of blocking.
+func closeUnreadUploadReader(reader io.ReadCloser, reason error) {
+	if reader == nil {
+		return
+	}
+	if pipe, ok := reader.(*io.PipeReader); ok {
+		pipe.CloseWithError(reason)
+		return
+	}
+	reader.Close()
+}
+
+// existenceCheckError classifies a failed existence check for an upload that
+// was asked to skip existing objects.  A refused credential is permanent and
+// names what the check needs; a check the origin does not allow is permanent;
+// anything else is presumed transient unless the check already classified it.
+func existenceCheckError(statErr error, objectPath string) error {
+	status := 0
+	var pathErr *os.PathError
+	if errors.As(statErr, &pathErr) {
+		if se, ok := pathErr.Err.(gowebdav.StatusError); ok {
+			status = se.Status
+		}
+	}
+	var refused *credentialRefusedError
+	if errors.As(statErr, &refused) || status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return error_codes.NewAuthorizationError(errors.Wrapf(statErr,
+			"cannot tell whether %s already exists, so it was not uploaded: the origin refused the check, "+
+				"which needs a token that can read the destination (such as storage.read) as well as write it", objectPath))
+	}
+	wrapped := errors.Wrapf(statErr, "cannot tell whether %s already exists, so it was not uploaded", objectPath)
+	var pe *error_codes.PelicanError
+	if errors.As(statErr, &pe) {
+		return wrapped
+	}
+	if status == http.StatusMethodNotAllowed {
+		return error_codes.NewSpecificationError(wrapped)
+	}
+	return error_codes.NewTransferError(wrapped)
+}
+
 // Upload a single object to the origin
 func uploadObject(transfer *transferFile) (transferResult TransferResults, err error) {
 	log.Debugln("Uploading file to destination", transfer.remoteURL)
@@ -5438,13 +5487,20 @@ func uploadObject(transfer *transferFile) (transferResult TransferResults, err e
 	// Client.EnableOverwrites turns the check off.
 	if job := transfer.job; transfer.remoteURL != nil && job != nil && job.syncLevel == SyncNone &&
 		(job.skipExisting || !job.recursive) && !param.Client_EnableOverwrites.GetBool() {
-		remoteUrl := job.remoteURL
+		remoteUrl, statResp := job.remoteURL, job.dirResp
 		if job.recursive {
 			objUrl := *job.remoteURL
 			objUrl.Path = transfer.remoteURL.Path
 			remoteUrl = &objUrl
+			// The director answered for the collection, so ask the origin this object is uploaded to about the object itself
+			if len(transfer.attempts) > 0 && transfer.attempts[0].Url != nil {
+				target := *transfer.attempts[0].Url
+				target.Path = computeUploadDestPath(transfer.remoteURL.Path, target.Path)
+				target.RawQuery = ""
+				statResp.ObjectServers = []*url.URL{&target}
+			}
 		}
-		statInfo, statErr := statHttp(transfer.ctx, remoteUrl, job.dirResp, job.token, nil)
+		statInfo, statErr := statHttp(transfer.ctx, remoteUrl, statResp, job.token, nil)
 		if statErr == nil {
 			// Only an existing object is skipped; an existing collection is not the object being uploaded
 			if job.skipExisting && !statInfo.IsCollection {
@@ -5457,14 +5513,12 @@ func uploadObject(transfer *transferFile) (transferResult TransferResults, err e
 			transferResult.Error = error_codes.NewSpecification_FileAlreadyExistsError(
 				errors.New("remote object already exists, upload aborted"),
 			)
+			closeUnreadUploadReader(transfer.reader, transferResult.Error)
 			return transferResult, transferResult.Error
 		} else if !errors.Is(statErr, ErrObjectNotFound) {
 			// Skip-existing promises to leave an existing object alone, so an unknown answer cannot become an upload
 			if job.skipExisting {
-				transferResult.Error = errors.Wrapf(statErr,
-					"cannot tell whether %s already exists, so it was not uploaded (skipping existing objects requires this check to succeed, "+
-						"which needs a token that can read the destination, such as storage.read, as well as write it)",
-					remoteUrl.Path)
+				transferResult.Error = existenceCheckError(statErr, remoteUrl.Path)
 				return transferResult, transferResult.Error
 			}
 			// We encountered an unexpected error while checking for object existence.
