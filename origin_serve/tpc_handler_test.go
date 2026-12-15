@@ -115,7 +115,7 @@ func TestHandleCopyTPC(t *testing.T) {
 
 		router.ServeHTTP(w, req)
 
-		assert.Equal(t, http.StatusCreated, w.Code)
+		assert.Equal(t, http.StatusAccepted, w.Code)
 		body := w.Body.String()
 		assert.Contains(t, body, "success: Created")
 		assert.Contains(t, body, "Perf Marker")
@@ -128,6 +128,21 @@ func TestHandleCopyTPC(t *testing.T) {
 		data, err := io.ReadAll(f)
 		require.NoError(t, err)
 		assert.Equal(t, fileContent, data)
+	})
+
+	t.Run("OldPelicanClientGets201", func(t *testing.T) {
+		backend := newMockBackend(t)
+		router := setupTPCRouter(backend)
+
+		req := httptest.NewRequest("COPY", "/oldclient.txt", nil)
+		req.Header.Set("Source", toLocalhostURL(srcServer.URL)+"/testfile.txt")
+		req.Header.Set("User-Agent", "pelican-client/7.27.0")
+		w := httptest.NewRecorder()
+
+		router.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusCreated, w.Code)
+		assert.Contains(t, w.Body.String(), "success: Created")
 	})
 
 	t.Run("FailedTPCDoesNotCommitOrFireHook", func(t *testing.T) {
@@ -309,7 +324,7 @@ func TestHandleCopyTPC(t *testing.T) {
 
 		router.ServeHTTP(w, req)
 
-		assert.Equal(t, http.StatusCreated, w.Code)
+		assert.Equal(t, http.StatusAccepted, w.Code)
 		assert.Equal(t, "Bearer my-source-token", receivedAuth)
 	})
 
@@ -340,7 +355,7 @@ func TestHandleCopyTPC(t *testing.T) {
 
 		router.ServeHTTP(w, req)
 
-		assert.Equal(t, http.StatusCreated, w.Code)
+		assert.Equal(t, http.StatusAccepted, w.Code)
 		// Forwarded headers
 		assert.Equal(t, "Bearer tok", receivedHeaders.Get("Authorization"))
 		assert.Equal(t, "some-value", receivedHeaders.Get("X-Custom-Meta"))
@@ -361,7 +376,7 @@ func TestHandleCopyTPC(t *testing.T) {
 
 		router.ServeHTTP(w, req)
 
-		assert.Equal(t, http.StatusCreated, w.Code)
+		assert.Equal(t, http.StatusAccepted, w.Code)
 		body := w.Body.String()
 
 		// Verify the final performance marker reports the correct byte count
@@ -370,6 +385,30 @@ func TestHandleCopyTPC(t *testing.T) {
 		assert.Contains(t, body, "Total Stripe Count: 1")
 		assert.True(t, strings.HasSuffix(body, "success: Created\n"))
 	})
+}
+
+func TestTPCStartStatus(t *testing.T) {
+	tests := []struct {
+		name      string
+		userAgent string
+		expected  int
+	}{
+		{"no user agent", "", http.StatusAccepted},
+		{"other client", "curl/8.5.0", http.StatusAccepted},
+		{"old client", "pelican-client/7.27.0", http.StatusCreated},
+		{"old client with project", "pelican-client/7.27.0 project/demo", http.StatusCreated},
+		{"old release candidate", "pelican-client/26.0.0-rc.3", http.StatusCreated},
+		{"last client that needs 201", "pelican-client/26.1.0", http.StatusCreated},
+		{"first client that gets 202", "pelican-client/26.1.1", http.StatusAccepted},
+		{"newer client with project", "pelican-client/26.2.1 project/demo", http.StatusAccepted},
+		{"unversioned build", "pelican-client/dev", http.StatusAccepted},
+		{"other pelican service", "pelican-origin/7.27.0", http.StatusAccepted},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, tpcStartStatus(tc.userAgent))
+		})
+	}
 }
 
 func TestIsTPCRequest(t *testing.T) {
@@ -428,9 +467,9 @@ func TestHandleCopyTPCMidTransferFailures(t *testing.T) {
 
 		router.ServeHTTP(w, req)
 
-		// The handler commits 201 before streaming, so the status is 201,
+		// The handler commits 202 before streaming, so the status is 202,
 		// but the body must contain a failure marker.
-		assert.Equal(t, http.StatusCreated, w.Code)
+		assert.Equal(t, http.StatusAccepted, w.Code)
 		body := w.Body.String()
 		assert.Contains(t, body, "failure:")
 		assert.NotContains(t, body, "success: Created")
@@ -465,9 +504,9 @@ func TestHandleCopyTPCMidTransferFailures(t *testing.T) {
 
 		router.ServeHTTP(w, req)
 
-		// The handler already sent 201 (response started), so the body
+		// The handler already sent 202 (response started), so the body
 		// must contain a failure marker instead of success.
-		assert.Equal(t, http.StatusCreated, w.Code)
+		assert.Equal(t, http.StatusAccepted, w.Code)
 		body := w.Body.String()
 		assert.Contains(t, body, "failure:")
 		assert.Contains(t, body, "write to destination failed")

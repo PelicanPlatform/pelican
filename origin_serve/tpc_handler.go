@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	goversion "github.com/hashicorp/go-version"
 	log "github.com/sirupsen/logrus"
 
 	"github.com/pelicanplatform/pelican/config"
@@ -39,6 +40,25 @@ import (
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/version"
 )
+
+// Pelican clients older than this accept only 201 Created as the start of a copy.
+var minClientVersionFor202 = goversion.Must(goversion.NewVersion("26.1.1"))
+
+// tpcStartStatus returns the status that starts a copy whose progress is
+// streamed in the body.  The WLCG HTTP-TPC specification gives 202 Accepted;
+// a Pelican client too old to accept it gets 201 Created instead.
+func tpcStartStatus(userAgent string) int {
+	product, _, _ := strings.Cut(userAgent, " ")
+	clientVersion, isPelicanClient := strings.CutPrefix(product, "pelican-client/")
+	if !isPelicanClient {
+		return http.StatusAccepted
+	}
+	parsed, err := goversion.NewVersion(clientVersion)
+	if err != nil || !parsed.LessThan(minClientVersionFor202) {
+		return http.StatusAccepted
+	}
+	return http.StatusCreated
+}
 
 // tpcProgressWriter wraps an io.Writer and tracks bytes written and
 // transfer rate using an exponentially weighted moving average, mirroring
@@ -125,7 +145,8 @@ func copyWithContext(dst io.Writer, src io.Reader) error {
 //
 // The handler GETs the object from the source, writes it to the local
 // backend filesystem, and streams WLCG HTTP-TPC performance markers back
-// to the client so it can monitor progress.
+// to the client so it can monitor progress.  The stream starts with the
+// status from tpcStartStatus.
 //
 // Performance marker format (one or more):
 //
@@ -257,9 +278,9 @@ func handleCopyTPC(c *gin.Context, backend server_utils.OriginBackend, exportPre
 		return
 	}
 
-	// Start streaming the response — 201 Created with performance markers
+	// Start streaming the response: the start status, then performance markers
 	c.Writer.Header().Set("Content-Type", "text/plain")
-	c.Writer.WriteHeader(http.StatusCreated)
+	c.Writer.WriteHeader(tpcStartStatus(c.GetHeader("User-Agent")))
 	c.Writer.Flush()
 
 	// Copy data from source to destination, monitoring progress with
