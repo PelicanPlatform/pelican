@@ -53,6 +53,10 @@ import (
 // Before the client listed the requested type first, it always sent
 // "md5,crc32c,crc32,sha", and an XRootD-based origin answered with MD5 whatever
 // the user had requested.
+//
+// Each type is uploaded twice: as a single file and as a directory
+// (recursively). The client prepares the two kinds of upload in different code,
+// and the recursive one used to drop the requested type.
 func TestPutUsesRequestedChecksum(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	server_utils.ResetTestState()
@@ -61,7 +65,10 @@ func TestPutUsesRequestedChecksum(t *testing.T) {
 	ft := fed_test_utils.NewFedTest(t, bothPubNamespaces)
 
 	content := []byte("Hello from the Pelican upload checksum test")
-	localFile := filepath.Join(t.TempDir(), "object.txt")
+	// The directory holds only this file, so a recursive upload of the
+	// directory transfers exactly one object.
+	localDir := t.TempDir()
+	localFile := filepath.Join(localDir, "object.txt")
 	require.NoError(t, os.WriteFile(localFile, content, 0644))
 
 	// The expected digests, computed here without the client's own code. The
@@ -79,18 +86,26 @@ func TestPutUsesRequestedChecksum(t *testing.T) {
 	testCases := []struct {
 		requested client.ChecksumType
 		want      []byte
+		// Upload the directory that holds the file instead of the file.
+		recursive bool
 	}{
 		{requested: client.AlgCRC32C, want: crc32cValue},
 		{requested: client.AlgMD5, want: md5Sum[:]},
+		{requested: client.AlgCRC32C, want: crc32cValue, recursive: true},
+		{requested: client.AlgMD5, want: md5Sum[:], recursive: true},
 	}
 
 	for _, tc := range testCases {
 		name := client.HttpDigestFromChecksum(tc.requested)
-		t.Run(name, func(t *testing.T) {
-			destUrl := fmt.Sprintf("pelican://%s:%d/first/namespace/put_checksum/%s.txt",
-				param.Server_Hostname.GetString(), param.Server_WebPort.GetInt(), name)
+		testName, source, destName := name, localFile, name+".txt"
+		if tc.recursive {
+			testName, source, destName = name+"_recursive", localDir, name+"_dir"
+		}
+		t.Run(testName, func(t *testing.T) {
+			destUrl := fmt.Sprintf("pelican://%s:%d/first/namespace/put_checksum/%s",
+				param.Server_Hostname.GetString(), param.Server_WebPort.GetInt(), destName)
 
-			results, err := client.DoPut(ft.Ctx, localFile, destUrl, false,
+			results, err := client.DoPut(ft.Ctx, source, destUrl, tc.recursive,
 				client.WithTokenLocation(ft.Token),
 				client.WithRequestChecksums([]client.ChecksumType{tc.requested}),
 				client.WithRequireChecksum(),

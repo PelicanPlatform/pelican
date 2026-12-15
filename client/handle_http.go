@@ -706,17 +706,17 @@ func defaultChecksumTypesForService(host string) []ChecksumType {
 	return []ChecksumType{AlgDefault}
 }
 
-// testChecksumBytesWithLog test the equality of 2 checksum in bytes with logging
+// isChecksumBytesEqual test the equality of 2 checksum in bytes with logging
 // One checksum is provided by client, the other is provided by server
-func testChecksumBytesWithLog(
+func isChecksumBytesEqual(
 	fields log.Fields,
 	checksumType ChecksumType,
 	clientChecksum, serverChecksum []byte,
 ) (test bool, err error) {
 	// Compare, any mismatch is an error
 	if !bytes.Equal(clientChecksum, serverChecksum) {
-		log.WithFields(fields).Errorf(
-			"Checksum type %s mismatch, client=%s, server=%s",
+		log.WithFields(fields).Debugf(
+			"Compared... Checksum type %s mismatch, client=%s, server=%s",
 			HttpDigestFromChecksum(checksumType),
 			checksumValueToHttpDigest(checksumType, clientChecksum),
 			checksumValueToHttpDigest(checksumType, serverChecksum),
@@ -732,7 +732,7 @@ func testChecksumBytesWithLog(
 	}
 
 	log.WithFields(fields).Debugf(
-		"Checksum type %s matches: %s",
+		"Compared... Checksum type %s matches: %s",
 		HttpDigestFromChecksum(checksumType),
 		checksumValueToHttpDigest(checksumType, clientChecksum),
 	)
@@ -785,13 +785,15 @@ func verifyTransferChecksums(
 			}
 			if _, seen := checksumFallbacksSeen.LoadOrStore(requestedType, struct{}{}); !seen {
 				log.WithFields(fields).Warnf(
-					"Requested checksum type %s %s; it cannot be verified"+
+					"Requested checksum type %s %s; it cannot be verified,"+
+						" will verify other checksum types if available"+
 						" (later occurrences for this checksum type will be logged at debug level)",
 					HttpDigestFromChecksum(requestedType), reason,
 				)
 			} else {
 				log.WithFields(fields).Debugf(
-					"Requested checksum type %s %s; it cannot be verified",
+					"Requested checksum type %s %s; it cannot be verified,"+
+						" will verify other checksum types if available",
 					HttpDigestFromChecksum(requestedType), reason,
 				)
 			}
@@ -801,7 +803,7 @@ func verifyTransferChecksums(
 		}
 
 		// Compare, any mismatch is an error
-		if res, e := testChecksumBytesWithLog(fields, requestedType, clientChecksum, serverChecksum); res {
+		if res, e := isChecksumBytesEqual(fields, requestedType, clientChecksum, serverChecksum); res {
 			// match
 			checkedAtLeastOnce = true
 		} else {
@@ -821,7 +823,7 @@ func verifyTransferChecksums(
 	for checksumType, serverChecksum := range serverChecksums {
 		if clientChecksum, ok := clientChecksums[checksumType]; ok {
 			// Compare, any mismatch is an error
-			if res, e := testChecksumBytesWithLog(fields, checksumType, clientChecksum, serverChecksum); res {
+			if res, e := isChecksumBytesEqual(fields, checksumType, clientChecksum, serverChecksum); res {
 				// match
 				checkedAtLeastOnce = true
 			} else {
@@ -4374,7 +4376,6 @@ func fetchChecksum(ctx context.Context, types []ChecksumType, url *url.URL, toke
 	}
 	wantDigests := wantDigestValue(types)
 	request.Header.Set("Want-Digest", wantDigests)
-	log.Debugf("Want-Digest: %v.\n", wantDigests)
 	client := config.GetClient()
 	response, err := client.Do(request)
 	if err != nil {
@@ -5966,7 +5967,7 @@ func reportedChecksumTypes(userRequested []ChecksumType) []ChecksumType {
 // it append other checksum types to the list, so the returned list has preferred
 // types + unspecified types. There is no guarantee on the order of unspecified part.
 func rankedChecksumTypes(preferred []ChecksumType) []ChecksumType {
-	log.Debugf("Preferred checksum is %v.\n", wantDigestValue(preferred))
+	log.Debugln("Preferred checksum is", wantDigestValue(preferred))
 	allKnownTypes := KnownChecksumTypes()
 	result := make([]ChecksumType, 0, len(preferred))
 	result = append(result, preferred...)
@@ -5975,7 +5976,7 @@ func rankedChecksumTypes(preferred []ChecksumType) []ChecksumType {
 			result = append(result, t)
 		}
 	}
-	log.Debugf("Resulting checksum list: %v.\n", wantDigestValue(result))
+	log.Debugln("Resulting checksum list ranked by preference:", wantDigestValue(result))
 
 	return result
 }
@@ -6378,16 +6379,18 @@ func (te *TransferEngine) walkDirUpload(job *clientTransferJob, transfers []tran
 					uuid:  job.uuid,
 					jobId: job.job.uuid,
 					file: &transferFile{
-						ctx:        job.job.ctx,
-						callback:   job.job.callback,
-						job:        job.job,
-						engine:     te,
-						remoteURL:  &url.URL{Path: remotePath},
-						packOption: transfers[0].PackOption,
-						localPath:  job.job.localPath,
-						xferType:   job.job.xferType,
-						token:      job.job.token,
-						attempts:   transfers,
+						ctx:                job.job.ctx,
+						callback:           job.job.callback,
+						job:                job.job,
+						engine:             te,
+						remoteURL:          &url.URL{Path: remotePath},
+						requestedChecksums: job.job.requestedChecksums,
+						requireChecksum:    job.job.requireChecksum,
+						packOption:         transfers[0].PackOption,
+						localPath:          job.job.localPath,
+						xferType:           job.job.xferType,
+						token:              job.job.token,
+						attempts:           transfers,
 					},
 				}); err != nil {
 					if !errors.Is(err, ErrTooManyRequests) {
@@ -6429,16 +6432,18 @@ func (te *TransferEngine) walkDirUpload(job *clientTransferJob, transfers []tran
 				uuid:  job.uuid,
 				jobId: job.job.uuid,
 				file: &transferFile{
-					ctx:        job.job.ctx,
-					callback:   job.job.callback,
-					job:        job.job,
-					engine:     te,
-					remoteURL:  &url.URL{Path: remoteUrl.Path},
-					packOption: transfers[0].PackOption,
-					localPath:  newPath,
-					xferType:   job.job.xferType,
-					token:      job.job.token,
-					attempts:   transfers,
+					ctx:                job.job.ctx,
+					callback:           job.job.callback,
+					job:                job.job,
+					engine:             te,
+					remoteURL:          &url.URL{Path: remoteUrl.Path},
+					requestedChecksums: job.job.requestedChecksums,
+					requireChecksum:    job.job.requireChecksum,
+					packOption:         transfers[0].PackOption,
+					localPath:          newPath,
+					xferType:           job.job.xferType,
+					token:              job.job.token,
+					attempts:           transfers,
 				},
 			}); err != nil {
 				if !errors.Is(err, ErrTooManyRequests) {
