@@ -5148,6 +5148,87 @@ type: string
 default: ${Server.ExternalWebUrl}
 components: ["origin"]
 ---
+name: Issuer.ExternalExchange.Enabled
+description: |+
+  Enable external identity-provider token exchange. Disabled by default; existing token exchange is unchanged.
+type: bool
+default: false
+components: ["origin"]
+---
+name: Issuer.ExternalExchange.TrustSource
+description: |+
+  Trust external issuers from `local` configuration or a signed `federation` delegation list. Other values fail closed.
+type: string
+default: local
+components: ["origin"]
+---
+name: Issuer.ExternalExchange.RefreshInterval
+description: |+
+  Interval between federation trust-list refresh attempts. A verified list is never used past its signed expiry. Must be positive.
+type: duration
+default: 5m
+components: ["origin"]
+---
+name: Issuer.ExternalExchange.RequireActor
+description: |+
+  Require a verified actor access token bound to the subject. Enable this for federation deployments that require application identity. Actor tokens require federation mode.
+type: bool
+default: false
+components: ["origin"]
+---
+name: Issuer.ExternalExchange.AutoCreateUser
+description: |+
+  Create a local user for an unknown, verified federation identity. Existing authorization rules and collection grants still determine access. Local mode uses the per-issuer setting.
+type: bool
+default: false
+components: ["origin"]
+---
+name: Issuer.ExternalExchange.UsernameClaim
+description: |+
+  Subject-token claim used for new federation users; falls back to the subject identifier. Local mode uses the per-issuer setting.
+type: string
+default: sub
+components: ["origin"]
+---
+name: Issuer.ExternalExchange.LocalBlockedClients
+description: |+
+  Client identifiers blocked in both subject and actor tokens. Blocks only narrow federation trust; any blocked subject audience or authorized party vetoes the exchange.
+type: stringSlice
+default: []
+components: ["origin"]
+---
+name: Issuer.ExternalExchange.FederationListUrl
+description: |+
+  Optional URL from which to fetch the signed delegation list. Its issuer and signing keys remain anchored to federation discovery. Defaults to `/.well-known/pelican-trusted-delegations` on the discovery endpoint.
+type: string
+default: ""
+components: ["origin"]
+---
+name: Issuer.ExternalExchange.RequirePelicanClient
+description: |+
+  Require an existing Pelican client to authenticate in addition to external token validation. When supplied, Pelican client scopes also restrict the issued token.
+type: bool
+default: false
+components: ["origin"]
+---
+name: Issuer.ExternalExchange.LocalIssuers
+description: |+
+  Local issuer rules, used only when `TrustSource` is `local`. Each entry has `Issuer`, `TrustedClients`, `AutoCreateUser`, `UsernameClaim`, `UseTokenGroups`, and `GroupsClaim`. `Issuer` and a nonempty `TrustedClients` list are required. The boolean fields default to false; `UsernameClaim` defaults to the subject identifier and `GroupsClaim` to `groups`. Token groups are never imported in federation mode.
+
+  Example:
+
+  ```yaml
+  - Issuer: https://identity.example.org
+    TrustedClients: [example-client]
+    AutoCreateUser: false
+    UsernameClaim: sub
+    UseTokenGroups: false
+    GroupsClaim: groups
+  ```
+type: object
+default: []
+components: ["origin"]
+---
 name: Issuer.AuthenticationSource
 description: |+
   How users should authenticate with the issuer.  Currently-supported values are:

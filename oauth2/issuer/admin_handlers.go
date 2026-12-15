@@ -354,6 +354,10 @@ const tokenExchangeGrantType = "urn:ietf:params:oauth:grant-type:token-exchange"
 // This grant type is only available to clients whose grant_types include
 // "urn:ietf:params:oauth:grant-type:token-exchange".
 func handleTokenExchange(ctx *gin.Context, provider *OIDCProvider) {
+	// External subject tokens use local or federation-published trust.
+	if handleExternalTokenExchange(ctx, provider) {
+		return
+	}
 	r := ctx.Request
 	rCtx := r.Context()
 

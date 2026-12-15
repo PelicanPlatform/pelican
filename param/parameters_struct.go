@@ -180,6 +180,18 @@ type Config struct {
 		DisableGroupAutoCreation bool `mapstructure:"disablegroupautocreation" yaml:"DisableGroupAutoCreation"`
 		DynamicClientStaleTimeout time.Duration `mapstructure:"dynamicclientstaletimeout" yaml:"DynamicClientStaleTimeout"`
 		DynamicClientUnusedTimeout time.Duration `mapstructure:"dynamicclientunusedtimeout" yaml:"DynamicClientUnusedTimeout"`
+		ExternalExchange struct {
+			AutoCreateUser bool `mapstructure:"autocreateuser" yaml:"AutoCreateUser"`
+			Enabled bool `mapstructure:"enabled" yaml:"Enabled"`
+			FederationListUrl string `mapstructure:"federationlisturl" yaml:"FederationListUrl"`
+			LocalBlockedClients []string `mapstructure:"localblockedclients" yaml:"LocalBlockedClients"`
+			LocalIssuers any `mapstructure:"localissuers" yaml:"LocalIssuers"`
+			RefreshInterval time.Duration `mapstructure:"refreshinterval" yaml:"RefreshInterval"`
+			RequireActor bool `mapstructure:"requireactor" yaml:"RequireActor"`
+			RequirePelicanClient bool `mapstructure:"requirepelicanclient" yaml:"RequirePelicanClient"`
+			TrustSource string `mapstructure:"trustsource" yaml:"TrustSource"`
+			UsernameClaim string `mapstructure:"usernameclaim" yaml:"UsernameClaim"`
+		} `mapstructure:"externalexchange" yaml:"ExternalExchange"`
 		GroupFile string `mapstructure:"groupfile" yaml:"GroupFile"`
 		GroupFileRefreshInterval time.Duration `mapstructure:"groupfilerefreshinterval" yaml:"GroupFileRefreshInterval"`
 		GroupRequirements []string `mapstructure:"grouprequirements" yaml:"GroupRequirements"`
@@ -785,6 +797,18 @@ type configWithType struct {
 		DisableGroupAutoCreation struct { Type string; Value bool }
 		DynamicClientStaleTimeout struct { Type string; Value time.Duration }
 		DynamicClientUnusedTimeout struct { Type string; Value time.Duration }
+		ExternalExchange struct {
+			AutoCreateUser struct { Type string; Value bool }
+			Enabled struct { Type string; Value bool }
+			FederationListUrl struct { Type string; Value string }
+			LocalBlockedClients struct { Type string; Value []string }
+			LocalIssuers struct { Type string; Value any }
+			RefreshInterval struct { Type string; Value time.Duration }
+			RequireActor struct { Type string; Value bool }
+			RequirePelicanClient struct { Type string; Value bool }
+			TrustSource struct { Type string; Value string }
+			UsernameClaim struct { Type string; Value string }
+		}
 		GroupFile struct { Type string; Value string }
 		GroupFileRefreshInterval struct { Type string; Value time.Duration }
 		GroupRequirements struct { Type string; Value []string }

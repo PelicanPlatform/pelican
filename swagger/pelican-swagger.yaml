@@ -41,6 +41,84 @@ securityDefinitions:
     description: >-
       Enter the JWT with the `Bearer` prefix, e.g. "Bearer abcde12345".
 definitions:
+  ExternalTrustStatus:
+    type: object
+    description: >-
+      Public external-token trust status. Expired cached delegations remain
+      visible for diagnosis but cannot authorize exchanges. Timestamps are
+      RFC 3339 strings or null when no document has been loaded.
+    properties:
+      source:
+        type: string
+        enum: [disabled, unavailable, local, federation]
+      version:
+        type: integer
+        format: int64
+      fetched_at:
+        type: string
+        format: date-time
+        x-nullable: true
+      expires_at:
+        type: string
+        format: date-time
+        x-nullable: true
+      last_error:
+        type: string
+      delegations:
+        type: array
+        items:
+          $ref: '#/definitions/ExternalDelegation'
+      issuers:
+        type: array
+        description: Local issuer configuration, present only in local mode, after client blocks.
+        items:
+          type: object
+          additionalProperties: true
+  ExternalDelegation:
+    type: object
+    properties:
+      id:
+        type: string
+      organization:
+        type: string
+      agreement:
+        type: object
+        properties:
+          ref:
+            type: string
+          expires:
+            type: string
+            format: date
+      subject:
+        type: object
+        properties:
+          issuer:
+            type: string
+          clients:
+            type: array
+            items:
+              type: string
+      actor:
+        type: object
+        properties:
+          issuer:
+            type: string
+          clients:
+            type: array
+            items:
+              type: string
+          audience:
+            type: string
+          subject_claim:
+            type: string
+      allowed_scopes:
+        type: array
+        items:
+          type: string
+      namespaces:
+        type: array
+        items:
+          type: string
   HealthStatus:
     type: object
     description: The health status of a server component
@@ -3289,6 +3367,29 @@ tags:
       older lines are evicted as new ones arrive, and a read reports how
       many it missed.
 paths:
+  /issuer/ns/{namespace}/external-trust:
+    get:
+      tags: [auth]
+      summary: Read the origin's external-token trust status
+      description: >-
+        Public read-only metadata. Local client blocks are applied to the
+        displayed delegations. A refresh may occur when the cache is due.
+        The signed expiry is enforced by token exchange even if an expired
+        document is still displayed here. This endpoint never returns tokens
+        or private keys.
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          type: string
+          description: Federation namespace without its leading slash; may contain slashes.
+      responses:
+        '200':
+          description: Trust status, including last_error if loading failed.
+          schema:
+            $ref: '#/definitions/ExternalTrustStatus'
+        '404':
+          description: Unknown namespace.
   /health:
     get:
       tags:
