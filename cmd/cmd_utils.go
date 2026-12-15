@@ -33,6 +33,8 @@ import (
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+	"github.com/spf13/viper"
 
 	"github.com/pelicanplatform/pelican/client"
 	"github.com/pelicanplatform/pelican/config"
@@ -44,6 +46,10 @@ import (
 )
 
 const (
+	// The flag that picks the checksum algorithm for `object put` and
+	// `object get`.
+	checksumAlgorithmFlag = "checksum-algorithm"
+
 	incorrectPasswordAccessMessage = "Failed to access local credential file - entered incorrect local decryption password"
 	incorrectPasswordResetMessage  = "Failed to reset password - entered incorrect local decryption password"
 
@@ -83,6 +89,49 @@ func getPreferredCaches() ([]*url.URL, error) {
 	}
 
 	return caches, nil
+}
+
+// addChecksumAlgorithmFlag adds the --checksum-algorithm flag to flagSet.
+// Call it from the init() of a command that takes a checksum algorithm, and
+// bindChecksumAlgorithmFlag from that command's PreRun.
+func addChecksumAlgorithmFlag(flagSet *pflag.FlagSet) {
+	flagSet.String(checksumAlgorithmFlag, "",
+		fmt.Sprintf("Checksum algorithm to request from the server (overrides %s). Available algorithms are: %s",
+			param.Client_DefaultChecksumAlgo.GetName(),
+			strings.Join(client.KnownChecksumTypesAsHttpDigest(), ", ")))
+}
+
+// bindChecksumAlgorithmFlag makes the --checksum-algorithm flag in flagSet
+// override Client.DefaultChecksumAlgo. Call it from the PreRun of the command
+// that owns flagSet, not from init(): the parameter follows only the flag bound
+// last, so it must be the flag of the command that is running.
+func bindChecksumAlgorithmFlag(flagSet *pflag.FlagSet) error {
+	flag := flagSet.Lookup(checksumAlgorithmFlag)
+	if flag == nil {
+		return errors.Errorf("the --%s flag is not defined", checksumAlgorithmFlag)
+	}
+	return viper.BindPFlag(param.Client_DefaultChecksumAlgo.GetName(), flag)
+}
+
+// getChecksumOptions returns the transfer options for the checksum algorithm
+// in Client.DefaultChecksumAlgo, which the --checksum-algorithm flag overrides.
+// A set algorithm makes the checksum required. requireChecksum makes it
+// required when no algorithm is set. Call it after config.InitClient().
+func getChecksumOptions(requireChecksum bool) ([]client.TransferOption, error) {
+	options := make([]client.TransferOption, 0, 10)
+	checksumAlgorithm := param.Client_DefaultChecksumAlgo.GetString()
+	if requireChecksum || checksumAlgorithm != "" {
+		options = append(options, client.WithRequireChecksum())
+	}
+	if checksumAlgorithm != "" {
+		checksumType := client.ChecksumFromHttpDigest(checksumAlgorithm)
+		if checksumType == client.AlgUnknown {
+			return nil, errors.Errorf("Unknown checksum algorithm: %q. Valid algorithms are: %s", checksumAlgorithm,
+				strings.Join(client.KnownChecksumTypesAsHttpDigest(), ", "))
+		}
+		options = append(options, client.WithRequestChecksums([]client.ChecksumType{checksumType}))
+	}
+	return options, nil
 }
 
 // resolveTokenOptions reads the --token, --source-token, and --dest-token

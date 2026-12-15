@@ -988,9 +988,9 @@ components: ["client"]
 ---
 name: Client.DefaultChecksumAlgo
 description: |+
-  The default checksum algorithm to be used for `object put` validation. This configuration
-  parameter can be overwritten by the `--checksum-algorithm` flag in CLI. To see a list of
-  all supported algorithms, consult `object put --help`.
+  The default checksum algorithm to be used for `object { put | get }` validation. This
+  configuration parameter can be overwritten by the `--checksum-algorithm` flag in CLI.
+  To see a list of all supported algorithms, consult `object { put | get } --help`.
 type: string
 default: none
 components: ["client"]
