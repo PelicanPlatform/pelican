@@ -40,6 +40,10 @@ Once approved, you will get your `client_id` and `client_secret` from CILogon an
 add them to the service configuration. 
 
 * Create a directory for OIDC configuration files at `/etc/pelican/oidc`
+* Enable OIDC by adding this line to the configuration: 
+	```
+	Origin.EnableOIDC: true
+	```
 * Create a file with the client id, at `/etc/pelican/oidc/client.id`
 * Create a file with the client secret, at `/etc/pelican/oidc/client.secret`
 * Pass them as configuration parameters and configuration files to Pelican.
