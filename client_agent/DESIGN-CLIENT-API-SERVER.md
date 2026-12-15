@@ -1776,7 +1776,7 @@ Expose Prometheus metrics at `/metrics`:
 - [OpenAPI Specification](https://swagger.io/specification/)
 - [Unix Domain Sockets](https://man7.org/linux/man-pages/man7/unix.7.html)
 - [SQLite Documentation](https://www.sqlite.org/docs.html)
-- [Gin Web Framework](https://gin-gonic.com/docs/)
+- [Gin Web Framework](https://gin-gonic.com/en/docs/)
 - [Go Daemon Package](https://github.com/sevlyar/go-daemon)
 
 ---
