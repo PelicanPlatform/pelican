@@ -46,6 +46,7 @@ var (
 		Run:   getMain,
 		PreRun: func(cmd *cobra.Command, args []string) {
 			commaFlagsListToViperSlice(cmd, map[string]string{"cache": param.Client_PreferredCaches.GetName()})
+			cobra.CheckErr(bindChecksumAlgorithmFlag(cmd.Flags()))
 		},
 	}
 )
@@ -67,6 +68,7 @@ the client should fallback to discovered caches if all preferred caches fail.`)
 	flagSet.Bool("direct", false, "Download directly from an origin, bypassing any caches (same as '?directread' query)")
 	flagSet.Bool("async", false, "Run the transfer asynchronously through the client API server and return a job ID")
 	flagSet.Bool("wait", false, "When used with --async, wait for the job to complete before returning")
+	addChecksumAlgorithmFlag(flagSet)
 	objectCmd.AddCommand(getCmd)
 }
 
@@ -221,6 +223,12 @@ func getMain(cmd *cobra.Command, args []string) {
 	tokenOpts := resolveTokenOptions(cmd)
 	inPlace, _ := cmd.Flags().GetBool("inplace")
 
+	checksumOptions, err := getChecksumOptions(false)
+	if err != nil {
+		log.Errorln(err)
+		os.Exit(1)
+	}
+
 	pb := newProgressBar()
 	defer pb.shutdown()
 
@@ -311,6 +319,7 @@ func getMain(cmd *cobra.Command, args []string) {
 		client.WithRejectCollections(!isRecursive),
 	}
 	options = append(options, tokenOpts...)
+	options = append(options, checksumOptions...)
 
 	// One engine and one transfer client for the whole command, with every
 	// source submitted as a job.  Built per source instead -- as this was --

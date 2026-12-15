@@ -234,3 +234,70 @@ func TestAddQueryParam(t *testing.T) {
 		})
 	}
 }
+
+// TestObjectGetChecksumAlgorithmFlag checks that `object get` takes its
+// checksum algorithm from --checksum-algorithm, or from the config file when
+// the flag is not given. checkChecksumAlgorithmFlag is in object_put_test.go.
+func TestObjectGetChecksumAlgorithmFlag(t *testing.T) {
+	checkChecksumAlgorithmFlag(t, getCmd, "object", "get", "pelican://foo/bar", "dummy_dest")
+}
+
+// TestObjectGetChecksumAlgorithmCLI is the download counterpart of
+// TestObjectPutChecksumAlgorithmCLI in object_put_test.go: it runs
+// `pelican object get` against a real federation and checks that the download
+// is verified with the checksum algorithm given by --checksum-algorithm or by
+// Client.DefaultChecksumAlgo. The cases and helpers are in object_put_test.go.
+func TestObjectGetChecksumAlgorithmCLI(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
+
+	fed := fed_test_utils.NewFedTest(t, bothAuthOriginCfg)
+	require.NoError(t, param.Logging_Client_DisableProgressBars.Set(true))
+
+	tempToken, _ := getTempTokenForTest(t)
+	defer tempToken.Close()
+
+	storageDir := filepath.Join(fed.Exports[0].StoragePrefix, "get_checksum_cli")
+	require.NoError(t, os.MkdirAll(storageDir, 0755))
+
+	t.Cleanup(func() {
+		rootCmd.SetArgs(nil)
+		rootCmd.SetContext(context.TODO())
+		getCmd.SetContext(nil)
+	})
+
+	for _, tc := range checksumCLICases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() { resetFlags(t, getCmd, "token", "transfer-stats", checksumAlgorithmFlag) })
+
+			require.NoError(t, os.WriteFile(filepath.Join(storageDir, tc.name+".txt"), []byte(checksumCLIContent), 0644))
+			sourceUrl := fmt.Sprintf("pelican://%s:%d%s/get_checksum_cli/%s.txt",
+				param.Server_Hostname.GetString(), param.Server_WebPort.GetInt(),
+				fed.Exports[0].FederationPrefix, tc.name)
+			localFile := filepath.Join(t.TempDir(), "object.txt")
+			transferStatsPath := filepath.Join(t.TempDir(), "transfer-stats.json")
+
+			args := []string{"object", "get", "-t", tempToken.Name(), "--transfer-stats", transferStatsPath}
+			if tc.fromFlag {
+				args = append(args, "--"+checksumAlgorithmFlag, tc.algo)
+			} else {
+				require.NoError(t, param.Client_DefaultChecksumAlgo.Set(tc.algo))
+			}
+			args = append(args, sourceUrl, localFile)
+
+			rootCmd.SetContext(fed.Ctx)
+			getCmd.SetContext(fed.Ctx)
+			rootCmd.SetArgs(args)
+			require.NoError(t, rootCmd.Execute())
+
+			got, err := os.ReadFile(localFile)
+			require.NoError(t, err)
+			assert.Equal(t, checksumCLIContent, string(got))
+
+			result := readTransferStats(t, transferStatsPath)
+			assert.Contains(t, result.ServerChecksums, tc.want, "the server must return the chosen checksum type")
+			assert.Equal(t, []client.ChecksumInfo{tc.want}, result.ClientChecksums)
+		})
+	}
+}

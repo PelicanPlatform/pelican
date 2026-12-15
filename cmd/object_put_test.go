@@ -22,15 +22,19 @@ package main
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/binary"
+	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -395,148 +399,224 @@ func TestInferRemoteObjectName(t *testing.T) {
 	}
 }
 
-// TestGetChecksumOptions is a table-driven unit test for the function
-// getChecksumOptions(). Note that getChecksumOptions has 2 inputs: one
-// is its parameter requireChecksum, the other is a global variable
-// param.Client_DefaultChecksumAlgo. This test is a well-scoped unit test
-// so it only needs to mint those values instead of caring about how they
-// are populated.
-func TestGetChecksumOptions(t *testing.T) {
-	// Clean up to ensure no global states leak in/out
-	server_utils.ResetTestState()
-	t.Cleanup(server_utils.ResetTestState)
-
-	// The table (three special cases hard-encoded first)
-	type testcase struct {
-		name          string                  // Name of the subtest
-		algoName      string                  // Name of the algo provided in the config yaml file
-		reqChksum     bool                    // Is `--require-checksum` provided or not
-		expectOptions []client.TransferOption // Expected result
-		expectErr     bool                    // Expected error
-	}
-	testcases := []testcase{
-		{"no algo provided", "", false, []client.TransferOption{}, false},
-		{"bogus", "bogus", false, nil, true},
-		{"--require-checksum only", "", true, []client.TransferOption{client.WithRequireChecksum()}, false},
-	}
-
-	// Then fill in the table with all valid checksum algorithms
-	for _, reqChksum := range []bool{true, false} {
-		for _, checksumTypeHttpDigest := range client.KnownChecksumTypesAsHttpDigest() {
-			checksumType := client.ChecksumFromHttpDigest(checksumTypeHttpDigest)
-			tt := testcase{
-				fmt.Sprintf("%s is provided and --require-checksum is %v", checksumTypeHttpDigest, reqChksum),
-				checksumTypeHttpDigest,
-				reqChksum,
-				[]client.TransferOption{client.WithRequireChecksum(), client.WithRequestChecksums([]client.ChecksumType{checksumType})},
-				false,
-			}
-			testcases = append(testcases, tt)
-		}
-	}
-
-	// Run tests in loop
-	for _, testcase := range testcases {
-		t.Run(testcase.name, func(t *testing.T) {
-			require.NoError(t, param.Client_DefaultChecksumAlgo.Set(testcase.algoName))
-			options, err := getChecksumOptions(testcase.reqChksum)
-			if testcase.expectErr {
-				require.ErrorContains(t, err, "Valid algorithms are")
-			} else {
-				require.NoError(t, err)
-			}
-			assert.ElementsMatch(t, testcase.expectOptions, options, "TransferOption slice does not match")
-		})
+// resetFlags sets the named flags of cmd back to their defaults. Cobra keeps
+// flag values between Execute calls, so a test that passes a flag calls this
+// when it is done. The get tests in object_get_test.go use it too.
+func resetFlags(t *testing.T, cmd *cobra.Command, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		flag := cmd.Flags().Lookup(name)
+		require.NotNil(t, flag, "no flag named %q", name)
+		require.NoError(t, flag.Value.Set(flag.DefValue))
+		flag.Changed = false
 	}
 }
 
-// TestPutMainBindPFlags ensures that `--checksum-algorithm` is correctly bound to `Client.DefaultChecksumAlgo` config
-func TestPutMainBindPFlags(t *testing.T) {
-	server_utils.ResetTestState() // This reset pflags bind by viper
+// stubChecksumAlgoRun replaces cmd's Run until the test ends. The new Run
+// loads the client config, as the real one does, and stores the value of
+// Client.DefaultChecksumAlgo in *got.
+func stubChecksumAlgoRun(t *testing.T, cmd *cobra.Command, got *string) {
+	t.Helper()
+	savedRun := cmd.Run
+	cmd.Run = func(*cobra.Command, []string) {
+		require.NoError(t, config.InitClient())
+		*got = param.Client_DefaultChecksumAlgo.GetString()
+	}
+	t.Cleanup(func() {
+		cmd.Run = savedRun
+		cmd.SetContext(nil)
+	})
+}
+
+// checkChecksumAlgorithmFlag runs `pelican <args>` with every pair of a
+// checksum algorithm in the config file and one in --checksum-algorithm, where
+// one of the two may be absent, and checks the value of
+// Client.DefaultChecksumAlgo that cmd's Run sees: the flag's if given, the
+// config file's if not. cmd must be the command that args select.
+//
+// TestObjectGetChecksumAlgorithmFlag in object_get_test.go uses it too.
+func checkChecksumAlgorithmFlag(t *testing.T, cmd *cobra.Command, args ...string) {
+	server_utils.ResetTestState()
 	t.Cleanup(server_utils.ResetTestState)
 
-	// We need to re-bind the pflags with a helper function
-	putMainBindPFlags(putCmd.Flags())
+	// ResetTestState drops the root command's binding of --config.
 	require.NoError(t, viper.BindPFlag("config", rootCmd.PersistentFlags().Lookup("config")))
 
-	// We swap the putMain with a stub to only test the helper, not other stuff in putMain
-	// The goal is to test when config file and CLI flag is ready, helper can read the correct value
 	var gotChecksumAlgo string
-	savedRun := putCmd.Run
-	putCmd.Run = func(cmd *cobra.Command, args []string) {
-		require.NoError(t, config.InitClient()) // config is read here
-		gotChecksumAlgo = param.Client_DefaultChecksumAlgo.GetString()
-	}
-	t.Cleanup(func() { putCmd.Run = savedRun })
+	stubChecksumAlgoRun(t, cmd, &gotChecksumAlgo)
 
-	// Setup the path to temp pelican.yaml once and use it in all sub-tests
-	cfgPath := filepath.Join(t.TempDir(), "p.yaml")
+	cfgPath := filepath.Join(t.TempDir(), "pelican.yaml")
 
-	type testcase struct {
-		name     string // name of the sub-test
-		cfgAlgo  string // checksum algorithm name in the temp pelican.yaml file, empty means no --config pelican.yaml is provided
-		flagAlgo string // checksum algorithm name provided in CLI flag --checksum-algorithm, empty means not provided
-		want     string // expected result
-	}
-
-	// Fill in the table of testcases
-	testcases := make([]testcase, 0)
+	// "" means the source does not give an algorithm.
 	algos := append(client.KnownChecksumTypesAsHttpDigest(), "")
-	for _, algo4flag := range algos {
-		for _, algo4yaml := range algos {
-			// Construct test name and expected result
-			var testname string
-			var want string
-			switch {
-			case algo4flag == "" && algo4yaml != "":
-				testname = "yaml only: " + algo4yaml
-				want = algo4yaml
-			case algo4flag != "" && algo4yaml == "":
-				testname = "CLI flag only: " + algo4flag
-				want = algo4flag
-			case algo4flag != "" && algo4yaml != "":
-				testname = "yaml: " + algo4yaml + ", CLI flag: " + algo4flag
-				want = algo4flag
-			default: // both are empty, skip the case entirely
+	for _, flagAlgo := range algos {
+		for _, cfgAlgo := range algos {
+			// With neither source this process would still see the config
+			// file an earlier case loaded. TestBindChecksumAlgorithmFlag in
+			// cmd_utils_test.go covers that case.
+			if flagAlgo == "" && cfgAlgo == "" {
 				continue
 			}
+			want := flagAlgo
+			if flagAlgo == "" {
+				want = cfgAlgo
+			}
+			t.Run(fmt.Sprintf("config=%q,flag=%q", cfgAlgo, flagAlgo), func(t *testing.T) {
+				t.Cleanup(func() {
+					rootCmd.SetArgs(nil)
+					resetFlags(t, cmd, checksumAlgorithmFlag)
+					resetFlags(t, rootCmd, "config")
+				})
 
-			// Construct testcase and append
-			testcase := testcase{testname, algo4yaml, algo4flag, want}
-			testcases = append(testcases, testcase)
+				runArgs := slices.Clone(args)
+				if cfgAlgo != "" {
+					require.NoError(t, os.WriteFile(cfgPath, []byte("Client:\n  DefaultChecksumAlgo: "+cfgAlgo+"\n"), 0644))
+					runArgs = append(runArgs, "--config", cfgPath)
+				}
+				if flagAlgo != "" {
+					runArgs = append(runArgs, "--"+checksumAlgorithmFlag, flagAlgo)
+				}
+
+				gotChecksumAlgo = "not run"
+				rootCmd.SetArgs(runArgs)
+				require.NoError(t, rootCmd.Execute())
+				assert.Equal(t, want, gotChecksumAlgo)
+			})
 		}
 	}
+}
 
-	for _, tt := range testcases {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Cleanup(func() {
-				rootCmd.SetArgs(nil)
-				putCmd.SetContext(nil)
-				for _, fl := range []*pflag.Flag{putCmd.Flags().Lookup("checksum-algorithm"), rootCmd.PersistentFlags().Lookup("config")} {
-					require.NoError(t, fl.Value.Set(fl.DefValue))
-					fl.Changed = false
-				}
-			})
+// TestObjectPutChecksumAlgorithmFlag checks that `object put` takes its
+// checksum algorithm from --checksum-algorithm, or from the config file when
+// the flag is not given.
+func TestObjectPutChecksumAlgorithmFlag(t *testing.T) {
+	checkChecksumAlgorithmFlag(t, putCmd, "object", "put", "dummy_src", "pelican://foo/bar")
+}
 
-			// Construct CLI arguments and create pelican.yaml file if needed
-			args := make([]string, 0)
-			args = append(args, "object", "put")
-			if tt.cfgAlgo != "" {
-				args = append(args, "--config", cfgPath)
-				require.NoError(t, os.WriteFile(cfgPath, []byte("Client:\n  DefaultChecksumAlgo: "+tt.cfgAlgo+"\n"), 0644))
-			}
-			if tt.flagAlgo != "" {
-				args = append(args, "--checksum-algorithm", tt.flagAlgo)
-			}
-			if tt.cfgAlgo == "" && tt.flagAlgo == "" {
-				require.Fail(t, "Checksum is provided by neither config yaml nor CLI flag.")
-			}
-			args = append(args, "dummy_src", "pelican://foo/bar")
+// TestChecksumAlgorithmFlagFollowsRunningCommand runs put and get one after
+// another in one process, each with a different --checksum-algorithm, and
+// checks that each command sees its own flag. The parameter follows only the
+// flag bound last, so a command whose flag was bound before the other
+// command's would see an empty value here.
+func TestChecksumAlgorithmFlagFollowsRunningCommand(t *testing.T) {
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
 
-			// Drive the test
+	var gotChecksumAlgo string
+	for _, cmd := range []*cobra.Command{putCmd, getCmd} {
+		stubChecksumAlgoRun(t, cmd, &gotChecksumAlgo)
+	}
+	t.Cleanup(func() {
+		rootCmd.SetArgs(nil)
+		for _, cmd := range []*cobra.Command{putCmd, getCmd} {
+			resetFlags(t, cmd, checksumAlgorithmFlag)
+		}
+	})
+
+	runs := []struct {
+		args []string
+		algo string
+	}{
+		{args: []string{"object", "put", "dummy_src", "pelican://foo/bar"}, algo: "md5"},
+		{args: []string{"object", "get", "pelican://foo/bar", "dummy_dest"}, algo: "crc32c"},
+		{args: []string{"object", "put", "dummy_src", "pelican://foo/bar"}, algo: "sha"},
+	}
+	for _, run := range runs {
+		gotChecksumAlgo = "not run"
+		rootCmd.SetArgs(append(slices.Clone(run.args), "--"+checksumAlgorithmFlag, run.algo))
+		require.NoError(t, rootCmd.Execute())
+		assert.Equal(t, run.algo, gotChecksumAlgo, "pelican %v", run.args)
+	}
+}
+
+// The object the checksum CLI tests transfer, and its digests, computed
+// without the client's own code. TestObjectGetChecksumAlgorithmCLI in
+// object_get_test.go uses them too.
+const checksumCLIContent = "Hello from the Pelican checksum CLI test"
+
+var (
+	checksumCLIMD5    = md5.Sum([]byte(checksumCLIContent))
+	checksumCLICRC32C = binary.BigEndian.AppendUint32(nil,
+		crc32.Checksum([]byte(checksumCLIContent), crc32.MakeTable(crc32.Castagnoli)))
+)
+
+// checksumCLICases are the two ways a command is given its checksum
+// algorithm. Each uses a different algorithm, so a case cannot pass on the
+// other's setting.
+//
+// The flag case runs first: param.Set, which the config case uses, outranks a
+// flag and stays set for the rest of the test.
+var checksumCLICases = []struct {
+	name     string
+	fromFlag bool // --checksum-algorithm; otherwise Client.DefaultChecksumAlgo
+	algo     string
+	want     client.ChecksumInfo
+}{
+	{name: "flag", fromFlag: true, algo: "crc32c", want: client.ChecksumInfo{Algorithm: client.AlgCRC32C, Value: checksumCLICRC32C}},
+	{name: "config", algo: "md5", want: client.ChecksumInfo{Algorithm: client.AlgMD5, Value: checksumCLIMD5[:]}},
+}
+
+// readTransferStats returns the one result in a --transfer-stats file written
+// by a transfer of a single object.
+func readTransferStats(t *testing.T, path string) client.TransferResults {
+	t.Helper()
+	statsData, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var transferResults [][]client.TransferResults
+	require.NoError(t, json.Unmarshal(statsData, &transferResults))
+	require.Len(t, transferResults, 1)
+	require.Len(t, transferResults[0], 1)
+	return transferResults[0][0]
+}
+
+// TestObjectPutChecksumAlgorithmCLI runs `pelican object put` against a real
+// federation and checks that the upload is verified with the checksum
+// algorithm given by --checksum-algorithm or by Client.DefaultChecksumAlgo.
+func TestObjectPutChecksumAlgorithmCLI(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
+
+	fed := fed_test_utils.NewFedTest(t, bothAuthOriginCfg)
+	require.NoError(t, param.Logging_Client_DisableProgressBars.Set(true))
+
+	tempToken, _ := getTempTokenForTest(t)
+	defer tempToken.Close()
+
+	localFile := filepath.Join(t.TempDir(), "object.txt")
+	require.NoError(t, os.WriteFile(localFile, []byte(checksumCLIContent), 0644))
+
+	t.Cleanup(func() {
+		rootCmd.SetArgs(nil)
+		rootCmd.SetContext(context.TODO())
+		putCmd.SetContext(nil)
+	})
+
+	for _, tc := range checksumCLICases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() { resetFlags(t, putCmd, "token", "transfer-stats", checksumAlgorithmFlag) })
+
+			destUrl := fmt.Sprintf("pelican://%s:%d%s/put_checksum_cli/%s.txt",
+				param.Server_Hostname.GetString(), param.Server_WebPort.GetInt(),
+				fed.Exports[0].FederationPrefix, tc.name)
+			transferStatsPath := filepath.Join(t.TempDir(), "transfer-stats.json")
+
+			args := []string{"object", "put", "-t", tempToken.Name(), "--transfer-stats", transferStatsPath}
+			if tc.fromFlag {
+				args = append(args, "--"+checksumAlgorithmFlag, tc.algo)
+			} else {
+				require.NoError(t, param.Client_DefaultChecksumAlgo.Set(tc.algo))
+			}
+			args = append(args, localFile, destUrl)
+
+			rootCmd.SetContext(fed.Ctx)
+			putCmd.SetContext(fed.Ctx)
 			rootCmd.SetArgs(args)
 			require.NoError(t, rootCmd.Execute())
-			assert.Equal(t, tt.want, gotChecksumAlgo)
+
+			result := readTransferStats(t, transferStatsPath)
+			assert.Contains(t, result.ServerChecksums, tc.want, "the server must return the chosen checksum type")
+			assert.Equal(t, []client.ChecksumInfo{tc.want}, result.ClientChecksums)
 		})
 	}
 }
