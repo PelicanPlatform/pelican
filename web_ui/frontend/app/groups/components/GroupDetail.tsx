@@ -66,7 +66,7 @@ import { fetchApi } from '@/helpers/api';
 import { hasScope } from '@/index';
 import { alertOnError } from '@/helpers/util';
 import { AlertDispatchContext } from '@/components/AlertProvider';
-import UserPill from './UserPill';
+import UserPill from '@/components/UserPill';
 import InlineOwnerEdit from './InlineOwnerEdit';
 import InlineAdminEdit from './InlineAdminEdit';
 import InviteLinksPanel from './InviteLinksPanel';

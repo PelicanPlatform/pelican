@@ -68,24 +68,7 @@ import {
 } from '@/helpers/api/Collection/types';
 import CollectionService from '@/helpers/api/Collection/service';
 import GroupService from '@/helpers/api/Group/service';
-
-// formatUserPill renders the canonical "Display Name (username)"
-// label used elsewhere in the app. Falls back to the bare username
-// when display name is unset (or matches the username), or to a
-// placeholder when no card is available (deleted user, legacy row
-// where ownerId never resolved). User.ID slugs are routing handles
-// and never surfaced as labels here.
-const formatUserPill = (
-  card: CollectionSummary['ownerCard'],
-  fallbackUsername: string
-): string => {
-  if (!card) {
-    return fallbackUsername || '(unknown)';
-  }
-  const dn = card.displayName?.trim();
-  if (!dn || dn === card.username) return card.username;
-  return `${dn} (${card.username})`;
-};
+import { formatUserPill } from '@/components/UserPill';
 
 const Page = () => {
   const {
@@ -371,7 +354,7 @@ const CollectionCard: React.FC<{
                   <Chip
                     size='small'
                     variant='outlined'
-                    label={formatUserPill(c.ownerCard, c.owner)}
+                    label={formatUserPill(c.ownerCard, c.owner).primary}
                     clickable
                   />
                 </Link>
@@ -379,7 +362,7 @@ const CollectionCard: React.FC<{
                 <Chip
                   size='small'
                   variant='outlined'
-                  label={formatUserPill(c.ownerCard, c.owner)}
+                  label={formatUserPill(c.ownerCard, c.owner).primary}
                 />
               )}
             </Tooltip>
