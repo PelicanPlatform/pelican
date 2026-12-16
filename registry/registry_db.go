@@ -45,6 +45,7 @@ type NamespaceWOPubkey struct {
 	Identity      string                             `json:"identity"`
 	AdminMetadata server_structs.AdminMetadata       `json:"admin_metadata"`
 	AuthState     *server_structs.NamespaceAuthState `json:"auth_state"`
+	RegistrationUsers
 }
 
 type Topology struct {

@@ -319,31 +319,50 @@ definitions:
       - Denied
       - Unknown
   NamespaceWOPubkey:
+    allOf:
+      - $ref: "#/definitions/RegistrationUsers"
+      - type: object
+        properties:
+          id:
+            type: integer
+            description: The ID of the namespace entry
+            example: 1
+          prefix:
+            type: string
+            description: The namespace prefix to register. Should be an absolute path.
+            example: "/test"
+          identity:
+            type: string
+            description: The OIDC user-info document (JSON) received from the identity provider when the namespace is registered via Pelican CLI with the `--with-identity` flag.
+          admin_metadata:
+            $ref: "#/definitions/AdminMetadata"
+          custom_fields:
+            type: object
+            description: The custom fields user registered, configurable by setting Registry.CustomRegistrationFields.
+          auth_state:
+            description: >-
+              How the namespace is authorized, so the Registry can advertise it while no Origin
+              for it is online.
+            x-nullable: true
+            allOf:
+              - $ref: "#/definitions/NamespaceAuthState"
+  RegistrationUsers:
     type: object
+    description: >-
+      The registration's owner and approver by name. Sent only to the
+      registration's owner and to registry admins; omitted for anyone else.
     properties:
-      id:
-        type: integer
-        description: The ID of the namespace entry
-        example: 1
-      prefix:
-        type: string
-        description: The namespace prefix to register. Should be an absolute path.
-        example: "/test"
-      identity:
-        type: string
-        description: The OIDC user-info document (JSON) received from the identity provider when the namespace is registered via Pelican CLI with the `--with-identity` flag.
-      admin_metadata:
-        $ref: "#/definitions/AdminMetadata"
-      custom_fields:
-        type: object
-        description: The custom fields user registered, configurable by setting Registry.CustomRegistrationFields.
-      auth_state:
+      owner_user:
         description: >-
-          How the namespace is authorized, so the Registry can advertise it while no Origin
-          for it is online.
-        x-nullable: true
+          The owner by name. Omitted when the owner's user ID matches no user.
         allOf:
-          - $ref: "#/definitions/NamespaceAuthState"
+          - $ref: "#/definitions/UserCard"
+      approver_user:
+        description: >-
+          The admin who approved the registration, by name. Omitted when it
+          isn't approved or the approver's user ID matches no user.
+        allOf:
+          - $ref: "#/definitions/UserCard"
   Institution:
     type: object
     properties:
@@ -3973,6 +3992,11 @@ paths:
         For unauthenticated users, it only returns a list of approved namespaces.
 
         For authenticated users, it returns namespaces with any approval status.
+
+
+        `owner_user` and `approver_user` are included only on the
+        registrations the caller owns, or on every registration for a registry
+        admin.
       parameters:
         - name: prefixType
           in: query
@@ -4107,7 +4131,7 @@ paths:
           schema:
             type: array
             items:
-              $ref: "#/definitions/NamespaceWOPubkey"
+              $ref: "#/definitions/Namespace"
             description: An array of namespaces
         "400":
           description: Invalid request parameters
@@ -4150,8 +4174,9 @@ paths:
         "200":
           description: OK
           schema:
-            type: object
-            $ref: "#/definitions/Namespace"
+            allOf:
+              - $ref: "#/definitions/Namespace"
+              - $ref: "#/definitions/RegistrationUsers"
         "400":
           description: Invalid namespace ID
           schema:
