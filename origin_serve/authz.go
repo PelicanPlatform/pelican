@@ -117,6 +117,13 @@ func newAuthConfig(ctx context.Context, egrp *errgroup.Group) (ac *authConfig) {
 	if tokenAud := param.Origin_TokenAudience.GetString(); tokenAud != "" {
 		ac.audiences = append(ac.audiences, tokenAud)
 	}
+	// A native origin is served from its web server, so the data URL a
+	// director advertises for it -- and addresses its health probe tokens
+	// to -- is Server.ExternalWebUrl, with the origin data route appended
+	// when the director shares the process. Both name this origin.
+	if extUrl := param.Server_ExternalWebUrl.GetString(); extUrl != "" {
+		ac.audiences = append(ac.audiences, extUrl, extUrl+server_structs.OriginDataRoutePrefix)
+	}
 
 	// Initialize UserMapper for mapping JWT claims to local users/groups
 	// Read configuration from parameters
@@ -238,23 +245,13 @@ func (ac *authConfig) getResourceScopes(tokenStr string) (scopes []token_scopes.
 	issuers := ac.issuers.Load()
 	trusted := (*issuers)[issuer]
 
-	// The federation's discovery endpoint is also a trusted issuer.
-	// We check it dynamically here rather than storing it in ac.issuers
-	// because the discovery URL may not yet be known when updateConfig
-	// runs at startup (the discovery server may start after the origin),
-	// particularly in unit tests.
-	//
-	// We also accept DirectorEndpoint because the director may create
-	// federation tokens before the canonical discovery URL has been
-	// established.  This is safe because the origin's own issuer URL
-	// is now a distinct sub-path when co-located with the director.
+	// The federation's own issuers are trusted too. They are looked up on
+	// each miss rather than stored in ac.issuers because the discovery URL
+	// may not yet be known when updateConfig runs at startup (the discovery
+	// server may start after the origin), particularly in unit tests.
 	if !trusted {
-		if fedInfo, fedErr := config.GetFederation(context.Background()); fedErr == nil {
-			if fedInfo.DiscoveryEndpoint != "" && issuer == fedInfo.DiscoveryEndpoint {
-				trusted = true
-			} else if fedInfo.DirectorEndpoint != "" && issuer == fedInfo.DirectorEndpoint {
-				trusted = true
-			}
+		if fedIssuers, fedErr := federationIssuers(context.Background()); fedErr == nil {
+			trusted = fedIssuers[issuer]
 		}
 	}
 
@@ -422,6 +419,20 @@ func (ac *authConfig) getAcls(token string) (newAcls acls, err error) {
 				Resource:      fullResourcePath,
 			}
 			newAcls = append(newAcls, fullScope)
+		}
+	}
+
+	// The monitoring namespace belongs to no export. The federation's own
+	// issuers (the director's health probe mints its token under one of
+	// them) get their scopes applied there, and only there.
+	if monitoringNamespaceEnabled() {
+		if fedIssuers, fedErr := federationIssuers(context.Background()); fedErr == nil && fedIssuers[issuer] {
+			for _, resource := range resources {
+				newAcls = append(newAcls, token_scopes.ResourceScope{
+					Authorization: resource.Authorization,
+					Resource:      path.Join(server_utils.MonitoringBaseNs, resource.Resource),
+				})
+			}
 		}
 	}
 	return
