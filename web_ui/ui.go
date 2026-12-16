@@ -335,7 +335,7 @@ func handleWebUIRedirect(ctx *gin.Context) {
 
 func handleWebUIAuth(ctx *gin.Context) {
 	requestPath := ctx.Param("requestPath")
-	user, userId, groups, err := GetUserGroups(ctx)
+	identity, err := IdentityFromContext(ctx)
 
 	// Skip auth check for static files other than html pages
 	if path.Ext(requestPath) != "" && path.Ext(requestPath) != ".html" {
@@ -362,7 +362,7 @@ func handleWebUIAuth(ctx *gin.Context) {
 	}
 
 	// Redirect authenticated users from login pages
-	if strings.HasPrefix(requestPath, "/login") && err == nil && user != "" {
+	if strings.HasPrefix(requestPath, "/login") && err == nil && identity.Username != "" {
 		returnUrl := ctx.Query("returnURL")
 		if !isSafeRedirectURL(returnUrl) {
 			returnUrl = "/view/"
@@ -385,7 +385,7 @@ func handleWebUIAuth(ctx *gin.Context) {
 	}
 
 	// If user is not logged in
-	if err != nil || user == "" {
+	if err != nil || identity.Username == "" {
 		// If director or registry server is up and user is at /view/
 		// then we allow them to choose the server without logging in
 		if (config.IsServerEnabled(server_structs.DirectorType) ||
@@ -398,14 +398,7 @@ func handleWebUIAuth(ctx *gin.Context) {
 
 	// If rootPage requires admin privilege
 	if slices.Contains(adminAccessPages, rootPage) {
-		identity := UserIdentity{
-			Username: user,
-			ID:       userId,
-			Groups:   groups,
-			Sub:      ctx.GetString("OIDCSub"),
-		}
-		isAdmin, _ := CheckAdmin(identity)
-		if isAdmin {
+		if isAdmin, _ := CheckAdmin(identity); isAdmin {
 
 			// If user is admin, pass the check
 			ctx.Next()
@@ -413,7 +406,7 @@ func handleWebUIAuth(ctx *gin.Context) {
 		} else {
 
 			// If user is not admin, rewrite the request to 403 page
-			if err == nil && user != "" {
+			if err == nil && identity.Username != "" {
 
 				ctx.Redirect(http.StatusFound, "/view/403/")
 				ctx.Abort()

@@ -199,21 +199,14 @@ func handleListGroups(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, callerGroups, err := GetUserGroups(ctx)
-	if err != nil || userId == "" {
+	isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx)
+	if err != nil || identity.ID == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify caller",
 		})
 		return
 	}
-	identity := UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   callerGroups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
-	isAdmin, _ := CheckAdmin(identity)
 	isUserAdmin, _ := CheckUserAdmin(identity)
 
 	// System admins AND user admins see every group; everyone else
@@ -229,7 +222,7 @@ func handleListGroups(ctx *gin.Context) {
 	if isAdmin || isUserAdmin {
 		groups, err = database.ListGroups(database.ServerDatabase)
 	} else {
-		groups, err = database.ListGroupsVisibleToUser(database.ServerDatabase, userId, callerGroups)
+		groups, err = database.ListGroupsVisibleToUser(database.ServerDatabase, identity.ID, identity.Groups)
 	}
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
@@ -293,21 +286,15 @@ func handleGetGroup(ctx *gin.Context) {
 	// Restrict to callers who can see this group: system admin, owner, admin,
 	// or member. Returning 404 (rather than 403) on visibility failure avoids
 	// confirming the existence of groups the caller can't access.
-	caller, callerID, callerGroups, err := GetUserGroups(ctx)
-	if err != nil || callerID == "" {
+	isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx)
+	if err != nil || identity.ID == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify caller",
 		})
 		return
 	}
-	isAdmin, _ := CheckAdmin(UserIdentity{
-		Username: caller,
-		ID:       callerID,
-		Groups:   callerGroups,
-		Sub:      ctx.GetString("OIDCSub"),
-	})
-	if !database.CanSeeGroup(database.ServerDatabase, group, callerID, isAdmin, callerGroups) {
+	if !database.CanSeeGroup(database.ServerDatabase, group, identity.ID, isAdmin, identity.Groups) {
 		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "group not found",
@@ -358,19 +345,13 @@ func handleCreateGroup(ctx *gin.Context) {
 		return
 	}
 
-	caller, userId, callerGroups, err := GetUserGroups(ctx)
-	if err != nil || userId == "" {
+	identity, err := IdentityFromContext(ctx)
+	if err != nil || identity.ID == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify group creator",
 		})
 		return
-	}
-	identity := UserIdentity{
-		Username: caller,
-		ID:       userId,
-		Groups:   callerGroups,
-		Sub:      ctx.GetString("OIDCSub"),
 	}
 	// Group creation is open to any authenticated user — the design
 	// (docs/user-group-design.md) calls this out so users can mint
@@ -391,7 +372,7 @@ func handleCreateGroup(ctx *gin.Context) {
 
 	authMethod, authMethodID := captureAuthMethod(ctx)
 	group, err := database.CreateGroup(database.ServerDatabase, req.Name, req.DisplayName, req.Description, database.Creator{
-		UserID:       userId,
+		UserID:       identity.ID,
 		AuthMethod:   authMethod,
 		AuthMethodID: authMethodID,
 	}, req.CreatedForCollectionID, authTemplateEligible)
@@ -464,24 +445,17 @@ func handleUpdateGroup(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := GetUserGroups(ctx)
-	if err != nil || userId == "" || user == "" {
+	isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx)
+	if err != nil || identity.ID == "" || identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify group updater",
 		})
 		return
 	}
-	identity := UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
-	isAdmin, _ := CheckAdmin(identity)
 	isUserAdmin, _ := CheckUserAdmin(identity)
 
-	if err := database.UpdateGroup(database.ServerDatabase, id, req.Name, req.DisplayName, req.Description, req.AuthTemplateEligible, userId, isAdmin, isUserAdmin); err != nil {
+	if err := database.UpdateGroup(database.ServerDatabase, id, req.Name, req.DisplayName, req.Description, req.AuthTemplateEligible, identity.ID, isAdmin, isUserAdmin); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
@@ -558,21 +532,15 @@ func handleListGroupMembers(ctx *gin.Context) {
 		return
 	}
 
-	caller, callerID, callerGroups, err := GetUserGroups(ctx)
-	if err != nil || callerID == "" {
+	isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx)
+	if err != nil || identity.ID == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify caller",
 		})
 		return
 	}
-	isAdmin, _ := CheckAdmin(UserIdentity{
-		Username: caller,
-		ID:       callerID,
-		Groups:   callerGroups,
-		Sub:      ctx.GetString("OIDCSub"),
-	})
-	if !database.CanSeeGroup(database.ServerDatabase, group, callerID, isAdmin, callerGroups) {
+	if !database.CanSeeGroup(database.ServerDatabase, group, identity.ID, isAdmin, identity.Groups) {
 		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "group not found",
@@ -615,7 +583,8 @@ func handleAddGroupMember(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := GetUserGroups(ctx)
+	// isAdmin lets the caller bypass the ownership check.
+	isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -623,22 +592,13 @@ func handleAddGroupMember(ctx *gin.Context) {
 		})
 		return
 	}
-	if userId == "" {
+	if identity.ID == "" {
 		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Unable to determine user identity for group management",
 		})
 		return
 	}
-
-	// Check if user is admin (allows bypassing ownership check)
-	identity := UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
-	isAdmin, _ := CheckAdmin(identity)
 
 	id := ctx.Param("id")
 	if id == "" {
@@ -648,7 +608,7 @@ func handleAddGroupMember(ctx *gin.Context) {
 		})
 		return
 	}
-	err = database.AddGroupMember(database.ServerDatabase, id, req.UserID, userId, isAdmin)
+	err = database.AddGroupMember(database.ServerDatabase, id, req.UserID, identity.ID, isAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
@@ -811,7 +771,8 @@ func handleRemoveGroupMember(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := GetUserGroups(ctx)
+	// isAdmin lets the caller bypass the ownership check.
+	isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -819,22 +780,13 @@ func handleRemoveGroupMember(ctx *gin.Context) {
 		})
 		return
 	}
-	if userId == "" {
+	if identity.ID == "" {
 		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Unable to determine user identity for group management",
 		})
 		return
 	}
-
-	// Check if user is admin (allows bypassing ownership check)
-	identity := UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
-	isAdmin, _ := CheckAdmin(identity)
 
 	id := ctx.Param("id")
 	if id == "" {
@@ -844,7 +796,7 @@ func handleRemoveGroupMember(ctx *gin.Context) {
 		})
 		return
 	}
-	err = database.RemoveGroupMember(database.ServerDatabase, id, memberUserId, userId, isAdmin)
+	err = database.RemoveGroupMember(database.ServerDatabase, id, memberUserId, identity.ID, isAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
@@ -1020,21 +972,14 @@ func handleUpdateUser(ctx *gin.Context) {
 	// able to rename or relabel a system admin (otherwise they could
 	// kick a system admin off their own account by renaming them out
 	// of Server.UIAdminUsers). System admins keep full access.
-	user, userId, groups, idErr := GetUserGroups(ctx)
-	if idErr != nil || userId == "" || user == "" {
+	isSystemAdmin, identity, idErr := CheckAuthenticatedUserAdmin(ctx)
+	if idErr != nil || identity.ID == "" || identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify caller",
 		})
 		return
 	}
-	identity := UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
-	isSystemAdmin, _ := CheckAdmin(identity)
 	if mustRefuse, why := MustTreatAsSystemAdmin(database.ServerDatabase, id); !isSystemAdmin && mustRefuse {
 		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -1151,22 +1096,16 @@ func handleDeleteGroup(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := GetUserGroups(ctx)
-	if err != nil || userId == "" || user == "" {
+	isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx)
+	if err != nil || identity.ID == "" || identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify group deleter",
 		})
 		return
 	}
-	isAdmin, _ := CheckAdmin(UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	})
 
-	if err := database.DeleteGroup(database.ServerDatabase, id, userId, isAdmin); err != nil {
+	if err := database.DeleteGroup(database.ServerDatabase, id, identity.ID, isAdmin); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
@@ -1221,19 +1160,13 @@ func handleDeleteUser(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := GetUserGroups(ctx)
-	if err != nil || userId == "" || user == "" {
+	identity, err := IdentityFromContext(ctx)
+	if err != nil || identity.ID == "" || identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify user deleter",
 		})
 		return
-	}
-	identity := UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
 	}
 
 	// Allow system admins or user admins
@@ -1256,7 +1189,7 @@ func handleDeleteUser(ctx *gin.Context) {
 		return
 	}
 
-	if err := database.DeleteUser(database.ServerDatabase, id, userId, isAdmin); err != nil {
+	if err := database.DeleteUser(database.ServerDatabase, id, identity.ID, isAdmin); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
@@ -1314,22 +1247,16 @@ func handleUpdateGroupOwnership(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := GetUserGroups(ctx)
-	if err != nil || userId == "" || user == "" {
+	isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx)
+	if err != nil || identity.ID == "" || identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify user",
 		})
 		return
 	}
-	isAdmin, _ := CheckAdmin(UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	})
 
-	if err := database.UpdateGroupOwnership(database.ServerDatabase, id, req.OwnerID, req.AdminID, req.AdminType, userId, isAdmin); err != nil {
+	if err := database.UpdateGroupOwnership(database.ServerDatabase, id, req.OwnerID, req.AdminID, req.AdminType, identity.ID, isAdmin); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
@@ -1407,23 +1334,17 @@ func handleCreateGroupInviteLink(ctx *gin.Context) {
 	}
 	expiresAt := time.Now().Add(expDuration)
 
-	user, userId, groups, err := GetUserGroups(ctx)
-	if err != nil || userId == "" {
+	isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx)
+	if err != nil || identity.ID == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify user",
 		})
 		return
 	}
-	isAdmin, _ := CheckAdmin(UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	})
 
 	authMethod, authMethodID := captureAuthMethod(ctx)
-	link, plainToken, err := database.CreateGroupInviteLink(database.ServerDatabase, groupID, userId, expiresAt, req.IsSingleUse, isAdmin, authMethod, authMethodID)
+	link, plainToken, err := database.CreateGroupInviteLink(database.ServerDatabase, groupID, identity.ID, expiresAt, req.IsSingleUse, isAdmin, authMethod, authMethodID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
@@ -1481,20 +1402,14 @@ func handleListGroupInviteLinks(ctx *gin.Context) {
 
 	// Invite links are sensitive (their existence is itself an invitation
 	// signal); only owners/admins can list them, never plain members.
-	caller, callerID, callerGroups, err := GetUserGroups(ctx)
-	if err != nil || callerID == "" {
+	isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx)
+	if err != nil || identity.ID == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify caller",
 		})
 		return
 	}
-	isAdmin, _ := CheckAdmin(UserIdentity{
-		Username: caller,
-		ID:       callerID,
-		Groups:   callerGroups,
-		Sub:      ctx.GetString("OIDCSub"),
-	})
 	group, err := database.GetGroupWithMembers(database.ServerDatabase, groupID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -1510,7 +1425,7 @@ func handleListGroupInviteLinks(ctx *gin.Context) {
 		})
 		return
 	}
-	if !database.CanManageGroup(database.ServerDatabase, group, callerID, isAdmin) {
+	if !database.CanManageGroup(database.ServerDatabase, group, identity.ID, isAdmin) {
 		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "you do not have permission to view this group's invite links",
@@ -1597,22 +1512,16 @@ func handleRevokeGroupInviteLink(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := GetUserGroups(ctx)
-	if err != nil || userId == "" {
+	isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx)
+	if err != nil || identity.ID == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify user",
 		})
 		return
 	}
-	isAdmin, _ := CheckAdmin(UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	})
 
-	if err := database.RevokeGroupInviteLink(database.ServerDatabase, linkID, userId, isAdmin); err != nil {
+	if err := database.RevokeGroupInviteLink(database.ServerDatabase, linkID, identity.ID, isAdmin); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
@@ -1877,19 +1786,13 @@ func handleUpdateUserStatus(ctx *gin.Context) {
 	}
 
 	// Require user admin or system admin privileges
-	user, userId, groups, verifyErr := GetUserGroups(ctx)
-	if verifyErr != nil || userId == "" {
+	identity, verifyErr := IdentityFromContext(ctx)
+	if verifyErr != nil || identity.ID == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify user",
 		})
 		return
-	}
-	identity := UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
 	}
 	isUserAdmin, msg := CheckUserAdmin(identity)
 	if !isUserAdmin {
@@ -2010,21 +1913,14 @@ func handleClearAUPAgreement(ctx *gin.Context) {
 		return
 	}
 
-	caller, callerID, callerGroups, err := GetUserGroups(ctx)
-	if err != nil || callerID == "" {
+	isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx)
+	if err != nil || identity.ID == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify caller",
 		})
 		return
 	}
-	identity := UserIdentity{
-		Username: caller,
-		ID:       callerID,
-		Groups:   callerGroups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
-	isAdmin, _ := CheckAdmin(identity)
 	if mustRefuse, why := MustTreatAsSystemAdmin(database.ServerDatabase, id); !isAdmin && mustRefuse {
 		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -2208,8 +2104,8 @@ func handleCreateUserOnboardingInvite(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, verifyErr := GetUserGroups(ctx)
-	if verifyErr != nil || userId == "" {
+	identity, verifyErr := IdentityFromContext(ctx)
+	if verifyErr != nil || identity.ID == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify user",
@@ -2217,12 +2113,6 @@ func handleCreateUserOnboardingInvite(ctx *gin.Context) {
 		return
 	}
 
-	identity := UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
 	isUserAdmin, msg := CheckUserAdmin(identity)
 	if !isUserAdmin {
 		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
@@ -2261,7 +2151,7 @@ func handleCreateUserOnboardingInvite(ctx *gin.Context) {
 	expiresAt := time.Now().Add(expDuration)
 
 	authMethod, authMethodID := captureAuthMethod(ctx)
-	link, plainToken, createErr := database.CreateUserOnboardingInviteLink(database.ServerDatabase, userId, expiresAt, req.IsSingleUse, authMethod, authMethodID)
+	link, plainToken, createErr := database.CreateUserOnboardingInviteLink(database.ServerDatabase, identity.ID, expiresAt, req.IsSingleUse, authMethod, authMethodID)
 	if createErr != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,

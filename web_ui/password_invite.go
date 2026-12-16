@@ -59,21 +59,14 @@ func handleCreatePasswordInvite(ctx *gin.Context) {
 		})
 		return
 	}
-	caller, callerID, callerGroups, err := GetUserGroups(ctx)
-	if err != nil || callerID == "" {
+	isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx)
+	if err != nil || identity.ID == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify caller",
 		})
 		return
 	}
-	identity := UserIdentity{
-		Username: caller,
-		ID:       callerID,
-		Groups:   callerGroups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
-	isAdmin, _ := CheckAdmin(identity)
 	isUserAdmin, _ := CheckUserAdmin(identity)
 	if !isAdmin && !isUserAdmin {
 		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
@@ -116,7 +109,7 @@ func handleCreatePasswordInvite(ctx *gin.Context) {
 
 	authMethod, authMethodID := captureAuthMethod(ctx)
 	link, plainToken, err := database.CreatePasswordInviteLink(
-		database.ServerDatabase, id, callerID, expiresAt, authMethod, authMethodID,
+		database.ServerDatabase, id, identity.ID, expiresAt, authMethod, authMethodID,
 	)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -345,21 +338,14 @@ func handleClearUserPassword(ctx *gin.Context) {
 		})
 		return
 	}
-	caller, callerID, callerGroups, err := GetUserGroups(ctx)
-	if err != nil || callerID == "" {
+	isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx)
+	if err != nil || identity.ID == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to identify caller",
 		})
 		return
 	}
-	identity := UserIdentity{
-		Username: caller,
-		ID:       callerID,
-		Groups:   callerGroups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
-	isAdmin, _ := CheckAdmin(identity)
 	isUserAdmin, _ := CheckUserAdmin(identity)
 	if !isAdmin && !isUserAdmin {
 		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{

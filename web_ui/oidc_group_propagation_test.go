@@ -233,7 +233,6 @@ func TestOIDCAssertedGroupPropagation(t *testing.T) {
 	identity := UserIdentity{
 		Username: user,
 		ID:       userId,
-		Sub:      zara.Sub,
 		Groups:   groups,
 	}
 	ok, _ := CheckCollectionAdmin(identity)

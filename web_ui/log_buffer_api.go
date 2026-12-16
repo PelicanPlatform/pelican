@@ -101,8 +101,8 @@ type LogTailResponse struct {
 // Requires either server.admin (already implies everything) or the
 // dedicated pelican.log_read scope.
 func LogReadAuthHandler(ctx *gin.Context) {
-	user := ctx.GetString("User")
-	if user == "" {
+	isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx)
+	if err != nil || identity.Username == "" {
 		ctx.AbortWithStatusJSON(http.StatusUnauthorized,
 			server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
@@ -110,21 +110,9 @@ func LogReadAuthHandler(ctx *gin.Context) {
 			})
 		return
 	}
-	var groups []string
-	if v, exists := ctx.Get("Groups"); exists {
-		if s, ok := v.([]string); ok {
-			groups = s
-		}
-	}
-	identity := UserIdentity{
-		Username: user,
-		Groups:   groups,
-		ID:       ctx.GetString("UserId"),
-		Sub:      ctx.GetString("OIDCSub"),
-	}
 	// server.admin implies all lower scopes -- match the pattern
 	// EffectiveScopesForIdentity uses in the derivation path.
-	if isAdmin, _ := CheckAdmin(identity); isAdmin {
+	if isAdmin {
 		ctx.Next()
 		return
 	}
