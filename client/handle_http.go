@@ -5967,7 +5967,9 @@ func reportedChecksumTypes(userRequested []ChecksumType) []ChecksumType {
 // it append other checksum types to the list, so the returned list has preferred
 // types + unspecified types. There is no guarantee on the order of unspecified part.
 func rankedChecksumTypes(preferred []ChecksumType) []ChecksumType {
-	log.Debugln("Preferred checksum is", wantDigestValue(preferred))
+	if len(preferred) != 0 {
+		log.Debugln("Preferred checksum is", wantDigestValue(preferred))
+	}
 	allKnownTypes := KnownChecksumTypes()
 	result := make([]ChecksumType, 0, len(preferred))
 	result = append(result, preferred...)
