@@ -100,6 +100,13 @@ const Page = () => {
     // the existing reload button on the page.
     revalidateOnFocus: false,
   });
+  // Share rows name their parent; the parent is in this same list when
+  // the caller can see it
+  const collectionNames = useMemo(
+    () => new Map((collections ?? []).map((c) => [c.id, c.name])),
+    [collections]
+  );
+
   // ACL rows carry the group's ID directly, so this is only used to
   // decide whether a link to /groups/view would land the caller on a
   // "permission denied" page.
@@ -207,6 +214,11 @@ const Page = () => {
           <CollectionCard
             key={c.id}
             c={c}
+            parentName={
+              c.parentCollectionId
+                ? collectionNames.get(c.parentCollectionId)
+                : undefined
+            }
             onDelete={() => handleDelete(c.id)}
             onChanged={() => mutate()}
             visibleGroupIds={visibleGroupIds}
@@ -241,11 +253,21 @@ const aclGroupHref = (
 
 const CollectionCard: React.FC<{
   c: CollectionSummary;
+  // Name of the collection this one is a share of, when the caller can
+  // see it
+  parentName?: string;
   onDelete: () => void;
   onChanged: () => Promise<unknown> | void;
   visibleGroupIds: Set<string>;
   canEditUsers: boolean;
-}> = ({ c, onDelete, onChanged, visibleGroupIds, canEditUsers }) => {
+}> = ({
+  c,
+  parentName,
+  onDelete,
+  onChanged,
+  visibleGroupIds,
+  canEditUsers,
+}) => {
   const [open, setOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const isShare = !!c.parentCollectionId;
@@ -287,12 +309,15 @@ const CollectionCard: React.FC<{
               Annotate share rows so they're distinguishable in the
               listing — per the design we don't break shares out into
               a separate page, just mark them inline. The chip is
-              non-clickable; the parent collection ID is surfaced in
-              the expanded panel below.
+              non-clickable.
             */}
             {isShare && (
               <Tooltip
-                title={`Share of collection ${c.parentCollectionId}`}
+                title={
+                  parentName
+                    ? `Share of collection ${parentName}`
+                    : 'Share of another collection'
+                }
                 placement='top'
               >
                 <Chip
