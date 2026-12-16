@@ -246,7 +246,9 @@ func extractUserFromBearerToken(ctx *gin.Context, tokenStr string) (user string,
 		}
 	}
 
-	// Extract oidc_sub claim for admin checks against UIAdminUsers
+	// Extract oidc_sub claim (the OIDC subject identifier). Admin checks
+	// never read it; it is kept for handlers that record the caller's
+	// OIDC identity, such as handleRedeemGroupInviteLink.
 	if oidcSubIface, ok := verified.Get("oidc_sub"); ok {
 		if oidcSub, ok := oidcSubIface.(string); ok && oidcSub != "" {
 			ctx.Set("OIDCSub", oidcSub)
@@ -388,7 +390,8 @@ func GetUserGroups(ctx *gin.Context) (user string, userId string, groups []strin
 	}
 
 	// Extract oidc_sub claim (the OIDC subject identifier)
-	// This is set in context so admin checks can match against UIAdminUsers
+	// Admin checks never read it; it is kept for handlers that record the
+	// caller's OIDC identity, such as handleRedeemGroupInviteLink.
 	if oidcSubIface, ok := parsed.Get("oidc_sub"); ok {
 		if oidcSub, ok := oidcSubIface.(string); ok && oidcSub != "" {
 			ctx.Set("OIDCSub", oidcSub)
@@ -451,7 +454,6 @@ func setLoginCookie(ctx *gin.Context, userRecord *database.User, groups []string
 	identity := UserIdentity{
 		Username: loginCookieTokenCfg.Subject,
 		ID:       userRecord.ID,
-		Sub:      userRecord.Sub,
 		Groups:   groups,
 	}
 	if isAdmin, _ := CheckAdmin(identity); isAdmin {
@@ -762,12 +764,44 @@ func RequireAuthMiddleware(ctx *gin.Context) {
 	}
 }
 
-// UserIdentity encapsulates all available information about a user's identity
+// UserIdentity carries the parts of a caller's identity that
+// authorization decisions read: the username, the internal user ID and
+// the group names. EffectiveScopesForIdentity matches on exactly these
+// three; it deliberately never matches on the OIDC subject.
 type UserIdentity struct {
 	Username string
 	ID       string
-	Sub      string // OIDC Subject
 	Groups   []string
+}
+
+// IdentityFromContext returns the identity of the caller of the
+// request, as GetUserGroups resolves it: from the "User", "UserId" and
+// "Groups" context keys when an upstream handler set them, otherwise
+// from a Bearer token or the login cookie.
+//
+// An anonymous caller gets an identity with an empty Username and a nil
+// error. Whatever GetUserGroups resolved is returned alongside any error,
+// so callers that only log the error see the same fields as before.
+func IdentityFromContext(ctx *gin.Context) (UserIdentity, error) {
+	user, userId, groups, err := GetUserGroups(ctx)
+	return UserIdentity{Username: user, ID: userId, Groups: groups}, err
+}
+
+// CheckAuthenticatedUserAdmin resolves the caller's identity with
+// IdentityFromContext and reports whether it holds the server.admin
+// scope (see CheckAdmin).
+//
+// isAdmin is false whenever err is non-nil or the caller is anonymous
+// (identity.Username == ""); an anonymous caller is not an error. The
+// identity is returned so handlers can run owner checks against
+// identity.Username and identity.ID without resolving it again.
+func CheckAuthenticatedUserAdmin(ctx *gin.Context) (isAdmin bool, identity UserIdentity, err error) {
+	identity, err = IdentityFromContext(ctx)
+	if err != nil || identity.Username == "" {
+		return false, identity, err
+	}
+	isAdmin, _ = CheckAdmin(identity)
+	return isAdmin, identity, nil
 }
 
 // CheckAdmin reports whether the identity holds the server.admin
@@ -955,7 +989,6 @@ func adminFromGroupView(db *gorm.DB, user *database.User, view func(*gorm.DB, st
 	isAdmin, _ := CheckAdmin(UserIdentity{
 		Username: user.Username,
 		ID:       user.ID,
-		Sub:      user.Sub,
 		Groups:   groups,
 	})
 	return isAdmin
@@ -987,8 +1020,8 @@ func assertedGroupSourceConfigured() bool {
 // Cascade behind AuthHandler (cookie/bearer parsing must have run
 // first so the identity is in context).
 func UserAdminAuthHandler(ctx *gin.Context) {
-	user := ctx.GetString("User")
-	if user == "" {
+	isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx)
+	if err != nil || identity.Username == "" {
 		ctx.AbortWithStatusJSON(http.StatusUnauthorized,
 			server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
@@ -996,19 +1029,7 @@ func UserAdminAuthHandler(ctx *gin.Context) {
 			})
 		return
 	}
-	var groups []string
-	if v, exists := ctx.Get("Groups"); exists {
-		if s, ok := v.([]string); ok {
-			groups = s
-		}
-	}
-	identity := UserIdentity{
-		Username: user,
-		Groups:   groups,
-		ID:       ctx.GetString("UserId"),
-		Sub:      ctx.GetString("OIDCSub"),
-	}
-	if isAdmin, _ := CheckAdmin(identity); isAdmin {
+	if isAdmin {
 		ctx.Next()
 		return
 	}
@@ -1026,29 +1047,15 @@ func UserAdminAuthHandler(ctx *gin.Context) {
 // AdminAuthHandler checks the admin status of a logged-in user. This middleware
 // should be cascaded behind the [web_ui.AuthHandler]
 func AdminAuthHandler(ctx *gin.Context) {
-	user := ctx.GetString("User")
+	identity, err := IdentityFromContext(ctx)
 	// This should be done by a regular auth handler from the upstream, but we check here just in case
-	if user == "" {
+	if err != nil || identity.Username == "" {
 		ctx.AbortWithStatusJSON(http.StatusUnauthorized,
 			server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
 				Msg:    "Login required to view this page",
 			})
 		return
-	}
-	// Get groups from context if available
-	var groups []string
-	if groupsIface, exists := ctx.Get("Groups"); exists {
-		if groupsSlice, ok := groupsIface.([]string); ok {
-			groups = groupsSlice
-		}
-	}
-
-	identity := UserIdentity{
-		Username: user,
-		Groups:   groups,
-		ID:       ctx.GetString("UserId"),
-		Sub:      ctx.GetString("OIDCSub"),
 	}
 
 	isAdmin, msg := CheckAdmin(identity)
@@ -1069,25 +1076,15 @@ func AdminAuthHandler(ctx *gin.Context) {
 // 2. Server bearer token authentication (req from another server, i.e. origin/cache)
 func DowntimeAuthHandler(ctx *gin.Context) {
 	// First, try cookie-based admin auth (this block consolidates AuthHandler and AdminAuthHandler)
-	user, userId, groups, err := GetUserGroups(ctx)
-	if user != "" && err == nil {
-		identity := UserIdentity{
-			Username: user,
-			ID:       userId,
-			Groups:   groups,
-			Sub:      ctx.GetString("OIDCSub"),
-		}
-
-		// User has valid cookie, check if admin
-		isAdmin, _ := CheckAdmin(identity)
-		if isAdmin {
-			ctx.Set("User", user)
-			ctx.Set("UserId", userId)
-			ctx.Set("Groups", groups)
-			ctx.Set("AuthMethod", "admin-cookie")
-			ctx.Next()
-			return
-		}
+	// isAdmin is only true for a caller with a valid cookie (or token)
+	// who holds server.admin.
+	if isAdmin, identity, _ := CheckAuthenticatedUserAdmin(ctx); isAdmin {
+		ctx.Set("User", identity.Username)
+		ctx.Set("UserId", identity.ID)
+		ctx.Set("Groups", identity.Groups)
+		ctx.Set("AuthMethod", "admin-cookie")
+		ctx.Next()
+		return
 	}
 
 	// If not admin cookie, try bearer token from header
@@ -1377,23 +1374,16 @@ func logoutHandler(ctx *gin.Context) {
 // Returns the authentication status of the current user, including user id and role
 func whoamiHandler(ctx *gin.Context) {
 	res := WhoAmIRes{}
-	if user, userId, groups, err := GetUserGroups(ctx); err != nil || user == "" {
+	if isAdmin, identity, err := CheckAuthenticatedUserAdmin(ctx); err != nil || identity.Username == "" {
 		res.Authenticated = false
 		ctx.JSON(http.StatusOK, res)
 	} else {
 		res.Authenticated = true
-		res.User = user
-		res.UserId = userId
+		res.User = identity.Username
+		res.UserId = identity.ID
 
 		// Set header to carry CSRF token
 		ctx.Header("X-CSRF-Token", csrf.Token(ctx.Request))
-		identity := UserIdentity{
-			Username: user,
-			ID:       userId,
-			Groups:   groups,
-			Sub:      ctx.GetString("OIDCSub"),
-		}
-		isAdmin, _ := CheckAdmin(identity)
 		if isAdmin {
 			res.Role = AdminRole
 		} else {
@@ -1418,7 +1408,7 @@ func whoamiHandler(ctx *gin.Context) {
 		// authority is not a security check — just a label lookup.
 		var userRecord *database.User
 		if database.ServerDatabase != nil {
-			if rec, dbErr := database.GetUserByID(database.ServerDatabase, userId); dbErr == nil {
+			if rec, dbErr := database.GetUserByID(database.ServerDatabase, identity.ID); dbErr == nil {
 				userRecord = rec
 				res.DisplayName = rec.DisplayName
 			}

@@ -102,12 +102,12 @@ func TestEffectiveScopesForIdentity(t *testing.T) {
 		assert.True(t, contains(got, token_scopes.Server_Admin))
 
 		// Same user with a non-matching username doesn't get the scope —
-		// catches accidental ID/Sub matching regressions.
+		// catches accidental ID matching regressions.
 		none := EffectiveScopesForIdentity(UserIdentity{
-			Username: "bob", ID: "u-alice", Sub: "alice",
+			Username: "bob", ID: "u-alice",
 		})
 		assert.False(t, contains(none, token_scopes.Server_Admin),
-			"admin lists must match Username, never ID or Sub")
+			"admin lists must match Username, never ID")
 	})
 
 	t.Run("AdminGroups match grants admin via cookie groups", func(t *testing.T) {
@@ -192,11 +192,11 @@ func TestCheckHelpersConsultEffectiveScopes(t *testing.T) {
 		assert.True(t, ok)
 	})
 
-	t.Run("CheckAdmin false when Username doesn't match (ID/Sub equality is irrelevant)", func(t *testing.T) {
+	t.Run("CheckAdmin false when Username doesn't match (ID equality is irrelevant)", func(t *testing.T) {
 		require.NoError(t, param.Server_UIAdminUsers.Set([]string{"alice"}))
 		// ID == "alice" must NOT elevate; this catches the security
 		// regression CheckAdmin used to have.
-		ok, _ := CheckAdmin(UserIdentity{Username: "bob", ID: "alice", Sub: "alice"})
+		ok, _ := CheckAdmin(UserIdentity{Username: "bob", ID: "alice"})
 		assert.False(t, ok)
 	})
 

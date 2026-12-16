@@ -307,16 +307,10 @@ type authResult struct {
 // abort the gin chain on failure: callers fall through to bearer-based auth
 // when admin verification fails.
 func tryAdminCookie(ctx *gin.Context) (*authResult, bool) {
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
-	if err != nil || user == "" {
+	isAdmin, identity, err := web_ui.CheckAuthenticatedUserAdmin(ctx)
+	if err != nil || identity.Username == "" {
 		return nil, false
 	}
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-	}
-	isAdmin, _ := web_ui.CheckAdmin(identity)
 	if !isAdmin {
 		return nil, false
 	}
