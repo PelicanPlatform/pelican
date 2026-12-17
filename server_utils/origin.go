@@ -562,7 +562,10 @@ func (b *BaseOrigin) validateExports(o Origin) (err error) {
 		}
 	}
 
-	return nil
+	// Where in-progress uploads stage depends on every export at once (the
+	// staging directory may sit inside any of them), so it is checked here
+	// rather than in the per-export validateExtra.
+	return validateStagingAliases(o.Type(o), b.Exports)
 }
 
 // If we have one export, we may need to set top-level configs (which are mostly deprecated or headed that way), e.g.
