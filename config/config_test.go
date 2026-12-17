@@ -1076,22 +1076,27 @@ func TestInitServerStandaloneOrigin(t *testing.T) {
 		assert.Empty(t, fedInfo.BrokerEndpoint)
 	})
 
-	t.Run("rejects-explicit-discovery-url", func(t *testing.T) {
+	t.Run("ignores-explicit-discovery-url", func(t *testing.T) {
 		ResetConfig()
 		t.Cleanup(ResetConfig)
+		hook := captureLogEntries(t)
 
 		fedRoot := mockFederationRoot(t)
 		standaloneOriginBase(t)
 		require.NoError(t, param.Federation_DiscoveryUrl.Set(fedRoot))
 
-		// Accepting both would leave the process holding two answers to "what
-		// federation is this?": GetFederation would report the remote one, while
-		// the document this origin publishes at its own root names itself and no
-		// director.
-		err := InitServer(context.Background(), server_structs.OriginType)
-		require.Error(t, err)
-		assert.ErrorContains(t, err, param.Origin_EnableStandaloneMode.GetName())
-		assert.ErrorContains(t, err, param.Federation_DiscoveryUrl.GetName())
+		require.NoError(t, InitServer(context.Background(), server_structs.OriginType))
+		assert.True(t, hasLogEntry(hook, logrus.WarnLevel, param.Federation_DiscoveryUrl.GetName()),
+			"expected a warning that the configured discovery URL is ignored")
+
+		// The mock root advertises a director and registry; none of it may leak
+		// into the standalone origin's view of its federation.
+		fedInfo, err := GetFederation(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, param.Server_ExternalWebUrl.GetString(), fedInfo.DiscoveryEndpoint)
+		assert.Empty(t, fedInfo.DirectorEndpoint)
+		assert.Empty(t, fedInfo.RegistryEndpoint)
+		assert.Empty(t, fedInfo.BrokerEndpoint)
 	})
 
 	t.Run("rejects-root-federation-prefix", func(t *testing.T) {

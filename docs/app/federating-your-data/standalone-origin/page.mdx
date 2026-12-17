@@ -31,7 +31,7 @@ The XRootD-fronted backends (`posix`, `s3`, `https`, `globus`, `xroot`) derive p
 Four further constraints are enforced when the Origin starts:
 
 - Standalone mode cannot be combined with the Director, Registry, Cache, or Broker modules in the same process, nor with [`Origin.DisableDirectClients`](/parameters#Origin-DisableDirectClients) -- a standalone Origin has only direct clients.
-- [`Federation.DiscoveryUrl`](/parameters#Federation-DiscoveryUrl) must not be set: a standalone Origin belongs to no federation and publishes its own federation metadata, so naming a remote one would leave the process holding two different answers to "what federation is this?".
+- [`Federation.DiscoveryUrl`](/parameters#Federation-DiscoveryUrl) is ignored, with a warning in the log if it was set: a standalone Origin belongs to no federation and publishes its own federation metadata.
 - Each export must declare a non-root `FederationPrefix`: the Origin serves every export at its bare federation prefix, so an export of `/` would take over the paths the Origin's own API, issuer, web UI, and `/.well-known` metadata occupy.
 - [`Origin.DirectorTest`](/parameters#Origin-DirectorTest) is force-disabled, with a warning in the log, since no Director exists to run the test.
 
