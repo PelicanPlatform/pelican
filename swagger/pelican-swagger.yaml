@@ -222,7 +222,7 @@ definitions:
         $ref: "#/definitions/RegistrationStatus"
       approver_id:
         type: string
-        description: '"sub" claim of user JWT who approved the service registration'
+        description: Pelican user ID of the registry admin who approved the registration
       approved_at:
         type: string
         format: date-time
@@ -1079,10 +1079,15 @@ definitions:
           - cache
       createdBy:
         type: string
-        description: The person who created the downtime entry
+        description: >-
+          Who created the downtime entry, as display text: the username of the
+          admin on the server that created it, or the ID of the server that
+          mirrored it.
       updatedBy:
         type: string
-        description: The person who updated the downtime entry
+        description: >-
+          Who last updated the downtime entry, as display text, like
+          createdBy.
       class:
         type: string
         description: Class of downtime (SCHEDULED or UNSCHEDULED)

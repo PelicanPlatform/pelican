@@ -1189,7 +1189,7 @@ func createRegistrationOwnershipInvite(ctx *gin.Context) {
 }
 
 func updateNamespaceStatus(ctx *gin.Context, status server_structs.RegistrationStatus) {
-	user := ctx.GetString("User")
+	approverID := ctx.GetString("UserId")
 	idStr := ctx.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil || id <= 0 {
@@ -1215,7 +1215,7 @@ func updateNamespaceStatus(ctx *gin.Context, status server_structs.RegistrationS
 		return
 	}
 
-	if err = updateRegistrationStatusById(id, status, user); err != nil {
+	if err = updateRegistrationStatusById(id, status, approverID); err != nil {
 		log.Error("Error updating namespace status by ID:", id, " to status:", status)
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
