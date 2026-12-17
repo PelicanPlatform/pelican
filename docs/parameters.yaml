@@ -1691,7 +1691,8 @@ name: Origin.DirectorTest
 description: |+
   A bool indicating whether the director should send file transfer tests to the origin.
 
-  If `Origin.StorageType` is set to values other than `POSIX`, this parameter is set to false.
+  The test writes a small object under the origin's `/pelican/monitoring` namespace and reads it back, so it needs a backend the origin can write to directly.
+  If `Origin.StorageType` is anything other than `posix`, `posixv2`, or `pstore`, this parameter is set to false.
 type: bool
 default: true
 components: ["origin"]

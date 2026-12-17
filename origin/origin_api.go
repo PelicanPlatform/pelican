@@ -30,14 +30,12 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/config"
-	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_utils"
 )
 
 // Configure XrootD directory for both self-based and director-based file transfer tests
 func ConfigureXrootdMonitoringDir() error {
-	pelicanMonitoringPath := filepath.Join(param.Origin_RunLocation.GetString(),
-		"export", server_utils.MonitoringBaseNs)
+	pelicanMonitoringPath := server_utils.OriginMonitoringDir()
 
 	uid, err := config.GetDaemonUID()
 	if err != nil {
@@ -69,7 +67,7 @@ func ConfigureXrootdMonitoringDir() error {
 // from diector-based/self tests. There could be dangling files due to
 // error in testing
 func LaunchOriginFileTestMaintenance(ctx context.Context) {
-	monitoringDir := filepath.Join(param.Origin_RunLocation.GetString(), "export", server_utils.MonitoringBaseNs)
+	monitoringDir := server_utils.OriginMonitoringDir()
 
 	server_utils.LaunchWatcherMaintenance(
 		ctx,
