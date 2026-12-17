@@ -1,5 +1,5 @@
 import { NamespaceAdminMetadata } from '@/components/Namespace';
-import { Capabilities, NamespaceAuthState } from '@/types';
+import { Capabilities, NamespaceAuthState, UserCard } from '@/types';
 
 export interface User {
   authenticated: boolean;
@@ -82,6 +82,10 @@ export interface RegistryNamespace {
   admin_metadata: NamespaceAdminMetadata;
   custom_fields?: Record<string, any>;
   auth_state?: NamespaceAuthState | null; // Set when the registry advertises the namespace itself; null or absent otherwise
+  // The owner and approver by name. The registry sends them only to the
+  // registration's owner and to registry admins.
+  owner_user?: UserCard;
+  approver_user?: UserCard;
 }
 
 export interface Institution {

@@ -108,6 +108,15 @@ func resetMockRegistryDB(t *testing.T) {
 	}
 }
 
+// addMockUser creates a live user with the given ID, if there isn't one, so
+// it can be recorded as a registration's approver. resetMockRegistryDB
+// leaves users in place, so repeat calls are harmless.
+func addMockUser(t *testing.T, id string) {
+	t.Helper()
+	user := database.User{ID: id, Username: id, Sub: id, Issuer: "https://issuer.example", Status: database.UserStatusActive}
+	require.NoError(t, database.ServerDatabase.Where(database.User{ID: id}).FirstOrCreate(&user).Error)
+}
+
 func teardownMockRegistryDB(t *testing.T) {
 	err := database.ShutdownDB()
 	require.NoError(t, err, "Error tearing down mock Registry DB")
@@ -446,7 +455,8 @@ func TestUpdateNamespaceRefusesRowChangedSinceRead(t *testing.T) {
 	edit.AdminMetadata.Description = "new description"
 
 	// ...and an admin approves the registration before the write lands
-	require.NoError(t, updateRegistrationStatusById(id, server_structs.RegApproved, "admin"))
+	addMockUser(t, "u-admin")
+	require.NoError(t, updateRegistrationStatusById(id, server_structs.RegApproved, "u-admin"))
 
 	err = updateRegistration(&edit, false, stale.AdminMetadata.UpdatedAt)
 	require.ErrorIs(t, err, errRegistrationModified)
@@ -495,8 +505,31 @@ func TestUpdateNamespaceStatusById(t *testing.T) {
 		assert.Error(t, err)
 	})
 
+	t.Run("return-error-if-approver-is-not-a-user", func(t *testing.T) {
+		defer resetMockRegistryDB(t)
+
+		addMockUser(t, "deleted-approver")
+		require.NoError(t, database.ServerDatabase.Delete(&database.User{ID: "deleted-approver"}).Error)
+		mockNs := mockNamespace("/test", "pubkey", "identity", server_structs.AdminMetadata{UserID: "someone"})
+		require.NoError(t, insertMockDBData([]server_structs.Registration{mockNs}))
+		got, err := getAllRegistrations()
+		require.NoError(t, err)
+		require.Equal(t, 1, len(got))
+
+		// Neither an unknown ID nor a deleted account can approve
+		for _, approver := range []string{"no-such-user", "deleted-approver"} {
+			err = updateRegistrationStatusById(got[0].ID, server_structs.RegApproved, approver)
+			assert.Error(t, err, approver)
+		}
+		got, err = getAllRegistrations()
+		require.NoError(t, err)
+		assert.NotEqual(t, server_structs.RegApproved, got[0].AdminMetadata.Status)
+		assert.Empty(t, got[0].AdminMetadata.ApproverID)
+	})
+
 	t.Run("update-status-with-valid-input-for-approval", func(t *testing.T) {
 		defer resetMockRegistryDB(t)
+		addMockUser(t, "approver1")
 
 		mockNs := mockNamespace("/test", "pubkey", "identity", server_structs.AdminMetadata{UserID: "someone"})
 		err := insertMockDBData([]server_structs.Registration{mockNs})
