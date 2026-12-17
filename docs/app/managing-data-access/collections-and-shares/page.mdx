@@ -394,6 +394,10 @@ These steps are meant to be performed by the main systems administrator.
 * Generate an invite link.
 * Send the invite link to anyone who should have the ability to create and manage
 collections globally on the origin.
+* Once the collections manager has accepted the invitation, they need `user_admin` permissions. In the web interface: 
+  * Find the "Users" tab, accessed from the "Settings" menu icon. 
+  * Click the "edit" option for the appropriate user. 
+  * Under "Scopes", add `server.user_admin` and then click the "Grant" button. 
 
 ## Doing this from the command line or the API
 
