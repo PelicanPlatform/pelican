@@ -65,9 +65,9 @@ See [Serving an Origin](/federating-your-data/origin) for instructions on how to
 > The storage is already exported at `/riptide-university`, so there is no new hardware and no new export to arrange — what the lab actually needs is a collection: a named prefix with an owner and a list of who may read and write it.
 
 <Callout>
-Sysadmin Brian has the ability to delegate his initial responsibilities to 
-other users with the `server.collection_admin` capability. See [Delegating global collection management to a 
-collection admins group](#delegating-global-collection-management-to-a-collection-admins-group) below. 
+Sysadmin Brian has the ability to delegate his initial responsibilities to
+other users with the `server.collection_admin` capability. See [Delegating global collection management to a
+collection admins group](#delegating-global-collection-management-to-a-collection-admins-group) below.
 </Callout>
 
 The **ONBOARD COLLECTION** form does the whole thing in one pass: the collection, its owner, and its three groups.
@@ -366,9 +366,9 @@ The recipient signs in (self-enrolling through OIDC if this is their first visit
 
 ## Delegating global collection management to a collection admins group
 
-In some cases, it may be useful for the server admin to delegate collection 
-creation responsibilities to another set of users. This would add the following 
-row to the table above: 
+In some cases, it may be useful for the server admin to delegate collection
+creation responsibilities to another set of users. This would add the following
+row to the table above:
 
 | Person | Role in the story | Group |
 | --- | --- | --- |
@@ -376,22 +376,24 @@ row to the table above:
 | Project Manager Janet | Riptide University Research Computing. Onboards new projects using Pelican data services. | Member of `server-collection-admins` |
 
 This section describes how a server administrator (like Brian, in our example) can delegate
-collection creation abilities to other people (like Janet). 
+collection creation abilities to other people (like Janet).
 
-These steps are meant to be performed by the main systems administrator. 
+These steps are meant to be performed by the main systems administrator.
 
-* Add the following snippet to the origin configuration: 
-	```
-	Issuer.GroupSouce: internal
-	Server.CollectionAdminGroups:
-	  - server-collection-admins
-	```
-* Restart the origin. 
-* Log into the origin web UI. 
-* Go to the groups menu, and select the `server-collection-admins` group. 
-* Generate an invite link. 
-* Send the invite link to anyone who should have the ability to create and manage 
-collections globally on the origin. 
+* Add the following snippet to the origin configuration:
+  ```
+  Issuer:
+    GroupSource: internal
+  Server
+    CollectionAdminGroups:
+      - server-collection-admins
+  ```
+* Restart the origin.
+* Log into the origin web UI.
+* Go to the groups menu, and select the `server-collection-admins` group.
+* Generate an invite link.
+* Send the invite link to anyone who should have the ability to create and manage
+collections globally on the origin.
 
 ## Doing this from the command line or the API
 
