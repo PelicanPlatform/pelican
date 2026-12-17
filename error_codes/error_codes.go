@@ -164,6 +164,17 @@ func NewContact_ConnectionSetupError(err error) *PelicanError {
 	}
 }
 
+func NewContact_TLSVerificationError(err error) *PelicanError {
+	return &PelicanError{
+		errorType:   "Contact.TLSVerification",
+		exitCode:    6,
+		code:        3007,
+		retryable:   true,
+		description: "The client attempted to establish a TLS connection to the server but could not verify the server's certificate (e.g., the certificate is signed by an unknown authority, is expired, or does not match the hostname). The cause may be on the server (a misconfigured or expired certificate) or on the client host (a missing or outdated CA bundle, or a skewed clock). Retrying may succeed if the job runs on a different host or is directed to a different cache.",
+		err:         err,
+	}
+}
+
 func NewAuthorizationError(err error) *PelicanError {
 	return &PelicanError{
 		errorType:   "Authorization",
