@@ -74,6 +74,12 @@ func newMonitoringBackend(logger func(*http.Request, error)) (server_utils.Origi
 	return newLocalBackend(fs, dir), dir, nil
 }
 
+// isFederationIssuer reports whether the federation mints tokens under issuer.
+func isFederationIssuer(issuer string) bool {
+	issuers, err := federationIssuers(context.Background())
+	return err == nil && issuers[issuer]
+}
+
 // federationIssuers returns the issuer URLs the federation itself mints
 // tokens under: the discovery endpoint, and the director, which signs on the
 // federation's behalf before the discovery URL is settled. The lookup is

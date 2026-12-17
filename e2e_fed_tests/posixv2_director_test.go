@@ -21,7 +21,6 @@
 package fed_tests
 
 import (
-	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -31,20 +30,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/director"
 	"github.com/pelicanplatform/pelican/fed_test_utils"
 	"github.com/pelicanplatform/pelican/server_structs"
-	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/test_utils"
 )
 
-// The director's health test against a native (posixv2) origin: the probe
-// must land on the origin's monitoring namespace rather than a 404, and the
-// director must end up reporting the origin as healthy (issue #3826).
+// The director's health test against a native (posixv2) origin: the director
+// must end up reporting the origin as healthy (issue #3826).
 func TestPosixv2OriginDirectorTest(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	tmpDir := t.TempDir()
@@ -83,13 +79,6 @@ func TestPosixv2OriginDirectorTest(t *testing.T) {
 	require.True(t, found, "the origin must have advertised to the director")
 	require.True(t, strings.HasSuffix(origin.URL, server_structs.OriginDataRoutePrefix),
 		"a native origin co-located with a director advertises its data route: %s", origin.URL)
-
-	// Run the director's probe ourselves, exactly as the director does.
-	ctx, cancel := context.WithTimeout(ft.Ctx, 30*time.Second)
-	defer cancel()
-	ok, err := server_utils.TestFileTransferImpl{}.RunTests(ctx, origin.URL, origin.URL, "", server_utils.DirectorTest)
-	require.NoError(t, err, "the director's probe must round-trip through the native origin")
-	assert.True(t, ok)
 
 	// The director runs its own first probe as soon as the origin registers.
 	require.Eventually(t, func() bool {

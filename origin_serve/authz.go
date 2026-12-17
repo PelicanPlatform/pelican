@@ -50,12 +50,14 @@ type (
 		// change rather than per request: SetTokenHintHeaders runs on every
 		// request a standalone origin serves, and rebuilding the ads there costs
 		// a url.Parse per issuer per request.  Swapped together with exports.
-		nsAds      atomic.Pointer[[]server_structs.NamespaceAd]
-		issuers    atomic.Pointer[map[string]bool]
-		audiences  []string // accepted audience values (origin URL + wildcards)
-		issuerKeys *ttlcache.Cache[string, authConfigItem]
-		tokenAuthz *ttlcache.Cache[string, cachedTokenInfo]
-		userMapper *UserMapper // Maps JWT claims to local users/groups
+		nsAds     atomic.Pointer[[]server_structs.NamespaceAd]
+		issuers   atomic.Pointer[map[string]bool]
+		audiences []string // accepted audience values (origin URL + wildcards)
+		// audiences accepted from the federation's issuers, for the monitoring namespace only
+		monitoringAudiences []string
+		issuerKeys          *ttlcache.Cache[string, authConfigItem]
+		tokenAuthz          *ttlcache.Cache[string, cachedTokenInfo]
+		userMapper          *UserMapper // Maps JWT claims to local users/groups
 	}
 
 	authConfigItem struct {
@@ -117,12 +119,11 @@ func newAuthConfig(ctx context.Context, egrp *errgroup.Group) (ac *authConfig) {
 	if tokenAud := param.Origin_TokenAudience.GetString(); tokenAud != "" {
 		ac.audiences = append(ac.audiences, tokenAud)
 	}
-	// A native origin is served from its web server, so the data URL a
-	// director advertises for it -- and addresses its health probe tokens
-	// to -- is Server.ExternalWebUrl, with the origin data route appended
-	// when the director shares the process. Both name this origin.
+	// The director addresses its health probe to the data URL it advertises
+	// for a native origin: Server.ExternalWebUrl, with the origin data route
+	// appended when the director shares the process.
 	if extUrl := param.Server_ExternalWebUrl.GetString(); extUrl != "" {
-		ac.audiences = append(ac.audiences, extUrl, extUrl+server_structs.OriginDataRoutePrefix)
+		ac.monitoringAudiences = []string{extUrl, extUrl + server_structs.OriginDataRoutePrefix}
 	}
 
 	// Initialize UserMapper for mapping JWT claims to local users/groups
@@ -226,7 +227,11 @@ func (ac *authConfig) updateConfig(exports []server_utils.OriginExport) error {
 	return nil
 }
 
-func (ac *authConfig) getResourceScopes(tokenStr string) (scopes []token_scopes.ResourceScope, issuer string, err error) {
+// getResourceScopes verifies a token and returns the scopes it grants.
+// monitoringOnly is set when the token is addressed to this origin only by
+// way of monitoringAudiences, so it may be honored in the monitoring
+// namespace and nowhere else.
+func (ac *authConfig) getResourceScopes(tokenStr string) (scopes []token_scopes.ResourceScope, issuer string, monitoringOnly bool, err error) {
 	if tokenStr == "" {
 		return
 	}
@@ -250,9 +255,7 @@ func (ac *authConfig) getResourceScopes(tokenStr string) (scopes []token_scopes.
 	// may not yet be known when updateConfig runs at startup (the discovery
 	// server may start after the origin), particularly in unit tests.
 	if !trusted {
-		if fedIssuers, fedErr := federationIssuers(context.Background()); fedErr == nil {
-			trusted = fedIssuers[issuer]
-		}
+		trusted = isFederationIssuer(issuer)
 	}
 
 	if !trusted {
@@ -305,17 +308,14 @@ func (ac *authConfig) getResourceScopes(tokenStr string) (scopes []token_scopes.
 	// or the recognized wildcard values.
 	tokenAuds := tok.Audience()
 	if len(tokenAuds) > 0 && len(ac.audiences) > 0 {
-		audOK := false
-		for _, ta := range tokenAuds {
-			for _, aa := range ac.audiences {
-				if ta == aa {
-					audOK = true
-					break
-				}
-			}
-			if audOK {
-				break
-			}
+		audOK := slices.ContainsFunc(tokenAuds, func(ta string) bool {
+			return slices.Contains(ac.audiences, ta)
+		})
+		if !audOK && monitoringNamespaceEnabled() && isFederationIssuer(issuer) {
+			monitoringOnly = slices.ContainsFunc(tokenAuds, func(ta string) bool {
+				return slices.Contains(ac.monitoringAudiences, ta)
+			})
+			audOK = monitoringOnly
 		}
 		if !audOK {
 			tokenErr := NewTokenValidationError("token audience does not match this origin").
@@ -370,13 +370,14 @@ func (ac *authConfig) SetTokenHintHeaders(hdr http.Header, resource string) {
 	server_structs.SetXTokenGenHeader(hdr, *nsAd)
 }
 
-// Given a token, calculate the corresponding access control list
-func (ac *authConfig) getAcls(token string) (newAcls acls, err error) {
+// Given a token, calculate the corresponding access control lists: one for
+// the origin's exports, one for the monitoring namespace.
+func (ac *authConfig) getAcls(token string) (newAcls, monitoringAcls acls, err error) {
 	exports := ac.exports.Load()
 	if exports == nil {
 		return
 	}
-	resources, issuer, err := ac.getResourceScopes(token)
+	resources, issuer, monitoringOnly, err := ac.getResourceScopes(token)
 	if err != nil {
 		return
 	}
@@ -385,6 +386,10 @@ func (ac *authConfig) getAcls(token string) (newAcls acls, err error) {
 	for _, export := range *exports {
 		if export.Capabilities.PublicReads {
 			newAcls = append(newAcls, token_scopes.ResourceScope{Authorization: token_scopes.Wlcg_Storage_Read, Resource: export.FederationPrefix})
+		}
+
+		if monitoringOnly {
+			continue
 		}
 
 		// Always check token-based authorization for write operations (even if PublicReads is true)
@@ -425,21 +430,19 @@ func (ac *authConfig) getAcls(token string) (newAcls acls, err error) {
 	// The monitoring namespace belongs to no export. The federation's own
 	// issuers (the director's health probe mints its token under one of
 	// them) get their scopes applied there, and only there.
-	if monitoringNamespaceEnabled() {
-		if fedIssuers, fedErr := federationIssuers(context.Background()); fedErr == nil && fedIssuers[issuer] {
-			for _, resource := range resources {
-				newAcls = append(newAcls, token_scopes.ResourceScope{
-					Authorization: resource.Authorization,
-					Resource:      path.Join(server_utils.MonitoringBaseNs, resource.Resource),
-				})
-			}
+	if monitoringNamespaceEnabled() && isFederationIssuer(issuer) {
+		for _, resource := range resources {
+			monitoringAcls = append(monitoringAcls, token_scopes.ResourceScope{
+				Authorization: resource.Authorization,
+				Resource:      path.Join(server_utils.MonitoringBaseNs, resource.Resource),
+			})
 		}
 	}
 	return
 }
 
 func (ac *authConfig) loader(cache *ttlcache.Cache[string, cachedTokenInfo], tokenStr string) *ttlcache.Item[string, cachedTokenInfo] {
-	acls, err := ac.getAcls(tokenStr)
+	acls, monitoringAcls, err := ac.getAcls(tokenStr)
 	if err != nil {
 		// If the token is not a valid one signed by a known issuer, do not keep it in memory (avoids a DoS)
 		log.Warningln("Rejecting invalid token:", err)
@@ -454,16 +457,24 @@ func (ac *authConfig) loader(cache *ttlcache.Cache[string, cachedTokenInfo], tok
 
 	// Extract user information from the token at cache time (only once)
 	// Use the UserMapper to map JWT claims to local users/groups
-	userInfo := ac.userMapper.MapTokenToUser(tokenStr)
-	if userInfo == nil {
+	mappedUser := ac.userMapper.MapTokenToUser(tokenStr)
+	if mappedUser == nil && len(monitoringAcls) > 0 {
+		// The monitoring namespace is served as the pelican process itself,
+		// so a token good only there needs no local user. It keeps none of
+		// its export access.
+		acls = nil
+		mappedUser = &userInfo{}
+	}
+	if mappedUser == nil {
 		// No mapfile rule matched and no default user configured; reject the token.
 		log.Warningln("Rejecting token: no mapfile rule matched and no default user configured")
 		return nil
 	}
+	acls = append(acls, monitoringAcls...)
 
 	info := cachedTokenInfo{
 		Scopes:   acls,
-		UserInfo: userInfo,
+		UserInfo: mappedUser,
 		Issuer:   issuer,
 	}
 	item := cache.Set(tokenStr, info, ttlcache.DefaultTTL)

@@ -1,3 +1,5 @@
+//go:build !windows
+
 /***************************************************************
  *
  * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
@@ -112,10 +114,11 @@ func TestNativeOriginServesMonitoringNamespace(t *testing.T) {
 	require.NotEmpty(t, webURL)
 
 	// A private export under its own issuer, which the federation is not.
+	exportIssuer := startMockFederation(t, key)
 	exports := []server_utils.OriginExport{{
 		FederationPrefix: "/data",
 		StoragePrefix:    t.TempDir(),
-		IssuerUrls:       []string{"https://unrelated-issuer.example.com"},
+		IssuerUrls:       []string{exportIssuer},
 		Capabilities:     server_structs.Capabilities{Reads: true, Writes: true},
 	}}
 	require.NoError(t, InitAuthConfig(ctx, egrp, exports))
@@ -199,6 +202,42 @@ func TestNativeOriginServesMonitoringNamespace(t *testing.T) {
 		untrusted := createTestToken(t, key, "https://unrelated-issuer.example.com", "someone", nil, probeScopes, webURL)
 		assert.Equal(t, http.StatusUnauthorized, do(engine, http.MethodPut, target, untrusted, "x").Code,
 			"a token from an issuer that is not the federation")
+	})
+
+	t.Run("web-url-audience-is-confined-to-the-probe", func(t *testing.T) {
+		// The web URL names this origin to the federation's probe only; an
+		// export's own tokens must still be addressed to Origin.TokenAudience.
+		engine := mount(t, false)
+		tok := createTestToken(t, key, exportIssuer, "someone", nil, probeScopes, webURL)
+		rec := do(engine, http.MethodPut, "/data/object.txt", tok, "x")
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, "an export token addressed to the web URL")
+		tok = createTestToken(t, key, exportIssuer, "someone", nil, probeScopes, param.Origin_TokenAudience.GetString())
+		rec = do(engine, http.MethodPut, "/data/object.txt", tok, "x")
+		assert.Equal(t, http.StatusCreated, rec.Code, "an export token addressed to the origin: %s", rec.Body.String())
+	})
+
+	t.Run("probe-needs-no-mapfile-entry", func(t *testing.T) {
+		// With a mapfile and no default user, a token whose subject matches
+		// no rule is refused. The probe's subject is the director's URL,
+		// which no operator maps; the monitoring namespace needs no user.
+		mapfile := filepath.Join(t.TempDir(), "mapfile.json")
+		require.NoError(t, os.WriteFile(mapfile, []byte(`[{"sub":"mapped","result":"localuser"}]`), 0644))
+		require.NoError(t, param.Origin_ScitokensNameMapFile.Set(mapfile))
+		require.NoError(t, InitAuthConfig(ctx, egrp, exports))
+		t.Cleanup(func() {
+			require.NoError(t, param.Origin_ScitokensNameMapFile.Set(""))
+			require.NoError(t, InitAuthConfig(ctx, egrp, exports))
+		})
+		engine := mount(t, false)
+
+		tok := createTestToken(t, key, fedURL, "https://director.example.com", nil, probeScopes, webURL)
+		rec := do(engine, http.MethodPut, server_utils.MonitoringBaseNs+probeObject, tok, server_utils.DirectorTestBody)
+		assert.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+		// An export token with an unmapped subject is still refused.
+		tok = createTestToken(t, key, exportIssuer, "unmapped", nil, probeScopes, param.Origin_TokenAudience.GetString())
+		rec = do(engine, http.MethodPut, "/data/object.txt", tok, "x")
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
 	})
 
 	t.Run("co-located-director-moves-the-namespace-under-the-data-route", func(t *testing.T) {

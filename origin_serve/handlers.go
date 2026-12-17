@@ -472,8 +472,8 @@ func authMiddleware() gin.HandlerFunc {
 		// not need scopes matching the origin's exports.
 		if disableDirectClients && federationCtx == nil && len(fedIssuers) > 0 {
 			for _, tok := range tokens {
-				_, issuer, fedErr := ac.getResourceScopes(tok)
-				if fedErr != nil {
+				_, issuer, monitoringOnly, fedErr := ac.getResourceScopes(tok)
+				if fedErr != nil || monitoringOnly {
 					continue
 				}
 				if fedIssuers[issuer] {
