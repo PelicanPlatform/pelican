@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
@@ -595,4 +596,57 @@ func TestBuildPropfindMultistatus(t *testing.T) {
 		assert.Nil(t, prop.ResourceType.Collection, "forged collection element was parsed: %s", body)
 		assert.NotContains(t, string(body), "<D:collection")
 	})
+}
+
+// These tests give each place where the cache sends error text to a client
+// an error that quotes a whole token, and check that the signature is gone.
+
+const (
+	leakedHeaderPayload = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzY29wZSI6InN0b3JhZ2UucmVhZDovIn0"
+	leakedSignature     = "c2lnbmF0dXJlLXNpZ25hdHVyZS1zaWduYXR1cmUtc2lnbmF0dXJlLXNpZ25hdHVyZS1zaWduYXR1cmU"
+	leakedToken         = leakedHeaderPayload + "." + leakedSignature
+
+	// censoredErrText is the text of errQuotingToken after censoring.
+	censoredErrText = `Get "https://origin.example.com/public/object?access_token=` + leakedHeaderPayload + `.REDACTED": dial tcp: lookup origin.example.com: no such host`
+)
+
+// errQuotingToken returns the error from the security advisory: a failed
+// connection whose text quotes a URL with the federation token in its query.
+func errQuotingToken() error {
+	return &url.Error{
+		Op:  "Get",
+		URL: "https://origin.example.com/public/object?access_token=" + leakedToken,
+		Err: errors.New("dial tcp: lookup origin.example.com: no such host"),
+	}
+}
+
+func TestClientErrorTextCensorsCredentials(t *testing.T) {
+	assert.Equal(t, censoredErrText, clientErrorText(errQuotingToken().Error()))
+}
+
+func TestHandleErrorCensorsCredentials(t *testing.T) {
+	reqLog := log.NewEntry(log.New())
+	sce := client.StatusCodeError(http.StatusBadGateway)
+
+	for name, getErr := range map[string]error{
+		"classified-connection-error": error_codes.NewContact_ConnectionSetupError(&client.ConnectionSetupError{Err: errQuotingToken()}),
+		"authorization-error":         error_codes.NewAuthorizationError(errQuotingToken()),
+		"not-found":                   error_codes.NewSpecification_FileNotFoundError(errQuotingToken()),
+		"status-code-error":           errors.Wrap(&sce, errQuotingToken().Error()),
+		"throttled":                   errors.Wrap(client.ErrTooManyRequests, errQuotingToken().Error()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			(&PersistentCache{}).handleError(rec, getErr, "/public/object", false, reqLog)
+
+			assert.NotContains(t, rec.Body.String(), leakedSignature)
+			var body map[string]string
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+			assert.Contains(t, body["detail"], censoredErrText, "the rest of the upstream error is still passed on")
+		})
+	}
+}
+
+func TestTransferStatusErrorCensorsCredentials(t *testing.T) {
+	assert.Equal(t, "500: "+censoredErrText, transferStatusError(errQuotingToken()))
 }

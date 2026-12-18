@@ -73,11 +73,13 @@ func newPrestageRequest(path, token string) *prestageRequest {
 	return r
 }
 
-// SetDone records the final result and wakes the waiter.
+// SetDone records the final result and wakes the waiter.  It censors msg
+// with clientErrorText, because msg is sent to the client that asked for the
+// prestage.
 func (r *prestageRequest) SetDone(status int, msg string) {
 	r.mu.Lock()
 	r.status = status
-	r.message = msg
+	r.message = clientErrorText(msg)
 	r.mu.Unlock()
 	r.cv.Broadcast()
 }

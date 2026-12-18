@@ -35,6 +35,32 @@ import (
 	"github.com/pelicanplatform/pelican/error_codes"
 )
 
+// stripURLQuery returns rawURL with everything from the first "?" or "#"
+// removed.
+//
+// Use it on a URL that goes into an error message.  The query can hold a
+// credential, such as the federation token a cache sends as access_token.
+func stripURLQuery(rawURL string) string {
+	if idx := strings.IndexAny(rawURL, "?#"); idx >= 0 {
+		return rawURL[:idx]
+	}
+	return rawURL
+}
+
+// redactRequestError removes the query from the URL of every *url.Error in
+// err's chain, in place, and returns err.  It leaves other errors unchanged.
+//
+// Use it on the error from http.Client.Do when the request URL may hold a
+// credential.  Call it before wrapping the error or reading its text.
+func redactRequestError(err error) error {
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		if ue, ok := cur.(*url.Error); ok {
+			ue.URL = stripURLQuery(ue.URL)
+		}
+	}
+	return err
+}
+
 // wrapErrorByStatusCode wraps an error based on HTTP status code using the same mapping as wrapStatusCodeError
 func wrapErrorByStatusCode(code int, err error) error {
 	switch {
@@ -308,7 +334,7 @@ func isRetryableWebDavError(err error) bool {
 func (e *ConnectionSetupError) Error() string {
 	if e.Err != nil {
 		if len(e.URL) > 0 {
-			return "failed connection setup to " + e.URL + ": " + e.Err.Error()
+			return "failed connection setup to " + stripURLQuery(e.URL) + ": " + e.Err.Error()
 		} else {
 			return "failed connection setup: " + e.Err.Error()
 		}

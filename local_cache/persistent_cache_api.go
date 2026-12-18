@@ -260,6 +260,21 @@ func validShedReason(reason string) string {
 	return "too_many_requests"
 }
 
+// clientErrorText returns text with credentials censored; see
+// config.CensorCredentials.
+//
+// Use it on any error text that the cache sends to a client.  That text may
+// quote an upstream error.
+func clientErrorText(text string) string {
+	return config.CensorCredentials(text)
+}
+
+// transferStatusError returns the X-Transfer-Status value for a failed
+// transfer: "500: " followed by the censored text of err.
+func transferStatusError(err error) string {
+	return fmt.Sprintf("%d: %s", http.StatusInternalServerError, clientErrorText(err.Error()))
+}
+
 // handleError writes a structured JSON error response based on the error type.
 // The reqLog entry carries request-scoped fields (method, path, reqId) so that
 // every log line emitted here is correlated with the original request.
@@ -269,13 +284,14 @@ func validShedReason(reason string) string {
 func (pc *PersistentCache) handleError(w http.ResponseWriter, getErr error, objectPath string, sendTrailer bool, reqLog *log.Entry) {
 	// writeJSON is a small helper that sends a JSON object with "error" and
 	// "detail" keys.  It sets Content-Type before WriteHeader so Go does
-	// not fall back to content-sniffing.
+	// not fall back to content-sniffing.  It censors detail with
+	// clientErrorText.
 	writeJSON := func(status int, errCode, detail string) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		resp, _ := json.Marshal(map[string]string{
 			"error":  errCode,
-			"detail": detail,
+			"detail": clientErrorText(detail),
 		})
 		if _, err := w.Write(resp); err != nil {
 			reqLog.Errorln("Failed to write error response to client:", err)
@@ -740,7 +756,7 @@ func (pc *PersistentCache) serveObject(w http.ResponseWriter, r *http.Request) {
 		if sendTrailer {
 			trailerVal := "200: OK"
 			if writeErr != nil {
-				trailerVal = fmt.Sprintf("%d: %s", 500, writeErr)
+				trailerVal = transferStatusError(writeErr)
 			}
 			w.Header().Set("X-Transfer-Status", trailerVal)
 		}
@@ -796,11 +812,11 @@ func (pc *PersistentCache) serveObject(w http.ResponseWriter, r *http.Request) {
 	if sendTrailer {
 		trailerVal := "200: OK"
 		if writeErr != nil {
-			trailerVal = fmt.Sprintf("%d: %s", 500, writeErr)
+			trailerVal = transferStatusError(writeErr)
 		} else if readErr != nil {
-			trailerVal = fmt.Sprintf("%d: %s", 500, readErr)
+			trailerVal = transferStatusError(readErr)
 		} else if verifyErr != nil {
-			trailerVal = fmt.Sprintf("%d: %s", 500, verifyErr)
+			trailerVal = transferStatusError(verifyErr)
 		}
 		w.Header().Set("X-Transfer-Status", trailerVal)
 	}

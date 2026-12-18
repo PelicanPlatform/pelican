@@ -195,6 +195,25 @@ func (rt *regexpTransformHook) Fire(entry *log.Entry) (err error) {
 // does not catch it.
 var macaroonAuthzRegex = regexp.MustCompile(`(authz=)MDA[A-Za-z0-9_-]{16,}={0,2}`)
 
+// credentialRegex is CensorCredentials' own copy of the bearer-token pattern.
+// DisableLoggingCensor does not clear it.
+var credentialRegex = regexp.MustCompile(bearerTokenRegexStr)
+
+// CensorCredentials returns text with the signature of each JWT that
+// bearerTokenRegexStr matches, and each macaroon that macaroonAuthzRegex
+// matches, replaced by "REDACTED".  DisableLoggingCensor does not affect it.
+//
+// It leaves a JWT whose signature is shorter than 64 characters unchanged,
+// because it uses the log censor's pattern, which requires that length.  An
+// ES256 signature, such as a federation token's, has 86 characters and is
+// replaced.  An HS256 signature has 43 and is not.
+//
+// Use it on text that leaves the process outside the log, such as an error
+// message sent to a client.
+func CensorCredentials(text string) string {
+	return censor(credentialRegex, text, globalTransform.template)
+}
+
 // censor applies the bearer-token transform and then redacts macaroons.
 func censor(regex *regexp.Regexp, s, template string) string {
 	return macaroonAuthzRegex.ReplaceAllString(regex.ReplaceAllString(s, template), "${1}REDACTED")
