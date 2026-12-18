@@ -6,6 +6,7 @@
     "copy-sw": "cp node_modules/@pelicanplatform/web-client/dist/serviceWorker/downloadServiceWorker.js public/downloadServiceWorker.js",
     "predev": "pnpm run copy-sw",
     "dev": "next dev --turbo",
+    "dev:web-client-link": "node dev/webClientLink.cjs",
     "prebuild": "pnpm run copy-sw",
     "build": "next build",
     "build:help": "next build --help",
