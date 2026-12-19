@@ -272,29 +272,42 @@ const restoredHeader = `ongoing-request="false", expiry-date="Fri, 21 Dec 2040 0
 
 // newArchiveTestEngine serves two exports of the same fake bucket: /archive
 // with an Archive block, and /plain without one.
-func newArchiveTestEngine(t *testing.T) (*gin.Engine, *fakeGlacier) {
-	gin.SetMode(gin.TestMode)
+// newSeededFakeGlacier serves a bucket "tapes" holding one object in each
+// interesting state.
+func newSeededFakeGlacier(t *testing.T) (*fakeGlacier, *httptest.Server) {
 	fake, srv := newFakeGlacier(t, "tapes")
 	fake.put("cold", &fakeS3Object{body: []byte("cold data"), storageClass: "GLACIER", contentType: "application/x-cold"})
 	fake.put("staging", &fakeS3Object{body: []byte("staging data"), storageClass: "DEEP_ARCHIVE", restore: `ongoing-request="true"`})
 	fake.put("thawed", &fakeS3Object{body: []byte("thawed data"), storageClass: "GLACIER", restore: restoredHeader})
 	fake.put("warm", &fakeS3Object{body: []byte("warm data")})
+	return fake, srv
+}
+
+// newArchiveBlobBackend opens the fake's bucket.
+func newArchiveBlobBackend(t *testing.T, serviceURL string, reportLocality bool) *blobBackend {
+	be, err := newBlobBackend(BlobBackendOptions{
+		ServiceURL:     serviceURL,
+		Region:         "us-east-1",
+		Bucket:         "tapes",
+		AccessKey:      "AKID",
+		SecretKey:      "SECRET",
+		ReportLocality: reportLocality,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = be.Close() })
+	return be
+}
+
+func newArchiveTestEngine(t *testing.T) (*gin.Engine, *fakeGlacier) {
+	gin.SetMode(gin.TestMode)
+	fake, srv := newSeededFakeGlacier(t)
 
 	engine := gin.New()
 	for _, export := range []struct {
 		prefix         string
 		reportLocality bool
 	}{{"/archive", true}, {"/plain", false}} {
-		be, err := newBlobBackend(BlobBackendOptions{
-			ServiceURL:     srv.URL,
-			Region:         "us-east-1",
-			Bucket:         "tapes",
-			AccessKey:      "AKID",
-			SecretKey:      "SECRET",
-			ReportLocality: export.reportLocality,
-		})
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = be.Close() })
+		be := newArchiveBlobBackend(t, srv.URL, export.reportLocality)
 
 		handler := &webdav.Handler{
 			FileSystem: be.FileSystem(),
@@ -509,4 +522,42 @@ func TestArchiveLocalityIsNotWritable(t *testing.T) {
 	require.Len(t, ms.Responses, 1)
 	require.Len(t, ms.Responses[0].Propstats, 1)
 	assert.Contains(t, ms.Responses[0].Propstats[0].Status, "403")
+}
+
+// TestArchiveCopyOfNearlineLeavesDestinationAlone: webdav's COPY opens the
+// source, replaces the destination, and only then reads.  Handing it a
+// nearline object that cannot be read used to empty the destination.
+func TestArchiveCopyOfNearlineLeavesDestinationAlone(t *testing.T) {
+	fake, srv := newSeededFakeGlacier(t)
+	be := newArchiveBlobBackend(t, srv.URL, true)
+	handler := &webdav.Handler{FileSystem: be.FileSystem(), LockSystem: webdav.NewMemLS()}
+
+	copyTo := func(dst, overwrite string) int {
+		req := httptest.NewRequest("COPY", "/cold", nil)
+		req.Header.Set("Destination", "http://example.com"+dst)
+		req.Header.Set("Overwrite", overwrite)
+		rec := httptest.NewRecorder()
+		dw := &deferredHeaderWriter{ResponseWriter: rec}
+		serveWebDAV(dw, handler, req, false)
+		dw.Flush()
+		return rec.Code
+	}
+
+	assert.Equal(t, http.StatusConflict, copyTo("/warm", "T"))
+	o, ok := fake.get("warm")
+	require.True(t, ok)
+	assert.Equal(t, "warm data", string(o.body), "a refused COPY must not touch its destination")
+
+	assert.Equal(t, http.StatusConflict, copyTo("/fresh", "F"))
+	_, ok = fake.get("fresh")
+	assert.False(t, ok, "a refused COPY must not create its destination")
+}
+
+// TestArchivePostOfNearlineIsNotServed: webdav serves POST like GET, so a POST
+// must not get a nearline handle either; it sent a 200 promising a length and
+// then no body.
+func TestArchivePostOfNearlineIsNotServed(t *testing.T) {
+	engine, _ := newArchiveTestEngine(t)
+	rec := serveArchiveRequest(engine, http.MethodPost, "/archive/cold", nil, nil)
+	assert.GreaterOrEqual(t, rec.Code, http.StatusBadRequest, rec.Body.String())
 }

@@ -1142,6 +1142,24 @@ Origin:
 		setup(t, fmt.Sprintf(exportsTemplate, "s3"), true)
 	})
 
+	// An s3v2 origin reaching another provider through ObjectProviderURL
+	// cannot report locality there.
+	t.Run("refused on s3v2 with a non-S3 provider", func(t *testing.T) {
+		ResetTestState()
+		defer ResetTestState()
+		require.NoError(t, param.Origin_ObjectProviderURL.Set("gs://some-bucket"))
+		setup(t, fmt.Sprintf(exportsTemplate, "s3v2"), true)
+	})
+
+	t.Run("accepted on s3v2 with an S3 provider", func(t *testing.T) {
+		ResetTestState()
+		defer ResetTestState()
+		require.NoError(t, param.Origin_ObjectProviderURL.Set("s3://some-bucket?region=us-east-1"))
+		exports := setup(t, fmt.Sprintf(exportsTemplate, "s3v2"), false)
+		require.Len(t, exports, 2)
+		assert.NotNil(t, exports[0].Archive)
+	})
+
 	// The refusal above must be for the Archive block and nothing else.
 	t.Run("same xrootd s3 config is valid without it", func(t *testing.T) {
 		ResetTestState()
