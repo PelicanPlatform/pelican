@@ -55,8 +55,13 @@ type ReadDelegator interface {
 }
 
 // NewHandler returns the HTTP handler a plugin serves: a WebDAV server over
-// fs, plus the Pelican extensions fs opts into by implementing Digester or
-// ReadDelegator.
+// fs, plus the Pelican extensions fs opts into by implementing Digester,
+// FDReader or ReadDelegator.
+//
+// For a read the origin can take either way, a descriptor is tried first,
+// then a delegation, then the bytes are streamed.  Descriptors are passed
+// only when the handler is served with ServeListener or Serve on a Unix
+// socket.
 func NewHandler(fs webdav.FileSystem) http.Handler {
 	return &handler{
 		fs:  fs,
@@ -76,6 +81,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if algs := parseWantDigest(r.Header.Get("Want-Digest")); len(algs) > 0 {
 				if digests, err := d.Digests(r.Context(), name, algs); err == nil && len(digests) > 0 {
 					w.Header().Set("Digest", strings.Join(digests, ","))
+				}
+			}
+		}
+		if AcceptsFD(r) && canSendFD(r) {
+			if fr, ok := h.fs.(FDReader); ok {
+				if h.tryFD(w, r, fr, name) {
+					return
 				}
 			}
 		}
@@ -99,6 +111,32 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	h.dav.ServeHTTP(w, r)
+}
+
+// tryFD answers r with a descriptor from fr, reporting whether it answered
+// at all.  It returns false when fr declines, so the read falls through.
+func (h *handler) tryFD(w http.ResponseWriter, r *http.Request, fr FDReader, name string) bool {
+	offset, err := ParseRangeStart(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusRequestedRangeNotSatisfiable)
+		return true
+	}
+	res, err := fr.ReadFD(r.Context(), name, offset)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		http.Error(w, "not found", http.StatusNotFound)
+		return true
+	case err != nil:
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return true
+	case res == nil || res.File == nil:
+		return false
+	}
+	if err := sendFD(w, r, res); err != nil && w.Header().Get(HeaderFD) == "" {
+		// Nothing was sent yet, so the origin can still be told why.
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+	return true
 }
 
 // parseWantDigest returns the algorithm names in a Want-Digest header,
@@ -182,7 +220,9 @@ func ServeListener(ctx context.Context, l net.Listener, fs webdav.FileSystem) er
 	srv := &http.Server{
 		Handler:           NewHandler(fs),
 		ReadHeaderTimeout: time.Minute,
+		ConnContext:       connContext,
 	}
+	l = wrapFDListener(l)
 	// Ending the derived context on return also releases the goroutine
 	// below when Serve fails on its own.
 	ctx, cancel := context.WithCancel(ctx)

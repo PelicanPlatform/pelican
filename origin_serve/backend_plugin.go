@@ -53,10 +53,10 @@ const delegationExpirySkew = 5 * time.Second
 // pluginBackend serves an export from an out-of-process storage plugin.
 //
 // The plugin is an HTTP/1.1 WebDAV server on a Unix socket, so the backend is
-// the HTTPS backend's filesystem pointed at that socket, plus two extensions:
+// the HTTPS backend's filesystem pointed at that socket, plus extensions:
 // checksums pass through on Want-Digest, and a plugin may answer a read with
-// a delegation (see readDelegation).  docs/storage-plugin-design.md has the
-// protocol.
+// a file descriptor or a delegation instead of the bytes (see pluginReader).
+// docs/storage-plugin-design.md has the protocol.
 type pluginBackend struct {
 	fs *httpsFileSystem
 	// supervisor is the process manager for an origin-started plugin, nil
@@ -105,7 +105,7 @@ func newPluginBackend(opts pluginBackendOptions) *pluginBackend {
 		tokenMode:       HTTPSTokenNone,
 		httpClient:      &http.Client{Transport: transport},
 		enableAutoMkdir: true,
-		delegation:      &readDelegation{client: &checked},
+		pluginReads:     &pluginReader{delegateClient: &checked, socketPath: socketPath},
 	}
 	return &pluginBackend{fs: fs, supervisor: opts.Supervisor}
 }
@@ -195,28 +195,38 @@ func (c *pluginChecksummer) GetDigests(relativePath string, wantDigest string) (
 	return digests, nil
 }
 
-// readDelegation lets a plugin answer a read with a pointer to the bytes.
+// pluginReader opens reads from a plugin, which may answer a read GET in
+// three ways.  The plugin chooses per request.
 //
-// The origin sends every read GET to the plugin with HeaderDelegateAccept.
-// A plugin that streams the object answers as any WebDAV server would.  A
-// plugin whose storage can serve range GETs itself instead answers with a
-// DelegatedRead, and the origin fetches the bytes from there directly, so
-// they never cross the plugin's socket.  For a storage service reached over
-// HTTPS, that removes the plugin's decrypt-and-copy and both copies through
-// the socket, leaving the same data path as the httpsv2 backend.
+//   - Streamed: the bytes in the response body, as any WebDAV server sends.
+//   - File descriptor (Unix only): an open descriptor passed over the
+//     socket.  A regular file stays on the open file and serves every later
+//     range by positional reads; a pipe or socket is read once, for exactly
+//     the length the plugin declared.  Either way the bytes never cross the
+//     socket.  See backend_plugin_fd_unix.go.
+//   - Delegated: a DelegatedRead naming an https URL, which the origin
+//     range-GETs itself.  For a storage service reached over HTTPS, that
+//     removes the plugin's decrypt-and-copy and both copies through the
+//     socket, leaving the same data path as the httpsv2 backend.  A
+//     delegation is kept on the open file and reused for each later range
+//     until it expires or the storage refuses it; then the origin asks the
+//     plugin for a fresh one, once.
 //
-// A delegation is kept on the open file and reused for each later range the
-// client asks for, until it expires or the storage refuses it; then the
-// origin asks the plugin for a fresh one, once.
-type readDelegation struct {
-	client *http.Client
+// A read that can carry a descriptor goes over a connection of its own,
+// closed after the response: Go's HTTP client may return a pooled connection
+// for reuse before its caller sees the response, so a descriptor arriving on
+// a shared connection could not be tied to the right request.
+type pluginReader struct {
+	delegateClient *http.Client
+	socketPath     string
 }
 
-// open returns the body to read f from, starting at f.offset.
-func (d *readDelegation) open(f *httpsReadFile) (io.ReadCloser, error) {
+// open returns the body to read f from, starting at f.offset, or sets
+// f.local and returns a nil body when the plugin passed a regular file.
+func (d *pluginReader) open(f *httpsReadFile) (io.ReadCloser, error) {
 	if f.delegated != nil {
 		if delegationUsable(f.delegated, time.Now()) {
-			body, retry, err := d.fetch(f.ctx, f.delegated, f.offset)
+			body, retry, err := d.fetchDelegated(f.ctx, f.delegated, f.offset)
 			if err == nil || !retry {
 				return body, err
 			}
@@ -224,12 +234,33 @@ func (d *readDelegation) open(f *httpsReadFile) (io.ReadCloser, error) {
 		f.delegated = nil
 	}
 
-	resp, err := f.fs.doRequest(f.ctx, http.MethodGet, f.fs.upstreamURL(f.name), nil, map[string]string{
+	headers := map[string]string{
 		"Range":                             fmt.Sprintf("bytes=%d-", f.offset),
 		storage_plugin.HeaderDelegateAccept: storage_plugin.DelegateVersion,
-	})
+	}
+	if pluginFDSupported {
+		headers[storage_plugin.HeaderFDAccept] = storage_plugin.FDVersion
+	}
+	req, err := f.fs.newRequest(f.ctx, http.MethodGet, f.fs.upstreamURL(f.name), nil, headers)
 	if err != nil {
 		return nil, err
+	}
+	var resp *http.Response
+	var fds *fdCollector
+	if pluginFDSupported {
+		resp, fds, err = roundTripWithFDs(d.socketPath, req)
+	} else {
+		resp, err = f.fs.httpClient.Do(req)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if storage_plugin.IsFD(resp) {
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("storage plugin passed a file descriptor with status %d", resp.StatusCode)
+		}
+		return acceptPluginFD(f, resp, fds)
 	}
 	if !storage_plugin.IsDelegation(resp) {
 		if err := checkRangeResponse(resp, f.offset); err != nil {
@@ -251,7 +282,7 @@ func (d *readDelegation) open(f *httpsReadFile) (io.ReadCloser, error) {
 	if err := target.Validate(); err != nil {
 		return nil, fmt.Errorf("storage plugin sent an unusable delegation: %w", err)
 	}
-	body, _, err := d.fetch(f.ctx, &target, f.offset)
+	body, _, err := d.fetchDelegated(f.ctx, &target, f.offset)
 	if err != nil {
 		return nil, err
 	}
@@ -264,13 +295,13 @@ func delegationUsable(target *storage_plugin.DelegatedRead, now time.Time) bool 
 	return target.Expires.IsZero() || now.Before(target.Expires.Add(-delegationExpirySkew))
 }
 
-// fetch GETs target from offset.  retry reports whether a fresh delegation
+// fetchDelegated GETs target from offset.  retry reports whether a fresh delegation
 // might succeed where this one failed: the storage refused the credentials,
 // or no longer has the object at that URL.
 //
 // Nothing from the client's request is forwarded: the storage service sees
 // only what the plugin put in the delegation.
-func (d *readDelegation) fetch(ctx context.Context, target *storage_plugin.DelegatedRead, offset int64) (body io.ReadCloser, retry bool, err error) {
+func (d *pluginReader) fetchDelegated(ctx context.Context, target *storage_plugin.DelegatedRead, offset int64) (body io.ReadCloser, retry bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.URL, nil)
 	if err != nil {
 		return nil, false, err
@@ -279,7 +310,7 @@ func (d *readDelegation) fetch(ctx context.Context, target *storage_plugin.Deleg
 		req.Header.Set(k, v)
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-	resp, err := d.client.Do(req)
+	resp, err := d.delegateClient.Do(req)
 	if err != nil {
 		return nil, false, fmt.Errorf("delegated read failed: %w", err)
 	}

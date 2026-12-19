@@ -179,3 +179,21 @@ func TestListenerNeedsEnvironment(t *testing.T) {
 	_, err = Listener()
 	assert.Error(t, err, "stdio descriptors are never the listener")
 }
+
+func TestParseRangeStart(t *testing.T) {
+	for header, want := range map[string]int64{"": 0, "bytes=0-": 0, "bytes=1234-": 1234} {
+		r := httptest.NewRequest(http.MethodGet, "/obj", nil)
+		if header != "" {
+			r.Header.Set("Range", header)
+		}
+		got, err := ParseRangeStart(r)
+		require.NoError(t, err, header)
+		assert.Equal(t, want, got, header)
+	}
+	for _, header := range []string{"bytes=0-9", "bytes=-5", "items=3-", "bytes=x-", "bytes=-1-"} {
+		r := httptest.NewRequest(http.MethodGet, "/obj", nil)
+		r.Header.Set("Range", header)
+		_, err := ParseRangeStart(r)
+		assert.Error(t, err, header)
+	}
+}

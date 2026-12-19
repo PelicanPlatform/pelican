@@ -175,10 +175,10 @@ type httpsFileSystem struct {
 	// create missing parent directories on the upstream server.
 	enableAutoMkdir bool
 
-	// delegation, when set, lets the upstream answer a read with a pointer
-	// to the bytes instead of the bytes themselves.  Only storage plugins
-	// use it; see backend_plugin.go.
-	delegation *readDelegation
+	// pluginReads, when set, opens reads the way a storage plugin allows:
+	// the plugin may answer with a file descriptor or a pointer to the
+	// bytes instead of the bytes themselves.  See backend_plugin.go.
+	pluginReads *pluginReader
 }
 
 // probeBackendMode issues an OPTIONS request against the upstream root and
@@ -298,6 +298,16 @@ func (fs *httpsFileSystem) getOAuth2Token(ctx context.Context) string {
 
 // doRequest creates and executes an HTTP request to the upstream server.
 func (fs *httpsFileSystem) doRequest(ctx context.Context, method, urlStr string, body io.Reader, extraHeaders map[string]string) (*http.Response, error) {
+	req, err := fs.newRequest(ctx, method, urlStr, body, extraHeaders)
+	if err != nil {
+		return nil, err
+	}
+	return fs.httpClient.Do(req)
+}
+
+// newRequest builds a request to the upstream server with the backend's
+// credentials and the client's forwarded Pelican headers.
+func (fs *httpsFileSystem) newRequest(ctx context.Context, method, urlStr string, body io.Reader, extraHeaders map[string]string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, urlStr, body)
 	if err != nil {
 		return nil, err
@@ -316,7 +326,7 @@ func (fs *httpsFileSystem) doRequest(ctx context.Context, method, urlStr string,
 			req.Header.Set("X-Pelican-Timeout", ph.Timeout)
 		}
 	}
-	return fs.httpClient.Do(req)
+	return req, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -670,16 +680,22 @@ type httpsReadFile struct {
 	body   io.ReadCloser // current upstream body (nil until first Read after Seek)
 
 	// delegated is the plugin's answer to the last read of this file that
-	// it delegated, reused for later ranges; see readDelegation.
+	// it delegated, reused for later ranges; see pluginReader.
 	delegated *storage_plugin.DelegatedRead
+
+	// local is a regular file a storage plugin passed for this object.
+	// Once set, every read is served from it at the file's own offsets,
+	// and seeks never go back to the plugin.
+	local *os.File
 }
 
 func (f *httpsReadFile) Read(p []byte) (int, error) {
-	if f.body == nil {
+	if f.local == nil && f.body == nil {
 		var body io.ReadCloser
 		var err error
-		if f.fs.delegation != nil {
-			body, err = f.fs.delegation.open(f)
+		if f.fs.pluginReads != nil {
+			// May set f.local instead of returning a body.
+			body, err = f.fs.pluginReads.open(f)
 		} else {
 			body, err = f.openUpstream()
 		}
@@ -687,6 +703,11 @@ func (f *httpsReadFile) Read(p []byte) (int, error) {
 			return 0, err
 		}
 		f.body = body
+	}
+	if f.local != nil {
+		n, err := f.local.ReadAt(p, f.offset)
+		f.offset += int64(n)
+		return n, err
 	}
 	n, err := f.body.Read(p)
 	f.offset += int64(n)
@@ -753,10 +774,16 @@ func (f *httpsReadFile) Seek(offset int64, whence int) (int64, error) {
 }
 
 func (f *httpsReadFile) Close() error {
+	var err error
 	if f.body != nil {
-		return f.body.Close()
+		err = f.body.Close()
+		f.body = nil
 	}
-	return nil
+	if f.local != nil {
+		err = errors.Join(err, f.local.Close())
+		f.local = nil
+	}
+	return err
 }
 
 func (f *httpsReadFile) Write(_ []byte) (int, error) {

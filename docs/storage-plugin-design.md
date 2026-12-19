@@ -11,7 +11,7 @@ The motivating case is a one-off storage service, reached through its own custom
 - An external program can back an origin's exports, with no Pelican change per storage system.
 - The protocol is one that plugin authors already know and can test by hand: `curl --unix-socket` works against a plugin.
 - A plugin written in Go is a few dozen lines, and its filesystem code ports into Pelican mechanically if the backend later earns a place there.
-- Bulk data does not have to cross the plugin. For storage reached over HTTPS, the origin can fetch the bytes itself (§6), so a plugin costs no more copies than the `httpsv2` backend.
+- Bulk data does not have to cross the plugin. For storage reached over HTTPS, the origin can fetch the bytes itself (§4.5), so a plugin costs no more copies than the `httpsv2` backend. For storage with local file descriptors, the plugin can hand the origin the descriptor (§4.6).
 - The origin manages the plugin's process when asked: starting, restarting after a crash, and stopping on shutdown.
 
 ### 1.2 Non-goals
@@ -25,14 +25,14 @@ The motivating case is a one-off storage service, reached through its own custom
 ```
 client ──TLS──▶ origin ──HTTP/1.1 over Unix socket──▶ plugin ──(its own protocol)──▶ storage
                   │                                                                      ▲
-                  └──────────── delegated reads: HTTPS range GETs (§6) ──────────────────┘
+                  └──────────── delegated reads: HTTPS range GETs (§4.5) ────────────────┘
 ```
 
 The origin's `plugin` storage type is the `httpsv2` backend's filesystem pointed at a Unix socket instead of a URL, plus three changes:
 
 1. The transport dials the plugin's socket.
 1. Checksums pass through: a client's `Want-Digest` on HEAD is forwarded and the plugin's `Digest` values returned (§4.4).
-1. A plugin may answer a read with a *delegation* instead of the bytes (§6).
+1. A plugin may answer a read with a *delegation* (§4.5) or an open file descriptor (§4.6) instead of the bytes.
 
 All of an origin's exports go to one plugin. An export's `StoragePrefix` names a directory in the plugin's namespace, so one plugin can back several exports, and the plugin sees paths such as `/data/run7/file` for an export with `StoragePrefix: /data`.
 
@@ -116,6 +116,36 @@ Rules the origin follows:
 
 Writes are not delegated yet (§9).
 
+### 4.6 Passing a file descriptor
+
+When the origin can receive descriptors (on Unix), a read `GET` also carries `X-Pelican-Fd-Accept: 1`. A plugin whose data is behind a local file descriptor may then answer with the descriptor itself, attached with `SCM_RIGHTS` to the bytes of the response's status line and headers:
+
+```http
+HTTP/1.1 200 OK
+X-Pelican-Fd: 1
+X-Pelican-Fd-Length: 1048576
+Content-Length: 0
+Connection: close
+```
+
+The origin accepts two kinds of descriptor, distinguished by `fstat`:
+
+| Kind           | What it must hold                                                                                                                                    | How the origin uses it                                                                                                                    |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Regular file   | The whole object, with the object's byte *N* at file offset *N*. Its size must match the `PROPFIND` size.                                            | Kept on the open file and read with `pread` for every later range the client reads through it, so later seeks never return to the plugin. |
+| Pipe or socket | The object's bytes from the request's `Range` offset onward. `X-Pelican-Fd-Length` gives how many, and must equal the object's size less the offset. | Read once, to the end of that length. A stream that ends early fails the read. A later seek asks the plugin again.                        |
+
+Anything else (a directory, a device) is refused and fails the read. A plugin that cannot pass a descriptor for a given object just answers with the bytes or a delegation instead.
+
+Rules both sides follow:
+
+- **One request per connection.** A request that offers to take a descriptor goes on a connection of its own, and the plugin answers with `Connection: close`. Go's HTTP client can return a connection to its pool before the caller sees the response, so a descriptor sent on a shared connection could be matched to the wrong request.
+- **The plugin keeps its copy until the origin hangs up.** The origin closes the connection as soon as it has taken the descriptor. If the plugin closed its copy sooner, the descriptor's only reference could be in flight, and macOS's collector for in-flight Unix sockets has been seen to discard a passed socket's buffered data in that window. `storage_plugin` handles this; a plugin in another language should do the same.
+- **Close-on-exec.** The origin marks a received descriptor close-on-exec. On Linux this is atomic with receipt; macOS has no such flag, so there is a brief window in which a process the origin starts on another thread could inherit it.
+- **Cancellation.** The origin reads a pipe or socket without blocking, so a client that goes away interrupts the read.
+
+In Go, implementing `storage_plugin.FDReader` is enough; `ReadFD` is called with the object's name and the read's starting offset.
+
 ## 5. Process lifecycle
 
 ### 5.1 The socket belongs to the origin
@@ -158,6 +188,8 @@ Streaming through a plugin costs copies that a native backend does not. For a st
 
 Delegation removes both copies through the socket and the plugin's whole share of the work, leaving exactly the data path of the `httpsv2` backend. With TLS on both legs implemented in user space, the remaining decrypt and encrypt passes are as few as the data can take: no handoff between processes can avoid them without kernel TLS (§8.3).
 
+For storage behind a local descriptor, a passed regular file leaves the data path of the `posixv2` backend: one `pread` into the origin, then encryption to the client. A passed pipe or socket costs whatever its writer spends filling it, but nothing of the plugin's HTTP server, and none of the socket copies above.
+
 ## 7. Writing a plugin in Go
 
 ```go
@@ -175,7 +207,8 @@ import (
 type myFS struct{ /* client for the storage API */ }
 
 // webdav.FileSystem: Mkdir, OpenFile, RemoveAll, Rename, Stat.
-// Optionally storage_plugin.Digester and storage_plugin.ReadDelegator.
+// Optionally storage_plugin.Digester, storage_plugin.ReadDelegator and
+// storage_plugin.FDReader.
 
 func (fs *myFS) DelegateRead(ctx context.Context, name string) (*storage_plugin.DelegatedRead, error) {
 	url, key, err := fs.signedObjectURL(ctx, name)
@@ -222,14 +255,15 @@ The plugin would write the response straight to the client's socket and hand it 
 
 It would also save little: the origin has to encrypt every byte regardless, and that costs more than the copy it would avoid.
 
-### 8.4 Passing a file descriptor from the plugin to the origin
+### 8.4 Passing descriptors on a side channel
 
-The reverse direction, in the style of nginx's `X-Accel-Redirect`, does work: a plugin whose data is in local files could answer a read with an open file descriptor (passed with `SCM_RIGHTS`), and the origin would serve it with `pread`. It is deferred rather than rejected, because it only helps storage that is local to the origin's host, which is not the motivating case. It fits alongside delegation as another per-request answer to the same `GET`. One detail is worth recording now: the descriptor must arrive on a connection that carries only that request (`Connection: close`), because Go's HTTP client can return a connection to its pool before the caller sees the response, so a descriptor queued on a pooled connection could be matched to the wrong request.
+Descriptor passing (§4.6) works in the reverse direction from §8.3, in the style of nginx's `X-Accel-Redirect`. A second Unix socket just for descriptors, with requests matched by an ID, was considered and rejected: it would add a second protocol and a matching step for no gain, when a dedicated connection per descriptor-capable read already ties each descriptor to its request.
+
+Supporting only regular files was also considered. It would be simpler, since a regular file can be read at any offset and kept for the whole download, but storage that produces data on the fly (a decompressor, a tape recall, a helper process) only has a pipe to give. The origin therefore accepts both and tells them apart with `fstat`, so a plugin need not say which it is sending.
 
 ## 9. Future work
 
 - **Write delegation.** A plugin answering a `PUT` with an upload target, so writes also skip the socket. Many custom APIs upload in several parts, so this probably needs a richer answer than a single URL.
-- **File descriptor passing** for local storage (§8.4).
 - **Client identity.** Forwarding the authenticated user, for plugins that map users to storage accounts.
 - **Capacity.** Letting a plugin report free space, so the origin can refuse a `PUT` that will not fit before streaming it.
 - **Health.** A plugin-defined health check, beyond "the process is running and answers `OPTIONS`".
