@@ -1370,16 +1370,18 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 			// For HEAD requests, pass the modified request to the WebDAV
 			// handler (it needs the full URL so its Prefix stripping works
 			// correctly). newPath is used only for checksum lookup.
-			// The backend may record what it learns about the object, such
+			// A HEAD reads no data, so it may open a nearline object, and
+			// the backend may record what it learns about the object, such
 			// as its locality, on the response.
-			modifiedReq = modifiedReq.WithContext(contextWithObjectHeaders(modifiedReq.Context(), c.Writer.Header()))
+			ctx := contextWithMetadataOnly(modifiedReq.Context())
+			modifiedReq = modifiedReq.WithContext(contextWithObjectHeaders(ctx, c.Writer.Header()))
 			handleHeadWithChecksum(c, handler, modifiedReq, relPath, backend)
 		} else if c.Request.Method == http.MethodGet {
-			// A GET reads the object's data, so a backend must refuse to
-			// open an object whose data is not online rather than fail once
-			// the response is under way.
-			ctx := contextWithObjectDataRead(modifiedReq.Context())
-			modifiedReq = modifiedReq.WithContext(contextWithObjectHeaders(ctx, c.Writer.Header()))
+			// The backend records what it learns about the object on the
+			// response.  Opening a nearline object fails, as for every
+			// method that is not marked as reading only metadata, and
+			// serveObjectGet turns that into a 409.
+			modifiedReq = modifiedReq.WithContext(contextWithObjectHeaders(modifiedReq.Context(), c.Writer.Header()))
 			// For GET requests, add ETag header based on file metadata
 			handleGetWithETag(c, handler, modifiedReq, relPath, backend, exportPrefixMap[federationPrefix])
 		} else if c.Request.Method == http.MethodPut {
@@ -1420,6 +1422,12 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 				if !checkCopyMoveDestination(c, routePrefix, federationPrefix) {
 					return
 				}
+			}
+			// PROPFIND and PROPPATCH read and write only properties, so
+			// they may open a nearline object.  Every other method is
+			// refused one; see openNearline.
+			if c.Request.Method == "PROPFIND" || c.Request.Method == "PROPPATCH" {
+				modifiedReq = modifiedReq.WithContext(contextWithMetadataOnly(modifiedReq.Context()))
 			}
 			// For all other methods (including PROPFIND), pass the modified
 			// request to the WebDAV handler. The handler's Prefix field

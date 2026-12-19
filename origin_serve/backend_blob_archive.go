@@ -38,30 +38,35 @@ import (
 // Objects in an archive storage class -- S3 GLACIER and DEEP_ARCHIVE, or a
 // Versity gateway in front of tape -- exist, and can be listed and stat'd, but
 // their data cannot be read until it is recalled.  This file teaches the blob
-// filesystem to tell the two apart: a metadata request (HEAD, PROPFIND) for
-// such an object succeeds, while a data request fails with archive.ErrNearline,
-// which the GET handler turns into a 409.  See docs/archival-storage-design.md.
+// filesystem to tell the two apart.  Opening such an object fails with
+// archive.ErrNearline, which the handlers turn into a 409, unless the request
+// has said it wants only metadata (HEAD, PROPFIND, PROPPATCH); then it gets a
+// handle that can be stat'd but not read.  See docs/archival-storage-design.md.
+//
+// The default is to refuse because a handle that cannot be read is dangerous
+// to anything that does not expect it: webdav's COPY, for one, opens the
+// source, replaces the destination, and only then reads.
 
 type archiveCtxKey int
 
 const (
-	// objectDataReadKey marks a request that will read the object's data, so
-	// that opening a nearline object fails at once rather than after the
-	// response has been committed.
-	objectDataReadKey archiveCtxKey = iota
+	// objectMetadataOnlyKey marks a request that needs only an object's
+	// metadata, so that it may open a nearline object.
+	objectMetadataOnlyKey archiveCtxKey = iota
 	// objectHeadersKey carries the response header map of a GET or HEAD, on
 	// which the filesystem records what it learned about the object.
 	objectHeadersKey
 )
 
-// contextWithObjectDataRead marks the request as one that reads object data.
-func contextWithObjectDataRead(ctx context.Context) context.Context {
-	return context.WithValue(ctx, objectDataReadKey, true)
+// contextWithMetadataOnly marks the request as one that reads no object
+// data, so that a nearline object can be opened for its metadata.
+func contextWithMetadataOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, objectMetadataOnlyKey, true)
 }
 
-// readsObjectData reports whether the request will read object data.
-func readsObjectData(ctx context.Context) bool {
-	v, _ := ctx.Value(objectDataReadKey).(bool)
+// wantsMetadataOnly reports whether the request reads no object data.
+func wantsMetadataOnly(ctx context.Context) bool {
+	v, _ := ctx.Value(objectMetadataOnlyKey).(bool)
 	return v
 }
 
@@ -90,9 +95,10 @@ func recordObjectLocality(ctx context.Context, loc archive.Locality) {
 }
 
 // openNearline opens an object whose read was refused because its data is in
-// an archive tier.
+// an archive tier: for its metadata, if that is all the request wants, and
+// otherwise not at all.
 func (fs *blobFileSystem) openNearline(ctx context.Context, name, key string) (webdav.File, error) {
-	if readsObjectData(ctx) {
+	if !wantsMetadataOnly(ctx) {
 		return nil, fmt.Errorf("%s: %w", name, archive.ErrNearline)
 	}
 	attrs, err := fs.bucket.Attributes(ctx, key)

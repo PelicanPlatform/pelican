@@ -256,6 +256,8 @@ Content-Type: application/problem+json
  "title": "Object is nearline", "detail": "Stage it before reading it, or retry with X-Pelican-Recall."}
 ```
 
+The refusal comes before preconditions are evaluated, so a conditional `GET` of a nearline object also gets `409`, never `304`, as RFC 9110 allows for a request whose unconditional answer would not be a success. A cache revalidating bytes it already holds is therefore told the object is nearline rather than that its copy is current.
+
 `409` matches what the two big clouds do (S3's `403 InvalidObjectState`, Azure's `409 BlobArchived`), and it states the problem accurately: the request is fine, the object is in the wrong state. `503` would tell caches and clients to retry a server that is healthy, and would affect the director's view of origin health. The error gets its own entry in `docs/error_codes.yaml`, and `lost` and `unavailable` objects get their own problem types.
 
 **A `GET` may ask for a recall** with the `X-Pelican-Recall` request header, an RFC 9651 Structured Fields dictionary:
@@ -577,7 +579,7 @@ Origin-wide settings are few: `Origin.ArchiveBatchWindow` and `Origin.ArchiveReq
 
 ## 13. Phasing
 
-1. **Locality.** The vocabulary, `X-Pelican-Locality`, the `PROPFIND` property, the fail-fast `409`, and S3 archive-class and Versity detection. On its own this turns today's hang or opaque error into a clear answer.
+1. **Locality.** The vocabulary, `X-Pelican-Locality`, the `PROPFIND` property, the fail-fast `409`, and S3 archive-class and Versity detection. On its own this turns today's opaque error into a clear answer for clients that read from the origin directly; a read through a cache still fails opaquely until caches pass the `409` through (phase 5).
 1. **Staging.** The request engine, tables, capabilities, event streams, pin quotas and the Tape REST facade; `storage.stage` enforcement; recall-on-read with interim responses; `pelican archive`; and the S3 (with Versity) and upstream Tape REST backends. Test against a real dCache with the harness in the cache tiering work.
 1. **Plugins.** Archive support in the plugin protocol (after PR #4088) and the script archive plugin, which also becomes the CI backend for everything above.
 1. **Origin-buffered exports** (after PR #5): flushes, dirty pins, archive confirmation for writes, and another origin as the archive.

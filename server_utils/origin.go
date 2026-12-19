@@ -891,10 +891,32 @@ var archiveStorageTypes = []server_structs.OriginStorageType{
 // an administrator believing nearline objects were being reported when they
 // were not.
 func validateArchive(e *OriginExport, storageType server_structs.OriginStorageType) error {
-	if e.Archive == nil || slices.Contains(archiveStorageTypes, storageType) {
+	if e.Archive == nil {
 		return nil
 	}
-	return errors.Wrapf(ErrInvalidOriginConfig,
-		"export %s has an Archive block, but storage type %q does not support archival storage (supported: %v)",
-		e.FederationPrefix, storageType, archiveStorageTypes)
+	if !slices.Contains(archiveStorageTypes, storageType) {
+		return errors.Wrapf(ErrInvalidOriginConfig,
+			"export %s has an Archive block, but storage type %q does not support archival storage (supported: %v)",
+			e.FederationPrefix, storageType, archiveStorageTypes)
+	}
+	// An s3v2 origin can also reach Google Cloud Storage and Azure through
+	// Origin.ObjectProviderURL; only S3 archive classes are recognized.
+	if provider := param.Origin_ObjectProviderURL.GetString(); provider != "" {
+		if u, err := url.Parse(provider); err != nil || u.Scheme != "s3" {
+			return errors.Wrapf(ErrInvalidOriginConfig,
+				"export %s has an Archive block, but archival storage is supported only for S3, not for an object provider URL of scheme %q",
+				e.FederationPrefix, providerScheme(provider))
+		}
+	}
+	return nil
+}
+
+// providerScheme names the scheme of an object provider URL for an error
+// message, without quoting the rest, which may carry credentials.
+func providerScheme(provider string) string {
+	scheme, _, found := strings.Cut(provider, "://")
+	if !found {
+		return ""
+	}
+	return scheme
 }
