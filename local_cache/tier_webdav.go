@@ -158,7 +158,8 @@ func newWebDAVTierBackend(cfg TierTargetConfig, tokens TierTokenSource) (*webdav
 		display:   display,
 		knownDirs: make(map[string]struct{}),
 	}
-	if !cfg.DisableMacaroons && !param.Cache_TieringDisableRedirect.GetBool() {
+	// Macaroons only serve redirects, which a cold target never hands out.
+	if !cfg.DisableMacaroons && !cfg.Cold && !param.Cache_TieringDisableRedirect.GetBool() {
 		b.macaroons = newDCacheMacaroons(b.urlFor(b.prefix, true), b.client, tokens, b.display)
 	}
 	return b, nil

@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"testing"
 	"time"
@@ -58,6 +59,14 @@ type tierTestEnv struct {
 // the cache must fall back to proxying.
 func newMemTierEnv(t *testing.T, ctx context.Context) *tierTestEnv {
 	t.Helper()
+	return newMemTierEnvWith(t, ctx, TierTargetConfig{ProviderURL: "mem://", Prefix: "cache", MaxSize: 1 << 30},
+		EvictionDirConfig{MaxSize: 1 << 30})
+}
+
+// newMemTierEnvWith is newMemTierEnv with a chosen target configuration and
+// local directory limits.
+func newMemTierEnvWith(t *testing.T, ctx context.Context, targetCfg TierTargetConfig, diskCfg EvictionDirConfig) *tierTestEnv {
+	t.Helper()
 	InitIssuerKeyForTests(t)
 	tmpDir := t.TempDir()
 
@@ -70,7 +79,6 @@ func newMemTierEnv(t *testing.T, ctx context.Context) *tierTestEnv {
 	require.NoError(t, err)
 	t.Cleanup(func() { storage.Close() })
 
-	targetCfg := TierTargetConfig{ProviderURL: "mem://", Prefix: "cache", MaxSize: 1 << 30}
 	registered, err := storage.RegisterTierTargets(ctx, []TierTargetConfig{targetCfg})
 	require.NoError(t, err)
 	require.Len(t, registered, 1)
@@ -86,11 +94,15 @@ func newMemTierEnv(t *testing.T, ctx context.Context) *tierTestEnv {
 	}
 	env.eviction = NewEvictionManager(db, storage, EvictionConfig{
 		DirConfigs: map[StorageID]EvictionDirConfig{
-			env.diskID: {MaxSize: 1 << 30},
+			env.diskID: diskCfg,
 			env.tierID: {MaxSize: targetCfg.MaxSize, NoPlacement: true},
 		},
 	})
+	storage.SetChooseDir(env.eviction.ChooseDiskStorage)
 	env.uploader = newTierUploader(db, storage, env.eviction, 1024)
+	if env.uploader.cold {
+		env.eviction.demoter = env.uploader
+	}
 	return env
 }
 
@@ -392,4 +404,20 @@ func TestStorageManagerClosesTierTargets(t *testing.T) {
 	_, _, err = env.target.backend.Stat(ctx, tierIdentityKey)
 	assert.ErrorContains(t, err, "closed", "the target's bucket should be closed with the storage manager")
 	env.storage.Close()
+}
+
+// statusError is an error carrying an HTTP status, as the S3 client's are.
+type statusError int
+
+func (e statusError) Error() string       { return fmt.Sprintf("status %d", int(e)) }
+func (e statusError) HTTPStatusCode() int { return int(e) }
+
+// TestTierPreconditionFailedIsAChange checks that a 412 from the service is
+// recognised as the pinned copy being gone however the error wrapping it is
+// classified: gocloud's S3 driver sometimes calls it NotFound, which hid an
+// overwritten copy from the cache.
+func TestTierPreconditionFailedIsAChange(t *testing.T) {
+	assert.True(t, isPreconditionFailedResponse(fmt.Errorf("blob (code=NotFound): %w", statusError(http.StatusPreconditionFailed))))
+	assert.False(t, isPreconditionFailedResponse(fmt.Errorf("blob (code=NotFound): %w", statusError(http.StatusNotFound))))
+	assert.False(t, isPreconditionFailedResponse(errors.New("no status at all")))
 }

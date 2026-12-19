@@ -253,7 +253,10 @@ func (pc *PersistentCache) tryTierRedirect(w http.ResponseWriter, r *http.Reques
 		return false
 	}
 	target := pc.storage.getTierTarget(meta.StorageID)
-	if target == nil {
+	if target == nil || target.cfg.Cold {
+		// Either the object is not tiered, or it is on a cold target, whose
+		// objects are always read through the cache and so are never
+		// candidates for a redirect; serve it from here.
 		return false
 	}
 	// From here on the object is tiered, and every way out that is not a

@@ -246,7 +246,7 @@ func TestOpenCacheDBReadOnlyRefusesWrites(t *testing.T) {
 		},
 		"ReloadSalt": func() error { return db.ReloadSalt() },
 		"EvictByLRU": func() error {
-			_, _, err := db.EvictByLRU(StorageIDInline, 1, 1, 0, nil, nil)
+			_, err := db.EvictByLRU(StorageIDInline, 1, 1, 0, nil)
 			return err
 		},
 		"SetTierUploadIntent": func() error {
@@ -257,6 +257,28 @@ func TestOpenCacheDBReadOnlyRefusesWrites(t *testing.T) {
 		},
 		"DeleteRelocatedInlineData": func() error {
 			return db.DeleteRelocatedInlineData(instHash)
+		},
+		"SetTierPromoteIntent": func() error {
+			return db.SetTierPromoteIntent(instHash)
+		},
+		"DeleteTierPromoteIntent": func() error {
+			return db.DeleteTierPromoteIntent(instHash)
+		},
+		"DeleteTierPromoteIntentIfUnchanged": func() error {
+			_, err := db.DeleteTierPromoteIntentIfUnchanged(instHash, nil)
+			return err
+		},
+		"PromoteObject": func() error {
+			_, err := db.PromoteObject(instHash, 2, 1, nil)
+			return err
+		},
+		"DropColdCopy": func() error {
+			_, _, err := db.DropColdCopy(instHash, 2)
+			return err
+		},
+		"MarkCompleted": func() error {
+			_, err := db.MarkCompleted(instHash, time.Now())
+			return err
 		},
 		// A batch holds an open BadgerDB write transaction, so each of these
 		// cancels the one it took -- the refusal is the assertion, not a reason

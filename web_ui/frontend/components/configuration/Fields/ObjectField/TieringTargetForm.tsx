@@ -13,13 +13,23 @@ import { Box, Button } from '@mui/material';
 // apply only to the S3 form -- the cache refuses them alongside a provider
 // URL, which takes its credentials from the provider's ambient chain -- so
 // the form refuses that combination too rather than save a config the cache
-// would not start with.
+// would not start with.  For the same reason it refuses a cold target on a
+// shared filesystem (file://), which the cache does not accept.
 const verifyForm = (x: TieringTarget) => {
   const named = x.providerurl != '' || (x.serviceurl != '' && x.bucket != '');
   const keyfilesWithURL =
     x.providerurl != '' && (x.accesskeyfile != '' || x.secretkeyfile != '');
-  return named && !keyfilesWithURL && x.maxsize != '';
+  const coldOnFile =
+    x.cold && x.providerurl.trim().toLowerCase().startsWith('file:');
+  return named && !keyfilesWithURL && !coldOnFile && x.maxsize != '';
 };
+
+// The cache refuses a list that mixes cold and ordinary targets.  A single
+// target's form cannot see the others, and refusing a mixed list outright
+// would stop an operator from converting targets one at a time, so the list
+// field warns instead.
+export const mixesColdAndOrdinary = (targets: TieringTarget[]) =>
+  targets.some((t) => t.cold) && targets.some((t) => !t.cold);
 
 const createDefaultTieringTarget = (): TieringTarget => {
   return {
@@ -35,6 +45,7 @@ const createDefaultTieringTarget = (): TieringTarget => {
     highwatermarkpercentage: 0,
     lowwatermarkpercentage: 0,
     adoptexisting: false,
+    cold: false,
   };
 };
 
@@ -134,6 +145,13 @@ const TieringTargetForm = ({ onSubmit, value }: FormProps<TieringTarget>) => {
           name={'AdoptExisting'}
           onChange={(e) => setTarget({ ...target, adoptexisting: e })}
           value={target.adoptexisting}
+        />
+      </Box>
+      <Box mb={2}>
+        <BooleanField
+          name={'Cold'}
+          onChange={(e) => setTarget({ ...target, cold: e })}
+          value={target.cold}
         />
       </Box>
       <Button type={'submit'} onClick={submitHandler}>

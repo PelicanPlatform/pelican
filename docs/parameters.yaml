@@ -3334,7 +3334,7 @@ description: |+
   object is fully downloaded to a local storage directory, the cache uploads it
   (unencrypted) to one of these targets when the object size meets or exceeds
   ${Cache.TieringThreshold}; the local copy is then removed and the object is served from
-  the target.
+  the target.  Targets marked **Cold** work the other way around; see "Cold targets" below.
 
   Targets are object stores, reached through the same library the origin's object backends
   use: S3 and S3-compatible services (MinIO, Ceph RGW), Google Cloud Storage, and Azure Blob
@@ -3426,6 +3426,9 @@ description: |+
     and the target is genuinely its own.  Without it, the cache refuses to start against
     such a target (see the ownership note below).  Never use it to point two caches at
     one target.
+  - **Cold** (bool, optional, default false): the target is larger but slower than local
+    storage.  See "Cold targets" below.  Either every target is cold or none is; the cache
+    refuses to start with a mix.  A `file://` target cannot be cold.
 
   These keys apply only to a `file://` target:
 
@@ -3487,6 +3490,15 @@ description: |+
     bytes the cache uploaded even after an overwrite — provided the credential
     that can overwrite objects cannot also delete old versions.
 
+  **Cold targets.**  A target marked **Cold** is storage that is bigger but slower than the
+  cache's local disks.  Nothing is uploaded when an object completes; instead, eviction
+  moves objects of at least ${Cache.TieringThreshold} to a cold target rather than deleting
+  them, and a read of such an object is served by the cache (never redirected) and copies
+  it back to local storage.  The cache keeps the cold copy after copying an object back, so
+  size cold targets well above local storage.
+  [Tiering a Cache to Cold Storage](/operating-a-federation/cache/cold-tiering) describes
+  the behaviour and sizing in full.
+
   Treat the target as part of the cache's trust boundary: give the cache a
   dedicated least-privilege credential, keep the bucket or container private (no
   anonymous or cross-account access), prefer an `https` endpoint, and consider
@@ -3532,7 +3544,9 @@ description: |+
   queue's depth and drops, uploads deferred for lack of room, reads by how they were
   served, objects found changed on a target, removals by the consistency sweep and when it
   last completed, whether each target passed its latest liveness check, and whether each
-  target's objects are currently served by redirect.
+  target's objects are currently served by redirect.  For cold targets they also count
+  demotions and their bytes by method (an upload, or a return to a kept copy), promotions
+  by result, and the bytes copied back to local storage.
 
   This setting only has effect when `${Cache.EnableV2}` is true; the cache logs a
   warning and ignores tiering targets otherwise.  It applies to the cache server only:
@@ -3545,8 +3559,9 @@ name: Cache.TieringThreshold
 description: |+
   The minimum object size for the V2 cache to tier a completed object to a storage target
   configured via ${Cache.TieringTargets}.  Objects smaller than this threshold stay on
-  local storage.  Accepts byte units (e.g. "4MB", "512MB", "1TB"); the suffixes are
-  binary multiples.
+  local storage.  With cold targets it is the minimum size for an evicted object to be
+  moved to one rather than deleted.  Accepts byte units (e.g. "4MB", "512MB", "1TB"); the
+  suffixes are binary multiples.
 type: string
 default: 4MB
 components: ["cache"]
