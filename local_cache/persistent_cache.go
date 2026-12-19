@@ -2293,6 +2293,7 @@ func (pc *PersistentCache) performDownload(ctx context.Context, dl *persistentDo
 	defer func() {
 		if downloadingState != nil && !tcHandedOff {
 			downloadingState.ClearDownloading()
+			cacheDownloadHandOffFailuresTotal.Inc()
 		}
 	}()
 
@@ -2667,7 +2668,11 @@ func (pc *PersistentCache) performDownload(ctx context.Context, dl *persistentDo
 // download's, stays.
 func (pc *PersistentCache) endAdoptedDownload(dl *persistentDownload, fence *writeFence, sharedState *ObjectBlockState, err error) {
 	defer close(dl.completionDone)
-	bad := err != nil && pc.adoptedTransferDataIsBad(dl.instanceHash, err)
+	var bad bool
+	var reason condemnReason
+	if err != nil {
+		bad, reason = pc.adoptedTransferDataIsBad(dl.instanceHash, err)
+	}
 	if bad {
 		// Mark the object bad before waking anyone: a reader waiting for a
 		// block the download never wrote wakes on ClearDownloading, and
@@ -2698,6 +2703,7 @@ func (pc *PersistentCache) endAdoptedDownload(dl *persistentDownload, fence *wri
 		// failure is not its to report.
 		log.Debugf("Download of %s stopped early (%v); keeping the blocks already written",
 			dl.instanceHash, err)
+		recordDownloadStop(err, pc.shuttingDown(), false)
 		return
 	}
 	// The bytes themselves are suspect, or the object can never be
@@ -2706,13 +2712,28 @@ func (pc *PersistentCache) endAdoptedDownload(dl *persistentDownload, fence *wri
 	// drops the latest-ETag mapping -- but only if it still names this
 	// version: a request may meanwhile have found a newer one, whose
 	// mapping must stay.
-	if dropped, delErr := pc.storage.deleteAsWriter(fence); delErr != nil {
+	dropped, delErr := pc.storage.deleteAsWriter(fence)
+	if delErr != nil {
 		log.Warnf("Failed to evict instance %s after a failed download (%v); until it is, every request for it fails: %v",
 			dl.instanceHash, err, delErr)
 	} else if !dropped {
 		log.Debugf("Not evicting %s after a failed download (%v): it was deleted while it was being downloaded",
 			dl.instanceHash, err)
 	}
+	// Counted as condemned only if this download dropped the object: one
+	// deleted while it ran -- by another transfer's verdict, say -- is not
+	// this download's to condemn.
+	recordDownloadStop(err, pc.shuttingDown(), dropped)
+	if dropped {
+		recordCondemned(condemnedByDownload, reason)
+	}
+}
+
+// shuttingDown reports whether the cache's downloads have been cancelled
+// for its shutdown.  It is exact where the closed flag is not: at process
+// shutdown the parent context cancels the downloads before Close runs.
+func (pc *PersistentCache) shuttingDown() bool {
+	return pc.downloadCtx != nil && pc.downloadCtx.Err() != nil
 }
 
 // transferResultErr is the error a transfer's result reports.  A nil result
@@ -2748,17 +2769,24 @@ func finishInlineDownload(dl *persistentDownload, dw *decisionWriter, result *cl
 
 // adoptedTransferDataIsBad reports whether a download that ended in err left
 // data that must not be kept, as opposed to stopping early with whole blocks
-// that are good.  Only a stop whose cause is known to say nothing against the
-// bytes keeps them (see transferStopKeepsData); every other failure --
-// including a checksum mismatch, a change of version at the origin, and any
-// failure a server reported -- condemns them.  So does an unknown size, since
-// the blocks written then cannot be placed.
-func (pc *PersistentCache) adoptedTransferDataIsBad(instanceHash InstanceHash, err error) bool {
+// that are good, and if so why.  Only a stop whose cause is known to say
+// nothing against the bytes keeps them (see transferStopKeepsData); every
+// other failure -- including a checksum mismatch, a change of version at the
+// origin, and any failure a server reported -- condemns them.  So does an
+// unknown size, since the blocks written then cannot be placed, and so,
+// to be safe, does a record that cannot be read or is gone.
+func (pc *PersistentCache) adoptedTransferDataIsBad(instanceHash InstanceHash, err error) (bool, condemnReason) {
 	if !transferStopKeepsData(err) {
-		return true
+		return true, condemnReasonOf(err)
 	}
 	meta, metaErr := pc.storage.GetMetadata(instanceHash)
-	return metaErr != nil || meta == nil || meta.ContentLength < 0
+	switch {
+	case metaErr != nil || meta == nil:
+		return true, condemnOther
+	case meta.ContentLength < 0:
+		return true, condemnUnknownSize
+	}
+	return false, ""
 }
 
 // noStoreBody is the body of a no-store response: whatever the decision
@@ -2976,7 +3004,7 @@ func (w *decisionWriter) writeFenced(fn func()) bool {
 		fn()
 		return true
 	}
-	return fence.write(fn)
+	return fence.write(fencedMetadata, fn)
 }
 
 // diskFence returns the download's membership of the write fence, or nil

@@ -140,6 +140,17 @@ type fetchOperation struct {
 	startTime       time.Time
 	rate            ewma.MovingAverage // bytes per second
 	etaUnixNano     atomic.Int64       // Estimated completion time as UnixNano (for atomic access)
+
+	// fill marks a background fill (see Fill), as opposed to a reader's own
+	// fetch or a prefetch; set before the fetch starts.
+	fill bool
+	// condemned records that the fetch's failure condemned the object and
+	// dropped it (see dropIfCondemned); shutOut, that the fetch ended
+	// without error but its instance was deleted or condemned under it, so
+	// that what it wrote was discarded.  Both are set by the fetch's own
+	// goroutine as it ends.
+	condemned bool
+	shutOut   bool
 }
 
 // BlockFetcherV2Config holds configuration for the block fetcher
@@ -559,6 +570,7 @@ func (bf *BlockFetcherV2) doFetch(ctx context.Context, op *fetchOperation, key f
 func (bf *BlockFetcherV2) Fill(ctx context.Context, startBlock, endBlock uint32) error {
 	key := fetchKey{startBlock, endBlock}
 	op := bf.newFetchOp(ctx, key)
+	op.fill = true
 	bf.mu.Lock()
 	bf.activeFetches[key] = op
 	bf.mu.Unlock()
@@ -568,7 +580,15 @@ func (bf *BlockFetcherV2) Fill(ctx context.Context, startBlock, endBlock uint32)
 		bf.mu.Unlock()
 		close(op.doneCh)
 	}()
+	// Every fill started is counted as ended, as failed if it panics.
+	cacheFillsStartedTotal.Inc()
+	outcome, received := fillFailed, int64(0)
+	defer func() { recordFillEnd(outcome, received) }()
 	bf.runFetch(op.ctx, op, key, true, false)
+	outcome = fillOutcomeOf(op.err, op.condemned, op.shutOut)
+	if !op.shutOut {
+		received = op.bytesDownloaded.Load()
+	}
 	return op.err
 }
 
@@ -694,7 +714,15 @@ func (bf *BlockFetcherV2) runFetch(ctx context.Context, op *fetchOperation, key 
 	}
 
 	bf.awaitTransfer(ctx, op, bf.tc.Results(), tj.ID(), writer, idleCancel, nil)
-	bf.dropIfCondemned(fence, op.err, op.bytesDownloaded.Load() > 0)
+	source := condemnedByRange
+	if op.fill {
+		source = condemnedByFill
+	}
+	op.condemned = bf.dropIfCondemned(fence, op.err, op.bytesDownloaded.Load() > 0, source)
+	// A writer shut out of its instance writes nothing and reports no
+	// error (see BlockWriter.flushWriteBatch), so a transfer that ran to
+	// its end may have stored nothing.
+	op.shutOut = op.err == nil && (fence.stale() || (bf.blockState != nil && bf.blockState.Condemned() != nil))
 }
 
 // dropIfCondemned removes the cached instance after a fetch (a background
@@ -714,7 +742,10 @@ func (bf *BlockFetcherV2) runFetch(ctx context.Context, op *fetchOperation, key 
 //
 // A fetch that wrote nothing condemns nothing, and one that stopped for a
 // benign reason keeps its blocks.  Readers still holding the instance's block
-// state are told why it was dropped (see ObjectBlockState.condemn).
+// state are told why it was dropped (see ObjectBlockState.condemn).  It
+// reports whether it dropped the instance, which it then counts as
+// condemned by source; a verdict on an instance already deleted -- by
+// another fetch's verdict, say -- drops and counts nothing.
 //
 // fence is the fetch's membership of the instance's write fence, and the
 // instance is dropped through it: if it has been deleted since the fetch
@@ -722,9 +753,9 @@ func (bf *BlockFetcherV2) runFetch(ctx context.Context, op *fetchOperation, key 
 // again -- which owes nothing to this fetch and is left alone.  The
 // fetcher's own block state, which belongs to the instance the fetch wrote,
 // is condemned either way, so that the readers holding it learn the verdict.
-func (bf *BlockFetcherV2) dropIfCondemned(fence *writeFence, err error, wrote bool) {
+func (bf *BlockFetcherV2) dropIfCondemned(fence *writeFence, err error, wrote bool, source condemnSource) (dropped bool) {
 	if err == nil || transferStopKeepsData(err) {
-		return
+		return false
 	}
 	if errors.Is(err, client.ErrObjectVersionChanged) {
 		log.Warnf("The origin no longer serves the version of %s being cached (%v); dropping the cached copy so it is fetched again",
@@ -733,7 +764,7 @@ func (bf *BlockFetcherV2) dropIfCondemned(fence *writeFence, err error, wrote bo
 		log.Warnf("A fetch of %s failed after writing part of its body (%v); dropping the cached copy so it is fetched again",
 			bf.originURL, err)
 	} else {
-		return
+		return false
 	}
 	if bf.beforeDrop != nil {
 		bf.beforeDrop()
@@ -741,11 +772,16 @@ func (bf *BlockFetcherV2) dropIfCondemned(fence *writeFence, err error, wrote bo
 	if bf.blockState != nil {
 		bf.blockState.condemn(err)
 	}
-	if dropped, err := bf.storage.deleteAsWriter(fence); err != nil {
-		log.Warnf("Failed to drop %s: %v", bf.instanceHash, err)
+	dropped, delErr := bf.storage.deleteAsWriter(fence)
+	if delErr != nil {
+		log.Warnf("Failed to drop %s: %v", bf.instanceHash, delErr)
 	} else if !dropped {
 		log.Debugf("Not dropping %s: it was deleted while it was being fetched", bf.instanceHash)
 	}
+	if dropped {
+		recordCondemned(source, condemnReasonOf(err))
+	}
+	return dropped
 }
 
 // awaitTransfer drives an in-flight transfer to completion.
