@@ -19,6 +19,7 @@
 package server_utils
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -29,15 +30,17 @@ import (
 )
 
 func TestPluginOriginExports(t *testing.T) {
+	// An absolute path on every platform: Windows needs a drive letter.
+	socket := filepath.Join(t.TempDir(), "plugin.sock")
 	for name, tc := range map[string]struct {
 		command []string
 		socket  string
 		wantErr string
 	}{
 		"command":         {command: []string{"/usr/libexec/my-plugin", "--verbose"}},
-		"socket":          {socket: "/run/my-plugin/plugin.sock"},
+		"socket":          {socket: socket},
 		"neither":         {wantErr: "must be set"},
-		"both":            {command: []string{"/usr/libexec/my-plugin"}, socket: "/run/p.sock", wantErr: "mutually exclusive"},
+		"both":            {command: []string{"/usr/libexec/my-plugin"}, socket: socket, wantErr: "mutually exclusive"},
 		"empty program":   {command: []string{""}, wantErr: "names no program"},
 		"relative socket": {socket: "plugin.sock", wantErr: "absolute path"},
 	} {
