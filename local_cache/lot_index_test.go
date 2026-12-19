@@ -36,7 +36,7 @@ func TestLotIndexResolve(t *testing.T) {
 		{lotName: "sub", path: "/atlas/data", recursive: false},
 		{lotName: "L", path: "/foo", recursive: true},
 		{lotName: "L", path: "/foo/private", recursive: true, exclude: true},
-	})
+	}, nil)
 
 	cases := map[string]string{
 		"/atlas/data/file":    "ns",      // sub is non-recursive: exact-only
@@ -91,7 +91,7 @@ func TestLotIndexFederationIsolation(t *testing.T) {
 	li.setEntries([]lotPathEntry{
 		{lotName: "fedA-atlas", path: "/fedA.org/atlas", recursive: true},
 		{lotName: "fedB-atlas", path: "/fedB.org/atlas", recursive: true},
-	})
+	}, nil)
 
 	keyA := federationQualifiedKey("pelican://fedA.org/atlas/data/x", "fedA.org")
 	keyB := federationQualifiedKey("pelican://fedB.org/atlas/data/y", "fedA.org")

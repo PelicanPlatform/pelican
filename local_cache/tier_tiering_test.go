@@ -1038,7 +1038,7 @@ func TestTierUploaderRecoveryAccounting(t *testing.T) {
 			StartedAt:         time.Now().Add(-time.Minute),
 			RelocatedAt:       time.Now().Add(-30 * time.Second),
 		}))
-		_, err := env.db.RelocateObject(hash, env.tierID, nil)
+		_, err := env.db.RelocateObject(hash, env.tierID, 0, nil)
 		require.NoError(t, err)
 
 		require.NoError(t, env.uploader.recover(ctx))

@@ -57,7 +57,7 @@ func TestResolvePrefersTheLiveGeneration(t *testing.T) {
 			lotName: newGeneration, path: "/atlas", recursive: true,
 			creationMs: now - hour, expirationMs: now + 24*hour, deletionMs: now + 48*hour,
 		},
-	})
+	}, nil)
 
 	require.Equal(t, newGeneration, li.Resolve("/atlas/data/x"),
 		"objects must land in the generation that is live now, not the one that sorts first")
@@ -78,7 +78,7 @@ func TestResolveIgnoresFullyRetiredGenerations(t *testing.T) {
 	li.setEntries([]lotPathEntry{{
 		lotName: oldGeneration, path: "/atlas", recursive: true,
 		creationMs: now - 2*hour, expirationMs: now - hour, deletionMs: now + 24*hour,
-	}})
+	}}, nil)
 
 	require.Equal(t, DefaultLotName, li.Resolve("/atlas/data/x"))
 }
@@ -89,7 +89,7 @@ func TestNonExpiringLotsAlwaysResolve(t *testing.T) {
 	li := newLotIndex()
 	li.setEntries([]lotPathEntry{
 		{lotName: "permanent", path: "/atlas", recursive: true},
-	})
+	}, nil)
 	require.Equal(t, "permanent", li.Resolve("/atlas/data/x"))
 }
 

@@ -853,6 +853,9 @@ func NewPersistentCache(ctx context.Context, egrp *errgroup.Group, cfg Persisten
 			threshold = int64(parsed)
 		}
 		uploader := newTierUploader(db, storage, eviction, threshold)
+		uploader.targetBucket = func(meta *CacheMetadata) NamespaceID {
+			return pc.bucketInTier(meta, core.TierTiered)
+		}
 		if uploader.cold {
 			// Cold targets take objects only when eviction pushes them
 			// off local storage, and give them back when they are read.
@@ -3524,7 +3527,68 @@ func (pc *PersistentCache) getNamespaceID(ctx context.Context, objectPath string
 		}
 		bucketKey = pc.lotIndex.Resolve(federationQualifiedKey(objectPath, fedHost))
 	}
+	return pc.bucketIDFor(bucketKey)
+}
 
+// bucketInTier returns the accounting bucket an object's bytes belong to while
+// it is stored in the given tier: on local storage, the local lot owning its
+// path; on a tiering target, the tiered lot owning it (or tiered-default).
+// An object stored in both tiers at once -- data on local storage with a kept
+// copy on a target -- is charged to each tier's bucket for that tier's bytes.
+//
+// The local bucket is the one the object was given at ingest. The tiered one
+// is resolved now, against the lots that exist now. Without lot tracking both
+// are the object's own bucket.
+func (pc *PersistentCache) bucketInTier(meta *CacheMetadata, tier core.Tier) NamespaceID {
+	if pc.lotIndex == nil || tier != core.TierTiered {
+		return meta.NamespaceID
+	}
+	objectPath := meta.SourceURL
+	if u, err := url.Parse(meta.SourceURL); err == nil && u.Scheme != "" {
+		// The URL's host is the director the object was fetched through, not
+		// the federation its lots are qualified with.
+		objectPath = u.Path
+	}
+	// The federation an object belongs to is not recorded with it, but its
+	// local lot's paths carry it; an object in the default lot belongs to the
+	// cache's own federation.
+	fedHost := pc.defaultFed
+	pc.namespaceMapMu.RLock()
+	localLot := ""
+	for name, id := range pc.namespaceMap {
+		if id == meta.NamespaceID {
+			localLot = name
+			break
+		}
+	}
+	pc.namespaceMapMu.RUnlock()
+	if host := pc.lotIndex.federationOf(localLot); host != "" {
+		fedHost = host
+	}
+	return pc.bucketIDFor(pc.lotIndex.ResolveIn(federationQualifiedKey(objectPath, fedHost), core.TierTiered))
+}
+
+// storageTier reports which tier a storage ID belongs to: a tiering target's
+// is tiered, everything else (local directories, inline storage) is local.
+func (pc *PersistentCache) storageTier(sid StorageID) core.Tier {
+	if pc.storage != nil && pc.storage.getTierTarget(sid) != nil {
+		return core.TierTiered
+	}
+	return core.TierLocal
+}
+
+// lotTier reports the tier of the lot a bucket is named after; see
+// lotIndex.tierOf.
+func (pc *PersistentCache) lotTier(lotName string) core.Tier {
+	if pc.lotIndex == nil {
+		return core.TierLocal
+	}
+	return pc.lotIndex.tierOf(lotName)
+}
+
+// bucketIDFor returns or assigns the persisted accounting bucket id for a
+// bucket key (a lot name, or a namespace prefix without lot tracking).
+func (pc *PersistentCache) bucketIDFor(bucketKey string) NamespaceID {
 	pc.namespaceMapMu.RLock()
 	if id, exists := pc.namespaceMap[bucketKey]; exists {
 		pc.namespaceMapMu.RUnlock()

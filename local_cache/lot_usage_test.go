@@ -359,7 +359,7 @@ func TestAggregateUsageByLot(t *testing.T) {
 	}
 	idToName := map[NamespaceID]string{10: "ns", 11: "sub"}
 
-	got := aggregateUsageByLot(usage, idToName)
+	got := aggregateUsageByLot(usage, idToName, func(string, StorageID) bool { return true })
 	if got["ns"] != 6000 {
 		t.Errorf("ns = %d, want 6000 (summed across storage dirs)", got["ns"])
 	}
@@ -368,6 +368,25 @@ func TestAggregateUsageByLot(t *testing.T) {
 	}
 	if len(got) != 2 {
 		t.Errorf("expected 2 lots (unknown bucket skipped), got %v", got)
+	}
+}
+
+// A lot counts only the bytes on storage of its own tier.
+func TestAggregateUsageByLotPerTier(t *testing.T) {
+	const target StorageID = 7
+	usage := map[StorageUsageKey]int64{
+		{StorageID: 1, NamespaceID: 10}:      5000, // local lot on local storage
+		{StorageID: target, NamespaceID: 10}: 1000, // local lot's bucket on a target
+		{StorageID: target, NamespaceID: 20}: 3000, // tiered lot on a target
+		{StorageID: 1, NamespaceID: 20}:      2000, // tiered lot's bucket on local storage
+	}
+	idToName := map[NamespaceID]string{10: "local", 20: "cold"}
+	counts := func(lot string, sid StorageID) bool {
+		return (lot == "cold") == (sid == target)
+	}
+	got := aggregateUsageByLot(usage, idToName, counts)
+	if got["local"] != 5000 || got["cold"] != 3000 {
+		t.Errorf("got %v, want local=5000 cold=3000", got)
 	}
 }
 
@@ -706,7 +725,7 @@ func TestObjectCountsFollowRecords(t *testing.T) {
 	assert.Equal(t, int64(2), count(disk, ns))
 
 	// Relocation to a tiering target moves the object's count with it.
-	_, err = cdb.RelocateObject(a, target, nil)
+	_, err = cdb.RelocateObject(a, target, 0, nil)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), count(disk, ns))
 	assert.Equal(t, int64(1), count(target, ns))

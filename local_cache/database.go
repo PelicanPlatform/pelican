@@ -2517,10 +2517,14 @@ func (cdb *CacheDB) redirectHeldInTxn(txn *badger.Txn, instanceHash InstanceHash
 // metadata still carries the original chunk layout so the caller can delete
 // every local chunk file and refund each contributing directory's usage.
 //
+// newNamespaceID is the accounting bucket the object belongs to on the target
+// (with lot tracking, the tiered lot owning its path); zero keeps the object's
+// bucket.  The object's LRU entry and object count follow it there.
+//
 // The caller is responsible for moving the object *data* and for adjusting
 // usage counters after the transaction commits (AddUsage cannot run inside
 // a transaction).  Returns the pre-relocation metadata.
-func (cdb *CacheDB) RelocateObject(instanceHash InstanceHash, newStorageID StorageID, remote *TierObjectInfo) (*CacheMetadata, error) {
+func (cdb *CacheDB) RelocateObject(instanceHash InstanceHash, newStorageID StorageID, newNamespaceID NamespaceID, remote *TierObjectInfo) (*CacheMetadata, error) {
 	if err := cdb.checkWritable(); err != nil {
 		return nil, err
 	}
@@ -2542,6 +2546,9 @@ func (cdb *CacheDB) RelocateObject(instanceHash InstanceHash, newStorageID Stora
 		if prev.StorageID == newStorageID {
 			return errors.New("object already resides on the target storage")
 		}
+		if newNamespaceID == 0 {
+			newNamespaceID = prev.NamespaceID
+		}
 
 		// Move the LRU index entry, preserving the access timestamp.  The
 		// LRU is keyed by the object's base StorageID (chunk 0's directory
@@ -2551,7 +2558,7 @@ func (cdb *CacheDB) RelocateObject(instanceHash InstanceHash, newStorageID Stora
 			if err := txn.Delete(oldKey); err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
 				return errors.Wrap(err, "failed to delete old LRU key")
 			}
-			newKey := LRUKey(newStorageID, prev.NamespaceID, prev.LastAccessTime, instanceHash)
+			newKey := LRUKey(newStorageID, newNamespaceID, prev.LastAccessTime, instanceHash)
 			if err := txn.Set(newKey, nil); err != nil {
 				return errors.Wrap(err, "failed to set new LRU key")
 			}
@@ -2559,6 +2566,11 @@ func (cdb *CacheDB) RelocateObject(instanceHash InstanceHash, newStorageID Stora
 
 		updated := prev
 		updated.StorageID = newStorageID
+		updated.NamespaceID = newNamespaceID
+		if prev.LotID != 0 {
+			// With lot tracking the bucket is the lot.
+			updated.LotID = LotID(newNamespaceID)
+		}
 		// Recorded atomically with the move, so metadata that names the
 		// target always says which copy of the object it means.
 		updated.Remote = remote
@@ -2575,10 +2587,9 @@ func (cdb *CacheDB) RelocateObject(instanceHash InstanceHash, newStorageID Stora
 	if err != nil {
 		return nil, err
 	}
-	cdb.applyObjectCountDeltas(objectCountDeltas{
-		{StorageID: prev.StorageID, NamespaceID: prev.NamespaceID}: -1,
-		{StorageID: newStorageID, NamespaceID: prev.NamespaceID}:   1,
-	})
+	deltas := objectCountDeltas{}
+	deltas.move(&prev, &CacheMetadata{StorageID: newStorageID, NamespaceID: newNamespaceID})
+	cdb.applyObjectCountDeltas(deltas)
 	return &prev, nil
 }
 

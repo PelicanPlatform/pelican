@@ -900,8 +900,13 @@ type TierUploadIntent struct {
 	Key string `msgpack:"key"`
 	// Size is the object ContentLength at upload time.
 	Size int64 `msgpack:"sz"`
-	// NamespaceID for usage accounting.
+	// NamespaceID is the object's accounting bucket on local storage, which
+	// the local copy is refunded to.
 	NamespaceID NamespaceID `msgpack:"ns"`
+	// TargetNamespaceID is the bucket charged on the target, which differs
+	// from NamespaceID when lots are tracked per tier.  Zero (an intent
+	// written before it existed) means NamespaceID.
+	TargetNamespaceID NamespaceID `msgpack:"tns,omitempty"`
 	// StartedAt is when the upload began.
 	StartedAt time.Time `msgpack:"st"`
 	// RelocatedAt is set once the relocation transaction has committed, i.e.
@@ -913,6 +918,14 @@ type TierUploadIntent struct {
 	// object, so whatever deleted it has already accounted for them and only
 	// the leftover local copy needs cleaning up.  Zero means "not yet".
 	RelocatedAt time.Time `msgpack:"rat,omitempty"`
+}
+
+// targetNamespace returns the bucket the intent charged on its target.
+func (i *TierUploadIntent) targetNamespace() NamespaceID {
+	if i.TargetNamespaceID != 0 {
+		return i.TargetNamespaceID
+	}
+	return i.NamespaceID
 }
 
 // MasterKeyFile represents the encrypted master key file format

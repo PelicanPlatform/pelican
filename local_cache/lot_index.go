@@ -35,9 +35,10 @@ import (
 // "namespace" bucket with a longest-prefix lot resolution.
 type LotID uint32
 
-// DefaultLotName is the catch-all lot for objects whose path matches no other
-// lot. It always exists and always has a stable LotID.
-const DefaultLotName = "default"
+// DefaultLotName is the catch-all lot for local objects whose path matches no
+// other lot. It always exists and always has a stable LotID. Objects on a
+// tiering target fall to core.TieredDefaultLotName instead.
+const DefaultLotName = core.DefaultLotName
 
 // lotPathEntry is one path association used to resolve objects to lots. Paths
 // are normalized (absolute, cleaned, no trailing slash).
@@ -46,6 +47,9 @@ type lotPathEntry struct {
 	path      string
 	recursive bool
 	exclude   bool
+	// tier is the owning lot's tier; an entry only ever competes with
+	// entries of the same tier.
+	tier core.Tier
 
 	// The owning lot's lifecycle window, so resolution can ignore generations
 	// that are not live. Renewal mints a fresh-UUID successor lot on the same
@@ -74,6 +78,8 @@ type lotPathEntry struct {
 type lotIndex struct {
 	mu      sync.RWMutex
 	entries []lotPathEntry
+	// tiers maps every lot, including those without paths, to its tier.
+	tiers map[string]core.Tier
 }
 
 // newLotIndex returns an empty index.
@@ -81,28 +87,80 @@ func newLotIndex() *lotIndex {
 	return &lotIndex{}
 }
 
-// setEntries replaces the index's path entries (e.g. after lots change).
-func (li *lotIndex) setEntries(entries []lotPathEntry) {
+// setEntries replaces the index's path entries (e.g. after lots change). Every
+// entry's lot is recorded with the entry's tier; tiers names the tier of lots
+// that have no path entries (nil if there are none).
+func (li *lotIndex) setEntries(entries []lotPathEntry, tiers map[string]core.Tier) {
+	all := make(map[string]core.Tier, len(tiers)+len(entries))
+	for name, tier := range tiers {
+		all[name] = tier
+	}
+	for i := range entries {
+		if entries[i].tier == "" {
+			entries[i].tier = core.TierLocal
+		}
+		all[entries[i].lotName] = entries[i].tier
+	}
 	li.mu.Lock()
 	defer li.mu.Unlock()
 	li.entries = entries
+	li.tiers = all
 }
 
-// Resolve returns the name of the lot that owns objectPath, or DefaultLotName
-// if no lot matches.
+// Resolve returns the name of the local lot that owns objectPath, or
+// DefaultLotName if no local lot matches.
 func (li *lotIndex) Resolve(objectPath string) string {
-	return li.resolveNameAt(normalizeLotPath(objectPath), time.Now().UnixMilli())
+	return li.ResolveIn(objectPath, core.TierLocal)
+}
+
+// ResolveIn returns the name of the lot of the given tier that owns
+// objectPath, or that tier's default lot if none matches.
+func (li *lotIndex) ResolveIn(objectPath string, tier core.Tier) string {
+	return li.resolveNameAt(normalizeLotPath(objectPath), tier, time.Now().UnixMilli())
 }
 
 // ResolveAt is Resolve at an explicit instant, for tests and for callers that
 // need to ask what owned a path at some other time.
 func (li *lotIndex) ResolveAt(objectPath string, atMs int64) string {
-	return li.resolveNameAt(normalizeLotPath(objectPath), atMs)
+	return li.resolveNameAt(normalizeLotPath(objectPath), core.TierLocal, atMs)
 }
 
-// resolveName returns the owning lot for a normalized query path, or the
-// default lot if none matches.
-func (li *lotIndex) resolveNameAt(q string, atMs int64) string {
+// ResolveInAt is ResolveIn at an explicit instant.
+func (li *lotIndex) ResolveInAt(objectPath string, tier core.Tier, atMs int64) string {
+	return li.resolveNameAt(normalizeLotPath(objectPath), tier, atMs)
+}
+
+// tierOf returns the tier of the named lot. A name the index does not know --
+// a bucket left from before lot tracking, or a lot created since the last
+// rebuild -- is reported as local.
+func (li *lotIndex) tierOf(lotName string) core.Tier {
+	li.mu.RLock()
+	defer li.mu.RUnlock()
+	if tier, ok := li.tiers[lotName]; ok {
+		return tier
+	}
+	return core.TierLocal
+}
+
+// federationOf returns the federation host a lot's paths are qualified with
+// (their first path segment), or "" if the lot has no paths.
+func (li *lotIndex) federationOf(lotName string) string {
+	li.mu.RLock()
+	defer li.mu.RUnlock()
+	for _, e := range li.entries {
+		if e.lotName != lotName {
+			continue
+		}
+		if host, _, _ := strings.Cut(strings.TrimPrefix(e.path, "/"), "/"); host != "" {
+			return host
+		}
+	}
+	return ""
+}
+
+// resolveNameAt returns the owning lot of the given tier for a normalized
+// query path, or the tier's default lot if none matches.
+func (li *lotIndex) resolveNameAt(q string, tier core.Tier, atMs int64) string {
 	li.mu.RLock()
 	defer li.mu.RUnlock()
 
@@ -114,7 +172,7 @@ func (li *lotIndex) resolveNameAt(q string, atMs int64) string {
 	}
 	byLot := map[string]*agg{}
 	for _, e := range li.entries {
-		if !pathCovers(e.path, e.recursive, q) {
+		if e.tier != tier || !pathCovers(e.path, e.recursive, q) {
 			continue
 		}
 		// Skip generations that are not live at this instant. Without this a
@@ -138,7 +196,7 @@ func (li *lotIndex) resolveNameAt(q string, atMs int64) string {
 		}
 	}
 
-	best := DefaultLotName
+	best := core.DefaultLotFor(tier)
 	bestLen := -1
 	var bestCreation int64
 	for name, a := range byLot {
@@ -219,40 +277,48 @@ func normalizeLotPath(p string) string {
 }
 
 // buildLotEntries snapshots every lot's paths from the manager into resolution
-// entries. Called to (re)build the index when lots change.
-func buildLotEntries(mgr *core.Manager) ([]lotPathEntry, error) {
+// entries, along with every lot's tier. Called to (re)build the index when lots
+// change.
+func buildLotEntries(mgr *core.Manager) ([]lotPathEntry, map[string]core.Tier, error) {
 	names, err := mgr.ListAllLots()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var entries []lotPathEntry
+	tiers := make(map[string]core.Tier, len(names))
 	for _, n := range names {
 		view, err := mgr.GetLot(n)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		tier := view.Tier
+		if tier == "" {
+			tier = core.TierLocal
+		}
+		tiers[n] = tier
 		for _, p := range view.Paths {
 			entries = append(entries, lotPathEntry{
 				lotName:      n,
 				path:         normalizeLotPath(p.Path),
 				recursive:    p.Recursive,
 				exclude:      p.Exclude,
+				tier:         tier,
 				creationMs:   view.CreationTime,
 				expirationMs: view.ExpirationTime,
 				deletionMs:   view.DeletionTime,
 			})
 		}
 	}
-	return entries, nil
+	return entries, tiers, nil
 }
 
 // rebuildFromManager refreshes the index from the current set of lots.
 func (li *lotIndex) rebuildFromManager(mgr *core.Manager) error {
-	entries, err := buildLotEntries(mgr)
+	entries, tiers, err := buildLotEntries(mgr)
 	if err != nil {
 		return err
 	}
-	li.setEntries(entries)
+	li.setEntries(entries, tiers)
 	return nil
 }
 

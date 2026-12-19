@@ -37,14 +37,27 @@ const defaultLotUsageSyncInterval = time.Minute
 // totals, mapping each accounting bucket id back to its lot name. Buckets with
 // no known name (e.g. stale namespace-prefix buckets left over from before lot
 // tracking was enabled) are skipped.
-func aggregateUsageByLot(usage map[StorageUsageKey]int64, idToName map[NamespaceID]string) map[string]int64 {
+//
+// A lot counts only what is held on storage of its own tier (counts reports
+// whether a lot's usage on a storage ID is counted): bytes a local lot's bucket
+// still holds on a tiering target, or a tiered lot's on local storage, are no
+// part of the space either lot reserves.
+func aggregateUsageByLot(usage map[StorageUsageKey]int64, idToName map[NamespaceID]string, counts func(lot string, sid StorageID) bool) map[string]int64 {
 	perLot := make(map[string]int64)
 	for key, bytes := range usage {
-		if name, ok := idToName[key.NamespaceID]; ok {
-			perLot[name] += bytes
+		name, ok := idToName[key.NamespaceID]
+		if !ok || !counts(name, key.StorageID) {
+			continue
 		}
+		perLot[name] += bytes
 	}
 	return perLot
+}
+
+// lotCountsOn reports whether a lot's usage on a storage ID counts toward it:
+// whether the storage is in the lot's tier.
+func (pc *PersistentCache) lotCountsOn(lot string, sid StorageID) bool {
+	return pc.lotTier(lot) == pc.storageTier(sid)
 }
 
 // syncLotUsage pushes the cache's current per-lot byte usage into the lotman
@@ -78,8 +91,8 @@ func (pc *PersistentCache) syncLotUsage() error {
 	}
 	pc.namespaceMapMu.RUnlock()
 
-	perLotBytes := aggregateUsageByLot(usage, idToName)
-	perLotObjects := aggregateUsageByLot(objCounts, idToName)
+	perLotBytes := aggregateUsageByLot(usage, idToName, pc.lotCountsOn)
+	perLotObjects := aggregateUsageByLot(objCounts, idToName, pc.lotCountsOn)
 
 	// Write absolute self usage for every lot, so lots with no cached bytes are
 	// reset to 0. Iterating the core's lots (rather than just the observed
@@ -118,9 +131,10 @@ func (pc *PersistentCache) syncLotUsage() error {
 // priorityBuckets returns the accounting buckets to evict first within a storage
 // directory, in priority order: lots past their deletion time, then past
 // expiration, then over their dedicated+opportunistic quota, then over their
-// dedicated quota. The result is restricted to lots that actually have usage in
-// the given directory and is de-duplicated, preserving priority order.
-// Implements lotEvictionPlanner.
+// dedicated quota. The result is restricted to lots of the directory's tier
+// that actually have usage in it and is de-duplicated, preserving priority
+// order: a tiering target only ever gives up space held for tiered lots, and a
+// local directory only for local ones. Implements lotEvictionPlanner.
 func (pc *PersistentCache) priorityBuckets(storageID StorageID) []lotEvictionTarget {
 	if pc.lotMgr == nil {
 		return nil
@@ -183,8 +197,9 @@ func (pc *PersistentCache) priorityBuckets(storageID StorageID) []lotEvictionTar
 		if err != nil {
 			return false
 		}
+		tier := pc.lotTier(name)
 		for _, p := range view.Paths {
-			if owner := pc.lotIndex.ResolveAt(p.Path, now); owner != name && owner != DefaultLotName {
+			if owner := pc.lotIndex.ResolveInAt(p.Path, tier, now); owner != name && owner != core.DefaultLotFor(tier) {
 				return true
 			}
 		}
@@ -227,11 +242,15 @@ func (pc *PersistentCache) priorityBuckets(storageID StorageID) []lotEvictionTar
 		return nil
 	}
 
+	dirTier := pc.storageTier(storageID)
 	pc.namespaceMapMu.RLock()
 	defer pc.namespaceMapMu.RUnlock()
 	seen := make(map[NamespaceID]bool)
 	var out []lotEvictionTarget
 	for _, c := range candidates {
+		if pc.lotTier(c.name) != dirTier {
+			continue
+		}
 		id, ok := pc.namespaceMap[c.name]
 		if !ok || seen[id] {
 			continue
@@ -289,7 +308,7 @@ func (pc *PersistentCache) trimObjectCaps() error {
 	rl := log.WithField("component", "lotObjTrim")
 
 	// Buckets can hold inline objects (StorageID 0) as well as disk objects.
-	storageIDs := append([]StorageID{StorageIDInline}, pc.eviction.dirIDs...)
+	allStorageIDs := append([]StorageID{StorageIDInline}, pc.eviction.dirIDs...)
 
 	for _, name := range names {
 		view, err := pc.lotMgr.GetLot(name)
@@ -309,6 +328,13 @@ func (pc *PersistentCache) trimObjectCaps() error {
 		pc.namespaceMapMu.RUnlock()
 		if !ok { // no objects ever ingested for this lot
 			continue
+		}
+		// A lot's cap covers only the objects stored in its own tier.
+		storageIDs := allStorageIDs[:0:0]
+		for _, sid := range allStorageIDs {
+			if pc.lotCountsOn(name, sid) {
+				storageIDs = append(storageIDs, sid)
+			}
 		}
 
 		var total int64

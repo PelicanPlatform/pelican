@@ -6490,6 +6490,8 @@ description: |+
     - `Owner`: REQUIRED. A string identifying the owner of the lot's data (as opposed to someone who can modify the lot itself).
       The Owner field should generally be set to the issue for the lot's namespace path. For example, if the lot
       tracks namespace `/foo/bar`, the owner might be set to `https://registry.com/api/v1.0/registry/foo/bar`.
+    - `Tier`: OPTIONAL. `local` (the default) or `tiered`: whether the lot covers the cache's own storage or its tiering targets.
+      See [Lots on tiering targets](/operating-a-federation/cache#lots-on-tiering-targets).
     - `Paths`: OPTIONAL. A list of path objects, each of which describes a path that should be managed by the lot.
         - `Path`: REQUIRED. The path to be managed by the lot.
         - `Recursive`: REQUIRED. A boolean indicating whether the path should be managed recursively. If true, the lot will
@@ -6710,7 +6712,8 @@ description: |+
   advertised by the Director that do not yet have any lot covering them. By default a
   newly-advertised namespace is given an auto-derived lot on the next renewal tick. Set this to
   true at strict-reservations sites where only explicitly-configured or API-created lots should
-  exist; prefixes without a lot are then left to the catch-all `default` lot.
+  exist; prefixes without a lot are then left to the catch-all `default` lot (and, on tiering
+  targets, `tiered-default`).
 
   This is the site-wide switch. It is ANDed with the enabled policy's own `DiscoverPrefixes`, so
   either one can turn auto-creation off.
@@ -6721,7 +6724,8 @@ components: ["cache"]
 name: Lotman.DefaultLotOpportunisticGB
 description: |+
   The opportunistic storage quota, in GB, granted to the catch-all `default` lot that owns any
-  cached data not aligned with an explicit lot. The default of 0 keeps the historical behavior:
+  cached data not aligned with an explicit lot, and to its counterpart `tiered-default` on a cache
+  with tiering targets. The default of 0 keeps the historical behavior:
   unlotted data has no protected quota and is reclaimed first. Set a positive value to let the
   cache retain unlotted data opportunistically (evicted ahead of lotted data under disk pressure),
   or -1 for an unbounded opportunistic quota. Whole GB only; the lot API accepts a fractional

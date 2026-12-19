@@ -45,7 +45,7 @@ func newFederationRoutingCache(t *testing.T) *PersistentCache {
 	li.setEntries([]lotPathEntry{
 		{lotName: "primary-atlas", path: "/primary.example/atlas", recursive: true},
 		{lotName: "other-atlas", path: "/other.example/atlas", recursive: true},
-	})
+	}, nil)
 	return &PersistentCache{
 		db:           cdb,
 		lotIndex:     li,

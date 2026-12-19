@@ -99,6 +99,38 @@ A few commonly-tuned settings (see the [Parameters](../parameters.mdx) page for 
 * **`Lotman.DefaultLotOpportunisticGB`**: opportunistic quota for the `default` lot.
   `0` (the default) reclaims unlotted data first; a positive value (or `-1` for unbounded) lets the cache retain it opportunistically.
 
+### Lots on tiering targets
+
+A cache with tiering targets (`Cache.TieringTargets`, including [shared-filesystem targets](./shared-filesystem-tiering)) keeps two independent sets of lots, called tiers.
+Every lot belongs to exactly one tier, chosen when the lot is created; it cannot be changed afterwards.
+To cover a path in the other tier, create a lot with a new name rather than deleting and recreating one, since a recreated lot inherits the objects its namesake counted.
+
+* **`local`** lots account for the cache's own storage directories, where every object is written first.
+* **`tiered`** lots account for the tiering targets, all of which together form one tier.
+
+An object counts toward the lot of the tier it is currently stored in, never both.
+While an object sits on local storage it counts toward the local lot that owns its path.
+Once it moves to a tiering target it counts toward the tiered lot that owns its path, or toward the `tiered-default` lot when no tiered lot covers that path.
+A path can have a lot in each tier, and the two do not affect each other.
+An object is assigned its tiered lot when it moves to a target, so a new tiered lot governs only the objects that move after it takes effect, up to one `Cache.LotUsageReconcileInterval` after it is created.
+Objects already on the targets are not reassigned: they keep counting toward the lot they had, usually `tiered-default`, and objects that moved before the cache was upgraded to a version with tiered lots count toward no lot.
+
+Lots created without a tier are `local`.
+Each namespace the Director advertises gets a lot of its own in both tiers, so the tiering targets are shared among namespaces the same way local storage is; `Lotman.DisableAutoCreateOnDiscover`, or `DiscoverPrefixes: false` in the enabled policy, turns this off for both tiers.
+To reserve space on the tiering targets, create a lot with `Tier: tiered` in `Lotman.PolicyDefinitions`, with `pelican-server lot create --tier tiered`, or with `"tier": "tiered"` in the REST API.
+A lot's parents must be in its own tier.
+
+The tiered tier has its own root and catch-all lots, created when the cache starts with tiering targets:
+
+* **`tiered-root`** is the parent of tiered lots not nested under another tiered lot.
+  Its dedicated quota is the sum of the targets' `MaxSize` values.
+* **`tiered-default`** holds objects on the targets whose path has no tiered lot.
+  It takes the same opportunistic quota as `default` (`Lotman.DefaultLotOpportunisticGB`).
+
+When a tiering target fills up, the cache evicts from the tiered lots first in the usual order (past deletion, past expiration, over quota); local lots are never evicted to free space on a target, and tiered lots never to free local space.
+The sum of the dedicated quotas of the top-level tiered lots may not exceed the size of `tiered-root`.
+The `monitoring` lot is always local.
+
 The legacy XRootD (V1) cache reaches the same lot engine through the `libLotMan` shared library, because its purge plugin runs in a separate process from `pelican-server`.
 That library is shipped as the `pelican-lotman` RPM, which replaces the older C++ `lotman` package and is installed in Pelican's own cache images.
 Both must be the same implementation: the C++ library keeps its lots in a different file under a different schema, so a cache paired with it would write lots the purge plugin never sees.
