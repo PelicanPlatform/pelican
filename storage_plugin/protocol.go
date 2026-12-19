@@ -36,6 +36,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -64,6 +65,24 @@ const (
 
 	// MaxDelegationSize bounds the JSON body of a delegation response.
 	MaxDelegationSize = 64 * 1024
+
+	// HeaderFDAccept is sent by the origin on a GET to say it can take the
+	// object as a file descriptor passed over the plugin's socket.  The
+	// origin sends it only on a connection that carries that one request,
+	// so a descriptor cannot be matched to the wrong response.
+	HeaderFDAccept = "X-Pelican-Fd-Accept"
+
+	// HeaderFD marks a response that passes a file descriptor instead of
+	// carrying the object in its body.
+	HeaderFD = "X-Pelican-Fd"
+
+	// HeaderFDLength gives, for a descriptor that is a pipe or socket, the
+	// number of bytes it will carry, starting at the requested offset.
+	HeaderFDLength = "X-Pelican-Fd-Length"
+
+	// FDVersion is the value of HeaderFDAccept and HeaderFD for the
+	// descriptor-passing protocol defined here.
+	FDVersion = "1"
 )
 
 // DelegatedRead tells the origin where to fetch an object's bytes itself,
@@ -142,4 +161,33 @@ func AcceptsDelegation(r *http.Request) bool {
 // IsDelegation reports whether resp carries a delegation rather than data.
 func IsDelegation(resp *http.Response) bool {
 	return resp.Header.Get(HeaderDelegate) == DelegateVersion
+}
+
+// AcceptsFD reports whether r came from an origin that can take the object
+// as a file descriptor.
+func AcceptsFD(r *http.Request) bool {
+	return r.Method == http.MethodGet && r.Header.Get(HeaderFDAccept) == FDVersion
+}
+
+// IsFD reports whether resp passed a file descriptor rather than data.
+func IsFD(resp *http.Response) bool {
+	return resp.Header.Get(HeaderFD) == FDVersion
+}
+
+// ParseRangeStart returns N from a "bytes=N-" Range header, the only form the
+// origin sends, or 0 when the header is absent.
+func ParseRangeStart(r *http.Request) (int64, error) {
+	v := r.Header.Get("Range")
+	if v == "" {
+		return 0, nil
+	}
+	spec, ok := strings.CutPrefix(v, "bytes=")
+	if !ok || !strings.HasSuffix(spec, "-") {
+		return 0, fmt.Errorf("unsupported Range %q; expected bytes=N-", v)
+	}
+	n, err := strconv.ParseInt(strings.TrimSuffix(spec, "-"), 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("unsupported Range %q; expected bytes=N-", v)
+	}
+	return n, nil
 }

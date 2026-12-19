@@ -27,6 +27,9 @@ This document describes the custom HTTP headers used throughout the Pelican plat
 - [Storage Plugin Headers (Origin ↔ Storage Plugin)](#storage-plugin-headers-origin--storage-plugin)
   - [X-Pelican-Delegate-Accept](#x-pelican-delegate-accept)
   - [X-Pelican-Delegate](#x-pelican-delegate)
+  - [X-Pelican-Fd-Accept](#x-pelican-fd-accept)
+  - [X-Pelican-Fd](#x-pelican-fd)
+  - [X-Pelican-Fd-Length](#x-pelican-fd-length)
 - [Other Headers](#other-headers)
   - [X-CSRF-Token](#x-csrf-token)
 
@@ -546,6 +549,62 @@ Content-Type: application/json
 
 - Only sent in reply to a request carrying `X-Pelican-Delegate-Accept`.
 - `header` may not set `Range` or `Host`; the origin supplies those.
+
+### X-Pelican-Fd-Accept
+
+**Direction:** Origin → Storage Plugin
+
+**Purpose:** Tells a storage plugin that it may answer this read by passing an open file descriptor.
+
+**Format:** The protocol version, currently `1`.
+
+**Description:** The origin sends this on read `GET`s when it can receive descriptors, which is on Unix. The request is the only one on its connection. A plugin that does not understand it, or has no descriptor for this object, answers with the bytes or a delegation as usual.
+
+**Example:**
+
+```
+X-Pelican-Fd-Accept: 1
+```
+
+### X-Pelican-Fd
+
+**Direction:** Storage Plugin → Origin
+
+**Purpose:** Marks a response that carries an open file descriptor, attached with `SCM_RIGHTS` to the response's header bytes, instead of the object's bytes.
+
+**Format:** The protocol version, currently `1`.
+
+**Description:** A regular file must hold the whole object at matching offsets; the origin keeps it for the rest of the client's read and serves every range from it. A pipe or socket must carry the object's bytes from the request's range offset, and the response must also carry `X-Pelican-Fd-Length`. The origin refuses any other kind of descriptor.
+
+**Example:**
+
+```
+HTTP/1.1 200 OK
+X-Pelican-Fd: 1
+Content-Length: 0
+Connection: close
+```
+
+**Notes:**
+
+- Only sent in reply to a request carrying `X-Pelican-Fd-Accept`.
+- The plugin must close the connection after the response, and should keep its copy of the descriptor open until the origin closes its end.
+
+### X-Pelican-Fd-Length
+
+**Direction:** Storage Plugin → Origin
+
+**Purpose:** Gives the number of bytes a passed pipe or socket will carry.
+
+**Format:** A non-negative decimal integer.
+
+**Description:** Required with `X-Pelican-Fd` when the descriptor is a pipe or socket; it must equal the object's size less the request's range offset. The origin fails the read if the stream ends before that many bytes.
+
+**Example:**
+
+```
+X-Pelican-Fd-Length: 1048576
+```
 
 ---
 
