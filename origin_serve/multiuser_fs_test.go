@@ -43,14 +43,14 @@ import (
 
 // testLookup is a mock identity.Lookup for testing.
 type testLookup struct {
-	users  map[string]uint32
-	groups map[string]uint32
+	users   map[string]uint32
+	primary map[string]uint32 // username -> primary GID
 }
 
 func newTestLookup() *testLookup {
 	return &testLookup{
-		users:  map[string]uint32{"root": 0, "nobody": 65534},
-		groups: map[string]uint32{"root": 0, "nogroup": 65534},
+		users:   map[string]uint32{"root": 0, "nobody": 65534, "noprimary": 1500},
+		primary: map[string]uint32{"root": 0, "nobody": 65534},
 	}
 }
 
@@ -61,11 +61,11 @@ func (t *testLookup) UidForUser(username string) (uint32, error) {
 	return 0, fmt.Errorf("user %q not found", username)
 }
 
-func (t *testLookup) GidForGroup(groupname string) (uint32, error) {
-	if gid, ok := t.groups[groupname]; ok {
+func (t *testLookup) PrimaryGidForUser(username string) (uint32, error) {
+	if gid, ok := t.primary[username]; ok {
 		return gid, nil
 	}
-	return 0, fmt.Errorf("group %q not found", groupname)
+	return 0, fmt.Errorf("primary group for user %q not found", username)
 }
 
 func (t *testLookup) SecondaryGidsForUser(_ string) ([]uint32, error) {
@@ -128,6 +128,127 @@ func TestMultiuserFileSystem_ResolveIdentity(t *testing.T) {
 		_, err := mfs.resolveIdentity(ctx)
 		require.Error(t, err, "should error when user is empty")
 	})
+}
+
+// fakeAccountDB is an identity.LookupStrategy backed by fixed tables.  It is
+// wrapped in a real identity.CachedLookup so the tests below exercise the
+// production Origin.MultiuserMinID checks without needing privilege.
+type fakeAccountDB struct {
+	users  map[string]*identity.UserInfo
+	groups map[string]uint32
+}
+
+func (f *fakeAccountDB) LookupUser(_ context.Context, username string) (*identity.UserInfo, error) {
+	if info, ok := f.users[username]; ok {
+		return info, nil
+	}
+	return nil, &identity.ErrUserNotFound{Username: username}
+}
+
+func (f *fakeAccountDB) LookupGroup(_ context.Context, groupname string) (uint32, error) {
+	if gid, ok := f.groups[groupname]; ok {
+		return gid, nil
+	}
+	return 0, &identity.ErrGroupNotFound{Groupname: groupname}
+}
+
+func (f *fakeAccountDB) LookupSecondaryGroups(_ context.Context, _ string) ([]uint32, error) {
+	return nil, nil
+}
+
+func (f *fakeAccountDB) Name() string { return "fake" }
+
+// TestMultiuserFileSystem_ResolveIdentity_PrimaryGID checks that the
+// filesystem GID is always the mapped user's primary group from the account
+// database, as in the XRootD multiuser plugin.  It must never be GID 0 by
+// default, and a token's groups claim (which names the issuer's groups) must
+// not be able to select a local group.
+func TestMultiuserFileSystem_ResolveIdentity_PrimaryGID(t *testing.T) {
+	db := &fakeAccountDB{
+		users: map[string]*identity.UserInfo{
+			"alice":   {UID: 1500, GID: 1600, Username: "alice"},
+			"bob":     {UID: 1700, GID: 1800, Username: "bob"},
+			"rootgrp": {UID: 1501, GID: 0, Username: "rootgrp"},
+			"wheel":   {UID: 1502, GID: 10, Username: "wheel"},
+		},
+		groups: map[string]uint32{"physics": 2000, "bob": 1800, "root": 0, "wheel": 10},
+	}
+	mfs := buildMultiuserFS(t, "", identity.NewCachedLookup(db, identity.WithMinID(1000)), -1)
+
+	t.Run("NoTokenGroupsUsesPrimaryGID", func(t *testing.T) {
+		for _, groups := range [][]string{nil, {}} {
+			ctx := setUserInfo(context.Background(), &userInfo{User: "alice", Groups: groups})
+			id, err := mfs.resolveIdentity(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, uint32(1500), id.UID)
+			assert.Equal(t, uint32(1600), id.GID, "no token groups should yield the primary GID, not 0")
+		}
+	})
+
+	t.Run("TokenGroupsDoNotSelectLocalGroup", func(t *testing.T) {
+		// Each of these names a real local group: one alice is not
+		// associated with, another user's group, and system groups that
+		// would otherwise be rejected by the minimum-ID guard.
+		for _, group := range []string{"physics", "bob", "root", "wheel"} {
+			t.Run(group, func(t *testing.T) {
+				ctx := setUserInfo(context.Background(), &userInfo{User: "alice", Groups: []string{group, "physics"}})
+				id, err := mfs.resolveIdentity(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, uint32(1600), id.GID, "token group %q must not change the filesystem GID", group)
+			})
+		}
+	})
+
+	t.Run("NonexistentTokenGroupDoesNotDeny", func(t *testing.T) {
+		ctx := setUserInfo(context.Background(), &userInfo{User: "alice", Groups: []string{"/cms/no-such-local-group"}})
+		id, err := mfs.resolveIdentity(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, uint32(1500), id.UID)
+		assert.Equal(t, uint32(1600), id.GID)
+	})
+
+	for _, user := range []string{"rootgrp", "wheel"} {
+		t.Run("PrimaryGIDBelowMinIDDenied_"+user, func(t *testing.T) {
+			// A token group naming an acceptable local group must not
+			// rescue a user whose own primary GID is below the minimum.
+			for _, groups := range [][]string{nil, {"physics"}} {
+				ctx := setUserInfo(context.Background(), &userInfo{User: user, Groups: groups})
+				_, err := mfs.resolveIdentity(ctx)
+				require.Error(t, err)
+				var belowMin *identity.ErrBelowMinID
+				require.ErrorAs(t, err, &belowMin)
+				assert.Equal(t, user, belowMin.Name)
+			}
+		})
+	}
+
+	t.Run("OperationsDeniedWhenPrimaryGIDBelowMinID", func(t *testing.T) {
+		// Each filesystem entry point must refuse before touching the
+		// (nil) inner filesystem; reaching it would panic.
+		ctx := setUserInfo(context.Background(), &userInfo{User: "rootgrp"})
+		assert.Error(t, mfs.Mkdir(ctx, "/d", 0755))
+		_, err := mfs.OpenFile(ctx, "/f", os.O_CREATE|os.O_WRONLY, 0644)
+		assert.Error(t, err)
+		assert.Error(t, mfs.RemoveAll(ctx, "/f"))
+		assert.Error(t, mfs.Rename(ctx, "/f", "/g"))
+		_, err = mfs.Stat(ctx, "/f")
+		assert.Error(t, err)
+	})
+}
+
+func TestMultiuserFileSystem_ResolveIdentity_UnresolvablePrimaryGroupDenied(t *testing.T) {
+	// "noprimary" has a UID but the lookup cannot produce a primary GID.
+	// The request must be denied rather than run as GID 0.
+	mfs := buildMultiuserFS(t, "", newTestLookup(), -1)
+	ctx := setUserInfo(context.Background(), &userInfo{User: "noprimary"})
+	id, err := mfs.resolveIdentity(ctx)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "primary GID")
+	assert.Equal(t, uint32(0), id.UID)
+	assert.Equal(t, uint32(0), id.GID)
+
+	_, err = mfs.OpenFile(ctx, "/f", os.O_CREATE|os.O_WRONLY, 0644)
+	assert.Error(t, err)
 }
 
 func TestMultiuserFileSystem_BasicOperations(t *testing.T) {

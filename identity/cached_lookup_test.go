@@ -318,3 +318,58 @@ func TestCachedLookup_SecondaryCache(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, int64(2), mock.secondaryCalls.Load(), "expected negative cache hit for secondary")
 }
+
+func TestCachedLookup_PrimaryGidForUser(t *testing.T) {
+	mock := &mockStrategy{
+		userMap: map[string]*UserInfo{
+			"alice":    {UID: 1500, GID: 1600, Username: "alice"},
+			"rootgrp":  {UID: 1501, GID: 0, Username: "rootgrp"},
+			"wheelgrp": {UID: 1502, GID: 10, Username: "wheelgrp"},
+		},
+		gidMap: map[string]uint32{},
+	}
+	cached := NewCachedLookup(mock) // default minID = 1000
+
+	t.Run("ReturnsAccountGID", func(t *testing.T) {
+		gid, err := cached.PrimaryGidForUser("alice")
+		require.NoError(t, err)
+		assert.Equal(t, uint32(1600), gid)
+	})
+
+	t.Run("SharesUserCacheWithUidForUser", func(t *testing.T) {
+		before := mock.userCalls.Load()
+		uid, err := cached.UidForUser("alice")
+		require.NoError(t, err)
+		assert.Equal(t, uint32(1500), uid)
+		assert.Equal(t, before, mock.userCalls.Load(), "UID and primary GID should come from one cached record")
+	})
+
+	for _, name := range []string{"rootgrp", "wheelgrp"} {
+		t.Run("BelowMinIDRejected_"+name, func(t *testing.T) {
+			// The UID is acceptable; only the primary GID is below the threshold.
+			_, err := cached.UidForUser(name)
+			require.NoError(t, err)
+
+			gid, err := cached.PrimaryGidForUser(name)
+			require.Error(t, err)
+			assert.Equal(t, uint32(0), gid)
+			var belowMin *ErrBelowMinID
+			require.ErrorAs(t, err, &belowMin)
+			assert.Equal(t, name, belowMin.Name)
+			assert.Equal(t, uint32(1000), belowMin.MinID)
+		})
+	}
+
+	t.Run("UnknownUser", func(t *testing.T) {
+		_, err := cached.PrimaryGidForUser("nonexistent")
+		require.Error(t, err)
+		var notFound *ErrUserNotFound
+		assert.ErrorAs(t, err, &notFound)
+	})
+
+	t.Run("ZeroMinIDAllowsRootGroup", func(t *testing.T) {
+		gid, err := NewCachedLookup(mock, WithMinID(0)).PrimaryGidForUser("rootgrp")
+		require.NoError(t, err)
+		assert.Equal(t, uint32(0), gid)
+	})
+}

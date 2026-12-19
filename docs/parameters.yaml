@@ -1613,7 +1613,8 @@ components: ["origin"]
 name: Origin.MultiuserMinID
 description: |+
   The minimum UID/GID the multiuser origin will switch to when performing filesystem operations on behalf of a user.
-  Any resolved user or group ID below this threshold is rejected, preventing accidental operations as root or other system accounts.
+  Filesystem operations run as the mapped user's UID and primary GID from the system user database; groups named in the token do not select the group.
+  A user whose UID or primary GID is below this threshold is denied, and supplementary groups below it are dropped, preventing accidental operations as root or other system accounts.
   Set to 0 to disable the guard entirely (not recommended).
 type: int
 default: 1000

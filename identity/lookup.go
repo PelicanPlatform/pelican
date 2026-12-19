@@ -62,8 +62,12 @@ type Lookup interface {
 	// UidForUser returns the UID for the given username.
 	UidForUser(username string) (uint32, error)
 
-	// GidForGroup returns the GID for the given group name.
-	GidForGroup(groupname string) (uint32, error)
+	// PrimaryGidForUser returns the primary GID recorded in the user's
+	// account entry (the passwd GID field), filtered by the configured
+	// minimum threshold.  This is the only GID a consumer should run
+	// file operations under: group names from a token belong to the
+	// token's issuer and must not select a local group.
+	PrimaryGidForUser(username string) (uint32, error)
 
 	// SecondaryGidsForUser returns the secondary GIDs for the given
 	// username, filtered to exclude any GID below the configured
