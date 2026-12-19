@@ -42,6 +42,8 @@ import (
 	"github.com/pkg/errors"
 	"github.com/spf13/afero"
 	"golang.org/x/net/webdav"
+
+	"github.com/pelicanplatform/pelican/utils"
 )
 
 // FS adapts a Store to afero.Fs.
@@ -135,7 +137,7 @@ func (fs *FS) Open(name string) (afero.File, error) {
 // new version and swap it in at Close.  O_APPEND is refused rather than
 // silently truncating, since there is no way to honor it.
 func (fs *FS) OpenFile(name string, flag int, _ os.FileMode) (afero.File, error) {
-	writing := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_APPEND) != 0
+	writing := isWrite(flag)
 
 	if !writing {
 		// Try the object first.  Opening a file is the common case by a wide
@@ -181,7 +183,7 @@ func (fs *FS) OpenFile(name string, flag int, _ os.FileMode) (afero.File, error)
 // arrives, so a wrong or absent hint costs nothing but the buffering it would
 // have avoided.
 func (fs *FS) OpenFileSized(name string, flag int, perm os.FileMode, size int64) (afero.File, error) {
-	writing := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_APPEND) != 0
+	writing := isWrite(flag)
 	if !writing || size < 0 {
 		return fs.OpenFile(name, flag, perm)
 	}
@@ -650,4 +652,14 @@ func baseName(name string) string {
 	}
 	_, base := splitPath(cleaned)
 	return base
+}
+
+// isWrite reports whether an open builds a new version of the object.
+//
+// O_RDWR alone does not: WebDAV opens a file that way to change its
+// properties, and treating it as a write installed an empty version over the
+// object when the handle closed.  O_APPEND is counted so that OpenFile can
+// refuse it.
+func isWrite(flag int) bool {
+	return utils.OpenReplacesObject(flag) || flag&os.O_APPEND != 0
 }

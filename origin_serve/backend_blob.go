@@ -297,7 +297,8 @@ func (fs *blobFileSystem) OpenFile(ctx context.Context, name string, flag int, _
 
 	// Write mode — open a streaming writer immediately so permission
 	// or connectivity errors surface now, not on the first Write call.
-	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0 {
+	// O_RDWR alone is not a write: see utils.OpenReplacesObject.
+	if utils.OpenReplacesObject(flag) {
 		wf, err := newBlobWriteFile(ctx, fs.bucket, key, name)
 		if err != nil {
 			return nil, err
