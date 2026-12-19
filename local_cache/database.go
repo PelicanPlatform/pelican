@@ -326,18 +326,7 @@ func OpenCacheDBReadOnly(baseDir string) (*CacheDB, error) {
 	// one: without the original salt no stored hash can be recomputed, so a
 	// fresh salt would make every object in the database unfindable while
 	// looking like success -- and writing it would be a modification besides.
-	err = db.View(func(txn *badger.Txn) error {
-		item, err := txn.Get([]byte(KeySalt))
-		if err != nil {
-			return err
-		}
-		return item.Value(func(val []byte) error {
-			salt := make([]byte, len(val))
-			copy(salt, val)
-			cdb.setSalt(salt)
-			return nil
-		})
-	})
+	salt, err := cdb.loadSalt()
 	if err != nil {
 		db.Close()
 		if errors.Is(err, badger.ErrKeyNotFound) {
@@ -346,6 +335,7 @@ func OpenCacheDBReadOnly(baseDir string) (*CacheDB, error) {
 		}
 		return nil, errors.Wrap(err, "failed to load hash salt")
 	}
+	cdb.setSalt(salt)
 
 	log.Debugf("Cache database opened for introspection at %s", dbPath)
 	return cdb, nil
@@ -362,10 +352,7 @@ func OpenCacheDBReadOnly(baseDir string) (*CacheDB, error) {
 // one thing the operator needs to know: the cache server is running, and the
 // same information is available from it.
 func explainDirectoryLock(baseDir string, err error) error {
-	if err == nil {
-		return nil
-	}
-	if !strings.Contains(err.Error(), "Another process is using this Badger database") {
+	if !isDirectoryLocked(err) {
 		return nil
 	}
 	return errors.Wrapf(err,
@@ -375,6 +362,12 @@ func explainDirectoryLock(baseDir string, err error) error {
 			"-- drop --offline if you passed it, and otherwise the running cache could not "+
 			"be found automatically, which usually means its address file is unreadable",
 		baseDir)
+}
+
+// isDirectoryLocked recognizes BadgerDB's directory-lock failure by its text,
+// which is all there is to recognize it by; see explainDirectoryLock.
+func isDirectoryLocked(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "Another process is using this Badger database")
 }
 
 // StartGC starts the background garbage collection goroutine.
@@ -410,18 +403,7 @@ func (cdb *CacheDB) GetEncryptionManager() *EncryptionManager {
 // loadOrCreateSalt reads the hash salt from the DB, or generates a new
 // random salt and persists it if none exists yet.
 func (cdb *CacheDB) loadOrCreateSalt() ([]byte, error) {
-	var salt []byte
-	err := cdb.db.View(func(txn *badger.Txn) error {
-		item, err := txn.Get([]byte(KeySalt))
-		if err != nil {
-			return err
-		}
-		return item.Value(func(val []byte) error {
-			salt = make([]byte, len(val))
-			copy(salt, val)
-			return nil
-		})
-	})
+	salt, err := cdb.loadSalt()
 	if err == nil {
 		return salt, nil
 	}
@@ -440,6 +422,23 @@ func (cdb *CacheDB) loadOrCreateSalt() ([]byte, error) {
 		return nil, errors.Wrap(err, "failed to persist hash salt")
 	}
 	return salt, nil
+}
+
+// loadSalt reads the hash salt from the DB; it fails with
+// badger.ErrKeyNotFound if there is none.
+func (cdb *CacheDB) loadSalt() ([]byte, error) {
+	var salt []byte
+	err := cdb.db.View(func(txn *badger.Txn) error {
+		item, err := txn.Get([]byte(KeySalt))
+		if err != nil {
+			return err
+		}
+		return item.Value(func(val []byte) error {
+			salt = append([]byte(nil), val...)
+			return nil
+		})
+	})
+	return salt, err
 }
 
 // Salt returns the per-database random salt used for hashing.
@@ -574,9 +573,9 @@ func (cdb *CacheDB) EnsureStoreMode(mode StoreMode) error {
 //     mirrors how EnsureStoreMode adopts an unmarked database as a cache.
 //   - Version equals CurrentSchemaVersion.  Nothing to do.
 //   - Version is older.  Handed to migrateSchema, and re-stamped once that
-//     succeeds.  No release has ever written a version below the current one,
-//     so today this only happens to a hand-edited or damaged marker, and
-//     migrateSchema — having no migration to offer — refuses it.
+//     succeeds.  From then on an older binary refuses the database;
+//     DowngradeSchema is the way back.  migrateSchema refuses a version no
+//     release ever wrote, which only a hand-edited or damaged marker holds.
 //   - Version is newer.  Refused: this binary would read the records with the
 //     wrong rules, which is precisely the corruption versioning exists to
 //     prevent.
@@ -682,36 +681,43 @@ func formatSchemaVersion(v SchemaVersion) []byte {
 // migrateSchema brings a database written under schema version `from` up to
 // CurrentSchemaVersion.  Its caller re-stamps the marker once it returns.
 //
-// There is exactly one schema version today, so no database Pelican ever wrote
-// reaches this function and it has nothing to do but refuse; it is the seam a
-// future version hooks into.  Refusing rather than shrugging is the point of
-// the default: whoever bumps CurrentSchemaVersion without teaching this
-// function about the step gets a loud, specific failure instead of a binary
-// that reads old records under new rules.
+// It goes one version at a time, so that a database several versions behind is
+// carried through every step in between and no step needs to know where the
+// database started.  A step with no case is refused, rather than shrugged off:
+// whoever bumps CurrentSchemaVersion without teaching this function about the
+// step gets a loud, specific failure instead of a binary that reads old records
+// under new rules.
 //
-// A migration to version N is expected to rewrite, in place, every record
-// whose layout changed between N-1 and N — and to be idempotent, since a crash
+// The step to version N is expected to rewrite, in place, every record whose
+// layout changed between N-1 and N — and to be idempotent, since a crash
 // part-way through leaves the old stamp in place and the migration runs again
-// on the next open.  Handle each version step separately (`for v := from; v <
-// CurrentSchemaVersion; v++`) so that a database several versions behind is
-// carried forward one step at a time rather than needing a bespoke path per
-// starting point.
+// on the next open.  DowngradeSchema is the way back, and whoever adds a step
+// has to decide what it does about that step too.
 //
 // A migration too large for one BadgerDB transaction should not be forced into
 // this txn: give it a method on CacheDB that batches its own writes, call that
 // from ensureSchemaVersion before the stamping transaction, and leave this
 // function for the cheap in-place cases.
 func migrateSchema(txn *badger.Txn, from SchemaVersion) error {
-	if from == 1 {
-		// 1 -> 2 rewrites nothing: the tiering layout only adds key prefixes (up:,
-		// ps:) that a version-1 database simply has none of, and the new
-		// DiskMapping.Backend field decodes as BackendPosix when absent, which
-		// is what every mapping written under version 1 is.  Stamping the new
-		// version is the whole migration; see CurrentSchemaVersion for why the
-		// stamp matters even so.
-		return nil
+	// No step has had anything to rewrite so far: stamping the new version is
+	// the whole migration.  See CurrentSchemaVersion for why the stamp matters
+	// even so.
+	for v := from; v < CurrentSchemaVersion; v++ {
+		switch v {
+		case 1:
+			// 1 -> 2 only adds key prefixes (up:, ps:) that a version-1
+			// database has none of, and the DiskMapping.Backend field, which
+			// decodes as BackendPosix when absent -- what every mapping
+			// written under version 1 is.
+		case 2:
+			// 2 -> 3 only adds a key prefix (tp:), the optional
+			// CacheMetadata.ColdCopy field, and a new state for an object
+			// that has one; a version-2 database has no such object.
+		default:
+			return errors.Errorf("no migration is available from schema version %d", v)
+		}
 	}
-	return errors.Errorf("no migration is available from schema version %d", from)
+	return nil
 }
 
 // txnIsEmptyApartFromHeader reports whether the database holds no records

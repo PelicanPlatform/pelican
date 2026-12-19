@@ -179,7 +179,15 @@ const (
 	// every tiered object's metadata with it.  Refusing the database is the
 	// mechanism that turns a silent, unrecoverable data loss into a
 	// startup error telling the operator to upgrade again.
-	CurrentSchemaVersion SchemaVersion = 2
+	//
+	// Version 3 added promotion from cold tiering targets: the tp: prefix,
+	// CacheMetadata.ColdCopy, and objects that are Completed although some of
+	// their blocks are only in that cold copy.  Nothing needs rewriting to
+	// read it here either, but a version-2 binary would fail reads of such an
+	// object at its first missing block, and lose the record of a cold copy --
+	// with the room it is charged for -- whenever it rewrote the object's
+	// record.  DowngradeSchema takes a database back to version 2.
+	CurrentSchemaVersion SchemaVersion = 3
 )
 
 // Prefixes reserved by the pstore origin backend (see docs/pstore-design.md).

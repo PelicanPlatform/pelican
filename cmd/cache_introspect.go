@@ -259,8 +259,14 @@ func initIntrospectConfig() error {
 //
 // which is where the BadgerDB "db" subdirectory lives.
 func getCacheDir() (string, error) {
-	if introspectCacheDir != "" {
-		return introspectCacheDir, nil
+	return resolveCacheDir(introspectCacheDir)
+}
+
+// resolveCacheDir is getCacheDir with the directory given on the command line,
+// if any, passed in.
+func resolveCacheDir(override string) (string, error) {
+	if override != "" {
+		return override, nil
 	}
 
 	if err := initIntrospectConfig(); err != nil {

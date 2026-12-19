@@ -1,5 +1,6 @@
 export default {
     "digest": "pelican-server origin pstore digest",
+    "downgrade-schema": "pelican-server origin pstore downgrade-schema",
     "du": "pelican-server origin pstore du",
     "export": "pelican-server origin pstore export",
     "fsck": "pelican-server origin pstore fsck",

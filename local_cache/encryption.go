@@ -78,15 +78,40 @@ func NewEncryptionManager(baseDir string) (*EncryptionManager, error) {
 	if err := em.loadOrCreateMasterKey(); err != nil {
 		return nil, errors.Wrap(err, "failed to initialize encryption manager")
 	}
+	if err := em.deriveWrapKey(); err != nil {
+		return nil, err
+	}
+	return em, nil
+}
 
-	// Derive the DEK-wrapping key so nothing uses masterKey directly.
+// loadEncryptionManager is NewEncryptionManager for a directory that must
+// already have a master key: it fails if there is none, or none that the issuer
+// keys can decrypt, where NewEncryptionManager replaces it.  Everything written
+// under a replaced key is lost.
+func loadEncryptionManager(baseDir string) (*EncryptionManager, error) {
+	em := &EncryptionManager{baseDir: baseDir}
+	data, err := os.ReadFile(filepath.Join(baseDir, masterKeyFileName))
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to read the master key")
+	}
+	if em.masterKey, err = em.decryptMasterKey(data); err != nil {
+		return nil, errors.Wrap(err, "failed to decrypt the master key with this server's issuer keys")
+	}
+	if err := em.deriveWrapKey(); err != nil {
+		return nil, err
+	}
+	return em, nil
+}
+
+// deriveWrapKey derives the DEK-wrapping key, so that nothing uses masterKey
+// directly.
+func (em *EncryptionManager) deriveWrapKey() error {
 	hkdfReader := hkdf.New(sha256.New, em.masterKey, nil, []byte("pelican-cache-dek-wrapping"))
 	em.dekWrapKey = make([]byte, KeySize)
 	if _, err := io.ReadFull(hkdfReader, em.dekWrapKey); err != nil {
-		return nil, errors.Wrap(err, "failed to derive DEK wrapping key")
+		return errors.Wrap(err, "failed to derive DEK wrapping key")
 	}
-
-	return em, nil
+	return nil
 }
 
 // loadOrCreateMasterKey loads the master key from disk or creates a new one

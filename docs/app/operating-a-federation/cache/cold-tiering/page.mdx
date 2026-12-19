@@ -52,6 +52,35 @@ Size the cold targets well above local storage: a target that fills up with them
 
 A copy on a cold target that is found changed or missing is dropped; the object stays on local storage, and anything missing from it is fetched from the origin.
 
+## Downgrading
+
+Once this version of Pelican has opened a V2 Cache's database, with or without cold targets, an older version refuses to start on it and names the schema version it supports.
+If that is schema version 2, you can go back to the older version without losing the cache:
+
+1. Stop the Cache.
+1. With the newer version still installed, and the Cache's usual configuration, run:
+
+   ```bash copy
+   pelican-server cache downgrade-schema --to 2
+   ```
+
+   In a container deployment, run it in a container of the newer image with the Cache's configuration, keys, and storage mounted.
+1. Change every entry of `Cache.TieringTargets` that has `Cold: true`, since the older version refuses to start while it is set.
+   Remove `Cold: true`, and the older version uses the target as an ordinary tiering target: it moves complete objects there, including those already cached, and redirects clients to them.
+   If you do not want that, remove the whole entry instead; the objects that were on that target are then fetched again from the origin.
+1. Install and start the older version.
+
+Cached objects stay cached, on local storage and on the cold targets.
+Objects that were only partly copied back from a cold target are on that target again, as they were before they were read.
+Copies that cold targets kept of objects now on local storage are no longer used; they take room on the targets until the older version deletes them.
+The command prints how many objects each of these affected, and how much room the unused copies take.
+
+The command does not contact the tiering targets.
+If it is interrupted, run it again, or start the newer version again instead.
+If it reports that the database is in use, the Cache is still running.
+
+Pelican 26.0 supports only schema version 1, and the command cannot take a database back to that.
+
 ## Monitoring
 
 Cold targets report the same tiering metrics as other targets, along with:

@@ -19,6 +19,7 @@
 package local_cache
 
 import (
+	"fmt"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -324,12 +325,37 @@ func TestSchemaVersionReadOnlyPath(t *testing.T) {
 	})
 }
 
-// TestSchemaVersionOlderWithoutMigration pins the behavior of the migration
-// seam.  No Pelican has ever written a version below CurrentSchemaVersion, so
-// a marker claiming one cannot be honored: there is no migration to run and
-// interpreting the records under today's rules is the very thing versioning
-// exists to prevent.  The refusal names the version, so whoever adds schema
-// version 2 sees immediately where the migration belongs (migrateSchema).
+// TestSchemaVersionMigratesOlder checks that a database at each version an
+// earlier release wrote is brought up to the current one with its records as
+// they were.
+func TestSchemaVersionMigratesOlder(t *testing.T) {
+	for from := SchemaVersion(1); from < CurrentSchemaVersion; from++ {
+		t.Run(fmt.Sprintf("From%d", from), func(t *testing.T) {
+			InitIssuerKeyForTests(t)
+			dir := t.TempDir()
+			db, err := NewCacheDB(t.Context(), dir)
+			require.NoError(t, err)
+			writeSampleObject(t, db)
+			setRawKey(t, db, KeySchemaVersion, formatSchemaVersion(from))
+			require.NoError(t, db.Close())
+			want := dumpRaw(t, dir)
+
+			reopened, err := NewCacheDB(t.Context(), dir)
+			require.NoError(t, err)
+			requireSchemaVersion(t, reopened, CurrentSchemaVersion)
+			require.NoError(t, reopened.Close())
+			want[KeySchemaVersion] = string(formatSchemaVersion(CurrentSchemaVersion))
+			assert.Equal(t, want, dumpRaw(t, dir))
+		})
+	}
+}
+
+// TestSchemaVersionOlderWithoutMigration checks a marker that names an older
+// version no Pelican ever wrote.  It cannot be honored: there is no migration
+// to run, and interpreting the records under today's rules is the very thing
+// versioning exists to prevent.  The refusal names the version, so whoever
+// bumps the version without adding a step to migrateSchema sees where one
+// belongs.
 func TestSchemaVersionOlderWithoutMigration(t *testing.T) {
 	InitIssuerKeyForTests(t)
 	ctx := t.Context()
