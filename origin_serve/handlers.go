@@ -162,6 +162,10 @@ func (mrw *metricsResponseWriter) WriteString(s string) (int, error) {
 	return n, err
 }
 
+// Unwrap lets http.ResponseController, and sendInterim, reach the underlying
+// writer.
+func (mrw *metricsResponseWriter) Unwrap() http.ResponseWriter { return mrw.ResponseWriter }
+
 // metricsRequestReader wraps http.Request.Body to track bytes read
 type metricsRequestReader struct {
 	reader    io.ReadCloser
@@ -1286,6 +1290,10 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 			// method that is not marked as reading only metadata, and
 			// serveObjectGet turns that into a 409.
 			modifiedReq = modifiedReq.WithContext(contextWithObjectHeaders(modifiedReq.Context(), c.Writer.Header()))
+			var ok bool
+			if modifiedReq, ok = checkRecallHeader(c, modifiedReq, path.Join(federationPrefix, newPath)); !ok {
+				return
+			}
 			// For GET requests, add ETag header based on file metadata
 			handleGetWithETag(c, handler, modifiedReq, relPath, backend, exportPrefixMap[federationPrefix])
 		} else if c.Request.Method == http.MethodPut {

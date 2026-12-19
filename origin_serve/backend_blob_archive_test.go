@@ -27,6 +27,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -75,6 +76,8 @@ type fakeGlacier struct {
 
 	mu      sync.Mutex
 	objects map[string]*fakeS3Object
+	// restores lists the keys asked to be restored.
+	restores []string
 }
 
 func newFakeGlacier(t *testing.T, bucket string) (*fakeGlacier, *httptest.Server) {
@@ -97,7 +100,29 @@ func (f *fakeGlacier) get(key string) (*fakeS3Object, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	o, ok := f.objects[key]
-	return o, ok
+	if !ok {
+		return nil, false
+	}
+	snapshot := *o
+	return &snapshot, true
+}
+
+func (f *fakeGlacier) restored() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.restores)
+}
+
+// finishRestore brings an object online, if its restore has been asked for.
+func (f *fakeGlacier) finishRestore(key string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	o := f.objects[key]
+	if o.restore == "" {
+		return false
+	}
+	o.restore = restoredHeader
+	return true
 }
 
 func s3Error(w http.ResponseWriter, status int, code, msg string) {
@@ -125,6 +150,17 @@ func (f *fakeGlacier) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch r.Method {
+	case http.MethodPost:
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		o, ok := f.objects[key]
+		if _, restore := r.URL.Query()["restore"]; !restore || !ok {
+			s3Error(w, http.StatusNotFound, "NoSuchKey", "no such key")
+			return
+		}
+		o.restore = `ongoing-request="true"`
+		f.restores = append(f.restores, key)
+		w.WriteHeader(http.StatusAccepted)
 	case http.MethodPut:
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -345,7 +381,7 @@ func TestArchiveNearlineGetIsRefused(t *testing.T) {
 			assert.Equal(t, "application/problem+json", rec.Header().Get("Content-Type"))
 			assert.Equal(t, "nearline", rec.Header().Get(archive.LocalityHeader))
 
-			var problem problemDetails
+			var problem archive.Problem
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &problem), rec.Body.String())
 			assert.Equal(t, archive.ProblemNearline, problem.Type)
 			assert.Equal(t, http.StatusConflict, problem.Status)

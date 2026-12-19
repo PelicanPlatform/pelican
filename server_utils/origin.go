@@ -104,6 +104,11 @@ type (
 		MaxPinnedObjectsPerIdentity int64 `json:"maxPinnedObjectsPerIdentity,omitempty" mapstructure:"maxpinnedobjectsperidentity" yaml:"MaxPinnedObjectsPerIdentity"`
 		// MaxPinnedBytes caps the bytes pinned by all identities together.
 		MaxPinnedBytes ByteSize `json:"maxPinnedBytes,omitempty" mapstructure:"maxpinnedbytes" yaml:"MaxPinnedBytes"`
+		// MaxRecallWait caps how long a GET may be held open while its
+		// object is recalled.
+		MaxRecallWait time.Duration `json:"maxRecallWait,omitempty" mapstructure:"maxrecallwait" yaml:"MaxRecallWait"`
+		// DisableRecallOnRead ignores a GET's request to recall its object.
+		DisableRecallOnRead bool `json:"disableRecallOnRead,omitempty" mapstructure:"disablerecallonread" yaml:"DisableRecallOnRead"`
 		// Hints are passed to the backend with every recall, beneath any
 		// the request supplies.
 		Hints map[string]string `json:"hints,omitempty" mapstructure:"hints" yaml:"Hints"`
