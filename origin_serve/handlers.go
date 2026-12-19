@@ -980,7 +980,11 @@ func InitializeHandlers(ctx context.Context, exports []server_utils.OriginExport
 			socketPath := param.Origin_StoragePluginSocket.GetString()
 			if argv := param.Origin_StoragePluginCommand.GetStringSlice(); len(argv) > 0 {
 				if storagePluginSupervisor == nil {
-					sup, supErr := startPluginSupervisor(ctx, argv)
+					runAs, userErr := pluginRunAs()
+					if userErr != nil {
+						return fmt.Errorf("failed to start the storage plugin for %s: %w", export.FederationPrefix, userErr)
+					}
+					sup, supErr := startPluginSupervisor(ctx, argv, runAs)
 					if supErr != nil {
 						return fmt.Errorf("failed to start the storage plugin for %s: %w", export.FederationPrefix, supErr)
 					}

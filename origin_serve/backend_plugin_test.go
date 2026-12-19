@@ -233,19 +233,31 @@ type fakeStorage struct {
 	mu        sync.Mutex
 	signature string
 	ranges    []string
+	leaked    []string // client request headers that reached the storage
+}
+
+// clientHeaders are headers of the client's request that must never reach a
+// delegation's target.
+var clientHeaders = []string{"Authorization", "X-Pelican-JobId", "X-Pelican-Timeout"}
+
+func leakedHeaders(h http.Header) []string {
+	var out []string
+	for _, k := range clientHeaders {
+		if h.Get(k) != "" {
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 func (s *fakeStorage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	sig := s.signature
 	s.ranges = append(s.ranges, r.Header.Get("Range"))
+	s.leaked = append(s.leaked, leakedHeaders(r.Header)...)
 	s.mu.Unlock()
 	if r.Header.Get("X-Signature") != sig {
 		http.Error(w, "bad signature", http.StatusForbidden)
-		return
-	}
-	if r.Header.Get("Authorization") != "" || r.Header.Get("X-Pelican-JobId") != "" {
-		http.Error(w, "client request headers leaked to the storage", http.StatusBadRequest)
 		return
 	}
 	http.ServeContent(w, r, "obj", time.Time{}, strings.NewReader(s.content))
@@ -288,7 +300,9 @@ func (f *delegatingFS) DelegateRead(_ context.Context, name string) (*storage_pl
 
 func TestPluginBackendDelegatedRead(t *testing.T) {
 	skipPluginTestsOnWindows(t)
-	const content = "bytes from the storage service"
+	// Longer than rewindLimit, so a seek back to an early offset after
+	// reading it all goes upstream again rather than to the kept start.
+	content := strings.Repeat("bytes from the storage service; ", 20)
 
 	storage := &fakeStorage{content: content, signature: "v1"}
 	storageSrv := httptest.NewTLSServer(storage)
@@ -309,7 +323,9 @@ func TestPluginBackendDelegatedRead(t *testing.T) {
 	})
 	require.NoError(t, b.CheckAvailability())
 
-	ctx := context.Background()
+	// The client's request carried Pelican headers, which the origin
+	// forwards to the plugin but must not send to the storage.
+	ctx := server_utils.WithPelicanHeaders(context.Background(), &server_utils.PelicanHeaders{JobId: "job-7", Timeout: "30s"})
 	f, err := b.FileSystem().OpenFile(ctx, "/obj", os.O_RDONLY, 0)
 	require.NoError(t, err)
 	defer f.Close()
@@ -333,6 +349,10 @@ func TestPluginBackendDelegatedRead(t *testing.T) {
 	assert.Equal(t, content[3:], readFrom(3))
 	assert.EqualValues(t, 2, plugin.calls.Load())
 	assert.Equal(t, []string{"bytes=6-", "bytes=0-", "bytes=3-", "bytes=3-"}, storage.seenRanges())
+
+	storage.mu.Lock()
+	defer storage.mu.Unlock()
+	assert.Empty(t, storage.leaked, "nothing from the client's request reaches the storage")
 }
 
 func TestPluginBackendDelegationNotRetriedForever(t *testing.T) {

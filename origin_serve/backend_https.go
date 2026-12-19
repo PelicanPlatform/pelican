@@ -679,6 +679,18 @@ type httpsReadFile struct {
 	offset int64         // logical cursor position
 	body   io.ReadCloser // current upstream body (nil until first Read after Seek)
 
+	// bodyPos is the object offset of body's next byte.  Seek moves only
+	// offset; Read reconciles the two, so a seek that is undone before the
+	// next Read (http.ServeContent seeks to the end to learn the size, then
+	// back) costs nothing.
+	bodyPos int64
+	// head holds the first bytes of a body opened at offset 0, up to
+	// rewindLimit.  http.ServeContent reads the first 512 bytes to guess a
+	// content type and then seeks back to 0; serving that re-read from
+	// head keeps it from costing a second upstream request, or, for a
+	// stream a plugin passed, a second run of whatever produces it.
+	head []byte
+
 	// delegated is the plugin's answer to the last read of this file that
 	// it delegated, reused for later ranges; see pluginReader.
 	delegated *storage_plugin.DelegatedRead
@@ -689,7 +701,22 @@ type httpsReadFile struct {
 	local *os.File
 }
 
+// rewindLimit is how much of the start of an object a read keeps for a
+// rewind: the 512 bytes http.ServeContent sniffs.
+const rewindLimit = 512
+
 func (f *httpsReadFile) Read(p []byte) (int, error) {
+	if f.body != nil && f.offset != f.bodyPos {
+		if f.offset < f.bodyPos && f.bodyPos == int64(len(f.head)) {
+			// A seek back into the kept start of the body.
+			n := copy(p, f.head[f.offset:f.bodyPos])
+			f.offset += int64(n)
+			return n, nil
+		}
+		// Anywhere else needs a fresh Range GET at the new offset.
+		f.body.Close()
+		f.body = nil
+	}
 	for {
 		if f.local == nil && f.body == nil {
 			var body io.ReadCloser
@@ -704,6 +731,8 @@ func (f *httpsReadFile) Read(p []byte) (int, error) {
 				return 0, err
 			}
 			f.body = body
+			f.bodyPos = f.offset
+			f.head = f.head[:0]
 		}
 		if f.local != nil {
 			n, err := f.local.ReadAt(p, f.offset)
@@ -711,7 +740,12 @@ func (f *httpsReadFile) Read(p []byte) (int, error) {
 			return n, err
 		}
 		n, err := f.body.Read(p)
+		if f.bodyPos == int64(len(f.head)) && len(f.head) < rewindLimit {
+			// Still within the start of a body opened at offset 0.
+			f.head = append(f.head, p[:min(n, rewindLimit-len(f.head))]...)
+		}
 		f.offset += int64(n)
+		f.bodyPos = f.offset
 		if !errors.Is(err, errChunkEnd) {
 			return n, err
 		}
@@ -771,14 +805,7 @@ func (f *httpsReadFile) Seek(offset int64, whence int) (int64, error) {
 	if newOff < 0 {
 		return 0, fmt.Errorf("httpsReadFile.Seek: negative position %d", newOff)
 	}
-	// If the position changed, discard the existing body so the next Read
-	// opens a fresh Range GET at the new offset.
-	if newOff != f.offset || f.body == nil {
-		if f.body != nil {
-			f.body.Close()
-			f.body = nil
-		}
-	}
+	// The next Read decides whether the open body can still serve newOff.
 	f.offset = newOff
 	return newOff, nil
 }

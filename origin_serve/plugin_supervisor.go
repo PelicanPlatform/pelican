@@ -34,6 +34,8 @@ import (
 
 	log "github.com/sirupsen/logrus"
 
+	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/storage_plugin"
 )
 
@@ -60,6 +62,7 @@ const (
 // races a stale socket file.
 type pluginSupervisor struct {
 	argv       []string
+	runAs      *pluginUser
 	dir        string
 	socketPath string
 	listener   *net.UnixListener
@@ -72,9 +75,21 @@ type pluginSupervisor struct {
 	done   chan struct{}
 }
 
+// pluginUser is the account a plugin runs as when the origin starts as root
+// and will drop its privileges.
+type pluginUser struct {
+	uid, gid int
+}
+
 // startPluginSupervisor creates the plugin's socket and starts the plugin.
 // The plugin runs until ctx ends or Stop is called.
-func startPluginSupervisor(ctx context.Context, argv []string) (*pluginSupervisor, error) {
+//
+// When runAs is set, every plugin process runs as that user, and the socket
+// and its directory belong to it.  The origin starts plugins while it is
+// still root, before it drops privileges; without this the first plugin
+// would run as root, and the origin, once unprivileged, could no longer
+// reach a socket in a directory only root may enter.
+func startPluginSupervisor(ctx context.Context, argv []string, runAs *pluginUser) (*pluginSupervisor, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return nil, errors.New("no storage plugin command given")
 	}
@@ -98,10 +113,20 @@ func startPluginSupervisor(ctx context.Context, argv []string) (*pluginSuperviso
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("failed to create the storage plugin's socket: %w", err)
 	}
+	if runAs != nil {
+		for _, p := range []string{dir, socketPath} {
+			if err := os.Lchown(p, runAs.uid, runAs.gid); err != nil {
+				_ = listener.Close()
+				_ = os.RemoveAll(dir)
+				return nil, fmt.Errorf("failed to give the storage plugin's socket to its user: %w", err)
+			}
+		}
+	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	s := &pluginSupervisor{
 		argv:       append([]string(nil), argv...),
+		runAs:      runAs,
 		dir:        dir,
 		socketPath: socketPath,
 		listener:   listener,
@@ -111,6 +136,33 @@ func startPluginSupervisor(ctx context.Context, argv []string) (*pluginSuperviso
 	}
 	go s.run(ctx)
 	return s, nil
+}
+
+// pluginRunAs returns the user plugins must run as: the one the origin will
+// drop its privileges to, or nil when it keeps the user it started as.
+func pluginRunAs() (*pluginUser, error) {
+	if !config.IsRootExecution() || !param.Server_DropPrivileges.GetBool() {
+		return nil, nil
+	}
+	u, err := config.GetPelicanUser()
+	if err != nil {
+		return nil, fmt.Errorf("cannot find the user to run the storage plugin as: %w", err)
+	}
+	if u.Uid <= 0 || u.Gid <= 0 {
+		return nil, fmt.Errorf("refusing to run the storage plugin as user %q (uid %d, gid %d)", u.Username, u.Uid, u.Gid)
+	}
+	return &pluginUser{uid: u.Uid, gid: u.Gid}, nil
+}
+
+// StoragePluginStopper returns a function that stops the storage plugin the
+// origin started, and waits for it to exit and its socket to be removed; or
+// nil when the origin runs no plugin.  The launcher calls it on shutdown, so
+// the server does not exit while the plugin is still stopping.
+func StoragePluginStopper() func() {
+	if storagePluginSupervisor == nil {
+		return nil
+	}
+	return storagePluginSupervisor.Stop
 }
 
 // SocketPath is where the origin connects to the plugin.
@@ -196,6 +248,7 @@ func (s *pluginSupervisor) runOnce(ctx context.Context) error {
 	cmd.Env = append(os.Environ(), storage_plugin.ListenFDEnv+"=3")
 	cmd.Stdout = &pluginLogWriter{stream: "stdout"}
 	cmd.Stderr = &pluginLogWriter{stream: "stderr"}
+	cmd.SysProcAttr = pluginSysProcAttr(s.runAs)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = pluginStopGrace
 

@@ -324,6 +324,15 @@ func OriginServeFinish(ctx context.Context, egrp *errgroup.Group, engine *gin.En
 		if err := origin_serve.InitializeHandlers(ctx, originExports); err != nil {
 			return errors.Wrap(err, "failed to initialize origin_serve handlers")
 		}
+		if stop := origin_serve.StoragePluginStopper(); stop != nil {
+			// Shut down only once the plugin has exited, or been killed
+			// after its grace period, and its socket is gone.
+			egrp.Go(func() error {
+				<-ctx.Done()
+				stop()
+				return nil
+			})
+		}
 
 		// For Globus v2, activate backends with tokens from the Globus init
 		if storageType == string(server_structs.OriginStorageGlobusv2) {
