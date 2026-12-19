@@ -1,0 +1,240 @@
+# Origin Storage Plugin Design
+
+## 1. Overview
+
+A storage plugin lets an origin serve data from a storage system that Pelican has no backend for, without that backend's code living in Pelican. The plugin is a separate program that speaks HTTP/1.1 WebDAV on a Unix socket. The origin does everything it does for any other native ("v2") backend: authorization, the federation's view of the namespace, rate limiting, metrics, transfer records and TLS to clients. It then forwards each request it has allowed to the plugin.
+
+The motivating case is a one-off storage service, reached through its own custom HTTPS API, whose lifetime is uncertain. Merging a backend for it into Pelican would commit the project to maintaining code that few sites use and that may soon be dead. A plugin keeps that code with the site that needs it.
+
+### 1.1 Goals
+
+- An external program can back an origin's exports, with no Pelican change per storage system.
+- The protocol is one that plugin authors already know and can test by hand: `curl --unix-socket` works against a plugin.
+- A plugin written in Go is a few dozen lines, and its filesystem code ports into Pelican mechanically if the backend later earns a place there.
+- Bulk data does not have to cross the plugin. For storage reached over HTTPS, the origin can fetch the bytes itself (§6), so a plugin costs no more copies than the `httpsv2` backend.
+- The origin manages the plugin's process when asked: starting, restarting after a crash, and stopping on shutdown.
+
+### 1.2 Non-goals
+
+- A stable ABI for in-process plugins. Go plugins (`-buildmode=plugin`) tie a plugin to the exact toolchain and dependency versions of the origin binary, and a crash in one takes the origin with it.
+- Letting a plugin make authorization decisions. The origin authorizes before forwarding; the plugin trusts the origin.
+- Running on Windows with an origin-managed plugin (§5.5).
+
+## 2. Architecture
+
+```
+client ──TLS──▶ origin ──HTTP/1.1 over Unix socket──▶ plugin ──(its own protocol)──▶ storage
+                  │                                                                      ▲
+                  └──────────── delegated reads: HTTPS range GETs (§6) ──────────────────┘
+```
+
+The origin's `plugin` storage type is the `httpsv2` backend's filesystem pointed at a Unix socket instead of a URL, plus three changes:
+
+1. The transport dials the plugin's socket.
+1. Checksums pass through: a client's `Want-Digest` on HEAD is forwarded and the plugin's `Digest` values returned (§4.4).
+1. A plugin may answer a read with a *delegation* instead of the bytes (§6).
+
+All of an origin's exports go to one plugin. An export's `StoragePrefix` names a directory in the plugin's namespace, so one plugin can back several exports, and the plugin sees paths such as `/data/run7/file` for an export with `StoragePrefix: /data`.
+
+## 3. Configuration
+
+```yaml
+Origin:
+  StorageType: plugin
+  # Either have the origin run the plugin...
+  StoragePluginCommand: ["/usr/libexec/pelican/my-storage-plugin", "--config", "/etc/my-storage.yaml"]
+  # ...or connect to one run by something else (systemd, a container sidecar):
+  # StoragePluginSocket: /run/my-storage-plugin/plugin.sock
+  Exports:
+    - FederationPrefix: /my/namespace
+      StoragePrefix: /data
+      Capabilities: ["PublicReads", "Writes", "Listings", "DirectReads"]
+```
+
+Exactly one of `Origin.StoragePluginCommand` and `Origin.StoragePluginSocket` must be set. The choice between them is about who supervises the process; the protocol is the same.
+
+## 4. Protocol
+
+### 4.1 Transport
+
+HTTP/1.1 over a Unix stream socket. The origin uses the placeholder host `storage-plugin` in request URLs; a plugin should ignore the `Host` header. The origin keeps a pool of idle connections and opens several concurrently, so a plugin must handle concurrent requests and keep-alive.
+
+### 4.2 Methods
+
+A plugin is a WebDAV server. Before serving its first request, the origin sends `OPTIONS /`, repeating it on each later request until one gets an answer. If the answer's `DAV` header is set or its `Allow` header lists `PROPFIND`, the origin uses WebDAV; otherwise it falls back to plain HTTP, where listings, `MKCOL` and `MOVE` are unavailable.
+
+| Method               | Used for                                           | Notes                                                                        |
+| -------------------- | -------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `PROPFIND` (depth 0) | stat, and the first step of every open             | Must report size, modification time and, if available, `getetag`.            |
+| `PROPFIND` (depth 1) | directory listings                                 |                                                                              |
+| `GET`                | reads                                              | Always carries `Range: bytes=N-`. Answer `206`, or `200` only when `N` is 0. |
+| `HEAD`               | checksums (§4.4); stat in plain-HTTP mode          |                                                                              |
+| `PUT`                | writes                                             | The body is streamed; it is chunked unless the client declared a length.     |
+| `MKCOL`              | creating missing parent directories before a `PUT` | `405` for an existing collection is tolerated.                               |
+| `DELETE`, `MOVE`     | delete, rename                                     |                                                                              |
+
+A Go plugin built on `storage_plugin.NewHandler` gets all of this from `golang.org/x/net/webdav` by implementing `webdav.FileSystem`.
+
+### 4.3 What the plugin is told about a request
+
+The origin forwards `X-Pelican-JobId` and `X-Pelican-Timeout` when the client sent them (see `docs/pelican-http-headers.md`). It does not forward the client's token or identity. A plugin that needs a per-user identity is future work (§9).
+
+### 4.4 Checksums
+
+When a client sends `HEAD` with `Want-Digest`, the origin forwards that header to the plugin and returns the plugin's `Digest` values (RFC 3230, for example `md5=<base64>`) to the client. A plugin returns digests only for the algorithms it can supply cheaply, and none at all if it has none; the origin then omits the `Digest` header. In Go, implementing `storage_plugin.Digester` is enough.
+
+### 4.5 Read delegation
+
+On every read `GET`, the origin adds `X-Pelican-Delegate-Accept: 1`. A plugin may then answer with a pointer to the bytes instead of the bytes:
+
+```http
+HTTP/1.1 200 OK
+X-Pelican-Delegate: 1
+Content-Type: application/json
+Cache-Control: no-store
+
+{"url": "https://storage.example/objects/abc123?sig=…",
+ "header": {"X-Api-Key": "…"},
+ "expires": "2026-12-19T15:04:05Z"}
+```
+
+| Field     | Meaning                                                                                           |
+| --------- | ------------------------------------------------------------------------------------------------- |
+| `url`     | Absolute `https` URL to `GET`. Required.                                                          |
+| `header`  | Headers to send with the `GET`, such as a credential or signature. May not set `Range` or `Host`. |
+| `expires` | Optional. After this time the origin asks the plugin again instead of reusing the delegation.     |
+
+The origin then `GET`s `url` itself with `header` and its own `Range: bytes=N-`, and streams the response to the client. The target must therefore serve any byte range of the object, answering `206` (or `200` for a range starting at 0).
+
+Rules the origin follows:
+
+- **Reuse.** A delegation is kept on the open file and reused for every later range the client reads through it, until 5 seconds before `expires`. One client download costs one plugin round trip, however many ranges it reads.
+- **Refresh.** If the target answers `401`, `403`, `404` or `410` to a reused delegation, the origin asks the plugin for a fresh one, once. A fresh delegation that fails is an error; there is no loop.
+- **Isolation.** Nothing from the client's request reaches the target: not its token, not the `X-Pelican-*` headers. The target sees only what the plugin put in the delegation.
+- **Transport security.** `url` must be `https`, and the origin refuses redirects to anything else. The origin verifies the target's certificate with the same trust store it uses for its other outbound connections.
+- **Opt-in per request.** A plugin may delegate some objects and stream others, for example objects its storage cannot serve by range. A request without `X-Pelican-Delegate-Accept` must always get the bytes, so a plugin stays testable with plain `curl`.
+
+Writes are not delegated yet (§9).
+
+## 5. Process lifecycle
+
+### 5.1 The socket belongs to the origin
+
+When the origin runs the plugin, it creates the listening socket itself, in a fresh directory that only the origin's user can enter. It passes a copy to each plugin process as file descriptor 3 and sets `STORAGE_PLUGIN_LISTEN_FD=3` in the plugin's environment; `storage_plugin.Listener()` turns that into a `net.Listener`. The variable deliberately avoids the `PELICAN_` prefix, which Pelican reads as configuration.
+
+Because the origin's copy of the socket stays open across plugin restarts:
+
+- a request that arrives while the plugin is restarting waits in the socket's backlog for the next process instead of failing;
+- no restart ever finds a stale socket file in its way;
+- the plugin cannot get the socket's location or permissions wrong.
+
+### 5.2 Restarts
+
+A plugin that exits is restarted after a delay that starts at 1 second and doubles with each quick exit, up to 30 seconds; a run that lasts a minute resets it. While no plugin process is running, the origin answers requests with `503` and the reason (for example, the last exit status) instead of letting them wait.
+
+### 5.3 Shutdown
+
+When the origin shuts down it sends the plugin `SIGTERM` and kills it 10 seconds later if it has not exited. An origin that crashes cannot do that, so a plugin must also exit when its parent goes away; `storage_plugin.Serve` does this by watching its parent process ID.
+
+### 5.4 Logs
+
+Each line a plugin writes to standard output or standard error goes into the origin's log at `info` level, tagged `storage_plugin=stdout` or `storage_plugin=stderr`.
+
+### 5.5 Windows
+
+A child process on Windows cannot inherit a listening socket this way, so `Origin.StoragePluginCommand` is rejected there. `Origin.StoragePluginSocket` works wherever Go supports Unix sockets.
+
+## 6. Data path and copies
+
+Streaming through a plugin costs copies that a native backend does not. For a storage service reached over HTTPS, each block of a read is handled like this:
+
+| Step                                 | Streamed through plugin | Delegated |
+| ------------------------------------ | ----------------------- | --------- |
+| Storage TLS → user space (decrypt)   | plugin                  | origin    |
+| Plugin → socket (copy into kernel)   | yes                     | —         |
+| Socket → origin (copy out of kernel) | yes                     | —         |
+| Origin → client (encrypt)            | origin                  | origin    |
+| Context switches per block           | origin, plugin          | origin    |
+
+Delegation removes both copies through the socket and the plugin's whole share of the work, leaving exactly the data path of the `httpsv2` backend. With TLS on both legs implemented in user space, the remaining decrypt and encrypt passes are as few as the data can take: no handoff between processes can avoid them without kernel TLS (§8.3).
+
+## 7. Writing a plugin in Go
+
+```go
+package main
+
+import (
+	"context"
+	"log"
+	"os/signal"
+	"syscall"
+
+	"github.com/pelicanplatform/pelican/storage_plugin"
+)
+
+type myFS struct{ /* client for the storage API */ }
+
+// webdav.FileSystem: Mkdir, OpenFile, RemoveAll, Rename, Stat.
+// Optionally storage_plugin.Digester and storage_plugin.ReadDelegator.
+
+func (fs *myFS) DelegateRead(ctx context.Context, name string) (*storage_plugin.DelegatedRead, error) {
+	url, key, err := fs.signedObjectURL(ctx, name)
+	if err != nil {
+		return nil, err // wrap os.ErrNotExist for a 404
+	}
+	return &storage_plugin.DelegatedRead{URL: url, Header: map[string]string{"X-Api-Key": key}}, nil
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+	if err := storage_plugin.Serve(ctx, &myFS{}); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+`storage_plugin` depends on nothing else in Pelican, so a plugin does not pull in the server's configuration machinery. A plugin in another language implements §4 directly; any WebDAV server library will do.
+
+## 8. Alternatives considered
+
+### 8.1 The GAHP protocol
+
+HTCondor's GAHP is a line-oriented ASCII protocol for driving helper processes, and `golang-gahp` implements it in Go. It was rejected:
+
+- GAHP supplies framing and argument escaping, but no file operations: we would still have to define stat, list, open, read and write, so we would be designing a protocol either way.
+- Its value in HTCondor comes from an installed base: the gridmanager already speaks it, and many GAHPs exist. Pelican has neither, and no existing GAHP dialect deals in files.
+- Its asynchronous mode (request IDs, then polling with `RESULTS`) suits long-running job operations. Serving a file needs seekable reads and streaming writes, which HTTP `Range` and `PUT` already provide.
+- It carries no binary data, so file contents would need a second channel.
+
+### 8.2 gRPC (for example HashiCorp's `go-plugin`)
+
+This would add a service definition to maintain and require plugins to use a gRPC stack. WebDAV over HTTP already has a specification, a client in Pelican (`httpsv2`), a server in Go's extended library and debugging tools everyone has.
+
+### 8.3 Handing the client's connection to the plugin
+
+The plugin would write the response straight to the client's socket and hand it back afterwards. This does not work with the origin's HTTP server:
+
+- The client connection is TLS, and its keys and record sequence numbers live in the origin's `crypto/tls` state, which the plugin cannot use. Kernel TLS could share them, but Go does not expose that state, and syncing it back afterwards is not possible.
+- The origin negotiates HTTP/2, which interleaves many requests on one connection.
+- Go's HTTP server can give up a connection but cannot take one back.
+- Rate limiting, byte accounting and transfer records sit on the origin's write path and would be bypassed.
+
+It would also save little: the origin has to encrypt every byte regardless, and that costs more than the copy it would avoid.
+
+### 8.4 Passing a file descriptor from the plugin to the origin
+
+The reverse direction, in the style of nginx's `X-Accel-Redirect`, does work: a plugin whose data is in local files could answer a read with an open file descriptor (passed with `SCM_RIGHTS`), and the origin would serve it with `pread`. It is deferred rather than rejected, because it only helps storage that is local to the origin's host, which is not the motivating case. It fits alongside delegation as another per-request answer to the same `GET`. One detail is worth recording now: the descriptor must arrive on a connection that carries only that request (`Connection: close`), because Go's HTTP client can return a connection to its pool before the caller sees the response, so a descriptor queued on a pooled connection could be matched to the wrong request.
+
+## 9. Future work
+
+- **Write delegation.** A plugin answering a `PUT` with an upload target, so writes also skip the socket. Many custom APIs upload in several parts, so this probably needs a richer answer than a single URL.
+- **File descriptor passing** for local storage (§8.4).
+- **Client identity.** Forwarding the authenticated user, for plugins that map users to storage accounts.
+- **Capacity.** Letting a plugin report free space, so the origin can refuse a `PUT` that will not fit before streaming it.
+- **Health.** A plugin-defined health check, beyond "the process is running and answers `OPTIONS`".
+
+## 10. Changes outside the plugin backend
+
+- The `httpsv2` backend's read path now treats a `200` answer to a `Range: bytes=N-` request with `N > 0` as an error. It used to accept it, and served the object from its start at the wrong offset.
+- The `httpsv2` backend probes its upstream with `OPTIONS` on every request. The plugin backend probes until it gets an answer and then keeps the result; the `httpsv2` behavior is unchanged here.
