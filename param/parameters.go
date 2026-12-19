@@ -487,6 +487,8 @@ var runtimeConfigurableMap = map[string]bool{
 	"Origin.SelfTest": false,
 	"Origin.SelfTestInterval": false,
 	"Origin.SelfTestMaxAge": false,
+	"Origin.StoragePluginCommand": false,
+	"Origin.StoragePluginSocket": false,
 	"Origin.StoragePrefix": false,
 	"Origin.StorageType": false,
 	"Origin.SupportedChecksumTypes": false,
@@ -813,6 +815,7 @@ var stringAccessors = map[string]func(*Config) string{
 	"Origin.ScitokensNameMapFile": func(c *Config) string { return c.Origin.ScitokensNameMapFile },
 	"Origin.ScitokensUnauthenticatedUser": func(c *Config) string { return c.Origin.ScitokensUnauthenticatedUser },
 	"Origin.ScitokensUsernameClaim": func(c *Config) string { return c.Origin.ScitokensUsernameClaim },
+	"Origin.StoragePluginSocket": func(c *Config) string { return c.Origin.StoragePluginSocket },
 	"Origin.StoragePrefix": func(c *Config) string { return c.Origin.StoragePrefix },
 	"Origin.StorageType": func(c *Config) string { return c.Origin.StorageType },
 	"Origin.TokenAudience": func(c *Config) string { return c.Origin.TokenAudience },
@@ -922,6 +925,7 @@ var stringSliceAccessors = map[string]func(*Config) []string{
 	"Origin.SSH.AuthMethods": func(c *Config) []string { return c.Origin.SSH.AuthMethods },
 	"Origin.SSH.RemotePelicanBinaryOverrides": func(c *Config) []string { return c.Origin.SSH.RemotePelicanBinaryOverrides },
 	"Origin.ScitokensRestrictedPaths": func(c *Config) []string { return c.Origin.ScitokensRestrictedPaths },
+	"Origin.StoragePluginCommand": func(c *Config) []string { return c.Origin.StoragePluginCommand },
 	"Origin.SupportedChecksumTypes": func(c *Config) []string { return c.Origin.SupportedChecksumTypes },
 	"Registry.AdminUsers": func(c *Config) []string { return c.Registry.AdminUsers },
 	"Server.AdminGroups": func(c *Config) []string { return c.Server.AdminGroups },
@@ -1826,6 +1830,8 @@ var allParameterNames = []string{
 	"Origin.SelfTest",
 	"Origin.SelfTestInterval",
 	"Origin.SelfTestMaxAge",
+	"Origin.StoragePluginCommand",
+	"Origin.StoragePluginSocket",
 	"Origin.StoragePrefix",
 	"Origin.StorageType",
 	"Origin.SupportedChecksumTypes",
@@ -2125,6 +2131,7 @@ var (
 	Origin_ScitokensNameMapFile = StringParam{"Origin.ScitokensNameMapFile"}
 	Origin_ScitokensUnauthenticatedUser = StringParam{"Origin.ScitokensUnauthenticatedUser"}
 	Origin_ScitokensUsernameClaim = StringParam{"Origin.ScitokensUsernameClaim"}
+	Origin_StoragePluginSocket = StringParam{"Origin.StoragePluginSocket"}
 	Origin_StoragePrefix = StringParam{"Origin.StoragePrefix"}
 	Origin_StorageType = StringParam{"Origin.StorageType"}
 	Origin_TokenAudience = StringParam{"Origin.TokenAudience"}
@@ -2206,6 +2213,7 @@ var (
 	Origin_SSH_AuthMethods = StringSliceParam{"Origin.SSH.AuthMethods"}
 	Origin_SSH_RemotePelicanBinaryOverrides = StringSliceParam{"Origin.SSH.RemotePelicanBinaryOverrides"}
 	Origin_ScitokensRestrictedPaths = StringSliceParam{"Origin.ScitokensRestrictedPaths"}
+	Origin_StoragePluginCommand = StringSliceParam{"Origin.StoragePluginCommand"}
 	Origin_SupportedChecksumTypes = StringSliceParam{"Origin.SupportedChecksumTypes"}
 	Registry_AdminUsers = StringSliceParam{"Registry.AdminUsers"}
 	Server_AdminGroups = StringSliceParam{"Server.AdminGroups"}
@@ -2694,6 +2702,7 @@ func init() {
 		"Origin.ScitokensNameMapFile": Origin_ScitokensNameMapFile,
 		"Origin.ScitokensUnauthenticatedUser": Origin_ScitokensUnauthenticatedUser,
 		"Origin.ScitokensUsernameClaim": Origin_ScitokensUsernameClaim,
+		"Origin.StoragePluginSocket": Origin_StoragePluginSocket,
 		"Origin.StoragePrefix": Origin_StoragePrefix,
 		"Origin.StorageType": Origin_StorageType,
 		"Origin.TokenAudience": Origin_TokenAudience,
@@ -2772,6 +2781,7 @@ func init() {
 		"Origin.SSH.AuthMethods": Origin_SSH_AuthMethods,
 		"Origin.SSH.RemotePelicanBinaryOverrides": Origin_SSH_RemotePelicanBinaryOverrides,
 		"Origin.ScitokensRestrictedPaths": Origin_ScitokensRestrictedPaths,
+		"Origin.StoragePluginCommand": Origin_StoragePluginCommand,
 		"Origin.SupportedChecksumTypes": Origin_SupportedChecksumTypes,
 		"Registry.AdminUsers": Registry_AdminUsers,
 		"Server.AdminGroups": Server_AdminGroups,

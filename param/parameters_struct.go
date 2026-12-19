@@ -458,6 +458,8 @@ type Config struct {
 		SelfTest bool `mapstructure:"selftest" yaml:"SelfTest"`
 		SelfTestInterval time.Duration `mapstructure:"selftestinterval" yaml:"SelfTestInterval"`
 		SelfTestMaxAge time.Duration `mapstructure:"selftestmaxage" yaml:"SelfTestMaxAge"`
+		StoragePluginCommand []string `mapstructure:"storageplugincommand" yaml:"StoragePluginCommand"`
+		StoragePluginSocket string `mapstructure:"storagepluginsocket" yaml:"StoragePluginSocket"`
 		StoragePrefix string `mapstructure:"storageprefix" yaml:"StoragePrefix"`
 		StorageType string `mapstructure:"storagetype" yaml:"StorageType"`
 		SupportedChecksumTypes []string `mapstructure:"supportedchecksumtypes" yaml:"SupportedChecksumTypes"`
@@ -1063,6 +1065,8 @@ type configWithType struct {
 		SelfTest struct { Type string; Value bool }
 		SelfTestInterval struct { Type string; Value time.Duration }
 		SelfTestMaxAge struct { Type string; Value time.Duration }
+		StoragePluginCommand struct { Type string; Value []string }
+		StoragePluginSocket struct { Type string; Value string }
 		StoragePrefix struct { Type string; Value string }
 		StorageType struct { Type string; Value string }
 		SupportedChecksumTypes struct { Type string; Value []string }

@@ -53,6 +53,7 @@ const (
 	OriginStorageHTTPSv2  OriginStorageType = "httpsv2"  // Native HTTPS/WebDAV backend (no XRootD)
 	OriginStorageGlobusv2 OriginStorageType = "globusv2" // Native Globus backend (no XRootD)
 	OriginStoragePStore   OriginStorageType = "pstore"   // Pelican store: encrypted block store on local disk (no XRootD)
+	OriginStoragePlugin   OriginStorageType = "plugin"   // Out-of-process storage plugin on a Unix socket (no XRootD)
 	OriginStorageXRoot    OriginStorageType = "xroot"    // Not meant to be extensible, but facilitates legacy OSDF --> Pelican transition
 )
 
@@ -102,7 +103,8 @@ func (t OriginStorageType) IsPosixLike() bool {
 // added here rather than duplicating the list of storage-type comparisons.
 func (t OriginStorageType) UsesXRootD() bool {
 	switch t {
-	case OriginStoragePosixv2, OriginStorageSSH, OriginStorageS3v2, OriginStorageHTTPSv2, OriginStorageGlobusv2, OriginStoragePStore:
+	case OriginStoragePosixv2, OriginStorageSSH, OriginStorageS3v2, OriginStorageHTTPSv2, OriginStorageGlobusv2, OriginStoragePStore,
+		OriginStoragePlugin:
 		return false
 	default:
 		return true
@@ -134,8 +136,10 @@ func ParseOriginStorageType(storageType string) (ost OriginStorageType, err erro
 		ost = OriginStorageGlobusv2
 	case string(OriginStoragePStore):
 		ost = OriginStoragePStore
+	case string(OriginStoragePlugin):
+		ost = OriginStoragePlugin
 	default:
-		err = errors.Wrapf(ErrUnknownOriginStorageType, "storage type %s (known types are posix, posixv2, ssh, s3, s3v2, https, httpsv2, globus, globusv2, pstore, and xroot)", storageType)
+		err = errors.Wrapf(ErrUnknownOriginStorageType, "storage type %s (known types are posix, posixv2, ssh, s3, s3v2, https, httpsv2, globus, globusv2, pstore, plugin, and xroot)", storageType)
 	}
 	return
 }
