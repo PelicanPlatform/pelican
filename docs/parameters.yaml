@@ -2165,7 +2165,7 @@ description: |+
 
   The origin starts the plugin, restarts it if it exits, and stops it on shutdown.
   Exactly one of Origin.StoragePluginCommand and Origin.StoragePluginSocket must be set for a "plugin" origin.
-  See docs/storage-plugin-design.md for how to write a plugin.
+  See https://docs.pelicanplatform.org/federating-your-data/plugin-backend for how to set one up.
 type: stringSlice
 default: none
 components: ["origin"]
@@ -2178,6 +2178,7 @@ description: |+
   Anyone who can connect to the socket can read and write the plugin's storage, so restrict it to the user the origin
   runs as.
   Exactly one of Origin.StoragePluginCommand and Origin.StoragePluginSocket must be set for a "plugin" origin.
+  See https://docs.pelicanplatform.org/federating-your-data/plugin-backend for how to set one up.
 type: filename
 default: none
 components: ["origin"]
