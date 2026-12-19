@@ -8,7 +8,8 @@ This page walks through setup and activation end-to-end, with extra operational 
 
 ## Current Behavior and Limitations
 
-- The Globus backend currently supports exporting one collection per Origin process.
+- The Globus backend currently supports one collection per Origin process.
+  You can export several paths within that collection, each under its own federation prefix; see [Export Several Paths](#export-several-paths).
 - The full object operation suite is supported, including reads, writes, and listings (subject to your configured namespace capabilities).
 
 ## Prerequisites
@@ -22,7 +23,7 @@ Before configuring Pelican, ensure you have:
 ### Collection UUID
 
 Each Globus Collection has a UUID shown on its Collection overview page.
-You will use this value `Origin.GlobusCollectionID` for single-export config.
+You will use this value as the `GlobusCollectionID` of each export.
 
 This can be found by going to the "File Manager - Collection Search" tab in the Globus web UI (https://app.globus.org/file-manager/collections), searching for your collection, and going to the collection overview by clicking on the three dots to the right:
 
@@ -61,7 +62,7 @@ Then:
 
 ## 2. Configure Pelican for Globus
 
-Set `Origin.StorageType: "globus"` and configure one export with your collection details.
+Set `Origin.StorageType: "globus"` and configure an export with your collection details.
 
 ```yaml filename="pelican.yaml" copy
 Origin:
@@ -83,6 +84,36 @@ Notes:
 - The `StoragePrefix` field must match the path in Globus that you wish to expose via Pelican. For example, setting the field to `"/"` exposes the root of the collection, whereas setting it to `"/foo/bar"` limits access to that directory subpath.
 - `GlobusCollectionName` is an arbitrary, human-readable label shown in the Pelican Web UI for this export.
 - `GlobusCollectionName` does not need to match the confidential client application name from step 1.
+
+### Export Several Paths
+
+To give different parts of a collection their own federation prefix, for example to set different capabilities on each, add an export for each path:
+
+```yaml filename="pelican.yaml" copy
+Origin:
+  StorageType: "globus"
+  GlobusClientIDFile: "/path/to/globus-client-uuid"
+  GlobusClientSecretFile: "/path/to/globus-client-secret"
+
+  Exports:
+    - StoragePrefix: "/public-data"
+      FederationPrefix: "/globus/public"
+      GlobusCollectionID: "66429a34-0a52-47b7-8699-d10804a1b75b"
+      GlobusCollectionName: "CHTC Projects"
+      Capabilities: ["PublicReads", "DirectReads", "Listings"]
+    - StoragePrefix: "/lab-data"
+      FederationPrefix: "/globus/lab"
+      GlobusCollectionID: "66429a34-0a52-47b7-8699-d10804a1b75b"
+      GlobusCollectionName: "CHTC Projects"
+      Capabilities: ["Reads", "Writes", "Listings"]
+```
+
+Every export must use the same `GlobusCollectionID`; the Origin does not start otherwise.
+You activate the collection once, for all of its exports.
+
+On bare metal installations, more than one export requires a version of `xrootd-s3-http` later than `v0.6.10`.
+Older versions start normally but serve only the last export.
+Check the installed version with `rpm -q xrootd-s3-http`.
 
 ## 3. Start the Origin and Activate the Collection
 

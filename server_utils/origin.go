@@ -488,11 +488,15 @@ func (b *BaseOrigin) validateExports(o Origin) (err error) {
 		return errors.New("no exports configured")
 	}
 
-	// The XRootD Globus backend currently generates a single backend stanza.
-	// Rejecting multiple exports here avoids silently configuring only the
-	// first export in the list.
-	if o.Type(o) == server_structs.OriginStorageGlobus && len(b.Exports) > 1 {
-		return errors.Errorf("globus backend does not yet support multiple exports, but %d were provided", len(b.Exports))
+	// An XRootD-backed Globus origin represents a single collection, though it may
+	// export several paths within it.
+	if o.Type(o) == server_structs.OriginStorageGlobus {
+		for _, e := range b.Exports[1:] {
+			if e.GlobusCollectionID != b.Exports[0].GlobusCollectionID {
+				return errors.Errorf("all exports of a globus origin must use the same GlobusCollectionID, but '%s' uses '%s' and '%s' uses '%s'",
+					b.Exports[0].FederationPrefix, b.Exports[0].GlobusCollectionID, e.FederationPrefix, e.GlobusCollectionID)
+			}
+		}
 	}
 
 	if err = handleIssuersIfNeeded(b.Exports); err != nil {

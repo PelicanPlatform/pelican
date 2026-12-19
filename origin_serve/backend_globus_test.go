@@ -20,6 +20,7 @@ package origin_serve
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -195,9 +196,9 @@ func TestGetGlobusBackends_WithEntries(t *testing.T) {
 	gb1 := NewGlobusBackend(GlobusBackendConfig{CollectionID: "c1", HTTPSServer: "https://g1.data.globus.org"})
 	gb2 := NewGlobusBackend(GlobusBackendConfig{CollectionID: "c2", HTTPSServer: "https://g2.data.globus.org"})
 
-	globusBackends = map[string]*globusBackend{
-		"c1": gb1,
-		"c2": gb2,
+	globusBackends = map[string]globusBackendGroup{
+		"c1": {gb1},
+		"c2": {gb2},
 	}
 
 	result := GetGlobusBackends()
@@ -212,4 +213,23 @@ func TestGetGlobusBackends_WithEntries(t *testing.T) {
 
 func TestGlobusBackend_ImplementsActivator(t *testing.T) {
 	var _ GlobusBackendActivator = (*globusBackend)(nil)
+	var _ GlobusBackendActivator = globusBackendGroup(nil)
+}
+
+// Activating a collection must activate every export that is served from it.
+func TestGlobusBackendGroup_ActivatesEveryExport(t *testing.T) {
+	first := NewGlobusBackend(GlobusBackendConfig{CollectionID: "c1", StoragePrefix: "/a"})
+	second := NewGlobusBackend(GlobusBackendConfig{CollectionID: "c1", StoragePrefix: "/b"})
+	group := globusBackendGroup{first, second}
+	assert.False(t, group.IsActivated())
+
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	tok := &oauth2.Token{AccessToken: "token", Expiry: time.Now().Add(time.Hour)}
+	group.Activate(tok, tok, srv.URL, nil)
+
+	assert.True(t, group.IsActivated())
+	assert.NoError(t, first.CheckAvailability())
+	assert.NoError(t, second.CheckAvailability())
+	assert.NoError(t, group.RefreshTokens())
 }

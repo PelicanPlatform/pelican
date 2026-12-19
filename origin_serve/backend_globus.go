@@ -20,6 +20,7 @@ package origin_serve
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -205,6 +206,34 @@ func (b *globusBackend) RefreshTokens() error {
 	}
 
 	return nil
+}
+
+// globusBackendGroup is the backends serving the exports of one collection.
+// A collection is activated once, for all of its exports.
+type globusBackendGroup []*globusBackend
+
+func (g globusBackendGroup) Activate(collectionToken, transferToken *oauth2.Token, httpsServer string, oauth2Cfg *oauth2.Config) {
+	for _, b := range g {
+		b.Activate(collectionToken, transferToken, httpsServer, oauth2Cfg)
+	}
+}
+
+func (g globusBackendGroup) RefreshTokens() error {
+	var errs []error
+	for _, b := range g {
+		errs = append(errs, b.RefreshTokens())
+	}
+	return errors.Join(errs...)
+}
+
+// IsActivated returns whether every export of the collection has been activated.
+func (g globusBackendGroup) IsActivated() bool {
+	for _, b := range g {
+		if !b.IsActivated() {
+			return false
+		}
+	}
+	return len(g) > 0
 }
 
 // ---------------------------------------------------------------------------
