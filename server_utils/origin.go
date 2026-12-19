@@ -26,6 +26,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -76,7 +77,19 @@ type (
 		// Metadata holds per-export overrides for the object-commit publisher.
 		// When unset, the origin-wide Origin.Metadata.* settings apply.
 		Metadata *OriginExportMetadata `json:"metadata,omitempty" mapstructure:"metadata" yaml:"Metadata"`
+
+		// Archive, when set, declares that the export's storage holds objects
+		// whose data may be nearline: present, but needing to be recalled
+		// from an archive tier before it can be read.
+		Archive *OriginExportArchive `json:"archive,omitempty" mapstructure:"archive" yaml:"Archive"`
 	}
+
+	// OriginExportArchive configures an export backed by archival storage.
+	//
+	// It has no settings yet; its presence turns on locality reporting.  The
+	// staging API described in docs/archival-storage-design.md adds its
+	// settings here.
+	OriginExportArchive struct{}
 
 	// OriginExportMetadata is the per-export override block for Origin.Metadata.*
 	// settings that are namespace-scoped. Concurrency / rate-limit / batcher
@@ -524,6 +537,10 @@ func (b *BaseOrigin) validateExports(o Origin) (err error) {
 			return
 		}
 
+		if err = validateArchive(e, o.Type(o)); err != nil {
+			return
+		}
+
 		// Auto-enable the Copies capability for exports that support Writes,
 		// unless the administrator has explicitly disabled this behavior.
 		if e.Capabilities.Writes && !e.Capabilities.Copies && !param.Origin_DisableCopies.GetBool() {
@@ -858,4 +875,24 @@ func NamespaceAdsFromExports(exports []OriginExport) ([]server_structs.Namespace
 		})
 	}
 	return nsAds, nil
+}
+
+// archiveStorageTypes are the storage types that can serve an export with an
+// Archive block: those whose backend can tell an online object from a
+// nearline one.
+var archiveStorageTypes = []server_structs.OriginStorageType{
+	server_structs.OriginStorageS3v2,
+}
+
+// validateArchive rejects an Archive block on an export whose storage cannot
+// report where an object's data is.  Silently ignoring the block would leave
+// an administrator believing nearline objects were being reported when they
+// were not.
+func validateArchive(e *OriginExport, storageType server_structs.OriginStorageType) error {
+	if e.Archive == nil || slices.Contains(archiveStorageTypes, storageType) {
+		return nil
+	}
+	return errors.Wrapf(ErrInvalidOriginConfig,
+		"export %s has an Archive block, but storage type %q does not support archival storage (supported: %v)",
+		e.FederationPrefix, storageType, archiveStorageTypes)
 }

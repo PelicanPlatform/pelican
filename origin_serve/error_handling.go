@@ -28,6 +28,8 @@ import (
 
 	log "github.com/sirupsen/logrus"
 
+	"github.com/pelicanplatform/pelican/archive"
+	"github.com/pelicanplatform/pelican/blobstore"
 	"github.com/pelicanplatform/pelican/pstore"
 )
 
@@ -180,6 +182,10 @@ func statusForBackendError(err error, conditional bool) int {
 		// Both mean "this will work if you try again shortly", which is what
 		// 409 tells a client -- and is a great deal more useful than the 500
 		// an opaque index-transaction error would otherwise produce.
+		return http.StatusConflict
+	case errors.Is(err, archive.ErrNearline), blobstore.IsArchived(err):
+		// The object exists but its data must be recalled from archival
+		// storage before this can succeed, as when a COPY reads it.
 		return http.StatusConflict
 	case errors.Is(err, fs.ErrPermission):
 		// A path refused by the export's containment check, among others.

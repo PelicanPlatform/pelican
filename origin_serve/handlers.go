@@ -888,6 +888,7 @@ func InitializeHandlers(ctx context.Context, exports []server_utils.OriginExport
 					StoragePrefix: export.StoragePrefix,
 				}
 			}
+			blobOpts.ReportLocality = export.Archive != nil
 			blobBe, blobErr := newBlobBackend(blobOpts)
 			if blobErr != nil {
 				return fmt.Errorf("failed to create blob backend for %s: %w", export.FederationPrefix, blobErr)
@@ -1247,8 +1248,16 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 			// For HEAD requests, pass the modified request to the WebDAV
 			// handler (it needs the full URL so its Prefix stripping works
 			// correctly). newPath is used only for checksum lookup.
+			// The backend may record what it learns about the object, such
+			// as its locality, on the response.
+			modifiedReq = modifiedReq.WithContext(contextWithObjectHeaders(modifiedReq.Context(), c.Writer.Header()))
 			handleHeadWithChecksum(c, handler, modifiedReq, relPath, backend)
 		} else if c.Request.Method == http.MethodGet {
+			// A GET reads the object's data, so a backend must refuse to
+			// open an object whose data is not online rather than fail once
+			// the response is under way.
+			ctx := contextWithObjectDataRead(modifiedReq.Context())
+			modifiedReq = modifiedReq.WithContext(contextWithObjectHeaders(ctx, c.Writer.Header()))
 			// For GET requests, add ETag header based on file metadata
 			handleGetWithETag(c, handler, modifiedReq, relPath, backend, exportPrefixMap[federationPrefix])
 		} else if c.Request.Method == http.MethodPut {
@@ -1731,7 +1740,7 @@ func handleGetWithETag(c *gin.Context, handler *webdav.Handler, req *http.Reques
 	root, err := openLocalStorageRoot(backend, storagePrefix)
 	if err != nil {
 		log.Debugf("Not serving %s from a host-filesystem root: %v", relativePath, err)
-		handler.ServeHTTP(c.Writer, req)
+		serveObjectGet(c.Writer, handler, req)
 		return
 	}
 	defer root.Close()

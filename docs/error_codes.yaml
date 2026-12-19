@@ -192,6 +192,14 @@ description: >-
   If the client attempted to upload a file but the remote object already exists
   at the destination and overwrites are not enabled.
 retryable: false
+---
+type: Specification.FileNearline
+code: 5013
+clientExitCode: 8
+description: >-
+  If the client successfully contacted the server but the desired file's data is in archival
+  storage and must be staged before it can be downloaded.
+retryable: false
 
 ############################
 #     Transfer Errors      #
