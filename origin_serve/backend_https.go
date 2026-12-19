@@ -38,6 +38,7 @@ import (
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/local_cache"
 	"github.com/pelicanplatform/pelican/server_utils"
+	"github.com/pelicanplatform/pelican/storage_plugin"
 )
 
 // ---------------------------------------------------------------------------
@@ -174,6 +175,11 @@ type httpsFileSystem struct {
 	// enableAutoMkdir, when true, causes PUT operations to automatically
 	// create missing parent directories on the upstream server.
 	enableAutoMkdir bool
+
+	// delegation, when set, lets the upstream answer a read with a pointer
+	// to the bytes instead of the bytes themselves.  Only storage plugins
+	// use it; see backend_plugin.go.
+	delegation *readDelegation
 }
 
 // probeBackendMode issues an OPTIONS request against the upstream root and
@@ -191,17 +197,21 @@ func (fs *httpsFileSystem) probeBackendMode() error {
 	}
 	defer resp.Body.Close()
 
-	allow := resp.Header.Get("Allow")
-	dav := resp.Header.Get("DAV")
-
-	if strings.Contains(allow, "PROPFIND") || dav != "" {
-		fs.backendMode = BackendModeWebDAV
-		log.Infof("HTTPS backend at %s detected as WebDAV (Allow=%q, DAV=%q)", fs.serviceURL, allow, dav)
+	fs.backendMode = backendModeFromOptions(resp)
+	if fs.backendMode == BackendModeWebDAV {
+		log.Infof("HTTPS backend at %s detected as WebDAV (Allow=%q, DAV=%q)", fs.serviceURL, resp.Header.Get("Allow"), resp.Header.Get("DAV"))
 	} else {
-		fs.backendMode = BackendModeHTTP
-		log.Infof("HTTPS backend at %s detected as plain HTTP (Allow=%q)", fs.serviceURL, allow)
+		log.Infof("HTTPS backend at %s detected as plain HTTP (Allow=%q)", fs.serviceURL, resp.Header.Get("Allow"))
 	}
 	return nil
+}
+
+// backendModeFromOptions reads an OPTIONS response's Allow and DAV headers.
+func backendModeFromOptions(resp *http.Response) BackendMode {
+	if strings.Contains(resp.Header.Get("Allow"), "PROPFIND") || resp.Header.Get("DAV") != "" {
+		return BackendModeWebDAV
+	}
+	return BackendModeHTTP
 }
 
 // davPath constructs the path that the gowebdav client expects (relative to the
@@ -741,29 +751,61 @@ type httpsReadFile struct {
 
 	offset int64         // logical cursor position
 	body   io.ReadCloser // current upstream body (nil until first Read after Seek)
+
+	// delegated is the plugin's answer to the last read of this file that
+	// it delegated, reused for later ranges; see readDelegation.
+	delegated *storage_plugin.DelegatedRead
 }
 
 func (f *httpsReadFile) Read(p []byte) (int, error) {
 	if f.body == nil {
-		// Open a GET with a Range header starting at the current offset.
-		urlStr := f.fs.upstreamURL(f.name)
-		headers := map[string]string{
-			"Range": fmt.Sprintf("bytes=%d-", f.offset),
+		var body io.ReadCloser
+		var err error
+		if f.fs.delegation != nil {
+			body, err = f.fs.delegation.open(f)
+		} else {
+			body, err = f.openUpstream()
 		}
-		resp, err := f.fs.doRequest(f.ctx, http.MethodGet, urlStr, nil, headers)
 		if err != nil {
 			return 0, err
 		}
-		// Accept both 200 (server ignores Range) and 206 (partial content).
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-			resp.Body.Close()
-			return 0, fmt.Errorf("https range get failed with status %d", resp.StatusCode)
-		}
-		f.body = resp.Body
+		f.body = body
 	}
 	n, err := f.body.Read(p)
 	f.offset += int64(n)
 	return n, err
+}
+
+// openUpstream opens a GET with a Range header starting at the current
+// offset.
+func (f *httpsReadFile) openUpstream() (io.ReadCloser, error) {
+	resp, err := f.fs.doRequest(f.ctx, http.MethodGet, f.fs.upstreamURL(f.name), nil, map[string]string{
+		"Range": fmt.Sprintf("bytes=%d-", f.offset),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRangeResponse(resp, f.offset); err != nil {
+		resp.Body.Close()
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+// checkRangeResponse accepts a 206 for a "bytes=offset-" request, or a 200
+// when the request started at zero, where a server that ignores Range still
+// returns the right bytes.  A 200 for a later offset would hand back the
+// object from its start, so it is an error.
+func checkRangeResponse(resp *http.Response, offset int64) error {
+	switch {
+	case resp.StatusCode == http.StatusPartialContent:
+		return nil
+	case resp.StatusCode == http.StatusOK && offset == 0:
+		return nil
+	case resp.StatusCode == http.StatusOK:
+		return fmt.Errorf("upstream ignored the Range header for a read at offset %d", offset)
+	}
+	return fmt.Errorf("https range get failed with status %d", resp.StatusCode)
 }
 
 func (f *httpsReadFile) Seek(offset int64, whence int) (int64, error) {

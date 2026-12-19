@@ -64,6 +64,10 @@ var (
 	// globusBackends stores Globus v2 backends for token refresh management.
 	globusBackends map[string]*globusBackend
 
+	// storagePluginSupervisor runs the storage plugin of a "plugin" origin
+	// that starts its own; every export shares it.
+	storagePluginSupervisor *pluginSupervisor
+
 	// poscFilesystems holds the per-export POSC layer so it can be shut
 	// down via ResetHandlers in tests and via cancellation in production.
 	poscFilesystems map[string]*poscFileSystem
@@ -269,6 +273,10 @@ func ResetHandlers() {
 	copyEnabledPrefixes = nil
 	handlersRegistered = false
 	globusBackends = nil
+	if storagePluginSupervisor != nil {
+		storagePluginSupervisor.Stop()
+		storagePluginSupervisor = nil
+	}
 }
 
 // Up to this many tokens are looked at per request. XRootD's SciTokens plugin
@@ -721,6 +729,12 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 	copyEnabledPrefixes = make(map[string]bool)
 	globusBackends = make(map[string]*globusBackend)
 	poscFilesystems = make(map[string]*poscFileSystem)
+	// A plugin from an earlier initialization belongs to that origin's
+	// context, which may already have ended; start fresh.
+	if storagePluginSupervisor != nil {
+		storagePluginSupervisor.Stop()
+		storagePluginSupervisor = nil
+	}
 
 	// preMultiuserFs maps a federation prefix to the wrapped
 	// FileSystem captured *before* the multiuser layer wraps it. The
@@ -1015,6 +1029,28 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 				EnableAutoMkdir: true,
 			})
 			log.Infof("Initialized native HTTPS backend for %s (upstream: %s, token mode: %d)", export.FederationPrefix, httpServiceURL, tokenMode)
+
+		case server_structs.OriginStoragePlugin:
+			// Out-of-process storage plugin on a Unix socket.  All exports
+			// share one plugin, started here on the first export when the
+			// origin runs it.
+			socketPath := param.Origin_StoragePluginSocket.GetString()
+			if argv := param.Origin_StoragePluginCommand.GetStringSlice(); len(argv) > 0 {
+				if storagePluginSupervisor == nil {
+					sup, supErr := startPluginSupervisor(ctx, argv)
+					if supErr != nil {
+						return fmt.Errorf("failed to start the storage plugin for %s: %w", export.FederationPrefix, supErr)
+					}
+					storagePluginSupervisor = sup
+				}
+				socketPath = storagePluginSupervisor.SocketPath()
+			}
+			backend = newPluginBackend(pluginBackendOptions{
+				SocketPath:    socketPath,
+				StoragePrefix: export.StoragePrefix,
+				Supervisor:    storagePluginSupervisor,
+			})
+			log.Infof("Initialized storage plugin backend for %s (socket: %s)", export.FederationPrefix, socketPath)
 
 		case server_structs.OriginStorageGlobusv2:
 			// Native Globus backend (no XRootD)
