@@ -163,6 +163,7 @@ import (
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 
+	"github.com/pelicanplatform/pelican/lotman/core"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 )
@@ -216,6 +217,9 @@ type renewalConfig struct {
 	// auto-derived lot this tick. When false, only already-covered prefixes are
 	// renewed; brand-new ones are left to the default lot.
 	AutoCreateOnDiscover bool
+	// Tier is the tier whose lots are planned: existing holds only lots of
+	// it, new lots are created in it, and RootDedicatedGB is its root's.
+	Tier core.Tier
 }
 
 // renewExpiringLots is the pure planner used by LaunchRenewalRoutine.
@@ -448,6 +452,7 @@ func renewExpiringLots(cfg renewalConfig, fedAds []server_structs.NamespaceAd, e
 			newLot := Lot{
 				LotName: uuid.NewString(),
 				Owner:   issuer,
+				Tier:    tierField(cfg.Tier),
 				// Parent UUID is filled in by the apply step.
 				Paths: []LotPath{{Path: p, Recursive: true}},
 				MPA: &MPA{
@@ -690,8 +695,8 @@ func LaunchRenewalRoutine(ctx context.Context, getNamespaceAds func() []server_s
 //     itself expiring this tick.
 //  3. Fall back to an existing lot whose window covers
 //     `successorCreate`.
-//  4. If no ancestor covers `successorCreate`, attach to "root". This is
-//     the same branch first-ever lots take.
+//  4. If no ancestor covers `successorCreate`, attach to `root`, the
+//     tier's root lot. This is the same branch first-ever lots take.
 //
 // Worked example. We are choosing a parent for a successor on
 // `/a/b/c` whose creation_time is `*` below. The two candidate
@@ -706,7 +711,7 @@ func LaunchRenewalRoutine(ctx context.Context, getNamespaceAds func() []server_s
 //	root   ──always covers──   [────────────)   (rule 4 fallback)
 //
 // Pure / data-only: no lot-store calls, safe to unit-test.
-func resolveSuccessorParent(path string, successorCreate int64, existing []Lot, planned map[string][]*Lot) string {
+func resolveSuccessorParent(path string, successorCreate int64, existing []Lot, planned map[string][]*Lot, root string) string {
 	target := normaliseLotPath(path)
 
 	type ancestor struct {
@@ -758,7 +763,7 @@ func resolveSuccessorParent(path string, successorCreate int64, existing []Lot, 
 			}
 		}
 	}
-	return "root"
+	return root
 }
 
 // runRenewalTick executes one cycle of the renewal scheduler. Errors are
@@ -786,32 +791,46 @@ func runRenewalTick(getNamespaceAds func() []server_structs.NamespaceAd, period 
 		return
 	}
 
-	nowMs := time.Now().UnixMilli()
-	horizonMs := param.Lotman_SchedulingHorizon.GetDuration().Milliseconds()
-
-	adPaths := dedupeNamespacePaths(ads)
-	existing, err := getActiveLotsForRenewal(adPaths, nowMs, nowMs+horizonMs)
+	autoCreate, err := autoCreateOnDiscover()
 	if err != nil {
-		log.Warnf("Lotman renewal: failed to enumerate lots: %v", err)
+		log.Warnf("Lotman renewal: cannot read the enabled policy; skipping tick: %v", err)
 		return
 	}
 
-	cfg := renewalConfig{
-		NowMs:                nowMs,
-		PeriodMs:             period.Milliseconds(),
-		HorizonMs:            horizonMs,
-		MinFillerWidthMs:     param.Lotman_MinFillerWidth.GetDuration().Milliseconds(),
-		DefaultLifetimeMs:    param.Lotman_DefaultLotExpirationLifetime.GetDuration().Milliseconds(),
-		DefaultDeletionMs:    param.Lotman_DefaultLotDeletionLifetime.GetDuration().Milliseconds(),
-		MaxLifetimeMs:        param.Lotman_MaxLotLifetime.GetDuration().Milliseconds(),
-		RootDedicatedGB:      rootDedicatedGB(existing),
-		FederationIssuer:     federationIssuer,
-		AutoCreateOnDiscover: !param.Lotman_DisableAutoCreateOnDiscover.GetBool(),
-	}
+	nowMs := time.Now().UnixMilli()
+	horizonMs := param.Lotman_SchedulingHorizon.GetDuration().Milliseconds()
+	adPaths := dedupeNamespacePaths(ads)
 
+	// Each tier is planned on its own: a namespace's lot on the tiering
+	// targets is renewed alongside, and independently of, its local lot.
+	for _, tier := range namespaceLotTiers() {
+		existing, err := getActiveLotsForRenewal(adPaths, nowMs, nowMs+horizonMs, tier)
+		if err != nil {
+			log.Warnf("Lotman renewal: failed to enumerate %s lots: %v", tier, err)
+			continue
+		}
+		cfg := renewalConfig{
+			NowMs:                nowMs,
+			PeriodMs:             period.Milliseconds(),
+			HorizonMs:            horizonMs,
+			MinFillerWidthMs:     param.Lotman_MinFillerWidth.GetDuration().Milliseconds(),
+			DefaultLifetimeMs:    param.Lotman_DefaultLotExpirationLifetime.GetDuration().Milliseconds(),
+			DefaultDeletionMs:    param.Lotman_DefaultLotDeletionLifetime.GetDuration().Milliseconds(),
+			MaxLifetimeMs:        param.Lotman_MaxLotLifetime.GetDuration().Milliseconds(),
+			RootDedicatedGB:      rootDedicatedGB(existing, core.RootLotFor(tier)),
+			FederationIssuer:     federationIssuer,
+			AutoCreateOnDiscover: autoCreate,
+			Tier:                 tier,
+		}
+		applyRenewal(cfg, ads, existing)
+	}
+}
+
+// applyRenewal plans one tier's successors and creates them.
+func applyRenewal(cfg renewalConfig, ads []server_structs.NamespaceAd, existing []Lot) {
 	prop := renewExpiringLots(cfg, ads, existing)
 	if len(prop.newLots) == 0 {
-		log.Debug("Lotman renewal: nothing to do")
+		log.Debugf("Lotman renewal: nothing to do for %s lots", cfg.Tier)
 		return
 	}
 
@@ -831,11 +850,11 @@ func runRenewalTick(getNamespaceAds func() []server_structs.NamespaceAd, period 
 	assignSuccessorParents(prop.newLots, existing)
 
 	for _, l := range prop.newLots {
-		if err := CreateLot(&l, federationIssuer); err != nil {
-			log.Warnf("Lotman renewal: failed to create lot for %q: %v", l.Paths[0].Path, err)
+		if err := CreateLot(&l, cfg.FederationIssuer); err != nil {
+			log.Warnf("Lotman renewal: failed to create %s lot for %q: %v", cfg.Tier, l.Paths[0].Path, err)
 		} else {
-			log.Infof("Lotman renewal: created successor lot %s for %q (parent=%s, expires %s)",
-				l.LotName, l.Paths[0].Path, l.Parents[0],
+			log.Infof("Lotman renewal: created successor %s lot %s for %q (parent=%s, expires %s)",
+				cfg.Tier, l.LotName, l.Paths[0].Path, l.Parents[0],
 				time.UnixMilli(l.MPA.ExpirationTime.Value).Format(time.RFC3339))
 		}
 	}
@@ -866,7 +885,7 @@ func assignSuccessorParents(newLots []Lot, existing []Lot) {
 		if l.MPA != nil && l.MPA.CreationTime != nil {
 			createTime = l.MPA.CreationTime.Value
 		}
-		l.Parents = []string{resolveSuccessorParent(l.Paths[0].Path, createTime, existing, planned)}
+		l.Parents = []string{resolveSuccessorParent(l.Paths[0].Path, createTime, existing, planned, core.RootLotFor(lotTier(*l)))}
 	}
 }
 
@@ -915,7 +934,7 @@ func gcEligibleLots(existing []Lot, nowMs int64, retention time.Duration) []stri
 	cutoffMs := nowMs - retention.Milliseconds()
 	out := make([]string, 0)
 	for _, l := range existing {
-		if l.LotName == "root" || l.LotName == "default" {
+		if isSentinelLot(l.LotName) {
 			continue
 		}
 		if l.ExpirationTimeIsSentinel() {

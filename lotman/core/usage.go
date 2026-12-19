@@ -135,7 +135,7 @@ func (m *Manager) UpdateLotUsageByDir(entries []DirUsage, delta bool, atMs int64
 	}
 	perLot := map[string]*agg{}
 	for _, e := range entries {
-		lots, err := m.lotsFromDir(e.Path, false, atMs, true)
+		lots, err := m.lotsFromDir(e.Path, TierLocal, false, atMs, true)
 		if err != nil {
 			return err
 		}
@@ -150,7 +150,7 @@ func (m *Manager) UpdateLotUsageByDir(entries []DirUsage, delta bool, atMs int64
 	}
 	updates := make([]UsageUpdate, 0, len(perLot))
 	for lot, a := range perLot {
-		if lot == "default" {
+		if lot == DefaultLotName {
 			// The default lot has no usage row unless it was created; skip if
 			// absent rather than failing the whole batch.
 			if ok, err := m.LotExists(lot); err != nil {

@@ -39,7 +39,13 @@ var lotCreateCmd = &cobra.Command{
 
 At least one --path is required. Quota flags are in GB; time flags are UTC
 'YYYY-MM-DD HH:MM:SS'. Unspecified attributes are filled in by the server's
-policy defaults. Requires an administrative token for the cache.`,
+policy defaults. Requires an administrative token for the cache.
+
+A lot covers one tier of the cache's storage. With --tier local (the default)
+it reserves the cache's own storage. With --tier tiered it reserves space on
+the cache's tiering targets, and counts the objects under its path once they
+have moved there. An object on a tiering target whose path has no tiered lot
+counts toward the "tiered-default" lot.`,
 	Args: cobra.NoArgs,
 	RunE: createLot,
 }
@@ -48,6 +54,7 @@ func init() {
 	flags := lotCreateCmd.Flags()
 	flags.String("name", "", "Optional lot name; the server generates a UUID if omitted")
 	flags.StringArray("path", nil, "Path prefix owned by the lot (repeatable); at least one is required")
+	flags.String("tier", "local", "Storage the lot covers: 'local' (the cache's own storage) or 'tiered' (its tiering targets)")
 	flags.Bool("recursive", false, "Treat the given --path values as recursive")
 	flags.Float64("dedicated-gb", 0, "Dedicated (guaranteed) quota, in GB")
 	flags.Float64("opportunistic-gb", 0, "Opportunistic (burst) quota, in GB")
@@ -73,6 +80,7 @@ func createLot(cmd *cobra.Command, args []string) error {
 	}
 
 	name, _ := cmd.Flags().GetString("name")
+	tier, _ := cmd.Flags().GetString("tier")
 	pathVals, _ := cmd.Flags().GetStringArray("path")
 	recursive, _ := cmd.Flags().GetBool("recursive")
 	if len(pathVals) == 0 {
@@ -91,6 +99,7 @@ func createLot(cmd *cobra.Command, args []string) error {
 
 	req := lotman.CreateLotRequest{
 		LotName:               name,
+		Tier:                  tier,
 		Paths:                 paths,
 		ManagementPolicyAttrs: mpa,
 	}

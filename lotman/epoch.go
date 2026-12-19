@@ -553,14 +553,15 @@ func uniqueSortedInt64(xs []int64) []int64 {
 }
 
 // rootDedicatedGB returns the total capacity available at the top of
-// the lot tree. We look it up from the existing snapshot rather than
-// recomputing disk capacity: lotman's "root" lot is created at startup
-// with the right value (see computeRootDedicatedGB) and is non-expiring.
-// Returns 0 when no root lot exists or its dedicated_GB is unset; the
-// allocator then stamps zero quotas on top-level lots and warns.
-func rootDedicatedGB(existing []Lot) float64 {
+// a tier's lot tree, the dedicated quota of the root lot named root. We
+// look it up from the existing snapshot rather than recomputing disk
+// capacity: lotman's root lots are created at startup with the right value
+// (see computeRootDedicatedGB and tieredRootDedicatedGB) and are
+// non-expiring. Returns 0 when no root lot exists or its dedicated_GB is
+// unset; the allocator then stamps zero quotas on top-level lots and warns.
+func rootDedicatedGB(existing []Lot, root string) float64 {
 	for _, l := range existing {
-		if l.LotName != "root" {
+		if l.LotName != root {
 			continue
 		}
 		if l.MPA == nil || l.MPA.DedicatedGB == nil {

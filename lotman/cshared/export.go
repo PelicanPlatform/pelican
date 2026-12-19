@@ -167,7 +167,15 @@ func lotman_add_lot(lotmanJSON *C.char, errMsg **C.char) (rc C.int) {
 	if err := json.Unmarshal([]byte(C.GoString(lotmanJSON)), &l); err != nil {
 		return fail(errMsg, err)
 	}
-	if err := m.AddLot(lotjson.LotToSpec(&l), caller()); err != nil {
+	spec := lotjson.LotToSpec(&l)
+	// The XRootD cache has one tier of storage. Its purge plugin knows nothing
+	// of tiers, so a tiered lot here would hold bytes it could never see.
+	if tier, err := core.ParseTier(string(spec.Tier)); err != nil {
+		return fail(errMsg, err)
+	} else if tier != core.TierLocal {
+		return fail(errMsg, fmt.Errorf("lot %q: only the %q tier is supported by libLotMan", l.LotName, core.TierLocal))
+	}
+	if err := m.AddLot(spec, caller()); err != nil {
 		return fail(errMsg, err)
 	}
 	return 0

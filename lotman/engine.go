@@ -74,6 +74,13 @@ var (
 	// takes cache startup down with it. V1 leaves this unset.
 	lotDiskPaths   []string
 	lotDiskPathsMu sync.RWMutex
+
+	// tieringTargetSizes holds the MaxSize of each of the V2 cache's tiering
+	// targets (0 for a target without one). Non-nil means the cache tiers,
+	// and InitLotman then creates the tiered tier's root and default lots.
+	// V1 leaves it unset.
+	tieringTargetSizes   []uint64
+	tieringTargetSizesMu sync.RWMutex
 )
 
 // getManager returns the initialized core manager, or nil if InitLotman has not
@@ -147,6 +154,28 @@ func SetLotDiskPaths(paths []string) {
 	lotDiskPathsMu.Lock()
 	defer lotDiskPathsMu.Unlock()
 	lotDiskPaths = append([]string(nil), paths...)
+}
+
+// SetTieringTargets tells lotman the cache moves objects to tiering targets,
+// with the given capacities in bytes (0 for a target that sets none). The V2
+// cache launcher calls it BEFORE InitLotman. Pass nil when the cache has no
+// tiering targets.
+func SetTieringTargets(maxSizes []uint64) {
+	tieringTargetSizesMu.Lock()
+	defer tieringTargetSizesMu.Unlock()
+	if maxSizes == nil {
+		tieringTargetSizes = nil
+		return
+	}
+	tieringTargetSizes = append([]uint64{}, maxSizes...)
+}
+
+// getTieringTargets returns the capacities SetTieringTargets recorded, and
+// whether the cache tiers at all.
+func getTieringTargets() ([]uint64, bool) {
+	tieringTargetSizesMu.RLock()
+	defer tieringTargetSizesMu.RUnlock()
+	return append([]uint64(nil), tieringTargetSizes...), len(tieringTargetSizes) > 0
 }
 
 // getLotDiskPaths returns the root-lot sizing override (nil if none).

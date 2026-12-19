@@ -148,6 +148,10 @@ type (
 		// is reserved for this lot. Required (along with strict_hierarchy +
 		// contraction_policy) by lotman's reservation enforcement.
 		ParentAttributions map[string]ParentAttribution `json:"parent_attributions,omitempty" mapstructure:"ParentAttributions"`
+		// Tier is the storage the lot accounts for: "local" (the default when
+		// empty) or "tiered". Output leaves it out for a local lot, so lots
+		// read through the C ABI look exactly as they did before tiers.
+		Tier string `json:"tier,omitempty" mapstructure:"Tier"`
 		// Again, these are derived
 		RestrictiveMPA *RestrictiveMPA `json:"restrictive_management_policy_attrs,omitempty"`
 		Usage          *LotUsage       `json:"usage,omitempty"`
@@ -181,8 +185,10 @@ type (
 	}
 
 	LotPathRemoval struct {
-		// Paths can belong to at most one lot, so no need
-		// to provide a lot name here
+		// The C ABI's shape, which names no lot: libLotMan removes each
+		// path from the lot that holds it. Pelican's own callers name the
+		// lot instead (lotman.RemoveLotPaths), since a path can have a lot
+		// in each tier.
 		Paths []string `json:"paths"`
 	}
 

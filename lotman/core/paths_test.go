@@ -182,7 +182,7 @@ func TestLotsFromDirActiveWindowAndReclaim(t *testing.T) {
 		t.Errorf("at t=250 -> %v, want [default]", lots)
 	}
 	// Attribution fallback ignores the active window -> gen even at t=250.
-	if lots, _ := m.lotsFromDir("/atlas/x", false, 250, true); len(lots) != 1 || lots[0] != "gen" {
+	if lots, _ := m.lotsFromDir("/atlas/x", TierLocal, false, 250, true); len(lots) != 1 || lots[0] != "gen" {
 		t.Errorf("attribution at t=250 -> %v, want [gen]", lots)
 	}
 }

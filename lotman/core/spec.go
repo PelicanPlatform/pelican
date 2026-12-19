@@ -58,6 +58,9 @@ type LotSpec struct {
 	// ParentAttributions maps a (non-self) parent name to its explicit share of
 	// this lot's MPA. Parents omitted here split the remainder equally.
 	ParentAttributions map[string]ParentAttribution
+	// Tier is the storage the lot accounts for. Empty means TierLocal. Every
+	// parent must be in the same tier. There is no way to change it later.
+	Tier Tier
 }
 
 // LotUpdate is the input to UpdateLot. Nil fields are left unchanged. A non-nil

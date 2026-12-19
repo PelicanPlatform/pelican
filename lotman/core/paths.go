@@ -112,6 +112,7 @@ type pathRow struct {
 	ExpirationTime int64  `gorm:"column:expiration_time"`
 	DeletionTime   int64  `gorm:"column:deletion_time"`
 	ReclaimedAt    *int64 `gorm:"column:reclaimed_at"`
+	Tier           Tier   `gorm:"column:tier"`
 }
 
 // lotPathCand is a per-lot resolution candidate: the lot has at least one
@@ -125,18 +126,20 @@ type lotPathCand struct {
 	deletion    int64
 	hasReclaim  bool
 	reclaimedAt int64
+	tier        Tier
 }
 
 // pathCandidates resolves the per-lot candidates for query path q. It applies
 // the exclusion-override rule (an inclusion is dropped when the same lot has a
 // strictly longer covering exclusion) but NOT the active-window or reclamation
 // filters — callers apply those, since they differ between the point-in-time
-// and windowed variants.
+// and windowed variants. Candidates from every tier are returned; each carries
+// its tier, and callers must only ever compare candidates of the same tier.
 func (m *Manager) pathCandidates(q string) ([]lotPathCand, error) {
 	prefixes := ancestorPrefixesInclusive(q)
 	var rows []pathRow
 	err := m.db.Table("lot_paths AS lp").
-		Select("lp.lot_name, lp.path, lp.recursive, lp.exclude, l.creation_time, l.expiration_time, l.deletion_time, r.reclaimed_at").
+		Select("lp.lot_name, lp.path, lp.recursive, lp.exclude, l.creation_time, l.expiration_time, l.deletion_time, r.reclaimed_at, l.tier").
 		Joins("JOIN lots l ON l.lot_name = lp.lot_name").
 		Joins("LEFT JOIN lot_reclamations r ON r.lot_name = lp.lot_name").
 		Where("lp.path IN ?", prefixes).
@@ -151,6 +154,7 @@ func (m *Manager) pathCandidates(q string) ([]lotPathCand, error) {
 		expiration       int64
 		deletion         int64
 		reclaimedAt      *int64
+		tier             Tier
 	}
 	byLot := map[string]*agg{}
 	for _, r := range rows {
@@ -161,7 +165,7 @@ func (m *Manager) pathCandidates(q string) ([]lotPathCand, error) {
 		}
 		a := byLot[r.LotName]
 		if a == nil {
-			a = &agg{maxIncl: -1, maxExcl: -1, creation: r.CreationTime, expiration: r.ExpirationTime, deletion: r.DeletionTime, reclaimedAt: r.ReclaimedAt}
+			a = &agg{maxIncl: -1, maxExcl: -1, creation: r.CreationTime, expiration: r.ExpirationTime, deletion: r.DeletionTime, reclaimedAt: r.ReclaimedAt, tier: r.Tier.orLocal()}
 			byLot[r.LotName] = a
 		}
 		if r.Exclude {
@@ -181,7 +185,7 @@ func (m *Manager) pathCandidates(q string) ([]lotPathCand, error) {
 		if a.maxExcl > a.maxIncl {
 			continue // a longer covering exclusion suppresses the inclusion
 		}
-		c := lotPathCand{lotName: name, claimLen: a.maxIncl, creation: a.creation, expiration: a.expiration, deletion: a.deletion}
+		c := lotPathCand{lotName: name, claimLen: a.maxIncl, creation: a.creation, expiration: a.expiration, deletion: a.deletion, tier: a.tier}
 		if a.reclaimedAt != nil {
 			c.hasReclaim = true
 			c.reclaimedAt = *a.reclaimedAt
@@ -189,6 +193,17 @@ func (m *Manager) pathCandidates(q string) ([]lotPathCand, error) {
 		out = append(out, c)
 	}
 	return out, nil
+}
+
+// candidatesInTier keeps the candidates of one tier.
+func candidatesInTier(cands []lotPathCand, tier Tier) []lotPathCand {
+	out := cands[:0:0]
+	for _, c := range cands {
+		if c.tier == tier {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // LotForPath returns the name of the lot that has the given path in its path
@@ -218,12 +233,21 @@ func (m *Manager) LotForPath(path string) (string, error) {
 	return names[0], nil
 }
 
-// LotsFromDir resolves the lot that owns dir at instant atMs, using
+// LotsFromDir resolves the local-tier lot that owns dir at instant atMs, using
 // longest-prefix matching with recursive/exclude semantics. When recursive is
 // true the owning lot's ancestors are appended. A path matching no active,
 // unreclaimed lot resolves to the "default" lot.
+//
+// It answers for the local tier only: it serves the usage-by-directory
+// reports, which describe the storage objects are written to.
 func (m *Manager) LotsFromDir(dir string, recursive bool, atMs int64) ([]string, error) {
-	return m.lotsFromDir(dir, recursive, atMs, false)
+	return m.lotsFromDir(dir, TierLocal, recursive, atMs, false)
+}
+
+// LotsFromDirInTier is LotsFromDir for the given tier. A path matching no lot
+// of the tier resolves to the tier's default lot (see DefaultLotFor).
+func (m *Manager) LotsFromDirInTier(dir string, tier Tier, recursive bool, atMs int64) ([]string, error) {
+	return m.lotsFromDir(dir, tier.orLocal(), recursive, atMs, false)
 }
 
 // lotsFromDir is LotsFromDir with an attribution flag. When forAttribution is
@@ -231,23 +255,25 @@ func (m *Manager) LotsFromDir(dir string, recursive bool, atMs int64) ([]string,
 // ignoring the active window (preferring a generation created at or before atMs
 // and closest to it) so physically-present bytes are not stranded on "default"
 // during a generation-rotation gap.
-func (m *Manager) lotsFromDir(dir string, recursive bool, atMs int64, forAttribution bool) ([]string, error) {
+func (m *Manager) lotsFromDir(dir string, tier Tier, recursive bool, atMs int64, forAttribution bool) ([]string, error) {
 	q := normalizePath(dir)
 	cands, err := m.pathCandidates(q)
 	if err != nil {
 		return nil, err
 	}
+	cands = candidatesInTier(cands, tier)
 
 	best := pickBest(cands, atMs, true, false)
 	if best == "" && forAttribution {
 		best = pickBest(cands, atMs, false, true)
 	}
+	fallback := DefaultLotFor(tier)
 	if best == "" {
-		best = "default"
+		best = fallback
 	}
 
 	result := []string{best}
-	if recursive && best != "default" {
+	if recursive && best != fallback {
 		parents, err := m.GetParents(best, true, false)
 		if err != nil {
 			return nil, err
@@ -313,12 +339,15 @@ func pickBest(cands []lotPathCand, t int64, requireActive, attribution bool) str
 }
 
 // LotsForPath returns every lot that owns path at any instant in the half-open
-// window [loMs, hiMs). The longest-prefix rule applies per instant: a lot wins
-// if some moment of its active interval within the window is not shadowed by a
-// strictly longer-claim lot. "default" is included if any instant in the window
-// has no owning lot. When recursive is true, ancestors of the winners are
-// appended. When includeReclaimed is false, lots reclaimed for the whole window
-// are dropped and mid-window reclamation clips a lot's active interval.
+// window [loMs, hiMs). The longest-prefix rule applies per instant and per
+// tier: a lot wins if some moment of its active interval within the window is
+// not shadowed by a strictly longer-claim lot of its own tier. "default" is
+// included if any instant in the window has no owning local lot, and
+// "tiered-default" likewise for the tiered tier when that lot exists. The
+// winners are listed local tier first, each tier's by name. When recursive is
+// true, ancestors of the winners are appended, by name. When includeReclaimed
+// is false, lots reclaimed for the whole window are dropped and mid-window
+// reclamation clips a lot's active interval.
 func (m *Manager) LotsForPath(p string, recursive bool, loMs, hiMs int64, includeReclaimed bool) ([]string, error) {
 	if hiMs <= loMs {
 		return nil, wrapf(ErrInvalidLot, "time window hi (%d) must exceed lo (%d)", hiMs, loMs)
@@ -333,6 +362,7 @@ func (m *Manager) LotsForPath(p string, recursive bool, loMs, hiMs int64, includ
 		lot        string
 		claim      int
 		start, end int64
+		tier       Tier
 	}
 	var actives []ival
 	for _, c := range cands {
@@ -355,14 +385,16 @@ func (m *Manager) LotsForPath(p string, recursive bool, loMs, hiMs int64, includ
 		if end <= start {
 			continue
 		}
-		actives = append(actives, ival{lot: c.lotName, claim: c.claimLen, start: start, end: end})
+		actives = append(actives, ival{lot: c.lotName, claim: c.claimLen, start: start, end: end, tier: c.tier})
 	}
 
 	winners := []string{}
+	tierOf := map[string]Tier{}
 	for _, c := range actives {
+		tierOf[c.lot] = c.tier
 		var shadow [][2]int64
 		for _, o := range actives {
-			if o.claim <= c.claim {
+			if o.tier != c.tier || o.claim <= c.claim {
 				continue
 			}
 			s, e := max(o.start, c.start), min(o.end, c.end)
@@ -375,14 +407,41 @@ func (m *Manager) LotsForPath(p string, recursive bool, loMs, hiMs int64, includ
 		}
 	}
 
-	// Default-lot fallback: some instant in the window has no owning lot.
-	var all [][2]int64
-	for _, c := range actives {
-		all = append(all, [2]int64{c.start, c.end})
+	// Default-lot fallback, per tier: some instant in the window has no owning
+	// lot of that tier. The tiered tier's default lot exists only on a cache
+	// with tiering targets; without it there is nothing to report.
+	for _, tier := range Tiers {
+		var all [][2]int64
+		for _, c := range actives {
+			if c.tier == tier {
+				all = append(all, [2]int64{c.start, c.end})
+			}
+		}
+		if intervalUnionCovers(all, loMs, hiMs) {
+			continue
+		}
+		fallback := DefaultLotFor(tier)
+		if tier != TierLocal {
+			exists, err := m.LotExists(fallback)
+			if err != nil {
+				return nil, err
+			}
+			if !exists {
+				continue
+			}
+		}
+		winners = append(winners, fallback)
+		tierOf[fallback] = tier
 	}
-	if !intervalUnionCovers(all, loMs, hiMs) {
-		winners = append(winners, "default")
-	}
+	// Candidates come out of a map, so impose an order: the local tier's lots
+	// first, each tier's by name. Callers that want one lot take the first.
+	sort.SliceStable(winners, func(i, j int) bool {
+		ti, tj := tierRank(tierOf[winners[i]]), tierRank(tierOf[winners[j]])
+		if ti != tj {
+			return ti < tj
+		}
+		return winners[i] < winners[j]
+	})
 
 	if recursive {
 		seen := map[string]bool{}
@@ -391,7 +450,7 @@ func (m *Manager) LotsForPath(p string, recursive bool, loMs, hiMs int64, includ
 		}
 		var additions []string
 		for _, w := range winners {
-			if w == "default" {
+			if IsDefaultLot(w) {
 				continue
 			}
 			parents, err := m.GetParents(w, true, false)
@@ -416,9 +475,20 @@ func (m *Manager) LotsForPath(p string, recursive bool, loMs, hiMs int64, includ
 				additions = append(additions, par)
 			}
 		}
+		sort.Strings(additions)
 		winners = append(winners, additions...)
 	}
 	return winners, nil
+}
+
+// tierRank orders tiers as Tiers lists them.
+func tierRank(t Tier) int {
+	for i, tier := range Tiers {
+		if tier == t.orLocal() {
+			return i
+		}
+	}
+	return len(Tiers)
 }
 
 // intervalUnionCovers reports whether the union of the given intervals fully

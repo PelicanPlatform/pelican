@@ -192,3 +192,38 @@ func TestRemoveLotRejectsUnimplementedFlags(t *testing.T) {
 		t.Error("lot should have been removed")
 	}
 }
+
+// TestAddLotRefusesTieredTier keeps libLotMan to the single tier the XRootD
+// cache has, and keeps the lots it returns byte-for-byte what they were before
+// tiers: a local lot's JSON carries no tier field.
+func TestAddLotRefusesTieredTier(t *testing.T) {
+	resetStateForTest()
+	defer resetStateForTest()
+
+	setContextStrGo("lot_home", t.TempDir())
+	setContextStrGo("caller", "https://fed.example")
+
+	const mpa = `"management_policy_attrs":{"dedicated_GB":100,"opportunistic_GB":-1,"max_num_objects":-1,` +
+		`"creation_time":0,"expiration_time":0,"deletion_time":0}`
+	tieredJSON := `{"lot_name":"cold","owner":"https://fed.example","parents":["cold"],"tier":"tiered",` +
+		`"paths":[{"path":"/","recursive":false}],` + mpa + `}`
+	if err := addLotGo(tieredJSON); err == nil {
+		t.Fatal("add_lot accepted a tiered lot")
+	}
+	if rc, _ := lotExistsGo("cold"); rc != 0 {
+		t.Fatalf("lot_exists(cold) = %d after a refused add; want 0", rc)
+	}
+
+	localJSON := `{"lot_name":"root","owner":"https://fed.example","parents":["root"],"tier":"local",` +
+		`"paths":[{"path":"/","recursive":false}],` + mpa + `}`
+	if err := addLotGo(localJSON); err != nil {
+		t.Fatalf("add_lot with an explicit local tier: %v", err)
+	}
+	out, err := getLotAsJSONGo("root", false)
+	if err != nil {
+		t.Fatalf("get_lot_as_json: %v", err)
+	}
+	if strings.Contains(out, `"tier"`) {
+		t.Errorf("get_lot_as_json output names a tier for a local lot: %s", out)
+	}
+}

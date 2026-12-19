@@ -220,7 +220,18 @@ func LotToSpec(l *Lot) core.LotSpec {
 		Paths:              paths,
 		MPA:                MpaToCore(l.MPA),
 		ParentAttributions: ParentAttrToCore(l.ParentAttributions),
+		// Passed through as given; the core refuses a name it does not know.
+		Tier: core.Tier(l.Tier),
 	}
+}
+
+// TierToAdapter is the JSON spelling of a lot's tier: empty for the local
+// tier, which is what every lot was before tiers existed.
+func TierToAdapter(t core.Tier) string {
+	if t == "" || t == core.TierLocal {
+		return ""
+	}
+	return string(t)
 }
 
 // --- output mappers: core (bytes) -> JSON (GB) ---
@@ -252,6 +263,7 @@ func LotViewToAdapter(v *core.LotView) *Lot {
 		Paths:   paths,
 		MPA:     CoreMPAToAdapter(v.Lot),
 		Usage:   UsageRowToLotUsage(v.Usage, v.Lot),
+		Tier:    TierToAdapter(v.Tier),
 	}
 }
 

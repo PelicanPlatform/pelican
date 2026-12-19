@@ -33,6 +33,8 @@ import (
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 
+	"github.com/pelicanplatform/pelican/lotman/core"
+	"github.com/pelicanplatform/pelican/lotman/lotjson"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/token_scopes"
 )
@@ -95,6 +97,7 @@ func lotToReservation(lot *Lot, nowMs int64) Reservation {
 		Paths:         projectLotPaths(lot.Paths),
 		Owner:         lot.Owner,
 		Parents:       lot.Parents,
+		Tier:          string(lotTier(*lot)),
 		Status:        computeReservationStatus(lot, nowMs),
 	}
 	if lot.MPA != nil {
@@ -228,16 +231,16 @@ func projectRestrictiveMPA(in *RestrictiveMPA) LotPolicyResponse {
 }
 
 // listLots handles GET /api/v1.0/lots. It returns the names of all lots
-// reachable from the synthetic root, optionally filtered by Owner.
+// reachable from each tier's root lot, optionally filtered by Owner.
 //
 // @Summary List all lots
-// @Description Returns the names of every lot known to lotman, optionally
-// @Description including only the descendants of the synthetic root. When
-// @Description the `owner` query parameter is set, only lots whose Owner
-// @Description matches are returned.
+// @Description Returns the names of the lots under each tier's root lot
+// @Description ("root" and, on a cache with tiering targets, "tiered-root"),
+// @Description roots included. When the `owner` query parameter is set, only
+// @Description lots whose Owner matches are returned.
 // @Tags lots
 // @Produce json
-// @Param recursive query bool false "Include all descendants of root (default true)"
+// @Param recursive query bool false "Include all descendants of the roots, not only their children (default true)"
 // @Param owner query string false "Restrict to lots whose owner equals this issuer URL"
 // @Success 200 {object} LotListResponse
 // @Failure 401 {object} server_structs.SimpleApiResp
@@ -253,10 +256,20 @@ func listLots(ctx *gin.Context) {
 	if _, ok := requireAuth(ctx, "root", token_scopes.Lot_Read); !ok {
 		return
 	}
-	names, err := GetChildrenNames("root", q.Recursive, true)
-	if err != nil {
-		abortWithErr(ctx, http.StatusInternalServerError, "failed to enumerate lots", err)
-		return
+	// A lot's parents are always in its own tier, so no tier's lots descend
+	// from another tier's root; each root is walked on its own. The tiered
+	// root exists only on a cache with tiering targets.
+	names := []string{}
+	for _, tier := range core.Tiers {
+		tierNames, err := GetChildrenNames(core.RootLotFor(tier), q.Recursive, true)
+		if errors.Is(err, core.ErrLotNotFound) && tier != core.TierLocal {
+			continue
+		}
+		if err != nil {
+			abortWithErr(ctx, http.StatusInternalServerError, "failed to enumerate lots", err)
+			return
+		}
+		names = append(names, tierNames...)
 	}
 	if q.Owner != "" {
 		filtered := make([]string, 0, len(names))
@@ -316,8 +329,14 @@ func createLot(ctx *gin.Context) {
 		req.LotName = uuid.NewString()
 	}
 
+	tier, err := core.ParseTier(req.Tier)
+	if err != nil {
+		abortWithErr(ctx, http.StatusBadRequest, "invalid tier", err)
+		return
+	}
 	lot := Lot{
 		LotName:            req.LotName,
+		Tier:               lotjson.TierToAdapter(tier),
 		Paths:              pathInputsToInternal(req.Paths),
 		MPA:                mpaInputToInternal(req.ManagementPolicyAttrs),
 		ParentAttributions: parentAttributionsInputToInternal(req.ParentAttributions),
@@ -773,7 +792,7 @@ func normalizeWindow(from, to int64) (int64, int64) {
 // @Summary Get available capacity at a path
 // @Tags lots
 // @Produce json
-// @Param path query string true "Path whose owning lot's children should be queried"
+// @Param path query string true "Path whose owning local lot's children should be queried"
 // @Param fromMs query integer false "Start of the window (ms since epoch); 0 = now"
 // @Param toMs query integer false "End of the window (ms since epoch); 0 = fromMs+1"
 // @Success 200 {object} AvailableCapacityResponse
@@ -798,10 +817,25 @@ func getAvailableCapacity(ctx *gin.Context) {
 		abortWithErr(ctx, http.StatusNotFound, "no lot covers the supplied path", nil)
 		return
 	}
+	// Uploads land on the local tier, so the capacity that matters is the
+	// local lot's; a tiered lot on the same path says nothing about it.
+	// GetLotsForPath always reports a local lot (the default lot, if no other
+	// covers the path), and lists the local tier's lots first.
+	//
 	// The owning lot may be the synthetic "default" lot, which is itself a
 	// rootly lot (a self-parent alongside "root"). Query its capacity
 	// directly rather than redirecting to "root".
-	parent := lots[0].LotName
+	parent := ""
+	for _, lot := range lots {
+		if isLocalLot(lot) {
+			parent = lot.LotName
+			break
+		}
+	}
+	if parent == "" {
+		abortWithErr(ctx, http.StatusNotFound, "no lot covers the supplied path", nil)
+		return
+	}
 	cap, err := GetAvailableCapacity(parent, from, to)
 	if err != nil {
 		abortWithErr(ctx, http.StatusInternalServerError, "failed to fetch available capacity", err)

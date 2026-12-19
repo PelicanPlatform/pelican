@@ -468,8 +468,8 @@ func TestRootDedicatedGB(t *testing.T) {
 		MPA:     &MPA{DedicatedGB: &v},
 	}
 	other := makeLot("u1", "/x", 0, 1000)
-	assert.Equal(t, 4096.0, rootDedicatedGB([]Lot{other, root}))
-	assert.Equal(t, 0.0, rootDedicatedGB([]Lot{other}))
+	assert.Equal(t, 4096.0, rootDedicatedGB([]Lot{other, root}, "root"))
+	assert.Equal(t, 0.0, rootDedicatedGB([]Lot{other}, "root"))
 }
 
 // makeLotWithDed is a test helper that builds a Lot with explicit
@@ -513,7 +513,7 @@ func TestResolveSuccessorParent_PrefersPlannedParentOverExpiredExisting(t *testi
 		"/a/b": {&childNew},
 	}
 
-	got := resolveSuccessorParent("/a/b", now, existing, planned)
+	got := resolveSuccessorParent("/a/b", now, existing, planned, "root")
 	assert.Equal(t, "uuid-parent-new", got,
 		"child must attach to the freshly-planned parent, not the expired old parent")
 }
@@ -529,14 +529,14 @@ func TestResolveSuccessorParent_FallsBackToExistingCoveringParent(t *testing.T) 
 	childNew := makeLot("uuid-child-new", "/a/b", now, now+hour)
 	planned := map[string][]*Lot{"/a/b": {&childNew}}
 
-	got := resolveSuccessorParent("/a/b", now, existing, planned)
+	got := resolveSuccessorParent("/a/b", now, existing, planned, "root")
 	assert.Equal(t, "uuid-parent", got)
 }
 
 // First-ever lot for a top-level path with no covering ancestor falls
 // back to "root".
 func TestResolveSuccessorParent_RootFallback(t *testing.T) {
-	got := resolveSuccessorParent("/a", 0, nil, nil)
+	got := resolveSuccessorParent("/a", 0, nil, nil, "root")
 	assert.Equal(t, "root", got)
 }
 
@@ -548,7 +548,7 @@ func TestResolveSuccessorParent_PicksDeepestCoveringAncestor(t *testing.T) {
 	a := makeLot("uuid-a", "/a", now-hour, now+10*hour)
 	ab := makeLot("uuid-ab", "/a/b", now-hour, now+10*hour)
 	existing := []Lot{a, ab}
-	got := resolveSuccessorParent("/a/b/c", now, existing, nil)
+	got := resolveSuccessorParent("/a/b/c", now, existing, nil, "root")
 	assert.Equal(t, "uuid-ab", got, "must pick the longest-prefix ancestor")
 }
 

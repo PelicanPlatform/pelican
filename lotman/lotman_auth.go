@@ -53,6 +53,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/lotman/core"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/token"
 	"github.com/pelicanplatform/pelican/token_scopes"
@@ -105,9 +106,10 @@ func verifyTokenSignedByAnyIssuer(strToken string, candidateIssuers []string) (b
 }
 
 // resolveParentsForPath returns the lot names that should serve as parents
-// for a new lot covering the given filesystem path, using lotman's
-// path-derived lookup. Two synthetic rootly lots exist alongside any
-// operator-defined hierarchy:
+// for a new lot of the given tier covering the given filesystem path, using
+// lotman's path-derived lookup among that tier's lots. Two synthetic rootly
+// lots exist alongside any operator-defined hierarchy in each tier (for the
+// tiered tier, "tiered-root" and "tiered-default"):
 //
 //   - "root":    every operator-defined lot ultimately roots here.
 //   - "default": catches paths not aligned with any explicit lot. It is
@@ -120,13 +122,13 @@ func verifyTokenSignedByAnyIssuer(strToken string, candidateIssuers []string) (b
 // budgets. The returned slice always has at least one entry. (Note:
 // capacity endpoints query "default" directly when appropriate, rather
 // than going through this resolver — see getAvailableCapacity.)
-func resolveParentsForPath(path string) ([]string, error) {
-	goLots, err := GetLotsFromDir(path, false, time.Now().UnixMilli())
+func resolveParentsForPath(path string, tier core.Tier) ([]string, error) {
+	goLots, err := getLotsFromDirInTier(path, tier, false, time.Now().UnixMilli())
 	if err != nil {
 		return nil, errors.Wrapf(err, "error resolving parent lots for path %s", path)
 	}
-	if len(goLots) == 0 || goLots[0] == "default" {
-		return []string{"root"}, nil
+	if len(goLots) == 0 || goLots[0] == core.DefaultLotFor(tier) {
+		return []string{core.RootLotFor(tier)}, nil
 	}
 	return goLots, nil
 }
@@ -185,7 +187,7 @@ func resolveOwnerForPath(path string) (string, error) {
 // authorize an operation against any lot that covers `path`. This is the
 // union of the path-derived parent lots' authorized callers, deduplicated.
 func authorizedCallersForPath(path string) ([]string, error) {
-	parents, err := resolveParentsForPath(path)
+	parents, err := resolveParentsForPath(path, core.TierLocal)
 	if err != nil {
 		return nil, err
 	}
@@ -226,7 +228,11 @@ func VerifyNewLotToken(lot *Lot, strToken string) (bool, error) {
 	path := lot.Paths[0].Path
 	log.Debugf("Attempting to add lot for path: %s", path)
 
-	parents, err := resolveParentsForPath(path)
+	tier, err := core.ParseTier(lot.Tier)
+	if err != nil {
+		return false, err
+	}
+	parents, err := resolveParentsForPath(path, tier)
 	if err != nil {
 		return false, err
 	}
@@ -236,7 +242,7 @@ func VerifyNewLotToken(lot *Lot, strToken string) (bool, error) {
 	// root, only the federation issuer signs; otherwise we union the
 	// authorized callers of each parent lot.
 	var authorizedCallers []string
-	if len(parents) == 1 && parents[0] == "root" {
+	if len(parents) == 1 && parents[0] == core.RootLotFor(tier) {
 		issuerUrl, err := getFederationIssuer()
 		if err != nil {
 			return false, err
@@ -503,7 +509,15 @@ func requireAuthForCreate(ctx *gin.Context, lot *Lot) (*authResult, bool) {
 		// Admin path: derive Parents and Owner the same way VerifyNewLotToken
 		// would, so that the resulting lot's long-term ACL matches what a
 		// JWT-created lot would have at the same path.
-		parents, err := resolveParentsForPath(path)
+		tier, err := core.ParseTier(lot.Tier)
+		if err != nil {
+			ctx.AbortWithStatusJSON(http.StatusBadRequest, server_structs.SimpleApiResp{
+				Status: server_structs.RespFailed,
+				Msg:    err.Error(),
+			})
+			return nil, false
+		}
+		parents, err := resolveParentsForPath(path, tier)
 		if err != nil {
 			ctx.AbortWithStatusJSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,

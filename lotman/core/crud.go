@@ -34,6 +34,13 @@ func (m *Manager) AddLot(spec LotSpec, caller string) error {
 	if err := validateLotSpec(spec); err != nil {
 		return err
 	}
+	// Store the tier's canonical spelling: ParseTier accepts any case, and
+	// the parent check and resolution compare the stored value.
+	tier, err := ParseTier(string(spec.Tier))
+	if err != nil {
+		return err
+	}
+	spec.Tier = tier
 	now := m.nowMs()
 	return m.db.Transaction(func(tx *gorm.DB) error {
 		var exists int64
@@ -54,6 +61,9 @@ func (m *Manager) AddLot(spec LotSpec, caller string) error {
 			if pc == 0 {
 				return wrapf(ErrInvalidLot, "parent %q of lot %q does not exist", p, spec.LotName)
 			}
+			if err := requireSameTier(tx, p, spec.LotName, spec.Tier); err != nil {
+				return err
+			}
 		}
 		if err := m.authorizeCreate(tx, spec, caller); err != nil {
 			return err
@@ -70,6 +80,7 @@ func (m *Manager) AddLot(spec LotSpec, caller string) error {
 			DeletionTime:       spec.MPA.DeletionTime,
 			CreatedAt:          now,
 			UpdatedAt:          now,
+			Tier:               spec.Tier,
 		}
 		if err := tx.Create(&lot).Error; err != nil {
 			return wrap(err, "creating lot row")
@@ -95,6 +106,23 @@ func (m *Manager) AddLot(spec LotSpec, caller string) error {
 		}
 		return nil
 	})
+}
+
+// requireSameTier refuses to make parent a parent of a lot in tier: a lot's
+// usage counts toward its ancestors' quotas, and bytes in one tier say nothing
+// about the space left in the other.
+func requireSameTier(tx *gorm.DB, parent, lotName string, tier Tier) error {
+	var tiers []Tier
+	if err := tx.Model(&Lot{}).Where("lot_name = ?", parent).Pluck("tier", &tiers).Error; err != nil {
+		return wrap(err, "checking parent tier")
+	}
+	if len(tiers) == 0 {
+		return wrapf(ErrInvalidLot, "parent %q of lot %q does not exist", parent, lotName)
+	}
+	if got := tiers[0].orLocal(); got != tier.orLocal() {
+		return wrapf(ErrInvalidLot, "parent %q of lot %q is in the %s tier, not the %s tier", parent, lotName, got, tier.orLocal())
+	}
+	return nil
 }
 
 // allParentNames returns every parent name of a lot (including a self-parent),
@@ -219,6 +247,9 @@ func (m *Manager) AddToLot(add LotAddition, caller string) error {
 				}
 				if pc == 0 {
 					return wrapf(ErrInvalidLot, "parent %q does not exist", p)
+				}
+				if err := requireSameTier(tx, p, add.LotName, lot.Tier); err != nil {
+					return err
 				}
 				if descendants == nil {
 					names, err := descendantsVia(tx, add.LotName)

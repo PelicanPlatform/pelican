@@ -14,6 +14,12 @@ At least one --path is required. Quota flags are in GB; time flags are UTC
 'YYYY-MM-DD HH:MM:SS'. Unspecified attributes are filled in by the server's
 policy defaults. Requires an administrative token for the cache.
 
+A lot covers one tier of the cache's storage. With --tier local (the default)
+it reserves the cache's own storage. With --tier tiered it reserves space on
+the cache's tiering targets, and counts the objects under its path once they
+have moved there. An object on a tiering target whose path has no tiered lot
+counts toward the "tiered-default" lot.
+
 ```
 pelican-server lot create [flags]
 ```
@@ -31,6 +37,7 @@ pelican-server lot create [flags]
       --opportunistic-gb float   Opportunistic (burst) quota, in GB
       --path stringArray         Path prefix owned by the lot (repeatable); at least one is required
       --recursive                Treat the given --path values as recursive
+      --tier string              Storage the lot covers: 'local' (the cache's own storage) or 'tiered' (its tiering targets) (default "local")
 ```
 
 ### Options inherited from parent commands

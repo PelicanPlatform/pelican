@@ -250,6 +250,20 @@ func GetPolicyMap() (map[string]PurgePolicy, error) {
 	return policyMap, nil
 }
 
+// enabledPolicy returns the policy Lotman.EnabledPolicy names.
+func enabledPolicy() (PurgePolicy, error) {
+	policies, err := GetPolicyMap()
+	if err != nil {
+		return PurgePolicy{}, errors.Wrap(err, "unable to parse lotman configuration")
+	}
+	policyName := param.Lotman_EnabledPolicy.GetString()
+	policy, exists := policies[policyName]
+	if !exists {
+		return PurgePolicy{}, errors.Errorf("enabled policy %s is not defined in the configuration", policyName)
+	}
+	return policy, nil
+}
+
 func bytesToGigabytes(bytes uint64) float64 {
 	return float64(bytes) / bytesInGigabyte
 }
@@ -270,14 +284,24 @@ func validateLotsConfig(lots []Lot, totalDiskSpaceB uint64) error {
 		return errors.Wrap(err, "error converting high watermark to byte value for Lotman")
 	}
 
+	// Each tier's top-level lots are checked against that tier's capacity:
+	// local ones against the local high watermark, tiered ones against the
+	// tiered root (the tiering targets' combined size).
 	totalDedicatedGB := 0.0
+	totalTieredDedicatedGB := 0.0
+	tieredRootGB := float64(-1)
 	for _, lot := range lots {
-		// Skip the root and default lots, which are synthesised by Pelican with
-		// effectively unbounded MPAs so that strict-hierarchy axiom 1 is
-		// trivially satisfied for any lot that is (re)parented under them.
-		// Their dedicatedGB therefore intentionally exceeds the HWM and must
-		// be excluded from the sum check below.
-		if lot.LotName == "root" || lot.LotName == "default" {
+		if lot.LotName == core.TieredRootLotName && lot.MPA != nil && lot.MPA.DedicatedGB != nil {
+			tieredRootGB = *lot.MPA.DedicatedGB
+		}
+	}
+	for _, lot := range lots {
+		// Skip each tier's root and default lots, which are synthesised by
+		// Pelican so that strict-hierarchy axiom 1 is trivially satisfied for
+		// any lot that is (re)parented under them. Their dedicatedGB therefore
+		// intentionally exceeds what the tier can hold and must be excluded
+		// from the sum checks below.
+		if isSentinelLot(lot.LotName) {
 			continue
 		}
 		// Instead of returning on the first missing field, try to get everything for the entire lot.
@@ -319,13 +343,15 @@ func validateLotsConfig(lots []Lot, totalDiskSpaceB uint64) error {
 		} else {
 			if lot.MPA.DedicatedGB == nil {
 				missingValues = append(missingValues, "ManagementPolicyAttrs.DedicatedGB")
-			} else if isDirectChildOfRoot(lot) {
+			} else if isDirectChildOf(lot, core.RootLotName) {
 				// Only lots hanging directly off root consume cache capacity.
 				// A deeper lot's dedicated share is carved out of its parent's,
 				// so counting both double-counts it -- and strict-hierarchy
 				// axiom 1 already refuses a child that attributes more than its
 				// parent holds, which is what keeps the nested case honest.
 				totalDedicatedGB += *lot.MPA.DedicatedGB
+			} else if isDirectChildOf(lot, core.TieredRootLotName) {
+				totalTieredDedicatedGB += *lot.MPA.DedicatedGB
 			}
 			if lot.MPA.OpportunisticGB == nil {
 				missingValues = append(missingValues, "ManagementPolicyAttrs.OpportunisticGB")
@@ -356,15 +382,18 @@ func validateLotsConfig(lots []Lot, totalDiskSpaceB uint64) error {
 	if totalDedicatedGB > bytesToGigabytes(hwm) {
 		return errors.New(fmt.Sprintf("the sum of the top-level lots' dedicatedGB values (%.2f GB) exceeds the high watermark of %s. This would allow the cache to purge namespaces using less than their dedicated quota", totalDedicatedGB, hwmStr))
 	}
+	if tieredRootGB >= 0 && totalTieredDedicatedGB > tieredRootGB {
+		return errors.New(fmt.Sprintf("the sum of the top-level tiered lots' dedicatedGB values (%.2f GB) exceeds the tiering targets' combined MaxSize (%.2f GB)", totalTieredDedicatedGB, tieredRootGB))
+	}
 
 	return nil
 }
 
-// isDirectChildOfRoot reports whether a lot's capacity comes straight out of the
-// cache rather than out of another lot's reservation.
-func isDirectChildOfRoot(lot Lot) bool {
+// isDirectChildOf reports whether a lot's capacity comes straight out of the
+// given tier root rather than out of another lot's reservation.
+func isDirectChildOf(lot Lot, root string) bool {
 	for _, p := range lot.Parents {
-		if p == "root" {
+		if p == root {
 			return true
 		}
 	}
@@ -413,7 +442,7 @@ func configLotTimestamps(lotMap *map[string]Lot) {
 		// root, default, and monitoring carry the all-zero non-expiring sentinel
 		// introduced in PelicanPlatform/lotman PR #44. Skip them so their timestamps are not
 		// overwritten with real values by the defaulting logic below.
-		if lot.LotName == "root" || lot.LotName == "default" || lot.LotName == "monitoring" {
+		if isSentinelLot(lot.LotName) || lot.LotName == "monitoring" {
 			continue
 		}
 		if lot.MPA == nil {
@@ -441,9 +470,12 @@ func configLotTimestamps(lotMap *map[string]Lot) {
 // returned map: callers add their own root lot (with timestamps, owner,
 // the "/" path) afterwards and only need the discovered descendants here.
 //
+// The lots are for the given tier and hang from that tier's root, whose
+// dedicated quota rootDedGB is.
+//
 // Pure data transform: no lotman C calls. The tree pipeline lives in
 // lot_tree.go and is fully unit-tested against synthetic ads.
-func configLotsFromFedPrefixesNested(nsAds []server_structs.NamespaceAd, federationIssuer string, rootDedGB float64) map[string]Lot {
+func configLotsFromFedPrefixesNested(nsAds []server_structs.NamespaceAd, federationIssuer string, rootDedGB float64, tier core.Tier) map[string]Lot {
 	out := make(map[string]Lot)
 
 	// Synthetic root lot used only as the seed for the allocator: it carries
@@ -454,8 +486,9 @@ func configLotsFromFedPrefixesNested(nsAds []server_structs.NamespaceAd, federat
 	rootDed := rootDedGB
 	rootOpp := float64(-1)
 	rootObj := Int64FromFloat{Value: -1}
+	rootName := core.RootLotFor(tier)
 	seed := Lot{
-		LotName: "root",
+		LotName: rootName,
 		MPA: &MPA{
 			DedicatedGB:     &rootDed,
 			OpportunisticGB: &rootOpp,
@@ -467,9 +500,10 @@ func configLotsFromFedPrefixesNested(nsAds []server_structs.NamespaceAd, federat
 	allocateQuotas(tree)
 	flat := flattenTreeForCreation(tree)
 	for _, lot := range flat {
-		if lot.LotName == "root" {
+		if lot.LotName == rootName {
 			continue
 		}
+		lot.Tier = tierField(tier)
 		out[lot.LotName] = lot
 	}
 	return out
@@ -570,6 +604,13 @@ func topoSort(lotMap map[string]Lot) ([]Lot, error) {
 // from gigabytes to megabytes); lotman's contraction_policy=always blocks
 // such reductions on principal lots unless admin_override is set.
 func updateLotIfNeeded(existingLot *Lot, newLot *Lot, caller string, asAdmin bool) error {
+	// The cache files each object under its lot's name. A lot recreated under
+	// the same name in the other tier would inherit the objects the first one
+	// counted, on storage the new lot does not account for; hence a new name.
+	if have, want := lotTier(*existingLot), lotTier(*newLot); have != want {
+		return errors.Errorf("lot %s is in the %s tier and cannot be moved to the %s tier; create a lot with a different name in that tier instead",
+			existingLot.LotName, have, want)
+	}
 	lotUpdate, lotAddition, lotPathRemoval, lotParentRemoval, err := getLotUpdateJSONs(existingLot, newLot)
 	if err != nil {
 		return errors.Wrap(err, "error getting lot update JSONs")
@@ -593,7 +634,7 @@ func updateLotIfNeeded(existingLot *Lot, newLot *Lot, caller string, asAdmin boo
 	}
 
 	if lotPathRemoval != nil {
-		if err := RemoveLotPaths(lotPathRemoval, caller); err != nil {
+		if err := RemoveLotPaths(newLot.LotName, lotPathRemoval, caller); err != nil {
 			return errors.Wrap(err, "error removing paths from lot")
 		}
 	}
@@ -681,8 +722,33 @@ func ensureLotExistsOrUpdate(lotName string, initializedLots []Lot, federationIs
 	return false, nil
 }
 
+// adsNotCoveredBy returns the ads whose path no lot of tier in lots covers:
+// one claiming the same path, or an ancestor of it recursively.
+func adsNotCoveredBy(ads []server_structs.NamespaceAd, lots []Lot, tier core.Tier) []server_structs.NamespaceAd {
+	out := make([]server_structs.NamespaceAd, 0, len(ads))
+	for _, ad := range ads {
+		path := normaliseLotPath(ad.Path)
+		covered := false
+		for _, l := range lots {
+			if lotTier(l) != tier {
+				continue
+			}
+			for _, lp := range l.Paths {
+				claim := normaliseLotPath(lp.Path)
+				if claim == path || (lp.Recursive && pathContains(claim, path)) {
+					covered = true
+				}
+			}
+		}
+		if !covered {
+			out = append(out, ad)
+		}
+	}
+	return out
+}
+
 // filterAdsAlreadyScheduled returns the subset of `adsFromFed` whose
-// namespace path is NOT already covered by an active non-sentinel lot
+// namespace path is NOT already covered by an active non-sentinel lot of tier
 // in the init scheduling window [nowMs, nowMs+DefaultLifetime).
 //
 // On restart, the lots minted by previous Pelican processes still live
@@ -706,7 +772,7 @@ func ensureLotExistsOrUpdate(lotName string, initializedLots []Lot, federationIs
 // On a fresh DB (very first startup) lotman has no path index yet and
 // GetLotsForPath may return either an empty list or an error; both
 // outcomes are treated as "not covered" so init proceeds normally.
-func filterAdsAlreadyScheduled(adsFromFed []server_structs.NamespaceAd) []server_structs.NamespaceAd {
+func filterAdsAlreadyScheduled(adsFromFed []server_structs.NamespaceAd, tier core.Tier) []server_structs.NamespaceAd {
 	nowMs := time.Now().UnixMilli()
 	windowEndMs := nowMs + param.Lotman_DefaultLotExpirationLifetime.GetDuration().Milliseconds()
 
@@ -737,16 +803,17 @@ func filterAdsAlreadyScheduled(adsFromFed []server_structs.NamespaceAd) []server
 
 		covered := false
 		for _, l := range lots {
-			// "root" and "default" are sentinel container lots and
-			// don't represent real prior scheduling of the path.
-			if l.LotName == "root" || l.LotName == "default" {
+			// The sentinel container lots don't represent real prior
+			// scheduling of the path, and a lot of the other tier says
+			// nothing about whether this tier's has been scheduled.
+			if isSentinelLot(l.LotName) || lotTier(l) != tier {
 				continue
 			}
 			covered = true
 			break
 		}
 		if covered {
-			log.Infof("Lotman init: namespace %q already has an active lot covering the planning window; deferring scheduling to the renewal tick", path)
+			log.Infof("Lotman init: namespace %q already has an active %s lot covering the planning window; deferring scheduling to the renewal tick", path, tier)
 			continue
 		}
 		out = append(out, ad)
@@ -759,18 +826,12 @@ func filterAdsAlreadyScheduled(adsFromFed []server_structs.NamespaceAd) []server
 func initLots(nsAds []server_structs.NamespaceAd) ([]Lot, error) {
 	var internalLots []Lot
 
-	policies, err := GetPolicyMap()
-	if err != nil {
-		return internalLots, errors.Wrap(err, "unable to parse lotman configuration")
-	}
-
 	// Get the configured policy, which defines any lots we may need to handle
 	// along with merging logic and purge ordering
-	policyName := param.Lotman_EnabledPolicy.GetString()
-	if _, exists := policies[policyName]; !exists {
-		return internalLots, errors.Errorf("enabled policy %s is not defined in the configuration", policyName)
+	policy, err := enabledPolicy()
+	if err != nil {
+		return internalLots, err
 	}
-	policy := policies[policyName]
 
 	// The policy's own DiscoverPrefixes is the per-policy switch;
 	// Lotman.DisableAutoCreateOnDiscover is the site-wide one, and it is
@@ -779,7 +840,10 @@ func initLots(nsAds []server_structs.NamespaceAd) ([]Lot, error) {
 	// did not, so every restart re-minted a lot for each advertised prefix and
 	// carved up the root quota again -- and renewal then kept those lots alive,
 	// because a prefix that already has a lot is renewed regardless.
-	discoverPrefixes := policy.DiscoverPrefixes && !param.Lotman_DisableAutoCreateOnDiscover.GetBool()
+	discoverPrefixes, err := autoCreateOnDiscover()
+	if err != nil {
+		return internalLots, err
+	}
 	shouldMerge := policy.MergeLocalWithDiscovered
 	if shouldMerge && !discoverPrefixes {
 		return internalLots, errors.New("MergeLocalWithDiscovered is set to true, but DiscoverPrefixes is set to false. This is not a valid configuration")
@@ -825,13 +889,13 @@ func initLots(nsAds []server_structs.NamespaceAd) ([]Lot, error) {
 		// would overlap and trip lotman's axiom-1 admission check. The
 		// renewal tick is the component responsible for extending
 		// coverage past the existing lots' expiration.
-		nsAds = filterAdsAlreadyScheduled(nsAds)
+		localAds := filterAdsAlreadyScheduled(nsAds, core.TierLocal)
 
 		// Build a nested lot graph from discovered namespace ads. The root
 		// lot's per-axis quota is supplied here so the recursive (N+1)
 		// allocator has something concrete to subdivide; the synthesised
 		// root/default lots themselves are added to lotMap below.
-		directorLotMap := configLotsFromFedPrefixesNested(nsAds, federationIssuer, rootDedGB)
+		directorLotMap := configLotsFromFedPrefixesNested(localAds, federationIssuer, rootDedGB, core.TierLocal)
 
 		// Handle potential need to merge discovered namespaces with provided configuration
 		if shouldMerge {
@@ -850,6 +914,19 @@ func initLots(nsAds []server_structs.NamespaceAd) ([]Lot, error) {
 			}
 			for key, value := range policyLotMap {
 				lotMap[key] = value
+			}
+		}
+		// The same namespaces get a lot each on the tiering targets, under
+		// tiered-root, so the targets are shared out per namespace too.
+		// Their names are fresh UUIDs like the local lots', so they cannot
+		// collide with those or with an operator's lot names.
+		//
+		// A namespace that a configured tiered lot already covers is left to
+		// that lot: the operator has said how the targets are shared there.
+		if targetSizes, ok := tieredTierSizes(); ok {
+			tieredAds := filterAdsAlreadyScheduled(adsNotCoveredBy(nsAds, policy.Lots, core.TierTiered), core.TierTiered)
+			for name, lot := range configLotsFromFedPrefixesNested(tieredAds, federationIssuer, tieredRootDedicatedGB(targetSizes), core.TierTiered) {
+				lotMap[name] = lot
 			}
 		}
 	} else {
@@ -874,7 +951,7 @@ func initLots(nsAds []server_structs.NamespaceAd) ([]Lot, error) {
 		// is retained at all. 0 (the historical default) means no protected
 		// quota -- unlotted data is reclaimed first; a positive value lets the
 		// cache keep it opportunistically, and -1 is unbounded.
-		defOpp := float64(param.Lotman_DefaultLotOpportunisticGB.GetInt())
+		defOpp := defaultLotOpportunisticGB()
 		lotMap["default"] = Lot{
 			LotName: "default",
 			Owner:   federationIssuer,
@@ -958,6 +1035,16 @@ func initLots(nsAds []server_structs.NamespaceAd) ([]Lot, error) {
 					ExpirationTime: &Int64FromFloat{Value: 0},
 					DeletionTime:   &Int64FromFloat{Value: 0},
 				},
+			}
+		}
+	}
+
+	// A V2 cache that moves objects to tiering targets accounts for them in a
+	// second tier of lots, which needs its own root and catch-all default.
+	if targetSizes, ok := tieredTierSizes(); ok {
+		for _, lot := range tieredSentinelLots(federationIssuer, targetSizes) {
+			if _, exists := lotMap[lot.LotName]; !exists {
+				lotMap[lot.LotName] = lot
 			}
 		}
 	}
@@ -1176,10 +1263,12 @@ func InitLotman(adsFromFed []server_structs.NamespaceAd) bool {
 
 	// Now instantiate any other lots that are in the config
 	for _, lot := range initializedLots {
-		if lot.LotName != "default" && lot.LotName != "root" {
-			// monitoring is auto-derived from config like default/root; treat it
-			// as admin-controlled so its object cap can be lowered across restarts.
-			asAdmin := lot.LotName == "monitoring"
+		if lot.LotName != core.DefaultLotName && lot.LotName != core.RootLotName {
+			// monitoring and the tiered sentinels are auto-derived from config
+			// like default/root; treat them as admin-controlled so their quotas
+			// (the monitoring object cap, the tiering targets' sizes) can be
+			// lowered across restarts.
+			asAdmin := lot.LotName == "monitoring" || isSentinelLot(lot.LotName)
 			initialized, err := ensureLotExistsOrUpdate(lot.LotName, initializedLots, federationIssuer, asAdmin)
 			if err != nil {
 				return false
@@ -1397,7 +1486,7 @@ func shouldReclaimForUpdate(err error) bool {
 // children. After removal, the renewal tick re-plans coverage for any
 // still-advertised namespaces against the new budget.
 //
-// The "default" and "root" sentinel lots are explicitly preserved.
+// The sentinel lots (each tier's root and default) are explicitly preserved.
 // RemoveLot internally sets admin_override=true, so children with
 // contraction_policy=always can still be deleted.
 func reclaimDescendantsForContraction(parentLot, caller string) error {
@@ -1406,7 +1495,7 @@ func reclaimDescendantsForContraction(parentLot, caller string) error {
 		return errors.Wrapf(err, "failed to enumerate descendants of %s", parentLot)
 	}
 	for _, name := range children {
-		if name == "default" || name == "root" || name == parentLot {
+		if isSentinelLot(name) || name == parentLot {
 			continue
 		}
 		// assignLTBRParentsToOrphans=true so any grand-children get
@@ -1472,37 +1561,18 @@ func RemoveLotParents(parentsRemoval *LotParentRemoval, caller string) error {
 	return m.RemoveParents(core.LotParentRemoval{LotName: parentsRemoval.LotName, Parents: parentsRemoval.Parents}, caller)
 }
 
-// RemoveLotPaths is used to remove paths from the lot.
+// RemoveLotPaths removes paths from the named lot.
 //
-// The path removal JSON has the form:
-//
-//	{
-//		"lot_name": "lot_name", (REQUIRED)
-//		"paths": [
-//			"/first/path",
-//			"/second/path"
-//		] (REQUIRED)
-//	}
-func RemoveLotPaths(pathsRemoval *LotPathRemoval, caller string) error {
+// The lot is named rather than looked up from the path, because a path can be
+// held by more than one lot: one in each tier, and overlapping renewal
+// generations within one. Removing a path from one of them must leave the
+// others alone.
+func RemoveLotPaths(lotName string, pathsRemoval *LotPathRemoval, caller string) error {
 	m, err := requireManager()
 	if err != nil {
 		return err
 	}
-	// A path belongs to at most one lot. Look up the lot that holds the exact
-	// path row (independent of lifecycle window) and remove it there.
-	for _, p := range pathsRemoval.Paths {
-		owner, err := m.LotForPath(p)
-		if err != nil {
-			return err
-		}
-		if owner == "" {
-			continue
-		}
-		if err := m.RemovePaths(core.LotPathRemoval{LotName: owner, Paths: []string{p}}, caller); err != nil {
-			return err
-		}
-	}
-	return nil
+	return m.RemovePaths(core.LotPathRemoval{LotName: lotName, Paths: pathsRemoval.Paths}, caller)
 }
 
 // Delete a lot from the lot database. The caller is the entity that is deleting the lot, and is used to determine
@@ -1584,12 +1654,18 @@ func GetOwners(lotName string, recursive bool) ([]string, error) {
 	return m.GetOwners(lotName, recursive)
 }
 
-// GetLotsFromDir returns the names of lots tracking the supplied path at the
-// supplied wall-clock time (Unix milliseconds). queryTimeMs of 0 means "now".
-// If recursive is true, every parent lot is also returned. The result is
+// GetLotsFromDir returns the names of the local lots tracking the supplied path
+// at the supplied wall-clock time (Unix milliseconds). queryTimeMs of 0 means
+// "now". If recursive is true, every parent lot is also returned. The result is
 // non-empty for every legal input: paths not tied to any lot resolve to the
 // "default" lot. See ListAllLots for the locking note.
 func GetLotsFromDir(dir string, recursive bool, queryTimeMs int64) ([]string, error) {
+	return getLotsFromDirInTier(dir, core.TierLocal, recursive, queryTimeMs)
+}
+
+// getLotsFromDirInTier is GetLotsFromDir for the given tier; a path tied to no
+// lot of the tier resolves to the tier's default lot.
+func getLotsFromDirInTier(dir string, tier core.Tier, recursive bool, queryTimeMs int64) ([]string, error) {
 	if queryTimeMs == 0 {
 		queryTimeMs = time.Now().UnixMilli()
 	}
@@ -1597,7 +1673,7 @@ func GetLotsFromDir(dir string, recursive bool, queryTimeMs int64) ([]string, er
 	if err != nil {
 		return nil, err
 	}
-	return m.LotsFromDir(dir, recursive, queryTimeMs)
+	return m.LotsFromDirInTier(dir, tier, recursive, queryTimeMs)
 }
 
 // GetLotsForPath returns full Lot objects for every lot that "wins" the

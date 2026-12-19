@@ -205,6 +205,17 @@ func cacheServeWithPersistentCache(ctx context.Context, engine *gin.Engine, egrp
 			}
 		}
 		lotman.SetLotDiskPaths(lotDiskPaths)
+		// Objects moved to tiering targets are accounted in their own tier of
+		// lots, whose root is sized from the targets.
+		tierTargets, err := local_cache.ParseTierTargetsConfig()
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to parse the tiering targets for lotman")
+		}
+		var tierSizes []uint64
+		for _, target := range tierTargets {
+			tierSizes = append(tierSizes, target.MaxSize)
+		}
+		lotman.SetTieringTargets(tierSizes)
 		if success := lotman.InitLotman(cacheServer.GetNamespaceAds()); !success {
 			return nil, errors.New("failed to initialize lotman")
 		}

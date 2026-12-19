@@ -73,6 +73,9 @@ func validateLotSpec(spec LotSpec) error {
 	if len(spec.Parents) == 0 {
 		return wrapf(ErrInvalidLot, "lot %q must have at least one parent", spec.LotName)
 	}
+	if _, err := ParseTier(string(spec.Tier)); err != nil {
+		return wrapf(ErrInvalidLot, "lot %q: %v", spec.LotName, err)
+	}
 	seenParent := map[string]bool{}
 	for _, p := range spec.Parents {
 		if p == "" {

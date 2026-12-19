@@ -286,11 +286,11 @@ func (m *Manager) sortByDepthDescending(names []string) []string {
 // ReclaimLot records that a lot and all of its descendants have been reclaimed
 // by the storage provider. The reclamations table is an immutable ledger:
 // existing rows are never overwritten. Returns ReclaimAlreadyReclaimed if every
-// target already had a row. The "default" lot cannot be reclaimed. Ancestors'
+// target already had a row. Neither tier's default lot can be reclaimed. Ancestors'
 // children rollups are recomputed so reclaimed usage stops counting immediately.
 func (m *Manager) ReclaimLot(name string, atMs int64, reason, caller string) (ReclaimResult, error) {
-	if name == "default" {
-		return ReclaimError, wrapf(ErrInvalidLot, "the default lot cannot be reclaimed")
+	if IsDefaultLot(name) {
+		return ReclaimError, wrapf(ErrInvalidLot, "the %s lot cannot be reclaimed", name)
 	}
 	result := ReclaimOK
 	err := m.db.Transaction(func(tx *gorm.DB) error {

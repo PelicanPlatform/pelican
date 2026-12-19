@@ -2743,6 +2743,14 @@ definitions:
       lotName:
         type: string
         description: Optional caller-supplied name. If omitted the server mints a UUID-v4 reservation identifier.
+      tier:
+        type: string
+        enum: [local, tiered]
+        default: local
+        description: >-
+          The storage the lot covers.
+          `local` reserves the cache's own storage; `tiered` reserves space on its tiering targets.
+          The lot's parents are found among lots of the same tier, and the tier cannot be changed later.
       paths:
         type: array
         items:
@@ -2796,6 +2804,10 @@ definitions:
         type: array
         items:
           type: string
+      tier:
+        type: string
+        enum: [local, tiered]
+        description: The storage the lot covers.
       paths:
         type: array
         items:
@@ -2805,6 +2817,13 @@ definitions:
       status:
         type: string
         enum: [active, expired, deleted, reclaimed]
+  LotListResponse:
+    type: object
+    properties:
+      lots:
+        type: array
+        items:
+          type: string
   AvailableCapacityResponse:
     type: object
     properties:
@@ -9237,6 +9256,36 @@ paths:
           schema:
             $ref: "#/definitions/ErrorModelV2"
   /api/v1.0/lots:
+    get:
+      tags: ["lots"]
+      summary: List lots
+      description: |
+        `Authentication Required`: an admin login, or a bearer token with the
+        `lot.read` scope from an owner of `root`. Returns the names of the lots
+        under each tier's root lot, roots included: `root` for the local tier and, on a
+        cache with tiering targets, `tiered-root` for the tiered tier.
+      produces: [application/json]
+      parameters:
+        - in: query
+          name: recursive
+          required: false
+          type: boolean
+          default: true
+          description: Include every descendant of the roots, not only their children.
+        - in: query
+          name: owner
+          required: false
+          type: string
+          description: Return only lots whose owner is this issuer URL.
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: "#/definitions/LotListResponse"
+        "400": { description: Bad Request }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden }
+        "500": { description: Internal Server Error }
     post:
       tags: ["lots"]
       summary: Create a new lot reservation
@@ -9289,7 +9338,7 @@ paths:
     get:
       tags: ["lots"]
       summary: Get available capacity for a filesystem path
-      description: Public endpoint. Reports remaining capacity for the lot covering `path`.
+      description: Public endpoint. Reports remaining capacity for the local lot covering `path`, the one uploads count toward; a tiered lot on the same path is not consulted.
       produces: [application/json]
       parameters:
         - in: query

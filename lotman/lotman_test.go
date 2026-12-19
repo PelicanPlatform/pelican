@@ -536,7 +536,7 @@ func TestRemoveLotPaths(t *testing.T) {
 		Paths: []string{"/test-1"},
 	}
 
-	err := RemoveLotPaths(&removal, server.URL)
+	err := RemoveLotPaths("test-1", &removal, server.URL)
 	require.NoError(t, err, "Failed to remove lot paths")
 	// Now check that the removal was successful
 	lot, err := GetLot("test-1", false)

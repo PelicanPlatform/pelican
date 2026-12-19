@@ -37,7 +37,7 @@ import (
 var lotListCmd = &cobra.Command{
 	Use:     "list",
 	Short:   "List the lots known to a cache",
-	Long:    "List the names of the storage lots configured on a Pelican cache. Requires an administrative token for the cache.",
+	Long:    "List the names of the storage lots configured on a Pelican cache, local and tiered alike. Requires an administrative token for the cache.",
 	Args:    cobra.NoArgs,
 	RunE:    listLots,
 	Aliases: []string{"ls"},

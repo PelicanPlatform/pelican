@@ -36,6 +36,9 @@ type Lot struct {
 	DeletionTime       int64  `gorm:"column:deletion_time;not null;default:0"`
 	CreatedAt          int64  `gorm:"column:created_at;not null;default:0"`
 	UpdatedAt          int64  `gorm:"column:updated_at;not null;default:0"`
+	// Tier is the storage the lot accounts for; see Tier. Set at creation
+	// and never changed.
+	Tier Tier `gorm:"column:tier;not null;default:local"`
 }
 
 func (Lot) TableName() string { return "lots" }
