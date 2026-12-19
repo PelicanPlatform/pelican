@@ -83,6 +83,7 @@ Pelican is a data federation platform that allows users to serve and access data
 - `server_structs/` - Shared server data structures (API responses, auth, DB models)
 - `server_utils/` - Shared utilities for server components
 - `ssh_posixv2/` - SSH POSIX v2 authentication backend
+- `storage_plugin/` - Protocol and Go helpers for out-of-process origin storage plugins (see `docs/storage-plugin-design.md`)
 - `swagger/` - OpenAPI/Swagger specification files
 - `test_utils/` - Shared utilities for unit tests
 - `token/` - Token generation and validation

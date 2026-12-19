@@ -37,6 +37,7 @@ import (
 
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/server_utils"
+	"github.com/pelicanplatform/pelican/storage_plugin"
 )
 
 // ---------------------------------------------------------------------------
@@ -173,6 +174,11 @@ type httpsFileSystem struct {
 	// enableAutoMkdir, when true, causes PUT operations to automatically
 	// create missing parent directories on the upstream server.
 	enableAutoMkdir bool
+
+	// pluginReads, when set, opens reads the way a storage plugin allows:
+	// the plugin may answer with a file descriptor or a pointer to the
+	// bytes instead of the bytes themselves.  See backend_plugin.go.
+	pluginReads *pluginReader
 }
 
 // probeBackendMode issues an OPTIONS request against the upstream root and
@@ -190,17 +196,21 @@ func (fs *httpsFileSystem) probeBackendMode() error {
 	}
 	defer resp.Body.Close()
 
-	allow := resp.Header.Get("Allow")
-	dav := resp.Header.Get("DAV")
-
-	if strings.Contains(allow, "PROPFIND") || dav != "" {
-		fs.backendMode = BackendModeWebDAV
-		log.Infof("HTTPS backend at %s detected as WebDAV (Allow=%q, DAV=%q)", fs.serviceURL, allow, dav)
+	fs.backendMode = backendModeFromOptions(resp)
+	if fs.backendMode == BackendModeWebDAV {
+		log.Infof("HTTPS backend at %s detected as WebDAV (Allow=%q, DAV=%q)", fs.serviceURL, resp.Header.Get("Allow"), resp.Header.Get("DAV"))
 	} else {
-		fs.backendMode = BackendModeHTTP
-		log.Infof("HTTPS backend at %s detected as plain HTTP (Allow=%q)", fs.serviceURL, allow)
+		log.Infof("HTTPS backend at %s detected as plain HTTP (Allow=%q)", fs.serviceURL, resp.Header.Get("Allow"))
 	}
 	return nil
+}
+
+// backendModeFromOptions reads an OPTIONS response's Allow and DAV headers.
+func backendModeFromOptions(resp *http.Response) BackendMode {
+	if strings.Contains(resp.Header.Get("Allow"), "PROPFIND") || resp.Header.Get("DAV") != "" {
+		return BackendModeWebDAV
+	}
+	return BackendModeHTTP
 }
 
 // davPath constructs the path that the gowebdav client expects (relative to the
@@ -288,6 +298,16 @@ func (fs *httpsFileSystem) getOAuth2Token(ctx context.Context) string {
 
 // doRequest creates and executes an HTTP request to the upstream server.
 func (fs *httpsFileSystem) doRequest(ctx context.Context, method, urlStr string, body io.Reader, extraHeaders map[string]string) (*http.Response, error) {
+	req, err := fs.newRequest(ctx, method, urlStr, body, extraHeaders)
+	if err != nil {
+		return nil, err
+	}
+	return fs.httpClient.Do(req)
+}
+
+// newRequest builds a request to the upstream server with the backend's
+// credentials and the client's forwarded Pelican headers.
+func (fs *httpsFileSystem) newRequest(ctx context.Context, method, urlStr string, body io.Reader, extraHeaders map[string]string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, urlStr, body)
 	if err != nil {
 		return nil, err
@@ -306,7 +326,7 @@ func (fs *httpsFileSystem) doRequest(ctx context.Context, method, urlStr string,
 			req.Header.Set("X-Pelican-Timeout", ph.Timeout)
 		}
 	}
-	return fs.httpClient.Do(req)
+	return req, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -658,29 +678,116 @@ type httpsReadFile struct {
 
 	offset int64         // logical cursor position
 	body   io.ReadCloser // current upstream body (nil until first Read after Seek)
+
+	// bodyPos is the object offset of body's next byte.  Seek moves only
+	// offset; Read reconciles the two, so a seek that is undone before the
+	// next Read (http.ServeContent seeks to the end to learn the size, then
+	// back) costs nothing.
+	bodyPos int64
+	// head holds the first bytes of a body opened at offset 0, up to
+	// rewindLimit.  http.ServeContent reads the first 512 bytes to guess a
+	// content type and then seeks back to 0; serving that re-read from
+	// head keeps it from costing a second upstream request, or, for a
+	// stream a plugin passed, a second run of whatever produces it.
+	head []byte
+
+	// delegated is the plugin's answer to the last read of this file that
+	// it delegated, reused for later ranges; see pluginReader.
+	delegated *storage_plugin.DelegatedRead
+
+	// local is a regular file a storage plugin passed for this object.
+	// Once set, every read is served from it at the file's own offsets,
+	// and seeks never go back to the plugin.
+	local *os.File
 }
 
+// rewindLimit is how much of the start of an object a read keeps for a
+// rewind: the 512 bytes http.ServeContent sniffs.
+const rewindLimit = 512
+
 func (f *httpsReadFile) Read(p []byte) (int, error) {
-	if f.body == nil {
-		// Open a GET with a Range header starting at the current offset.
-		urlStr := f.fs.upstreamURL(f.name)
-		headers := map[string]string{
-			"Range": fmt.Sprintf("bytes=%d-", f.offset),
+	if f.body != nil && f.offset != f.bodyPos {
+		if f.offset < f.bodyPos && f.bodyPos == int64(len(f.head)) {
+			// A seek back into the kept start of the body.
+			n := copy(p, f.head[f.offset:f.bodyPos])
+			f.offset += int64(n)
+			return n, nil
 		}
-		resp, err := f.fs.doRequest(f.ctx, http.MethodGet, urlStr, nil, headers)
-		if err != nil {
-			return 0, err
-		}
-		// Accept both 200 (server ignores Range) and 206 (partial content).
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-			resp.Body.Close()
-			return 0, fmt.Errorf("https range get failed with status %d", resp.StatusCode)
-		}
-		f.body = resp.Body
+		// Anywhere else needs a fresh Range GET at the new offset.
+		f.body.Close()
+		f.body = nil
 	}
-	n, err := f.body.Read(p)
-	f.offset += int64(n)
-	return n, err
+	for {
+		if f.local == nil && f.body == nil {
+			var body io.ReadCloser
+			var err error
+			if f.fs.pluginReads != nil {
+				// May set f.local instead of returning a body.
+				body, err = f.fs.pluginReads.open(f)
+			} else {
+				body, err = f.openUpstream()
+			}
+			if err != nil {
+				return 0, err
+			}
+			f.body = body
+			f.bodyPos = f.offset
+			f.head = f.head[:0]
+		}
+		if f.local != nil {
+			n, err := f.local.ReadAt(p, f.offset)
+			f.offset += int64(n)
+			return n, err
+		}
+		n, err := f.body.Read(p)
+		if f.bodyPos == int64(len(f.head)) && len(f.head) < rewindLimit {
+			// Still within the start of a body opened at offset 0.
+			f.head = append(f.head, p[:min(n, rewindLimit-len(f.head))]...)
+		}
+		f.offset += int64(n)
+		f.bodyPos = f.offset
+		if !errors.Is(err, errChunkEnd) {
+			return n, err
+		}
+		// A delegated chunk is done; the next read opens the one after it.
+		f.body.Close()
+		f.body = nil
+		if n > 0 {
+			return n, nil
+		}
+	}
+}
+
+// openUpstream opens a GET with a Range header starting at the current
+// offset.
+func (f *httpsReadFile) openUpstream() (io.ReadCloser, error) {
+	resp, err := f.fs.doRequest(f.ctx, http.MethodGet, f.fs.upstreamURL(f.name), nil, map[string]string{
+		"Range": fmt.Sprintf("bytes=%d-", f.offset),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRangeResponse(resp, f.offset); err != nil {
+		resp.Body.Close()
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+// checkRangeResponse accepts a 206 for a "bytes=offset-" request, or a 200
+// when the request started at zero, where a server that ignores Range still
+// returns the right bytes.  A 200 for a later offset would hand back the
+// object from its start, so it is an error.
+func checkRangeResponse(resp *http.Response, offset int64) error {
+	switch {
+	case resp.StatusCode == http.StatusPartialContent:
+		return nil
+	case resp.StatusCode == http.StatusOK && offset == 0:
+		return nil
+	case resp.StatusCode == http.StatusOK:
+		return fmt.Errorf("upstream ignored the Range header for a read at offset %d", offset)
+	}
+	return fmt.Errorf("https range get failed with status %d", resp.StatusCode)
 }
 
 func (f *httpsReadFile) Seek(offset int64, whence int) (int64, error) {
@@ -698,23 +805,22 @@ func (f *httpsReadFile) Seek(offset int64, whence int) (int64, error) {
 	if newOff < 0 {
 		return 0, fmt.Errorf("httpsReadFile.Seek: negative position %d", newOff)
 	}
-	// If the position changed, discard the existing body so the next Read
-	// opens a fresh Range GET at the new offset.
-	if newOff != f.offset || f.body == nil {
-		if f.body != nil {
-			f.body.Close()
-			f.body = nil
-		}
-	}
+	// The next Read decides whether the open body can still serve newOff.
 	f.offset = newOff
 	return newOff, nil
 }
 
 func (f *httpsReadFile) Close() error {
+	var err error
 	if f.body != nil {
-		return f.body.Close()
+		err = f.body.Close()
+		f.body = nil
 	}
-	return nil
+	if f.local != nil {
+		err = errors.Join(err, f.local.Close())
+		f.local = nil
+	}
+	return err
 }
 
 func (f *httpsReadFile) Write(_ []byte) (int, error) {

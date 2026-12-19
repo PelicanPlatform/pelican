@@ -139,6 +139,36 @@ Director:
 				token: getHTTPSv2Token,
 			}
 		}(),
+		func() conformanceBackend {
+			// The origin starts this test binary as its storage plugin,
+			// serving pluginRoot; see TestMain.
+			var pluginRoot string
+			return conformanceBackend{
+				name: "plugin",
+				originConfig: func(t *testing.T) string {
+					pluginRoot = t.TempDir()
+					t.Setenv(testStoragePluginDirEnv, pluginRoot)
+					return fmt.Sprintf(`
+Origin:
+  StorageType: plugin
+  StoragePluginCommand: [%q, "-test.run=^$"]
+  Exports:
+    - FederationPrefix: /test
+      StoragePrefix: /data
+      Capabilities: ["PublicReads", "Writes", "Listings"]
+Director:
+  MinStatResponse: 1
+  MaxStatResponse: 1
+`, os.Args[0])
+				},
+				afterFed: func(t *testing.T, ft *fed_test_utils.FedTest) {
+					require.Greater(t, len(ft.Exports), 0)
+					require.NoError(t, os.MkdirAll(
+						filepath.Join(pluginRoot, ft.Exports[0].StoragePrefix), 0755))
+				},
+				token: getHTTPSv2Token,
+			}
+		}(),
 	}
 }
 
