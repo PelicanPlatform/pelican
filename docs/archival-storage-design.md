@@ -1,0 +1,614 @@
+# Archival Storage Design
+
+> **Status:** Draft proposal, 2026-12-19, revised after a first review the same day. Nothing here is implemented.
+>
+> **Scope:** How a Pelican origin serves data whose storage is not always online: tape, cloud archive tiers, and slow or costly remote sources. V2 (non-XRootD) origins only. Written for developers; operator documentation comes later.
+
+## 1. Problem
+
+Pelican's data path is WebDAV-shaped: a client sends `GET` and expects bytes now, or sends `PUT` and expects the data to be safe when it gets `201`. Archival storage breaks both assumptions.
+
+- **Reads are deferred.** A tape recall takes minutes to hours, and a Glacier Deep Archive restore up to 48 hours. A federation cache cannot hold a connection open that long to find out.
+- **Reads are expensive in bulk, cheap in order.** A tape mount and seek costs the same for one file as for a thousand files on that tape. Recalls issued one at a time, in the order cache misses arrive, thrash the library. The server can order recalls well only if it sees many of them at once.
+- **Writes are deferred too.** A `PUT` lands on an online tier and reaches the archive later. "The server accepted my bytes" and "my bytes are archived" are different events, and a client that is about to delete its own copy needs the second.
+- **Online space is finite and shared.** A recalled object occupies online space until someone says they are done with it.
+- **Some reads cost money.** Cloud archive tiers bill per retrieval. A scanner, a misconfigured job, or a cache probing the namespace must not be able to start recalls by reading.
+
+What Pelican does today with such storage is undefined. A `GET` for an object that is not online either hangs until something times out or fails with an error that says nothing about why. There is no way to ask for 10,000 objects to be brought online, to learn when they are, or to learn whether a written object has reached the archive. The cache's prestage API (`/pelican/api/v1.0/prestage`) warms a cache one object at a time over a held connection; it is the wrong shape for this.
+
+## 2. Goals and non-goals
+
+### 2.1 Goals
+
+1. **Bulk, asynchronous staging.** A client submits a set of objects, gets a request ID back immediately, follows per-object progress (by polling or as a server-sent event stream), and can cancel or release.
+1. **Visible locality.** Any reader can see whether an object is online, nearline, or both, from `HEAD`, `PROPFIND` and a bulk query, without starting a recall.
+1. **Archive confirmation for writes.** A client can learn when an object it wrote has reached the archive.
+1. **Online reads are unchanged.** Once an object is staged, a plain `GET` through the federation, caches included, works as it does for any other origin.
+1. **Reading never implies staging.** A `GET` for a nearline object fails at once unless it explicitly asks for a recall *and* carries `storage.stage` for the object. A client that asks may wait for the recall on the same request.
+1. **Requests manageable without identity.** Submitting a stage request returns a capability that alone can follow, cancel and release it.
+1. **Archives without Pelican code.** A site with a one-off archive can back an origin with an out-of-process plugin, extending the storage plugin protocol of [PR #4088](https://github.com/PelicanPlatform/pelican/pull/4088); a script-driven plugin ships with Pelican.
+1. **A standard front door.** The bulk API is the WLCG Tape REST API v1, wire-compatible, so FTS, gfal2 and Rucio can drive a Pelican origin as they drive dCache, EOS+CTA and StoRM.
+
+### 2.2 Non-goals
+
+- XRootD support (`kXR_prepare` and friends). Everything here is V2 origin code.
+- Managing tape libraries, drives or cartridges. Pelican fronts archive systems; it does not replace dCache, CTA, HPSS or ScoutAM.
+- Preservation features such as OAIS packaging, BagIt bags or scheduled fixity audits. They are compatible with this design and out of its scope.
+- Aggregating small files into larger archive objects. That belongs to the archive backend, which knows its medium.
+
+## 3. Prior art
+
+The protocols below differ in transport and in who keeps state, but they agree on the model: a locality attribute per object, an asynchronous bring-online request with a lifetime, and an explicit release.
+
+### 3.1 WLCG Tape REST API v1
+
+Defined jointly by dCache, EOS+CTA and StoRM, with FTS as the main client, and released in 2022. It is the closest match to what we need, and it is what FTS speaks to every WLCG tape site.
+
+- **Discovery.** `GET <webdav endpoint>/.well-known/wlcg-tape-rest-api` returns `{"sitename", "description", "endpoints": [{"uri", "version", "metadata"}]}`. `sitename` is the endpoint's globally unique identifier.
+- **STAGE.** `POST <uri>/stage` with `{"files": [{"path", "diskLifetime"?, "targetedMetadata"?}]}` returns `201` with a `Location` header and `{"requestId"}`. `diskLifetime` is an ISO 8601 duration after which the server may assume the online copy is no longer needed; the server may ignore it. `targetedMetadata` is keyed by `sitename`; an endpoint uses only the entry carrying its own name and ignores the rest. The server should reject anything it would not archive, such as directories and empty files, with a per-file error, and must not reject files that are already online.
+- **Progress.** `GET <uri>/stage/{id}` returns `id`, `createdAt`, `startedAt`, an optional `completedAt` (Unix seconds), and `files[]`. Each file carries `path`, optional `error`, and *either* `onDisk` (boolean) *or* `state` with `startedAt` and `finishedAt`. States are `SUBMITTED` → `STARTED` → one of `COMPLETED`, `FAILED` or `CANCELLED`.
+- **Cancel and delete.** `POST <uri>/stage/{id}/cancel` with `{"paths": [...]}` cancels a subset, and fails the whole call if any path is not in the request. `DELETE <uri>/stage/{id}` cancels everything and forgets the request.
+- **RELEASE.** `POST <uri>/release/{id}` with `{"paths": [...]}` says the online copies are no longer needed; the server may then evict them.
+- **ARCHIVEINFO.** `POST <uri>/archiveinfo` with `{"paths": [...]}` returns `[{"path", "locality"?, "error"?}]`. Locality is one of `DISK`, `TAPE`, `DISK_AND_TAPE`, `LOST`, `NONE` (empty file) and `UNAVAILABLE` (temporary failure). A request for too many files is answered for as many as the server could fetch, never with an error.
+- **Errors** are RFC 7807 problem documents.
+- **Authorization** is X.509+VOMS or WLCG JWTs; the specification defines no scopes. The WLCG token profile's `storage.stage` scope, which Pelican already knows (`token_scopes.Wlcg_Storage_Stage`), is the natural fit.
+- **Request management is by identity**: whoever submitted a request manages it. The specification's wish list for a later version includes limit hints, advertising which `targetedMetadata` keys an endpoint understands, and notifications instead of polling. Pelican offers capabilities, limit hints and event streams as compatible extensions (§6).
+
+### 3.2 SRM v2.2
+
+The grid's previous storage interface: `srmBringOnline` and `srmPrepareToGet` with pin lifetimes, `srmReleaseFiles`, and a `TFileLocality` attribute (`ONLINE`, `NEARLINE`, `ONLINE_AND_NEARLINE`, `LOST`, `NONE`, `UNAVAILABLE`). Tape REST's locality values are SRM's renamed for tape; Pelican's own vocabulary (§5.1) goes back to SRM's medium-neutral names. dCache still reports SRM properties such as `AccessLatency` and `RetentionPolicy` over WebDAV `PROPFIND`, in the `http://srm.lbl.gov/StorageResourceManager` namespace, which is precedent for showing archive state as WebDAV properties.
+
+### 3.3 XRootD prepare
+
+`kXR_prepare` with stage, evict and cancel options, a request ID, and a query for its progress. It has the same shape as Tape REST over a different transport, which confirms the model, but it is out of scope.
+
+### 3.4 Amazon S3 archive storage classes
+
+- Objects in `GLACIER` (Flexible Retrieval) and `DEEP_ARCHIVE` cannot be read until restored; a `GET` fails with `403 InvalidObjectState`.
+- `RestoreObject` (`POST ?restore`) makes a *temporary copy* that lives for `Days` days, at a chosen tier: `Expedited`, `Standard` or `Bulk`. Deep Archive offers no Expedited tier, and Bulk typically completes within 48 hours.
+- `HEAD` reports progress in `x-amz-restore` (`ongoing-request="true"`, or `"false"` with an `expiry-date`).
+- Bulk restore is S3 Batch Operations: one `RestoreObject` per object, and a job that reports complete when every restore has been *initiated*, not when the data is readable.
+- A restore can be neither cancelled nor shortened.
+
+The restored copy is a pin with a lifetime, which maps directly onto `diskLifetime`; retrieval cost is a client-visible choice; and "bulk" is a batch of per-object calls that still has to be polled per object. Versity's S3 gateway emulates these semantics in front of tape (§7.4).
+
+### 3.5 Azure Blob archive tier
+
+An archived blob is offline; reading it returns `409 BlobArchived`, and `409 BlobBeingRehydrated` while rehydration runs. Rehydration either changes the blob's tier (`Set Blob Tier`, Standard or High priority) or copies it to a new blob in an online tier. Standard priority can take up to 15 hours. Rehydration by tier change has no lifetime: the blob stays online until something archives it again. The design therefore allows "online until released" as well as "online until a deadline".
+
+### 3.6 Google Cloud Storage Archive class
+
+Archive-class objects are readable immediately, with retrieval fees and a minimum storage duration. "Archive" does not always mean "nearline". A backend like this reports objects as online; the cost question is the one [PR #5](https://github.com/bbockelm/pelican/pull/5)'s origin storage cache answers, by keeping a local copy.
+
+### 3.7 HSM interfaces: dCache, Lustre, iRODS
+
+These are the interfaces between a storage system and the archive behind it, the role a Pelican archive plugin plays.
+
+- **dCache nearline storage.** A pool drives a pluggable nearline storage provider (or a site script) with three operations: flush (write to tape), stage (read from tape) and remove. Ordering and batching are the provider's job.
+- **Lustre HSM.** A coordinator queues archive, restore and remove actions for external *copytool* processes (for example `lhsmtool_posix`). A read of a released file blocks until the restore completes, which is transparent to POSIX programs and is exactly what an HTTP federation cannot afford by default.
+- **iRODS compound resources.** A cache resource paired with an archive resource, where data is reached only through the cache. The universal mass-storage driver (`univMSS`) is a site script implementing `syncToArch`, `stageToCache`, and a few namespace operations (`mkdir`, `rm`, `stat`). It is the model for Pelican's script archive plugin (§7.6).
+
+### 3.8 Orchestrators: FTS, Globus, Rucio
+
+FTS does "bring online, then transfer" as one job, polling Tape REST. Globus models every transfer as an asynchronous task with an ID. Rucio expresses intent as replication rules and lets FTS do the staging. Pelican's transfer server (`docs/transfer-server-design.md`) is in the same family and is where stage-then-copy belongs (§10.4).
+
+## 4. Where it lives: the origin
+
+**Archival support is built into the origin, not a new server type.**
+
+- An archive is a property of where a namespace's data lives, which is the origin's job. The origin already owns the export configuration, the backend, authorization for the namespace, its registration and its advertisement to the director.
+- Staging needs an online tier next to the backend. For backends without their own, that is the V2 block store (`local_cache.SourcedCache`) that PR #5 puts in front of remote backends (§5.3). A separate service would add a hop between that tier and the server that serves it.
+- Every operation is authorized against the namespace with the same tokens and issuer configuration as reads and writes. A separate service would duplicate that, and two copies of an authorization policy eventually disagree.
+- The origin already has a server database (`Server.DbLocation`) and an embedded transfer API (`Origin.EnableTransferAPI`), so persistent asynchronous requests are not new to it.
+- Clients already find an origin per namespace through the director, as they do for writes.
+
+The case for a separate service is a gateway in front of an existing tape system that has its own online tier, such as a dCache instance. That is still an origin: an `httpsv2` export pointed at the dCache WebDAV door, with its archive operations passed through to dCache's Tape REST endpoint (§7.2).
+
+## 5. Model
+
+### 5.1 Vocabulary
+
+Pelican's code, configuration, headers, properties and command-line output use medium-neutral terms. Tape REST's tape-specific names appear only on the Tape REST wire (§6.1), and one function in the facade maps between them.
+
+| Pelican locality   | Meaning                                           | Tape REST       |
+| ------------------ | ------------------------------------------------- | --------------- |
+| `online`           | Readable now; no archive copy (yet).              | `DISK`          |
+| `nearline`         | Only an archive copy; must be recalled to read.   | `TAPE`          |
+| `online, nearline` | Readable now, and archived.                       | `DISK_AND_TAPE` |
+| `lost`             | No recoverable copy.                              | `LOST`          |
+| `unavailable`      | Temporarily unreachable (hardware, maintenance).  | `UNAVAILABLE`   |
+| `empty`            | Zero-length object; nothing to archive or recall. | `NONE`          |
+
+On the HTTP wire `online, nearline` is a list, in the usual HTTP sense. In Go, locality is a set of copies plus a condition, so "is there an archive copy?" is a field test, not a comparison against two enum values.
+
+Two alternatives were rejected:
+
+- *Hot* and *cold* are taken by the clouds for **online** tiers (Azure's Hot, Cool and Cold tiers are all readable immediately), so `cold` would mislead exactly the users most likely to see it.
+- *Offline* traditionally means media that needs a person, such as a cartridge on a shelf. It is reserved for that, in case a backend ever needs to report it; nothing reports it in the first version.
+
+The rest of the Tape REST vocabulary is not medium-specific and is used as is: request states (`SUBMITTED`, `STARTED`, `COMPLETED`, `FAILED`, `CANCELLED`), *stage*, *release* and *archive info*. Where Tape REST says `diskLifetime`, Pelican says *pin lifetime*.
+
+### 5.2 Concepts
+
+- **Stage request**: a set of objects with a pin lifetime, following Tape REST's request and per-file state machine, owned by the identity that submitted it and also controllable through its capabilities (§6.2).
+- **Pin**: a stage request's claim on an object's online copy, lasting until the request releases or cancels it, or its lifetime runs out. Pins are what stop an online tier from evicting data someone asked for, and they are what quotas count (§9.3). They are distinct from the reader pins in `local_cache/pin.go`, which protect a file being read from deletion.
+- **Recall**: the origin's unit of backend work, one per object, shared by every stage request for that object. Two users staging the same file cost one recall.
+- **Flush**: the reverse, for backends where the origin holds written data before archiving it (§5.3).
+
+### 5.3 Two shapes of backend
+
+**Backend-buffered.** The archive system has its own online tier, and the origin only asks it to move data between tiers: dCache, EOS+CTA, HPSS, Versity/ScoutAM, S3 Glacier (the restored copy lives in S3), Azure, the script archive plugin (§7.6), and HSM file systems. The origin keeps request state and translates; it never holds object data. Reads go to the backend once the object is online there.
+
+**Origin-buffered.** The backend can only produce an object's bytes eventually, or accept them: a custom tape robot API, a vault-style archive API, or another Pelican origin that is slow, distant or costly to read. The origin provides the online tier with the V2 block store, through the storage cache layer of PR #5. **This shape assumes PR #5 has merged**; nothing in it is built before then.
+
+- **Stage** fills the online tier from the backend and pins the object.
+- **Release** drops the pin, and the object becomes ordinary least-recently-used data the tier may evict.
+- **Write** lands in the online tier as *dirty*: it is never evicted and is flushed to the backend in batches. Its locality is `online` until the backend confirms the archive copy, then `online, nearline`.
+
+The backend declares its shape (§7.1); everything above the backend is the same for both.
+
+### 5.4 States
+
+Per file in a stage request, exactly as Tape REST defines them:
+
+```
+SUBMITTED ──▶ STARTED ──▶ COMPLETED
+                │  └────▶ FAILED
+                └───────▶ CANCELLED
+```
+
+- An object that is already online moves straight to `COMPLETED`, and is pinned like any other. Staging something that is already online is how a client keeps it online.
+- A directory or an empty object goes to `FAILED` with an error, as the specification asks.
+- A file's state is derived from its recall plus the request's own cancel or release. A recall that fails fails every request waiting on it; a cancel affects only the request that sent it.
+- `COMPLETED` means the object was online with the request's pin in place. If the pin later expires and the online copy is evicted, the request still says `COMPLETED`; current locality comes from archive info or `HEAD`.
+- A file waiting for quota headroom (§9.3) stays `SUBMITTED`.
+
+## 6. Client-facing API
+
+### 6.1 Bulk operations: Tape REST v1
+
+The origin serves `GET /.well-known/wlcg-tape-rest-api` on its data URL (`Origin.Url`), as the specification requires of the WebDAV endpoint:
+
+```json
+{
+  "sitename": "<origin's registered name>",
+  "description": "Pelican origin archive endpoint",
+  "endpoints": [{
+    "uri": "https://origin.example.org:8443/api/v1.0/archive",
+    "version": "v1",
+    "metadata": { "pelican": { "maxFilesPerRequest": 10000, "events": true, "capabilities": true } }
+  }]
+}
+```
+
+Under `uri` it implements `stage`, `stage/{id}`, `stage/{id}/cancel`, `DELETE stage/{id}`, `release/{id}` and `archiveinfo` exactly as specified. Specifics for Pelican:
+
+- **Paths are federation paths**, such as `/ligo/frames/O4/H-H1-1400000000-4096.gwf`, the same strings clients use everywhere else. The origin maps them to storage paths through the export, as it does for `GET`. A path outside every archive-enabled export fails that file.
+- **Per-file progress uses `state`**, never `onDisk`, because `state` also reports failure and cancellation. The specification requires clients to accept either.
+- **Request IDs** are random UUIDs.
+- **Errors** use the RFC 7807 shape the specification requires, rather than Pelican's usual API error format.
+- **Limits.** A request with more files than the export's limit gets `400`. A request that could never fit the submitter's pin quota gets `507` (§9.3). An identity over its in-flight limit gets `429` with `Retry-After`, as the cache's prestage API already does.
+- **`targetedMetadata`** under the origin's `sitename` is passed to the backend as opaque hints, with the reserved keys of §6.6.
+
+### 6.2 Request capabilities
+
+The `201` answer to `stage` carries, besides `requestId`, a **capability**: a secret that by itself authorizes managing that one request.
+
+```http
+HTTP/1.1 201 Created
+Location: https://origin.example.org:8443/api/v1.0/archive/stage/5f0c…
+Content-Type: application/json
+
+{"requestId": "5f0c…", "capability": "pelican-stage-v1.manage.Zm9v…"}
+```
+
+- It is presented as `Authorization: Bearer <capability>`, so any HTTP tool that can send a token can use it. The origin recognizes the `pelican-stage-v1.` prefix and checks the value against the request; it never parses it as a JWT.
+- A **manage** capability allows `GET`, events, `cancel`, `release` and `DELETE` on its request, and nothing else. It cannot add files, read data, or lengthen pins, so it can only reduce what the request costs.
+- A **status** capability, which allows only `GET` and events, is derived from the manage capability by the holder, offline: `HMAC-SHA256(manage, "status")`, with the `status` prefix. A user can hand a monitor read-only access without asking the server for anything.
+- The origin stores only hashes of both, and both die with the request (`DELETE`, or the retention period of §9.1).
+- The submitting identity, and origin administrators, can still manage the request with an ordinary token, which is all a Tape REST client like FTS needs.
+- Capabilities are redacted from logs like tokens.
+
+The extra `capability` field is the only change to a Tape REST response body; JSON clients ignore fields they do not know.
+
+### 6.3 Progress as events
+
+`GET <uri>/stage/{id}/events` with `Accept: text/event-stream` streams the request's progress as server-sent events, following the conventions of the existing job event streams in `client_agent/job_events.go`:
+
+```
+id: 0
+event: snapshot
+data: {"id":"5f0c…","createdAt":…,"files":[{"path":"/ligo/…","state":"SUBMITTED"}, …]}
+
+id: 17
+event: file
+data: {"path":"/ligo/frames/…","state":"COMPLETED","startedAt":…,"finishedAt":…}
+
+: keepalive
+
+event: complete
+data: {"completedAt":…}
+```
+
+- The stream opens with a `snapshot` of the whole request, then sends one `file` event per state change, and ends with `complete` once every file is terminal.
+- Event IDs are a per-request sequence number stored with each file's state (§9.1). A client reconnecting with `Last-Event-ID` gets only later changes, so a dropped connection loses nothing and repeats nothing.
+- A `: keepalive` comment is sent every 15 seconds so idle connections are not cut by intermediaries.
+- Authorization is the same as for `GET stage/{id}`: the submitting identity, an administrator, or a capability.
+
+Events replace polling for Pelican's own clients and for the origin's own use of plugins (§7.5). Plain Tape REST clients keep polling, which still works.
+
+### 6.4 Locality on WebDAV
+
+- `HEAD` and `GET` responses for objects in an archive-enabled export carry `X-Pelican-Locality`, for example `X-Pelican-Locality: online, nearline`. Exports without archive support send nothing, so no existing response changes.
+- `PROPFIND` reports a `locality` property in a Pelican XML namespace, at depth 0 and 1, so a listing shows which objects are online. A backend that cannot report locality cheaply in a listing omits the property (§7.1).
+- `HEAD` on a nearline object succeeds: size, modification time and ETag are online metadata. So does `HEAD` with `Want-Digest` when the backend has the checksum stored, as tape systems generally do. `pelican object stat` and `ls -l` therefore work on nearline data without recalling it.
+
+### 6.5 Reading a nearline object
+
+**By default a `GET` for a nearline object returns at once**:
+
+```http
+HTTP/1.1 409 Conflict
+X-Pelican-Locality: nearline
+Content-Type: application/problem+json
+
+{"type": "https://pelicanplatform.org/errors/object-nearline", "status": 409,
+ "title": "Object is nearline", "detail": "Stage it before reading it, or retry with X-Pelican-Recall."}
+```
+
+`409` matches what the two big clouds do (S3's `403 InvalidObjectState`, Azure's `409 BlobArchived`), and it states the problem accurately: the request is fine, the object is in the wrong state. `503` would tell caches and clients to retry a server that is healthy, and would affect the director's view of origin health. The error gets its own entry in `docs/error_codes.yaml`, and `lost` and `unavailable` objects get their own problem types.
+
+**A `GET` may ask for a recall** with the `X-Pelican-Recall` request header, an RFC 9651 Structured Fields dictionary:
+
+```
+X-Pelican-Recall: wait=21600, lifetime=3600
+```
+
+- `wait` is how many seconds the client will hold the request open for the recall (default 0, capped per export).
+- `lifetime` is the pin lifetime to request, as in a stage request.
+
+The origin then requires `storage.stage` for the object **in addition to** read authorization. Read authorization alone never starts a recall, whatever headers the request carries; a request with `X-Pelican-Recall` but without `storage.stage` gets `403` with a problem type that says which scope is missing.
+
+With both, the origin creates an ordinary one-file stage request owned by the caller, which counts against the caller's quota and is visible through every API above. If the object is online already, the `GET` is served normally. Otherwise:
+
+- **`wait=0`:** the answer is the `409` above, plus the new request's URL and manage capability, so the client can follow it by events and read when it completes.
+
+- **`wait>0`:** the origin holds the request and, every 15 seconds until the object is online, sends an **interim `102 Processing` response**:
+
+  ```http
+  HTTP/1.1 102 Processing
+  X-Pelican-Recall-Status: state="STARTED", request="https://origin…/api/v1.0/archive/stage/5f0c…"
+  X-Pelican-Request-Capability: pelican-stage-v1.manage.Zm9v…
+  ```
+
+  The capability is sent only in the first interim response. When the recall completes, the final response is the ordinary `200` (or `206`) with the data, and the origin releases the request's pin once the body has been sent in full. If the recall fails, the final response is an error status with a problem type that says why (`recall-failed`, `object-lost`). If `wait` runs out first, the final response is the `409` with the request's URL; the recall carries on, and the client can follow it by events.
+
+- **Disconnect** does not cancel the recall: other readers may be waiting on it and the tape may already be mounted. The pin expires with its lifetime, or the client cancels with the capability it was given.
+
+**Why interim responses** rather than a `200` followed by empty chunks:
+
+- A `200` commits the status before the outcome is known, so a failed recall could only be reported in a trailer (as `X-Transfer-Status` does for failures mid-transfer). Interim responses come *before* the final status, so the final status is always truthful.
+- Headers cannot accompany chunks. HTTP/1.1 chunk extensions (`<size>;name=value`) could carry per-chunk metadata in principle, but Go's chunked reader discards them, Go's `ResponseWriter` cannot emit them, and HTTP/2 has no chunks at all. Trailers exist only after the last chunk.
+- Interim 1xx responses carry headers, any number of them may precede the final response, and they work on HTTP/1.1 and HTTP/2. Go's server sends them immediately on `WriteHeader(102)`, and Go's client reports them through `httptrace.ClientTrace.Got1xxResponse`. A Go client that does not install that hook still works, but every interim response's headers then count against `Transport.MaxResponseHeaderBytes`, which the Pelican client must account for. curl and other clients skip interim responses they do not care about.
+- `102 Processing` was defined by RFC 2518 for exactly this, a long operation that is still running. RFC 4918 dropped it for lack of implementations, but it remains registered and Go has `http.StatusProcessing`. The alternative `103 Early Hints` already has a meaning for browsers.
+
+A recall-on-read `GET` goes from the client directly to the origin, as a `PUT` does (§10.3). The origin's HTTP server sets no write or idle timeout today, so a long wait is not cut short on the origin's side; front-end proxies in some deployments may need their timeouts raised (§12).
+
+### 6.6 Writes and archive hints
+
+`PUT` is unchanged: `201` means the bytes are durable on the online tier. Archive confirmation is archive info (or `HEAD`) moving from `online` to `online, nearline`, which is how FTS already monitors archiving. A backend may refuse to overwrite archived objects, as write-once tape systems do, with `409` and a problem type of its own.
+
+Tape systems place data better when they know what will be read together (file families, collocation, activity). A `PUT` may carry **archive hints**:
+
+```
+X-Pelican-Archive-Hints: family="raw-o4", activity="t0_export"
+```
+
+- The header is an RFC 9651 Structured Fields dictionary, like `X-Pelican-Object-Metadata`, so values keep their types.
+- Hints are **opaque** to Pelican. The origin passes them to the backend verbatim; what they mean is between the client and that archive.
+- **Keys beginning with `pelican.` are reserved** for hints Pelican defines in the future. The origin rejects a request carrying a `pelican.` key it does not know with `400`, so no client comes to depend on a reserved key's meaning before Pelican gives it one.
+- The export's `Archive.Hints` (§11) supply defaults; a client's value for the same key replaces the default.
+- The same rules apply to a stage request's `targetedMetadata` entry for this origin, which is how hints reach the backend on recalls. For example, `pelican.restoreTier` is the first Pelican-defined key (§7.3).
+
+## 7. Backends
+
+### 7.1 Contract
+
+Each archive-capable backend reports:
+
+| Capability             | Meaning                                                                   |
+| ---------------------- | ------------------------------------------------------------------------- |
+| shape                  | Backend-buffered or origin-buffered (§5.3).                               |
+| locality on stat       | Locality is known from a single-object stat.                              |
+| locality in listings   | Locality is known for every entry of a listing at no extra cost.          |
+| bulk locality          | A batch query is cheaper than per-object stats.                           |
+| archive confirmation   | It can tell an online object with an archive copy from one without.       |
+| cancel                 | A recall in progress can be stopped.                                      |
+| release                | Releasing frees the online copy early; otherwise release only drops pins. |
+| lifetime is a deadline | The online copy expires by itself, as an S3 restore does.                 |
+
+and implements, in Go, something close to:
+
+```go
+type ArchiveBackend interface {
+	Capabilities() ArchiveCapabilities
+	Locality(ctx context.Context, paths []string) ([]LocalityResult, error)
+	// SubmitRecalls hands the backend a batch, with any hints; the backend orders it as it likes.
+	SubmitRecalls(ctx context.Context, batch []RecallSpec) (BatchRef, error)
+	// RecallEvents reports per-object progress until ctx ends.
+	RecallEvents(ctx context.Context, ref BatchRef) (<-chan RecallStatus, error)
+	CancelRecalls(ctx context.Context, ref BatchRef, paths []string) error
+	Release(ctx context.Context, paths []string) error
+}
+```
+
+The origin always holds client-facing state: requests, pins, capabilities, quotas and the recall table (§9). The backend sees only batches of storage paths with their hints. This keeps backends simple, lets the origin merge duplicate requests from different users, and makes the origin the place where fairness and quotas are enforced. Requests also survive a backend restart: if the backend no longer knows a batch, the origin submits its outstanding recalls again.
+
+The origin coalesces recalls for a short window (`Origin.ArchiveBatchWindow`, for example 30 seconds or 10,000 objects) before submitting, because ordering is only possible over a batch. The backend owns ordering; the origin never tries to guess tape positions.
+
+A recall the backend stops reporting as in progress, while the object is still not online, is submitted again a bounded number of times and then fails. Backends that do not surface stage failures (§7.4) need this, and it costs nothing for those that do.
+
+### 7.2 Upstream Tape REST (dCache, EOS+CTA, StoRM)
+
+An `httpsv2` export pointed at a tape site's WebDAV door can use that site's own Tape REST endpoint, found through its discovery document:
+
+- Recalls become upstream `stage` requests, locality comes from upstream archive info, and release and cancel pass straight through.
+- The upstream must grant the origin's own credential `storage.stage`; client tokens never reach it, consistent with the other backends.
+
+This is cheap to build and strategic: it turns any WLCG tape site into a Pelican origin with staging, and it is a reference implementation of §7.1 that can be tested against a real dCache.
+
+### 7.3 S3 archive classes (`s3v2`)
+
+Backend-buffered and in-process, because the S3 API is mainstream rather than one-off:
+
+- **Locality** from `HeadObject` and from listings, which carry each object's storage class. `GLACIER` or `DEEP_ARCHIVE` (or an Intelligent-Tiering archive tier) is `nearline`; with `x-amz-restore: ongoing-request="false"` and an `expiry-date` it is `online, nearline` until that date. Any other class is `online`; `GLACIER_IR` is readable immediately and so is `online`.
+- **Recall** is `RestoreObject`, with `Days` taken from the pin lifetime and rounded up to whole days, minimum 1. The tier is the hint `pelican.restoreTier`, defaulting to the export's `Archive.S3.RestoreTier` (`Bulk`), and limited to the export's `Archive.S3.AllowedRestoreTiers`, since faster tiers cost more.
+- **Progress** is polled with `HeadObject` at a bounded rate per batch. Batch Operations and event notifications are later optimizations.
+- **Cancel and release** cannot shorten an S3 restore; they drop pins only. The capabilities say so, so the origin never reports a release as freeing space.
+
+Azure Blob fits the same mold through gocloud, with rehydrate-by-tier-change as a recall that has no lifetime. It is not proposed for the first version.
+
+### 7.4 Versity
+
+Versity's S3 gateway (`versitygw`, Go, Apache 2.0) has a ScoutFS backend whose *glacier mode* (`VGW_SCOUTFS_GLACIER=true`) presents ScoutAM's tape tiering as Glacier semantics:
+
+- A `GET` of an object with offline extents fails with `InvalidObjectState`, as on S3.
+- `HEAD` reports storage class `GLACIER` for such an object, with `x-amz-restore: ongoing-request="true"` while it is being staged. An online object reports `STANDARD` with `ongoing-request="false"` and a fixed far-future `expiry-date`.
+- Listings report `GLACIER` per object, so locality in listings is free.
+- `RestoreObject` sets ScoutAM's stage request flag on the file; `Days` and the tier are ignored.
+
+So **a Versity backend is the S3 archive backend of §7.3 with a few tolerances, not a new backend**:
+
+- Read an absent or empty `x-amz-restore` on a `GLACIER` object as "nearline, no recall running", and ignore the far-future expiry date.
+- Detect failed stages by the rule at the end of §7.1: ScoutAM records a stage failure on the file, but the gateway does not report it, so a failed recall looks like one that silently stopped.
+- Report the capabilities honestly: no cancel, no early release (ScoutAM releases by its own policy), pin lifetime advisory.
+- **Archive confirmation is not available.** An online object reports `STANDARD` whether or not ScoutAM has archived it, so archive info can say `online` but never `online, nearline`. Closing that gap needs the gateway to expose the archive state, which would be a small upstream change, or a plugin that asks ScoutAM directly.
+
+Glacier mode needs a ScoutFS file system, which CI does not have. CI needs a stand-in with Glacier semantics, either a small fake S3 in Pelican's tests or a glacier mode for versitygw's posix backend driven by an extended attribute, which would also be worth offering upstream.
+
+### 7.5 Plugins
+
+The storage plugin protocol of PR #4088 (WebDAV over a Unix socket) gains archive support:
+
+- The plugin declares it in its `OPTIONS` answer: `X-Pelican-Archive: backend-buffered` or `origin-buffered`, plus capability tokens from §7.1.
+- Locality is the `PROPFIND` property of §6.4, which the origin passes through.
+- Archive hints arrive as `X-Pelican-Archive-Hints` on `PUT` and in `targetedMetadata` on stage, unchanged.
+- **The recall interface is Tape REST v1, served by the plugin on the socket** under `/api/v1/`, with storage paths, plus the event stream of §6.3. The origin uses it as the wire form of `SubmitRecalls`, `RecallEvents`, `CancelRecalls` and `Release`.
+  - A plugin in front of a system that already speaks Tape REST is almost a proxy.
+  - Any Tape REST server, including a few dozen lines of Go, is a test plugin.
+  - Plugin authors learn one specification, not a Pelican-only protocol.
+- For an **origin-buffered** plugin, a file reaching `COMPLETED` means "a `GET` now returns the bytes promptly; read it soon". The origin then reads the object into its online tier and sends the plugin a `release` for it. The plugin decides *when* each object becomes readable, for example while the right tape is mounted, and the origin decides where the bytes go.
+- Flushes for origin-buffered plugins are ordinary `PUT`s, which may be slow. The plugin reports the archive copy through locality, and the origin keeps its copy dirty until it does.
+- The `storage_plugin` Go package gains an `Archiver` interface and keeps the plugin-side request bookkeeping in memory. The plugin may forget everything on restart, because the origin resubmits (§7.1).
+
+### 7.6 Script archive plugin
+
+Pelican ships a plugin whose archive operations are site scripts, in the tradition of dCache's HSM scripts and iRODS's `univMSS`. It is the smallest real archive backend, the conformance test for §7.5, and a demonstration that needs no tape:
+
+```yaml
+Origin:
+  StorageType: plugin
+  StoragePluginCommand: ["/usr/bin/pelican-server", "storage-plugin", "script-archive", "--config", "/etc/pelican/script-archive.yaml"]
+```
+
+```yaml
+# /etc/pelican/script-archive.yaml
+OnlineDirectory: /srv/archive-online     # the online tier this plugin owns
+OnlineHighWater: 90%                     # evict released, archived objects above this
+Scripts:
+  Archive: /etc/pelican/archive.sh       # archive.sh <path> <online-file>  -> prints an archive ID
+  Recall:  /etc/pelican/recall.sh        # recall.sh <path> <archive-id> <online-file>
+  Remove:  /etc/pelican/remove.sh        # remove.sh <path> <archive-id>
+RecallMode: batch                        # or per-file
+MaxConcurrent: 4
+```
+
+- **Backend-buffered.** The plugin owns a POSIX directory as its online tier and records each object's archive ID and state beside it. It does not depend on PR #5.
+- **Writes** land in the online directory; the plugin runs `Archive` for each, records the archive ID it prints, and from then on reports the object as `online, nearline`.
+- **Recalls** run `Recall`. In `per-file` mode the plugin runs one process per object, up to `MaxConcurrent`. In `batch` mode it runs one process per batch, writes the batch to its standard input as JSON lines, and reads a JSON line back as each object finishes, so a script that knows its medium can sort the batch first.
+- **Hints** are passed to scripts as `ARCHIVE_HINT_<KEY>` environment variables. They avoid the `PELICAN_` prefix, which Pelican reads as configuration, in case a script runs a Pelican command.
+- A script's exit status decides success; its standard error becomes the per-file `error`.
+
+Uses: tests and CI (`sleep 30 && cp` is a fake tape), demos, and small sites whose archive is reachable with a command (`rclone` to a cloud archive tier, `hsi` to HPSS, `cp` to an LTFS mount).
+
+### 7.7 Another origin as the archive
+
+This is the "staging from another origin" case, and it **assumes PR #5 has merged**: an origin-buffered export whose backend is a source reached through the federation, with PR #5's storage cache as the online tier. A recall is a pinned fill from the source, and a flush is an upload to it.
+
+- PR #5 fills its cache from `s3v2`, `httpsv2` and `globusv2`. `httpsv2` pointed at another origin works once PR #5 is in; a native `pelican://` source, with director lookup and token handling through the client library, is the new piece.
+- If the source is itself an archive origin, a recall first submits a stage request to the source's Tape REST endpoint, follows its event stream, and fills once the source reports `COMPLETED`. Archive origins chain without special cases.
+- Third-party copy through the transfer server is the complement: it moves data *into* an archive origin from elsewhere, as a user-initiated ingest. Recalls use the cache fill rather than TPC, because the fill already integrates with pins and eviction.
+
+### 7.8 HSM file systems (`posixv2`)
+
+Lustre HSM, GPFS with Spectrum Archive, ScoutFS without the Versity gateway, and similar file systems report state through extended attributes or tools such as `lfs hsm_state`, and block reads of released files. Each does this differently, so they are left to plugins, and the script archive plugin of §7.6 covers many of them. Whatever serves them must never let a federation read block on a released file except through the explicit wait of §6.5.
+
+## 8. Authorization
+
+| Operation                                   | Requirement                                                                                     |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `stage`                                     | `storage.stage` covering *every* path in the request, on every export, public ones included.    |
+| `GET` with `X-Pelican-Recall`               | Read authorization *and* `storage.stage` for the object.                                        |
+| `GET`, events on a request                  | The submitting identity, an origin administrator, or the request's manage or status capability. |
+| `cancel`, `release`, `DELETE` on a request  | The submitting identity, an origin administrator, or the request's manage capability.           |
+| archive info, locality on `HEAD`/`PROPFIND` | The same as reading the object's metadata (`storage.read`, or public on a public export).       |
+
+- **Reading never stages.** No read scope, public export or cache credential can start a recall. Only `storage.stage` can, and it is never implied by anything else.
+- A stage request that is not authorized for every path is rejected whole with `403`, without per-file detail, so that a request cannot probe which paths exist. The specification prefers per-file errors for *data* problems, and allows a request-level `403`.
+- Identity is `(issuer, subject)`, resolved through `database.GetOrCreateUser` as the transfer server does. An FTS service token is one identity, and FTS keeps its own per-user bookkeeping, as it does at every tape site.
+- Staging spends drive time or money, so it is never anonymous, and it is bounded by the quotas of §9.3.
+
+## 9. Origin internals
+
+### 9.1 Persistence
+
+New tables in the server database, through a goose migration:
+
+```
+users (existing)
+  └──< archive_stage_requests   (id uuid, user_id FK, export, created_at, started_at, completed_at,
+  │                              manage_cap_hash, status_cap_hash, hints json, seq)
+  │        └──< archive_stage_files  (request_id FK, path, size, state, error, seq,
+  │                                   started_at, finished_at, pin_expires_at, released_at)
+  │                                   UNIQUE(request_id, path)
+archive_recalls                 (export, path, state, backend_batch_ref, attempts,
+                                 submitted_at, completed_at, error)   PK(export, path)
+archive_flushes                 (export, path, etag, hints json, state, attempts, last_error)   -- origin-buffered only
+```
+
+- There is no separate pin table. An object is pinned while any `archive_stage_files` row for it is unreleased, not cancelled, and has `pin_expires_at` in the future. The pin and the request file are one row, so they cannot disagree.
+- `seq` on a file row is the request's sequence number at its last change, which is the event ID of §6.3; resuming a stream is a range query.
+- Requests are deleted by `DELETE`, or a retention period (`Origin.ArchiveRequestRetention`, for example 7 days) after `completed_at`, and their capabilities with them.
+- After a restart the origin reloads outstanding recalls and resumes their batches, resubmitting any the backend no longer knows (§7.1).
+
+### 9.2 Online tier integration (origin-buffered)
+
+- Eviction skips pinned and dirty objects, through the same kind of skip predicate that already keeps reader-pinned objects (`local_cache/pin.go`).
+- A recall is not started while the tier lacks room for the object beyond pinned and dirty data; it stays `SUBMITTED`. Pins expire (lifetimes are capped by the export's `MaxPinLifetime`), so this cannot deadlock, and the export's total pin quota (§9.3) keeps pins from claiming the whole tier.
+- PR #5 treats its cache as an optimization that steps aside when the disk is full. For an archive export the online tier is not optional, so the step-aside path is off for those exports.
+
+### 9.3 Pin quotas
+
+Pins are what an archive's online tier, or an S3 restore bill, is made of, so they are what quotas count. Each export's `Archive` block sets three limits:
+
+| Limit                         | Counts                                                          |
+| ----------------------------- | --------------------------------------------------------------- |
+| `MaxPinnedBytesPerIdentity`   | Bytes of objects pinned or awaiting recall for one identity.    |
+| `MaxPinnedObjectsPerIdentity` | The same, in objects; small files strain tape and the database. |
+| `MaxPinnedBytes`              | All identities together.                                        |
+
+- An object's size is known at submission from its metadata, which is online even when the object is not.
+- **Quotas delay; they do not fail.** A request is admitted whole, and files beyond the submitter's headroom stay `SUBMITTED`, recalled in submission order as earlier pins of the same identity are released, cancelled or expire.
+- A request that could never fit, because it alone exceeds a per-identity limit, is rejected with `507 Insufficient Storage` and a problem document naming the limit.
+- An object pinned by several requests is charged to each requester, since each would keep it online by itself.
+- Recall-on-read requests (§6.5) count like any other. Capabilities charge nothing new, because they cannot add files or extend pins.
+- For S3 and Versity, pinned bytes are restored bytes, so the quota bounds the restore bill as well as the space.
+- Usage is visible to each identity at `GET <uri>/usage`, and to administrators per identity in the web UI and metrics. Per-group quotas, using Pelican's user groups, are future work.
+
+### 9.4 Other limits and metrics
+
+- Per identity: maximum files per request and maximum in-flight recalls.
+- Per origin: maximum concurrent backend recalls and flushes.
+- Metrics: requests by state, recalls in flight, recall latency, pinned bytes and objects per export, flush backlog (bytes and oldest age), recall failures by reason, and waiting recall-on-read `GET`s.
+
+## 10. Federation integration
+
+### 10.1 Director and discovery
+
+- The namespace advertisement gains an archive flag, so clients know to expect nearline semantics and to send stage requests, and recall-on-read `GET`s, to the origin rather than a cache.
+- Clients reach the origin for a namespace as they do for writes. Request IDs are scoped to one origin.
+- **An origin-buffered namespace has exactly one origin**, because a stage at origin A does nothing for a cache that fills from origin B. Backend-buffered namespaces may have several origins, because the online copy lives in the shared backend.
+- The director's object tests must never read nearline objects. How that is guaranteed needs checking against the current test-file layout.
+
+### 10.2 Caches
+
+- Caches never trigger recalls. A cache does not forward `X-Pelican-Recall` when it fills from an origin, and its own credentials never carry `storage.stage`, so even a mistaken forward would be refused (§8).
+- A cache passes the origin's `409` nearline answer to the client unchanged. It must not turn it into a `502`, retry it, or negative-cache it for long, because staging will soon make the object readable.
+- Once staged, objects flow through caches normally, and a cache's own eviction does not matter: the origin's pin keeps the online copy available.
+- The cache prestage API is unchanged. A cache prestage of a nearline object fails fast with the same error.
+
+### 10.3 Client
+
+- A new command group, `pelican archive`, with `stage` (`--lifetime`, `--wait`, `--hint`), `status` (following the event stream), `cancel`, `release`, `info` and `usage`. It is separate from `pelican object prestage`, which warms caches, so the two are not confused. `stage` prints the request ID and capability; `status`, `cancel` and `release` accept either.
+- `pelican object get --stage` sends its `GET` directly to the origin with `X-Pelican-Recall` and a `wait`, shows progress from the interim responses, and downloads when the data arrives. If the wait runs out it continues on the event stream.
+- `pelican object put --hint key=value` sends archive hints.
+- `pelican object stat` and `ls -l` show locality.
+
+### 10.4 Transfer server
+
+A transfer job may set "stage the source first", giving FTS-style bring-online-then-copy semantics, with the job's stored credential used for both steps and the job following the source's event stream.
+
+## 11. Configuration
+
+Archive support is configured per export, in an `Archive` block whose presence enables it:
+
+```yaml
+Origin:
+  StorageType: s3v2
+  Exports:
+    - FederationPrefix: /ligo/archive
+      StoragePrefix: /ligo-archive-bucket
+      Capabilities: ["Reads", "Writes", "Listings"]
+      Archive:
+        DefaultPinLifetime: 24h
+        MaxPinLifetime: 168h
+        MaxFilesPerRequest: 10000
+        MaxPinnedBytesPerIdentity: 10TB
+        MaxPinnedObjectsPerIdentity: 100000
+        MaxPinnedBytes: 200TB
+        MaxRecallWait: 6h            # cap on X-Pelican-Recall's wait
+        DisableRecallOnRead: false   # X-Pelican-Recall is available unless disabled
+        Hints:                       # defaults, passed to the backend
+          family: raw-o4
+        S3:
+          RestoreTier: Bulk
+          AllowedRestoreTiers: [Bulk, Standard]
+```
+
+Origin-wide settings are few: `Origin.ArchiveBatchWindow` and `Origin.ArchiveRequestRetention`. An origin-buffered export also uses PR #5's storage cache settings for its online tier. Recall-on-read is on by default, as a `Disable` setting, because it is already gated by `storage.stage`.
+
+## 12. Open questions
+
+1. **Proxies in front of origins.** Some deployments put HAProxy or nginx in front of an origin. Do they pass `102` interim responses through, and what idle timeouts do they apply to a request that sends only interim responses for hours? If a common one mangles `102`, the fallback is the `wait=0` path: `409` with the request, then events.
+1. **The final status of a failed recall-on-read.** Proposed: `502` for a backend failure and `410 Gone` for a lost object, each with its problem type.
+1. **Capability transport.** `Authorization: Bearer` lets any token-capable tool use a capability, but it means the origin's token middleware must recognize capabilities before trying to parse a JWT. The alternative is a dedicated header, which is cleaner to parse and less convenient to use.
+1. **Versity archive confirmation.** Is an upstream change that exposes ScoutAM's archive state worth proposing, or should Versity sites that need archive confirmation use a ScoutAM plugin?
+1. **Charging shared pins.** Charging every requester for a shared object is simple and never undercounts; is overcounting acceptable for, say, a popular calibration file that hundreds of jobs stage?
+
+## 13. Phasing
+
+1. **Locality.** The vocabulary, `X-Pelican-Locality`, the `PROPFIND` property, the fail-fast `409`, and S3 archive-class and Versity detection. On its own this turns today's hang or opaque error into a clear answer.
+1. **Staging.** The request engine, tables, capabilities, event streams, pin quotas and the Tape REST facade; `storage.stage` enforcement; recall-on-read with interim responses; `pelican archive`; and the S3 (with Versity) and upstream Tape REST backends. Test against a real dCache with the harness in the cache tiering work.
+1. **Plugins.** Archive support in the plugin protocol (after PR #4088) and the script archive plugin, which also becomes the CI backend for everything above.
+1. **Origin-buffered exports** (after PR #5): flushes, dirty pins, archive confirmation for writes, and another origin as the archive.
+1. **Federation.** Director advertisement, cache pass-through, and stage-then-copy in the transfer server.
+
+## 14. Alternatives considered
+
+- **A new server type** (§4): it would duplicate authorization, registration and the online tier's integration with the server that serves it, for no new capability.
+- **Blocking reads by default**, POSIX-HSM style: one held connection per pending recall at every hop, and no batch for the backend to order. Waiting is available, but only on an explicit, authorized request straight to the origin.
+- **Recall on any read**: every cache miss, scanner and mistaken job would start a recall.
+- **`200` and empty chunks as a keepalive while recalling**: the status would be committed before the outcome is known (§6.5).
+- **Chunk extensions for progress**: discarded by Go's reader, not writable through Go's `ResponseWriter`, and absent from HTTP/2.
+- **Long polling** for progress: events (§6.3) do the same job with resumption built in, and Pelican already serves them elsewhere.
+- **A Pelican-native bulk API with a Tape REST adapter**: two APIs to keep consistent. Tape REST v1 already has the right model, and its gaps are all fillable compatibly.
+- **Tape REST's vocabulary throughout**: `TAPE` on a Glacier object or a federation source misleads, so it stays on the Tape REST wire.
+- **Per-object staging through WebDAV**, for example `POST <object>?restore` as in S3: it leaves the backend nothing to order, and S3 needed Batch Operations on top of it. Recall-on-read is the per-object convenience, and it creates an ordinary request that the origin batches with the rest.
+- **Plugins owning request state** (§7.1): no merging of requests across users, no central quotas, and requests lost when a plugin crashes.
+- **A custom recall protocol between origin and plugin**, in the spirit of `univMSS` or dCache's script interface: one more protocol for plugin authors to learn, when Tape REST is already specified and already implemented by the systems most plugins will front. The script interface lives *inside* the script archive plugin instead.
+
+## 15. References
+
+- WLCG Tape REST API v1 reference document: <https://github.com/wlcg-storage/wlcg-tape-rest-api>
+- WLCG common JWT profile (`storage.stage`): <https://github.com/WLCG-AuthZ-WG/common-jwt-profile/blob/master/profile.md>
+- RFC 9110 §15.2 (informational 1xx responses); RFC 2518 §10.1 (`102 Processing`); RFC 9651 (Structured Fields)
+- Server-sent events: <https://html.spec.whatwg.org/multipage/server-sent-events.html>
+- Amazon S3 `RestoreObject`: <https://docs.aws.amazon.com/AmazonS3/latest/API/API_RestoreObject.html>
+- Amazon S3 Batch Operations restore: <https://docs.aws.amazon.com/AmazonS3/latest/userguide/batch-ops-initiate-restore-object.html>
+- Azure Blob rehydration: <https://learn.microsoft.com/en-us/azure/storage/blobs/archive-rehydrate-overview>
+- Azure Blob error codes: <https://learn.microsoft.com/rest/api/storageservices/blob-service-error-codes>
+- Versity S3 gateway, ScoutFS glacier mode: <https://github.com/versity/versitygw> (`backend/scoutfs`, `extra/example.conf`)
+- iRODS near-line storage integration (`univMSS`): <https://eudat.eu/public/411-integrating-near-line-storage-irods>
+- Pelican storage plugins: PR #4088, `docs/storage-plugin-design.md`
+- Pelican origin storage cache: bbockelm/pelican PR #5
+- Pelican transfer server: `docs/transfer-server-design.md`
