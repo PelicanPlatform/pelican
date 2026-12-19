@@ -21,6 +21,7 @@ package archive
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strconv"
 	"time"
@@ -138,6 +139,36 @@ type Problem struct {
 
 // ProblemContentType is the media type of a Problem.
 const ProblemContentType = "application/problem+json"
+
+// WriteProblem answers a request with a problem document.  An answer of 429
+// also asks the client to wait a minute before it tries again.
+func WriteProblem(w http.ResponseWriter, p Problem) {
+	body, _ := json.Marshal(p)
+	w.Header().Set("Content-Type", ProblemContentType)
+	if p.Status == http.StatusTooManyRequests {
+		w.Header().Set("Retry-After", "60")
+	}
+	w.WriteHeader(p.Status)
+	_, _ = w.Write(body)
+}
+
+// The events of a stage request's event stream, GET stage/{id}/events, which
+// is Pelican's addition.  The stream's event IDs are the request's sequence
+// numbers: a client that reconnects with Last-Event-ID gets later changes only.
+const (
+	// EventSnapshot opens a stream; its data is a StageStatus.
+	EventSnapshot = "snapshot"
+	// EventFile reports a file's new state; its data is a StageFileStatus.
+	EventFile = "file"
+	// EventComplete ends a stream, once no file will change further; its
+	// data is a StageComplete.
+	EventComplete = "complete"
+)
+
+// StageComplete is the data of EventComplete.
+type StageComplete struct {
+	CompletedAt int64 `json:"completedAt"`
+}
 
 var iso8601Duration = regexp.MustCompile(`^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$`)
 

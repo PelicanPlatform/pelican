@@ -10627,6 +10627,50 @@ paths:
           description: No such request
           schema:
             $ref: "#/definitions/ArchiveProblem"
+  /archive/stage/{id}/events:
+    get:
+      tags:
+        - archive
+      summary: Follow a stage request as server-sent events
+      description: >-
+        `Authentication Required`. Allowed to the submitter, and to the request's manage or
+        status capability. The stream opens with a `snapshot` event holding the request
+        (ArchiveStageStatus), then sends a `file` event (one element of its `files`) as each
+        file changes, and ends with a `complete` event once no file will change further.
+        Comments are sent while there is nothing to report.
+      security:
+        - Bearer: []
+      produces:
+        - text/event-stream
+      parameters:
+        - in: path
+          name: id
+          type: string
+          required: true
+        - in: header
+          name: Last-Event-ID
+          type: string
+          required: false
+          description: >-
+            The ID of the last event received on an earlier connection. The stream then
+            starts with later changes in place of the snapshot.
+      responses:
+        "200":
+          description: A stream of events
+          schema:
+            type: string
+        "401":
+          description: No credential
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "403":
+          description: The credential does not allow reading this request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "404":
+          description: No such request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
   /archive/stage/{id}/cancel:
     post:
       tags:

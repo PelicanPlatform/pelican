@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	log "github.com/sirupsen/logrus"
@@ -78,7 +79,14 @@ type ServiceOptions struct {
 	EndpointURL string
 	Authorizer  Authorizer
 	Config      Config
+	// KeepAlive is how often a response that is waiting for something to
+	// report sends a sign of life; zero takes the default.
+	KeepAlive time.Duration
 }
+
+// defaultKeepAlive is short enough that proxies, which commonly drop a
+// connection idle for 30 to 60 seconds, leave a waiting one alone.
+const defaultKeepAlive = 15 * time.Second
 
 // Service is the origin's archive service: the engine and the API in front of
 // it.
@@ -88,12 +96,20 @@ type Service struct {
 	opts   ServiceOptions
 
 	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	// done is closed when the service stops, which ends event streams and
+	// waiting reads.
+	done <-chan struct{}
+	wg   sync.WaitGroup
+
+	readers readers
 }
 
 // NewService returns a service over the given exports, which it does not yet
 // run.
 func NewService(db *gorm.DB, exports []*Export, opts ServiceOptions) *Service {
+	if opts.KeepAlive <= 0 {
+		opts.KeepAlive = defaultKeepAlive
+	}
 	return &Service{
 		engine: NewEngine(db, exports, opts.Config),
 		db:     db,
@@ -104,6 +120,7 @@ func NewService(db *gorm.DB, exports []*Export, opts ServiceOptions) *Service {
 // Start runs the engine until Stop.
 func (s *Service) Start(ctx context.Context) {
 	ctx, s.cancel = context.WithCancel(ctx)
+	s.done = ctx.Done()
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -125,10 +142,16 @@ func (s *Service) RegisterRoutes(r gin.IRouter) {
 	g := r.Group(APIPath)
 	g.POST("/stage", s.stage)
 	g.GET("/stage/:id", s.stageStatus)
+	g.GET("/stage/:id/events", s.stageEvents)
 	g.POST("/stage/:id/cancel", s.stageCancel)
 	g.DELETE("/stage/:id", s.stageDelete)
 	g.POST("/release/:id", s.release)
 	g.POST("/archiveinfo", s.archiveInfo)
+}
+
+// requestURL is the URL of a stage request.
+func (s *Service) requestURL(id string) string {
+	return strings.TrimSuffix(s.opts.EndpointURL, "/") + "/stage/" + id
 }
 
 func (s *Service) discovery(c *gin.Context) {
@@ -142,24 +165,21 @@ func (s *Service) discovery(c *gin.Context) {
 			Metadata: map[string]any{"pelican": map[string]any{
 				"maxFilesPerRequest": maxFiles,
 				"capabilities":       true,
+				"events":             true,
 			}},
 		}},
 	})
 }
 
 func problem(c *gin.Context, status int, title, detail string) {
-	body, _ := json.Marshal(archive.Problem{Title: title, Status: status, Detail: detail})
-	c.Data(status, archive.ProblemContentType, body)
+	archive.WriteProblem(c.Writer, archive.Problem{Title: title, Status: status, Detail: detail})
 }
 
 // fail answers with the problem an error describes.
 func fail(c *gin.Context, err error) {
 	var re *RequestError
 	if errors.As(err, &re) {
-		if re.Status == http.StatusTooManyRequests {
-			c.Header("Retry-After", "60")
-		}
-		problem(c, re.Status, re.Title, re.Detail)
+		archive.WriteProblem(c.Writer, re.Problem())
 		return
 	}
 	log.Errorf("Archive API: %s %s: %v", c.Request.Method, c.Request.URL.Path, err)
@@ -271,7 +291,7 @@ func (s *Service) stage(c *gin.Context) {
 		fail(c, err)
 		return
 	}
-	c.Header("Location", strings.TrimSuffix(s.opts.EndpointURL, "/")+"/stage/"+sub.ID)
+	c.Header("Location", s.requestURL(sub.ID))
 	c.JSON(http.StatusCreated, archive.StageResponse{RequestID: sub.ID, Capability: sub.ManageCapability})
 }
 

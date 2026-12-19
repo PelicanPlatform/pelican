@@ -41,6 +41,7 @@ type stageRequest struct {
 	StatusCapHash string
 	Seq           int64
 	DeletedAt     *time.Time
+	OnRead        bool
 }
 
 func (stageRequest) TableName() string { return "archive_stage_requests" }

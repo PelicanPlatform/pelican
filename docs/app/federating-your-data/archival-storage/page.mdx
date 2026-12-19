@@ -36,6 +36,7 @@ Origin:
         MaxPinnedBytesPerUser: 10TB
         MaxPinnedObjectsPerUser: 100000
         MaxPinnedBytes: 200TB
+        MaxRecallWait: 6h
         Hints:
           project: survey-2026
         S3:
@@ -53,6 +54,8 @@ Every setting is optional; `Archive: {}` enables archive support with the defaul
 | `MaxPinnedBytesPerUser`       | none    | Bytes one user may have online or waiting to come online.                                                   |
 | `MaxPinnedObjectsPerUser`     | none    | The same limit, in objects.                                                                                 |
 | `MaxPinnedBytes`              | none    | Bytes all users together may have online or waiting to come online.                                         |
+| `MaxRecallWait`               | `6h`    | The longest a read may be held open while its object is staged; see [Staging by reading](#staging-by-reading). |
+| `DisableRecallOnRead`         | `false` | Turns off [staging by reading](#staging-by-reading).                                                        |
 | `Hints`                       | none    | Hints for every recall from this export; see [Hints](#hints).                                               |
 | `S3.RestoreTier`              | `Bulk`  | The S3 restore tier used when a request names none: `Bulk`, `Standard` or `Expedited`.                      |
 | `S3.AllowedRestoreTiers`      | none    | Further tiers a request may ask for. Faster tiers cost more, so by default only `RestoreTier` is allowed. |
@@ -130,6 +133,34 @@ Once a request is accepted, a file whose object the archive cannot reach for the
 A file also fails if the archive repeatedly stops recalling its object without bringing it online.
 Once a file is `COMPLETED`, its object can be read until its pin lifetime ends.
 
+Rather than ask repeatedly, a client can have changes sent to it as [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html):
+
+```bash copy
+curl -N -H "Authorization: Bearer $TOKEN" \
+  https://origin.example.org:8443/api/v1.0/archive/stage/5f0c8a4e-…/events
+```
+
+```
+id: 0
+event: snapshot
+data: {"id":"5f0c8a4e-…","createdAt":1797700000,"files":[{"path":"/lab/archive/run1.tar","state":"SUBMITTED"}]}
+
+id: 1
+event: file
+data: {"path":"/lab/archive/run1.tar","state":"STARTED","startedAt":1797700030}
+
+id: 2
+event: file
+data: {"path":"/lab/archive/run1.tar","state":"COMPLETED","startedAt":1797700030,"finishedAt":1797714000}
+
+id: 2
+event: complete
+data: {"completedAt":1797714000}
+```
+
+The stream ends after `complete`.
+A client that loses its connection can reconnect with the last `id` it saw in a `Last-Event-ID` header, and gets only what changed since.
+
 ### Cancelling, releasing and deleting
 
 ```bash
@@ -154,6 +185,45 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 
 One request answers for at most as many paths as the Origin's largest `MaxFilesPerRequest`; the answer leaves out any paths after those, so ask for them in another request.
 This needs only read access, and answers in the Tape REST vocabulary: `TAPE` for `nearline`, `DISK` for `online`, and `DISK_AND_TAPE` for `online, nearline`.
+
+## Staging by reading
+
+A client that wants a single object can ask for it to be staged as part of reading it, with the `X-Pelican-Recall` header:
+
+```bash copy
+curl -o run1.tar -H "Authorization: Bearer $TOKEN" -H 'X-Pelican-Recall: wait=21600, lifetime=3600' \
+  https://origin.example.org:8443/lab/archive/run1.tar
+```
+
+- `wait` is how many seconds the client is willing to wait, up to the export's `MaxRecallWait`. It defaults to 0.
+- `lifetime` is how many seconds the object should stay online once staged. It defaults to the export's `DefaultPinLifetime`.
+
+The token must grant `storage.stage` on the object as well as permission to read it; otherwise the answer is `403 Forbidden`.
+A read without the header never stages anything.
+
+If the object is online, it is returned as usual.
+Otherwise the Origin makes an ordinary stage request for it, which counts against the client's quota, and answers when one of these happens:
+
+| What happens                                | Answer                                                                                        |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| The object comes online                     | The object, as usual.                                                                         |
+| The client's `wait` runs out                | `409 Conflict`. Staging continues.                                                            |
+| The object cannot be staged                 | `502 Bad Gateway`, with problem type `https://pelicanplatform.org/errors/recall-failed`.      |
+| No recoverable copy of the object exists    | `410 Gone`, with problem type `https://pelicanplatform.org/errors/object-lost`.               |
+| The object is larger than a quota allows    | `507 Insufficient Storage`.                                                                   |
+| The client has too many files waiting       | `429 Too Many Requests`.                                                                      |
+| The archive is unavailable                  | `503 Service Unavailable`.                                                                    |
+
+While the client waits, the Origin sends it an interim `102 Processing` response at least every 15 seconds.
+The `409` names the stage request in its `X-Pelican-Recall-Status` header, and gives its [capability](#request-capabilities) in `X-Pelican-Request-Capability`, so the client can follow the request and read the object later.
+
+Reading the whole object releases it.
+Disconnecting early does not stop the staging.
+
+<Callout type="info">
+Send these reads to the Origin, not a cache: caches never stage objects.
+If a proxy stands in front of the Origin, check that it passes on `102` responses and does not time out a request that is waiting.
+</Callout>
 
 ## Request capabilities
 

@@ -227,12 +227,14 @@ data: {"path":"/ligo/frames/…","state":"COMPLETED","startedAt":…,"finishedAt
 
 : keepalive
 
+id: 42
 event: complete
 data: {"completedAt":…}
 ```
 
 - The stream opens with a `snapshot` of the whole request, then sends one `file` event per state change, and ends with `complete` once every file is terminal.
-- Event IDs are a per-request sequence number stored with each file's state (§9.1). A client reconnecting with `Last-Event-ID` gets only later changes, so a dropped connection loses nothing and repeats nothing.
+- Event IDs are a per-request sequence number stored with each file's state (§9.1). A client reconnecting with `Last-Event-ID` gets only later changes, in place of the snapshot, so a dropped connection loses nothing and repeats nothing. An ID the request never issued gets a snapshot.
+- Each `file` event gives the file's current state, so two changes in quick succession may appear as one event.
 - A `: keepalive` comment is sent every 15 seconds so idle connections are not cut by intermediaries.
 - Authorization is the same as for `GET stage/{id}`: the submitting user, an administrator (once implemented, §8), or a capability.
 
@@ -276,7 +278,7 @@ With both, the origin creates an ordinary one-file stage request owned by the ca
 
 - **`wait=0`:** the answer is the `409` above, plus the new request's URL and manage capability, so the client can follow it by events and read when it completes.
 
-- **`wait>0`:** the origin holds the request and, every 15 seconds until the object is online, sends an **interim `102 Processing` response**:
+- **`wait>0`:** the origin holds the request and, every 15 seconds and at each change of state until the object is online, sends an **interim `102 Processing` response**:
 
   ```http
   HTTP/1.1 102 Processing
@@ -284,7 +286,9 @@ With both, the origin creates an ordinary one-file stage request owned by the ca
   X-Pelican-Request-Capability: pelican-stage-v1.manage.Zm9v…
   ```
 
-  The capability is sent only in the first interim response. When the recall completes, the final response is the ordinary `200` (or `206`) with the data, and the origin releases the request's pin once the body has been sent in full. If the recall fails, the final response is an error status with a problem type that says why (`recall-failed`, `object-lost`). If `wait` runs out first, the final response is the `409` with the request's URL; the recall carries on, and the client can follow it by events.
+  The capability is sent only in the first interim response, and the status only when it has changed; the rest are bare `102`s. Clients limit the total size of a response's headers, interim ones included, and curl's limit of 300 KB would otherwise be reached after about eight hours. When the recall completes, the final response is the ordinary `200` (or `206`) with the data. Once a `200`'s body has been sent in full, the origin releases the request's pin; after a `206` the pin keeps its lifetime, because the client is probably coming back for other ranges. If the recall fails, the final response is an error status with a problem type that says why: `502` with `recall-failed`, or `410 Gone` with `object-lost`. If `wait` runs out first, the final response is the `409` with the request's URL, and with the capability again, for clients that discard interim responses; the recall carries on, and the client can follow it by events.
+
+- **Reads by the same user share a recall.** A client that retries, or that reads ranges in parallel, joins its own recall of the object while that is under way, unless it asks for a longer lifetime. Otherwise each retry would leave another request behind, until the client reached its limit on waiting files (§9.4). Only requests made by reading are shared, so finishing a read never releases what a user staged explicitly. The capability goes only to the read that created the request. A shared pin is released when the last of its reads ends.
 
 - **Disconnect** does not cancel the recall: other readers may be waiting on it and the tape may already be mounted. The pin expires with its lifetime, or the client cancels with the capability it was given.
 
@@ -579,7 +583,6 @@ Origin-wide settings are few: `Origin.ArchiveBatchWindow` and `Origin.ArchiveReq
 ## 12. Open questions
 
 1. **Proxies in front of origins.** Some deployments put HAProxy or nginx in front of an origin. Do they pass `102` interim responses through, and what idle timeouts do they apply to a request that sends only interim responses for hours? If a common one mangles `102`, the fallback is the `wait=0` path: `409` with the request, then events.
-1. **The final status of a failed recall-on-read.** Proposed: `502` for a backend failure and `410 Gone` for a lost object, each with its problem type.
 1. **Capability transport.** `Authorization: Bearer` lets any token-capable tool use a capability, but it means the origin's token middleware must recognize capabilities before trying to parse a JWT. The alternative is a dedicated header, which is cleaner to parse and less convenient to use.
 1. **Versity archive confirmation.** Is an upstream change that exposes ScoutAM's archive state worth proposing, or should Versity sites that need archive confirmation use a ScoutAM plugin?
 1. **Charging shared pins.** Charging every requester for a shared object is simple and never undercounts; is overcounting acceptable for, say, a popular calibration file that hundreds of jobs stage?
