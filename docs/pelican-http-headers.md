@@ -531,7 +531,7 @@ X-Pelican-Delegate-Accept: 1
 
 **Purpose:** Marks a response whose body tells the origin where to fetch the object's bytes, rather than containing them.
 
-**Format:** The protocol version, currently `1`. The body is a JSON object with `url` (an absolute `https` URL), and optionally `header` (request headers to send) and `expires` (an RFC 3339 time).
+**Format:** The protocol version, currently `1`. The body is a JSON object with either `url` (an absolute `https` URL) or `chunks` (the pieces a stored object is split into, each with `offset`, `length`, `url` and optionally `start` and `header`), and optionally `header` (request headers to send) and `expires` (an RFC 3339 time).
 
 **Description:** On receiving this, the origin issues its own range `GET` to `url` with the given headers and streams the result to the client, so the bytes never cross the plugin's socket. The origin reuses the delegation for later ranges of the same open file until `expires`, and asks the plugin again once if the target refuses it.
 
@@ -549,6 +549,7 @@ Content-Type: application/json
 
 - Only sent in reply to a request carrying `X-Pelican-Delegate-Accept`.
 - `header` may not set `Range` or `Host`; the origin supplies those.
+- `chunks` must cover the object exactly, in order from offset 0; see `docs/storage-plugin-design.md` for how reads map onto them.
 
 ### X-Pelican-Fd-Accept
 
