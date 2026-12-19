@@ -24,6 +24,9 @@ This document describes the custom HTTP headers used throughout the Pelican plat
   - [X-Pelican-File-Target](#x-pelican-file-target)
 - [Metadata Webhook Headers (Origin → External Catalog)](#metadata-webhook-headers-origin--external-catalog)
   - [X-Pelican-Idempotency-Key](#x-pelican-idempotency-key)
+- [Storage Plugin Headers (Origin ↔ Storage Plugin)](#storage-plugin-headers-origin--storage-plugin)
+  - [X-Pelican-Delegate-Accept](#x-pelican-delegate-accept)
+  - [X-Pelican-Delegate](#x-pelican-delegate)
 - [Other Headers](#other-headers)
   - [X-CSRF-Token](#x-csrf-token)
 
@@ -496,6 +499,53 @@ X-Pelican-Idempotency-Key: 8d9d5f3e-4f5b-4f1e-9c1f-2a8a7b1d6c43
 **Notes:**
 
 - The `POST` is also authenticated with a `Bearer` JWT carrying the `pelican.metadata:/<namespace>` scope (see the [metadata publish design doc](metadata-publish-design.md)).
+
+---
+
+## Storage Plugin Headers (Origin ↔ Storage Plugin)
+
+Headers exchanged between an origin with `Origin.StorageType: plugin` and its storage plugin, over the plugin's Unix socket. They never appear on a client's connection. The [storage plugin design doc](storage-plugin-design.md) has the full protocol.
+
+### X-Pelican-Delegate-Accept
+
+**Direction:** Origin → Storage Plugin
+
+**Purpose:** Tells the plugin that it may answer this read with a delegation instead of the object's bytes.
+
+**Format:** The protocol version, currently `1`.
+
+**Description:** The origin sends this on every read `GET` to a plugin. A plugin that understands it may reply with an `X-Pelican-Delegate` response; a plugin that does not, or that chooses to stream this object, answers with the bytes as usual. A request without this header must always be answered with the bytes.
+
+**Example:**
+
+```
+X-Pelican-Delegate-Accept: 1
+```
+
+### X-Pelican-Delegate
+
+**Direction:** Storage Plugin → Origin
+
+**Purpose:** Marks a response whose body tells the origin where to fetch the object's bytes, rather than containing them.
+
+**Format:** The protocol version, currently `1`. The body is a JSON object with `url` (an absolute `https` URL), and optionally `header` (request headers to send) and `expires` (an RFC 3339 time).
+
+**Description:** On receiving this, the origin issues its own range `GET` to `url` with the given headers and streams the result to the client, so the bytes never cross the plugin's socket. The origin reuses the delegation for later ranges of the same open file until `expires`, and asks the plugin again once if the target refuses it.
+
+**Example:**
+
+```
+HTTP/1.1 200 OK
+X-Pelican-Delegate: 1
+Content-Type: application/json
+
+{"url": "https://storage.example/objects/abc123", "header": {"X-Api-Key": "..."}, "expires": "2026-12-19T15:04:05Z"}
+```
+
+**Notes:**
+
+- Only sent in reply to a request carrying `X-Pelican-Delegate-Accept`.
+- `header` may not set `Range` or `Host`; the origin supplies those.
 
 ---
 
