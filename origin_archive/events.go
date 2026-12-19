@@ -42,11 +42,23 @@ func (s *Service) stageEvents(c *gin.Context) {
 		return
 	}
 	// Watch before reading, so that no change falls between the two.
-	changed, stop := s.engine.Watch(req.ID)
+	changed, stop, ok := s.engine.Watch(req.ID)
+	if !ok {
+		c.Header("Retry-After", "60")
+		problem(c, http.StatusTooManyRequests, "Too many watchers",
+			"This request has as many event streams and waiting reads as it may; poll its status instead.")
+		return
+	}
 	defer stop()
 
 	since := lastEventID(c)
 	p, err := s.engine.progress(req.ID, since)
+	if err == nil && p.Status.CompletedAt != nil && since == completeEventID(p) {
+		// The client saw the end before it reconnected.  204 is what tells
+		// an EventSource to stop reconnecting.
+		c.Status(http.StatusNoContent)
+		return
+	}
 	if err == nil && since > p.Seq {
 		// Not an ID this request has issued, so start afresh.
 		since = -1
@@ -80,7 +92,7 @@ func (s *Service) stageEvents(c *gin.Context) {
 			}
 		}
 		if p.Status.CompletedAt != nil {
-			sendEvent(c, archive.EventComplete, p.Seq, archive.StageComplete{CompletedAt: *p.Status.CompletedAt})
+			sendEvent(c, archive.EventComplete, completeEventID(p), archive.StageComplete{CompletedAt: *p.Status.CompletedAt})
 			return
 		}
 		since = p.Seq
@@ -92,10 +104,12 @@ func (s *Service) stageEvents(c *gin.Context) {
 			return
 		case <-changed:
 		case <-keepAlive.C:
-			if _, err := fmt.Fprint(c.Writer, ": keepalive\n\n"); err != nil {
+			if !WriteWithin(c.Writer, func() error {
+				_, err := fmt.Fprint(c.Writer, ": keepalive\n\n")
+				return err
+			}) {
 				return
 			}
-			c.Writer.Flush()
 		}
 		if p, err = s.engine.progress(req.ID, since); err != nil {
 			// The status line is long gone.  Ending the stream makes the
@@ -108,6 +122,11 @@ func (s *Service) stageEvents(c *gin.Context) {
 		}
 	}
 }
+
+// completeEventID is the ID of a finished request's complete event.  It is
+// one past the last file event's, so that a client which missed only the end
+// can be told it apart from one which saw it.
+func completeEventID(p *requestProgress) int64 { return p.Seq + 1 }
 
 // lastEventID is the sequence number a reconnecting client last saw, or -1.
 func lastEventID(c *gin.Context) int64 {
@@ -125,9 +144,28 @@ func sendEvent(c *gin.Context, kind string, id int64, data any) bool {
 		log.Errorf("Archive API: encoding a %s event: %v", kind, err)
 		return false
 	}
-	if _, err := fmt.Fprintf(c.Writer, "id: %d\nevent: %s\ndata: %s\n\n", id, kind, encoded); err != nil {
+	return WriteWithin(c.Writer, func() error {
+		_, err := fmt.Fprintf(c.Writer, "id: %d\nevent: %s\ndata: %s\n\n", id, kind, encoded)
+		return err
+	})
+}
+
+// WriteTimeout is the longest a streamed response may take to send one
+// message.  A client that has vanished without closing its connection would
+// otherwise hold its handler in a write until TCP gave up on it.
+const WriteTimeout = time.Minute
+
+// WriteWithin runs write, which writes to w, and flushes, failing if that
+// takes more than WriteTimeout.  It reports whether all went well.
+//
+// The deadline is lifted afterwards: on HTTP/2, one that passes while the
+// response is idle ends the stream.
+func WriteWithin(w http.ResponseWriter, write func() error) bool {
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(WriteTimeout)) // not every writer supports one
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	if err := write(); err != nil {
 		return false
 	}
-	c.Writer.Flush()
-	return true
+	return rc.Flush() == nil
 }

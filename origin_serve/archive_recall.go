@@ -24,6 +24,7 @@ import (
 	"maps"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	log "github.com/sirupsen/logrus"
@@ -77,38 +78,49 @@ func recallFromContext(ctx context.Context) *recallOnRead {
 	return rc
 }
 
-// serve recalls a GET's object and, if the client waits long enough for it,
-// answers with the object.
+// serve answers a GET that may recall its object: with the object if it is
+// online, or once it has been recalled if the client waits long enough.
 //
 // While the client waits it gets interim 102 responses.  They keep the
 // connection alive and say how the recall is going, and they leave the status
 // of the final response to be decided by how the recall ends.
 func (rr *recallOnRead) serve(w http.ResponseWriter, handler *webdav.Handler, req *http.Request) {
-	recall, err := rr.svc.StartRecall(req.Context(), rr.reader, rr.opts)
-	if err != nil {
-		writeRecallError(w, err)
+	// Even a read of an online object counts: one that reads it whole
+	// releases what was recalled for it.
+	read := rr.svc.BeginRead(rr.reader)
+	finished := false
+	defer func() { read.Done(finished) }()
+
+	cw := &countingWriter{ResponseWriter: w}
+	if refused := tryObjectGet(cw, handler, req); !refused {
+		finished = cw.sentWholeObject()
 		return
 	}
-	finished := false
-	defer func() { recall.Done(finished) }()
+	if answeredFromMetadata(w, handler, req) {
+		return
+	}
 
-	// Clients limit the total size of a response's headers, interim ones
-	// included -- curl, to 300 KB -- so over a wait of hours every byte
-	// counts.  Headers are therefore sent only when they say something new.
-	capability := recall.Capability
-	var last archive.RecallStatus
-	err = recall.Await(req.Context(), func(status archive.RecallStatus) {
-		h := http.Header{}
-		if status != last {
-			h.Set(archive.RecallStatusHeader, status.String())
-			last = status
-		}
-		if capability != "" {
-			h.Set(archive.RequestCapabilityHeader, capability)
-			capability = ""
-		}
-		sendInterim(w, req, h)
-	})
+	err := read.Recall(req.Context(), rr.opts)
+	if err == nil {
+		// Clients limit the total size of a response's headers, interim
+		// ones included -- curl, to 300 KB -- so over a wait of hours
+		// every byte counts.  Headers are therefore sent only when they
+		// say something new.
+		capability := read.Capability
+		var last archive.RecallStatus
+		err = read.Await(req.Context(), func(status archive.RecallStatus) {
+			h := http.Header{}
+			if status != last {
+				h.Set(archive.RecallStatusHeader, status.String())
+				last = status
+			}
+			if capability != "" {
+				h.Set(archive.RequestCapabilityHeader, capability)
+				capability = ""
+			}
+			sendInterim(w, req, h)
+		})
+	}
 	if req.Context().Err() != nil {
 		return // the client has gone; the recall carries on
 	}
@@ -130,14 +142,62 @@ func (rr *recallOnRead) serve(w http.ResponseWriter, handler *webdav.Handler, re
 		// Tell the client how to follow the request.  The capability goes
 		// here as well as on the interim response, since many clients
 		// discard those.
-		w.Header().Set(archive.RecallStatusHeader, recall.Status().String())
-		if recall.Capability != "" {
-			w.Header().Set(archive.RequestCapabilityHeader, recall.Capability)
+		w.Header().Set(archive.RecallStatusHeader, read.Status().String())
+		if read.Capability != "" {
+			w.Header().Set(archive.RequestCapabilityHeader, read.Capability)
 			w.Header().Set("Cache-Control", "no-store")
 		}
 		w.Header().Set(archive.LocalityHeader, archive.LocalityNearline.String())
 	}
 	writeRecallError(w, err)
+}
+
+// answeredFromMetadata answers a GET of a nearline object whose conditions or
+// range mean it could never be answered with data: a 304, 412 or 416 needs no
+// recall, and is answered now.  It reports whether it answered.
+func answeredFromMetadata(w http.ResponseWriter, handler *webdav.Handler, req *http.Request) bool {
+	conditional := false
+	for _, h := range []string{"If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since", "Range"} {
+		if req.Header.Get(h) != "" {
+			conditional = true
+			break
+		}
+	}
+	if !conditional {
+		return false
+	}
+	// A HEAD reads no data, so it may open a nearline object, and the
+	// WebDAV handler checks it the same way as a GET.
+	head := req.Clone(contextWithMetadataOnly(req.Context()))
+	head.Method = http.MethodHead
+	rec := &statusRecorder{header: http.Header{}}
+	handler.ServeHTTP(rec, head)
+	switch rec.status {
+	case http.StatusNotModified, http.StatusPreconditionFailed, http.StatusRequestedRangeNotSatisfiable:
+		maps.Copy(w.Header(), rec.header)
+		w.WriteHeader(rec.status)
+		return true
+	}
+	return false
+}
+
+// statusRecorder keeps a response's status and headers, and drops its body.
+type statusRecorder struct {
+	header http.Header
+	status int
+}
+
+func (r *statusRecorder) Header() http.Header { return r.header }
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if r.status == 0 {
+		r.status = code
+	}
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	r.WriteHeader(http.StatusOK)
+	return len(b), nil
 }
 
 // writeRecallError answers a GET with the problem an error describes.
@@ -173,7 +233,12 @@ func sendInterim(w http.ResponseWriter, req *http.Request, h http.Header) {
 	final := maps.Clone(live)
 	clear(live)
 	maps.Copy(live, h)
+	// Not flushed: a flush before the final status would send a 200.
+	// net/http sends a 1xx at once anyway.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(origin_archive.WriteTimeout))
 	w.WriteHeader(http.StatusProcessing)
+	_ = rc.SetWriteDeadline(time.Time{})
 	clear(live)
 	maps.Copy(live, final)
 }

@@ -25,6 +25,7 @@ import (
 	"math"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -71,15 +72,18 @@ func (s *Service) AuthorizeReader(tokens []string, fedPath string) (*Reader, err
 	}
 }
 
-// ReadRecall is one read's hold on the stage request that recalls its object.
+// ReadRecall is one read of an object by a Reader: one that may have it
+// recalled, and that releases it once read.
 type ReadRecall struct {
-	// Capability is the request's manage capability, if this read created
-	// the request rather than joining one.
+	// Capability is the request's manage capability, for the one read that
+	// created the request; reads that join it do not get it.
 	Capability string
 
-	svc  *Service
+	svc    *Service
+	reader *Reader
+	key    readKey
+	// id is the stage request, once Recall has found or made one.
 	id   string
-	path string
 	wait time.Duration
 	// state is the object's last known state in the request.
 	state archive.FileState
@@ -90,35 +94,88 @@ func (r *ReadRecall) Status() archive.RecallStatus {
 	return archive.RecallStatus{State: r.state, RequestURL: r.svc.requestURL(r.id)}
 }
 
-// StartRecall has an object recalled for a read of it.  The result is an
-// ordinary stage request owned by the reader, which the reader's other reads
-// of the object share while it is under way.  Call Done when the read ends.
-func (s *Service) StartRecall(ctx context.Context, reader *Reader, opts archive.RecallOptions) (*ReadRecall, error) {
-	userID, err := s.lookupUser(reader.issuer, reader.subject, true)
-	if err != nil {
-		return nil, err
-	}
-	lifetime := reader.settings.pinLifetime(opts.Lifetime)
+// BeginRead starts a read by a Reader, whether or not its object proves to
+// need a recall.  Call Done when the read ends.
+//
+// The reader's reads of an object are counted from before any of them looks
+// for a stage request until after the last ends, so that one ending cannot
+// release a pin that another has just found.
+func (s *Service) BeginRead(reader *Reader) *ReadRecall {
+	key := readKey{issuer: reader.issuer, subject: reader.subject, path: reader.fedPath}
+	s.readers.enter(key)
+	return &ReadRecall{svc: s, reader: reader, key: key, state: archive.StateSubmitted}
+}
+
+// startedRecall is what reads that start a recall together share.
+type startedRecall struct {
+	sub *Submitted
+	// claimed is set by the first read to take the capability.
+	claimed atomic.Bool
+}
+
+// recallStartTimeout bounds the archive lookups that starting a recall makes.
+const recallStartTimeout = time.Minute
+
+// minStartWait is the least a read waits for its recall to start, even one
+// that asked not to wait: without a request, it has nothing to follow.
+const minStartWait = 30 * time.Second
+
+// startLimits bound how long starting a recall may take.
+type startLimits struct {
+	timeout time.Duration
+	minWait time.Duration
+}
+
+// Recall has the object recalled.  The result is an ordinary stage request
+// owned by the reader, which the reader's other reads of the object share
+// while it is under way.  The time this takes counts against the read's wait.
+func (r *ReadRecall) Recall(ctx context.Context, opts archive.RecallOptions) error {
+	s := r.svc
+	begun := time.Now()
+	settings := r.reader.settings
+	r.wait = min(opts.Wait, settings.MaxRecallWait)
+	lifetime := settings.pinLifetime(opts.Lifetime)
 	// Reads that arrive together, such as a client's parallel ranges, must
 	// find each other's request.
-	key := fmt.Sprintf("%s\x00%s\x00%d", userID, reader.fedPath, lifetime)
-	v, err, _ := s.readers.starting.Do(key, func() (any, error) {
-		// One read's disconnecting must not fail the others'.
-		return s.engine.recallForRead(context.WithoutCancel(ctx), userID, reader.fedPath, lifetime)
+	key := fmt.Sprintf("%s\x00%s\x00%s\x00%d", r.key.issuer, r.key.subject, r.key.path, lifetime)
+	started := s.readers.starting.DoChan(key, func() (any, error) {
+		// One read's disconnecting must not fail the others', but an
+		// archive that does not answer must not hold them all for ever.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.readers.limits.timeout)
+		defer cancel()
+		userID, err := s.lookupUser(r.key.issuer, r.key.subject, true)
+		if err != nil {
+			return nil, err
+		}
+		sub, err := s.engine.recallForRead(ctx, userID, r.key.path, lifetime)
+		if err != nil {
+			return nil, err
+		}
+		return &startedRecall{sub: sub}, nil
 	})
-	if err != nil {
-		return nil, err
+	slow := time.NewTimer(max(r.wait, s.readers.limits.minWait))
+	defer slow.Stop()
+	var res singleflight.Result
+	select {
+	case res = <-started:
+	case <-ctx.Done():
+		return ctx.Err() // the start carries on for any other read
+	case <-s.done:
+		return nearlineError("The origin is shutting down.")
+	case <-slow.C:
+		return &RequestError{Status: http.StatusServiceUnavailable, Title: "Archive is not answering",
+			Detail: "The archive was too slow to answer for the object to be staged; try again later."}
 	}
-	sub := v.(*Submitted)
-	s.readers.add(sub.ID)
-	return &ReadRecall{
-		Capability: sub.ManageCapability,
-		svc:        s,
-		id:         sub.ID,
-		path:       reader.fedPath,
-		wait:       min(opts.Wait, reader.settings.MaxRecallWait),
-		state:      archive.StateSubmitted,
-	}, nil
+	if res.Err != nil {
+		return res.Err
+	}
+	st := res.Val.(*startedRecall)
+	r.id = st.sub.ID
+	if st.claimed.CompareAndSwap(false, true) {
+		r.Capability = st.sub.ManageCapability
+	}
+	r.wait -= time.Since(begun)
+	return nil
 }
 
 // recallForRead returns a stage request for one object, either a new one or
@@ -150,9 +207,15 @@ func (e *Engine) recallForRead(ctx context.Context, userID, fedPath string, life
 // It returns nil once the object is online, the context's error if that ends
 // first, and otherwise a *RequestError to answer the read with.
 func (r *ReadRecall) Await(ctx context.Context, report func(archive.RecallStatus)) error {
-	changed, stop := r.svc.engine.Watch(r.id)
-	defer stop()
-	deadline := time.NewTimer(r.wait)
+	changed, stop, ok := r.svc.engine.Watch(r.id)
+	if ok {
+		defer stop()
+	} else {
+		// Enough reads are waiting already; this one is told how things
+		// stand and may follow the request.
+		r.wait = 0
+	}
+	deadline := time.NewTimer(max(r.wait, 0))
 	defer deadline.Stop()
 	keepAlive := time.NewTicker(r.svc.opts.KeepAlive)
 	defer keepAlive.Stop()
@@ -174,7 +237,7 @@ func (r *ReadRecall) Await(ctx context.Context, report func(archive.RecallStatus
 		case archive.StateCancelled:
 			return nearlineError("The request to stage the object was cancelled.")
 		case archive.StateFailed:
-			return r.svc.engine.recallFailure(ctx, r.path, f.Error)
+			return r.svc.engine.recallFailure(ctx, r.key.path, f.Error)
 		}
 		if r.wait <= 0 {
 			return nearlineError("The object is being staged; read it again once that completes.")
@@ -212,49 +275,97 @@ func (e *Engine) recallFailure(ctx context.Context, fedPath, msg string) error {
 		Title: "The object could not be staged", Detail: msg}
 }
 
-// Done ends the read.  finished says that it read the whole object, in which
-// case the object need not be kept online, unless another read of this request
-// is still under way.  Otherwise the pin keeps its lifetime, since a client
-// that has read only part is likely to be back for the rest.
+// Done ends the read.  finished says that it read the whole object.  Once the
+// reader's last read of the object ends, the reader's requests to recall it
+// for reading are released if every read was finished.  Otherwise the pins
+// keep their lifetime, since a client that has read only part is likely to be
+// back for the rest.
 func (r *ReadRecall) Done(finished bool) {
-	if last := r.svc.readers.remove(r.id); !last || !finished {
+	if !r.svc.readers.leave(r.key, finished) {
 		return
 	}
-	// The client may already have gone, and this must happen all the same.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	if err := r.svc.engine.Release(ctx, r.id, []string{r.path}); err != nil && !errors.Is(err, ErrRequestNotFound) {
-		log.Warnf("Archive service: releasing %s after reading it: %v", r.path, err)
-	}
+	// After the response, which this would otherwise hold up: on HTTP/2,
+	// the client sees the end of the body only when the handler returns.
+	r.svc.background(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if err := r.svc.releaseReadRecalls(ctx, r.key); err != nil {
+			log.Warnf("Archive service: releasing %s after reading it: %v", r.key.path, err)
+		}
+	})
 }
 
-// readers counts the reads under way on each request made by reading.  It does
+// releaseReadRecalls releases a reader's requests to recall an object for
+// reading.
+func (s *Service) releaseReadRecalls(ctx context.Context, key readKey) error {
+	userID, err := s.lookupUser(key.issuer, key.subject, false)
+	if err != nil || userID == "" {
+		return err
+	}
+	var ids []string
+	err = s.db.Model(&stageRequest{}).
+		Joins("JOIN archive_stage_files f ON f.request_id = archive_stage_requests.id").
+		Where("archive_stage_requests.user_id = ? AND archive_stage_requests.on_read = ? AND archive_stage_requests.deleted_at IS NULL", userID, true).
+		Where("f.path = ? AND f.state IN ?", key.path,
+			[]archive.FileState{archive.StateSubmitted, archive.StateStarted, archive.StateCompleted}).
+		Distinct().Pluck("archive_stage_requests.id", &ids).Error
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := s.engine.Release(ctx, id, []string{key.path}); err != nil && !errors.Is(err, ErrRequestNotFound) {
+			return err
+		}
+	}
+	return nil
+}
+
+// readKey is a reader's reads of one object.
+type readKey struct {
+	issuer, subject, path string
+}
+
+// readers counts the reads under way of each object by each reader.  It does
 // not survive a restart, and need not: the pins it would have released early
 // expire instead.
 type readers struct {
 	starting singleflight.Group
+	limits   startLimits
 
 	mu     sync.Mutex
-	active map[string]int
+	active map[readKey]*readState
 }
 
-func (rs *readers) add(id string) {
+type readState struct {
+	count int
+	// partial is set if any of the reads did not read the whole object.
+	partial bool
+}
+
+func (rs *readers) enter(key readKey) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	if rs.active == nil {
-		rs.active = map[string]int{}
+		rs.active = map[readKey]*readState{}
 	}
-	rs.active[id]++
+	st := rs.active[key]
+	if st == nil {
+		st = &readState{}
+		rs.active[key] = st
+	}
+	st.count++
 }
 
-// remove reports whether that was the last read of the request.
-func (rs *readers) remove(id string) bool {
+// leave ends a read, and reports whether it was the last and every read was
+// of the whole object.
+func (rs *readers) leave(key readKey, finished bool) (release bool) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	rs.active[id]--
-	if rs.active[id] > 0 {
+	st := rs.active[key]
+	st.partial = st.partial || !finished
+	if st.count--; st.count > 0 {
 		return false
 	}
-	delete(rs.active, id)
-	return true
+	delete(rs.active, key)
+	return !st.partial
 }

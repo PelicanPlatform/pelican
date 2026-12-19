@@ -137,7 +137,7 @@ func (s *eventStream) wantFile(path string, state archive.FileState) (id int64) 
 	return id
 }
 
-func (s *eventStream) wantComplete() {
+func (s *eventStream) wantComplete() (id int64) {
 	s.t.Helper()
 	ev, ok := s.next()
 	require.True(s.t, ok)
@@ -146,6 +146,21 @@ func (s *eventStream) wantComplete() {
 	require.NoError(s.t, json.Unmarshal([]byte(ev.Data), &done))
 	assert.NotZero(s.t, done.CompletedAt)
 	s.wantEnd()
+	id, err := strconv.ParseInt(ev.ID, 10, 64)
+	require.NoError(s.t, err)
+	return id
+}
+
+// eventsAfter asks for a request's events after the given ID, without
+// following them.
+func (f *apiFixture) eventsAfter(t *testing.T, id, token, lastEventID string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, APIPath+"/stage/"+id+"/events", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Last-Event-ID", lastEventID)
+	rec := httptest.NewRecorder()
+	f.router.ServeHTTP(rec, req)
+	return rec
 }
 
 func (s *eventStream) wantEnd() {
@@ -189,7 +204,14 @@ func TestEventsFollowARequest(t *testing.T) {
 
 	// One that missed only the end gets only that.
 	s = f.openEvents(t, resp.RequestID, status, strconv.FormatInt(fourth, 10))
-	s.wantComplete()
+	end := s.wantComplete()
+	assert.Greater(t, end, fourth)
+
+	// One that saw the end is told there is no more, which is what stops a
+	// browser's EventSource from reconnecting.
+	rec := f.eventsAfter(t, resp.RequestID, status, strconv.FormatInt(end, 10))
+	assert.Equal(t, http.StatusNoContent, rec.Code)
+	assert.Empty(t, rec.Body.String())
 
 	// An ID this request never issued cannot be resumed from.
 	for _, bogus := range []string{"99999", "-4", "not-a-number"} {
@@ -232,6 +254,19 @@ func TestEventsEnd(t *testing.T) {
 		f.service.Stop()
 		s.wantEnd()
 	})
+}
+
+func TestEventsAreLimitedPerRequest(t *testing.T) {
+	f := newAPIFixture(t)
+	resp := f.stage(t, "/tape/cold")
+	for range maxWatchersPerRequest {
+		_, stop, ok := f.engine.Watch(resp.RequestID)
+		require.True(t, ok)
+		defer stop()
+	}
+	rec := f.eventsAfter(t, resp.RequestID, "alice-jwt", "")
+	assertProblem(t, rec, http.StatusTooManyRequests)
+	assert.NotEmpty(t, rec.Header().Get("Retry-After"))
 }
 
 func TestEventsAccess(t *testing.T) {

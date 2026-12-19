@@ -153,13 +153,14 @@ id: 2
 event: file
 data: {"path":"/lab/archive/run1.tar","state":"COMPLETED","startedAt":1797700030,"finishedAt":1797714000}
 
-id: 2
+id: 3
 event: complete
 data: {"completedAt":1797714000}
 ```
 
 The stream ends after `complete`.
-A client that loses its connection can reconnect with the last `id` it saw in a `Last-Event-ID` header, and gets only what changed since.
+A client that loses its connection can reconnect with the last `id` it saw in a `Last-Event-ID` header, and gets only what changed since; if that was the `id` of `complete`, the answer is `204 No Content`, which tells a browser's `EventSource` to stop reconnecting.
+A request accepts a limited number of event streams and waiting reads at once; beyond that, the answer is `429 Too Many Requests`, and the client should poll instead.
 
 ### Cancelling, releasing and deleting
 
@@ -212,17 +213,24 @@ Otherwise the Origin makes an ordinary stage request for it, which counts agains
 | No recoverable copy of the object exists    | `410 Gone`, with problem type `https://pelicanplatform.org/errors/object-lost`.               |
 | The object is larger than a quota allows    | `507 Insufficient Storage`.                                                                   |
 | The client has too many files waiting       | `429 Too Many Requests`.                                                                      |
-| The archive is unavailable                  | `503 Service Unavailable`.                                                                    |
+| The archive is unavailable, or too slow     | `503 Service Unavailable`.                                                                    |
 
 While the client waits, the Origin sends it an interim `102 Processing` response at least every 15 seconds.
 The `409` names the stage request in its `X-Pelican-Recall-Status` header, and gives its [capability](#request-capabilities) in `X-Pelican-Request-Capability`, so the client can follow the request and read the object later.
 
-Reading the whole object releases it.
+A read with conditions or a range that the object could never meet, such as a `Range` past its end, is answered at once with `304`, `412` or `416`, and stages nothing.
+
+A read with the header that receives the whole object releases what was staged for that client's reads of it, even if it was staged before this read; a read of part of the object leaves it online for its lifetime.
 Disconnecting early does not stop the staging.
 
 <Callout type="info">
 Send these reads to the Origin, not a cache: caches never stage objects.
 If a proxy stands in front of the Origin, check that it passes on `102` responses and does not time out a request that is waiting.
+</Callout>
+
+<Callout type="warning">
+Python's `http.client`, and `urllib`, `requests` and `urllib3`, which are built on it, take a `102` for the final response.
+From Python, ask with `wait=0` and [follow the request](#following-a-request) instead.
 </Callout>
 
 ## Request capabilities

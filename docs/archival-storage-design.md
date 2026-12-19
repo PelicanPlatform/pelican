@@ -227,13 +227,13 @@ data: {"path":"/ligo/frames/…","state":"COMPLETED","startedAt":…,"finishedAt
 
 : keepalive
 
-id: 42
+id: 43
 event: complete
 data: {"completedAt":…}
 ```
 
 - The stream opens with a `snapshot` of the whole request, then sends one `file` event per state change, and ends with `complete` once every file is terminal.
-- Event IDs are a per-request sequence number stored with each file's state (§9.1). A client reconnecting with `Last-Event-ID` gets only later changes, in place of the snapshot, so a dropped connection loses nothing and repeats nothing. An ID the request never issued gets a snapshot.
+- Event IDs are a per-request sequence number stored with each file's state (§9.1). A client reconnecting with `Last-Event-ID` gets only later changes, in place of the snapshot, so a dropped connection loses nothing and repeats nothing. An ID the request never issued gets a snapshot. The `complete` event's ID is one past the last file event's, so a client that missed only `complete` gets it on reconnecting, and one that saw it gets `204 No Content`, which is what stops an `EventSource` from reconnecting for ever.
 - Each `file` event gives the file's current state, so two changes in quick succession may appear as one event.
 - A `: keepalive` comment is sent every 15 seconds so idle connections are not cut by intermediaries.
 - Authorization is the same as for `GET stage/{id}`: the submitting user, an administrator (once implemented, §8), or a capability.
@@ -286,9 +286,9 @@ With both, the origin creates an ordinary one-file stage request owned by the ca
   X-Pelican-Request-Capability: pelican-stage-v1.manage.Zm9v…
   ```
 
-  The capability is sent only in the first interim response, and the status only when it has changed; the rest are bare `102`s. Clients limit the total size of a response's headers, interim ones included, and curl's limit of 300 KB would otherwise be reached after about eight hours. When the recall completes, the final response is the ordinary `200` (or `206`) with the data. Once a `200`'s body has been sent in full, the origin releases the request's pin; after a `206` the pin keeps its lifetime, because the client is probably coming back for other ranges. If the recall fails, the final response is an error status with a problem type that says why: `502` with `recall-failed`, or `410 Gone` with `object-lost`. If `wait` runs out first, the final response is the `409` with the request's URL, and with the capability again, for clients that discard interim responses; the recall carries on, and the client can follow it by events.
+  The capability is sent only in the first interim response, and the status only when it has changed; the rest are bare `102`s. Clients limit the total size of a response's headers, interim ones included, and curl's limit of 300 KB would otherwise be reached after about eight hours. When the recall completes, the final response is the ordinary `200` (or `206`) with the data. Once a `200`'s body has been sent in full, the origin releases the pin, in the background so that the end of the body is not held up; after a `206` the pin keeps its lifetime, because the client is probably coming back for other ranges. A read with conditions or a range that the object could never meet is answered from the object's metadata with `304`, `412` or `416`, and recalls nothing. Starting a recall is bounded in time, and counts against `wait`; a read whose client leaves stops waiting for it, while the start carries on for other reads. Python's `http.client`, and the libraries built on it, take a `102` for the final response, so Python clients should use `wait=0` and follow the request. If the recall fails, the final response is an error status with a problem type that says why: `502` with `recall-failed`, or `410 Gone` with `object-lost`. If `wait` runs out first, the final response is the `409` with the request's URL, and with the capability again, for clients that discard interim responses; the recall carries on, and the client can follow it by events.
 
-- **Reads by the same user share a recall.** A client that retries, or that reads ranges in parallel, joins its own recall of the object while that is under way, unless it asks for a longer lifetime. Otherwise each retry would leave another request behind, until the client reached its limit on waiting files (§9.4). Only requests made by reading are shared, so finishing a read never releases what a user staged explicitly. The capability goes only to the read that created the request. A shared pin is released when the last of its reads ends.
+- **Reads by the same user share a recall.** A client that retries, or that reads ranges in parallel, joins its own recall of the object while that is under way, unless it asks for a longer lifetime. Otherwise each retry would leave another request behind, until the client reached its limit on waiting files (§9.4). Only requests made by reading are shared, so finishing a read never releases what a user staged explicitly. The capability goes only to the read that created the request, even among reads that arrive together. A user's reads of an object with the header are counted from before any looks for a request until each ends, whether or not the object needed a recall; when the last ends, and every one of them read the whole object, the user's requests made by reading for that object are released. So the `wait=0`, follow, then read flow releases the pin too.
 
 - **Disconnect** does not cancel the recall: other readers may be waiting on it and the tape may already be mounted. The pin expires with its lifetime, or the client cancels with the capability it was given.
 
@@ -522,7 +522,8 @@ Pins are what an archive's online tier, or an S3 restore bill, is made of, so th
 - Per export: maximum files per request. Per user: maximum files waiting, which is ten times the largest per-request maximum of any export.
 - A recall that the archive does not accept, or stops answering about, is given up after three days.
 - Per origin: maximum concurrent backend recalls and flushes.
-- Metrics: requests by state, recalls in flight, recall latency, pinned bytes and objects per export, flush backlog (bytes and oldest age), recall failures by reason, and waiting recall-on-read `GET`s.
+- Per request: at most 64 event streams and waiting reads at once; beyond that an event stream gets `429`, and a waiting read the `409` at once. The watchers one change wakes share one read of the request.
+- Metrics (to come with the operations work; none exist yet): requests by state, recalls in flight, recall latency, pinned bytes and objects per export, flush backlog (bytes and oldest age), recall failures by reason, and waiting recall-on-read `GET`s.
 
 ## 10. Federation integration
 

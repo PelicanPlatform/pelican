@@ -228,7 +228,7 @@ X-Pelican-Accept-Redirect: file-verified
 
 **Format:** An RFC 9651 dictionary of whole numbers of seconds: `wait`, how long the client will hold the request open for the object (default 0), and `lifetime`, how long the object should stay online once staged. The origin caps both.
 
-**Description:** Needs a token with the `storage.stage` scope for the object as well as permission to read it; without it the answer is `403 Forbidden`, whether or not the object is online. While the client waits, the origin sends interim `102 Processing` responses at least every 15 seconds. If the object does not come online in time the answer is `409 Conflict`, and staging continues.
+**Description:** Needs a token with the `storage.stage` scope for the object as well as permission to read it; without it the answer is `403 Forbidden`, whether or not the object is online. While the client waits, the origin sends interim `102 Processing` responses at least every 15 seconds; Python's `http.client`, and the libraries built on it, take the first of these for the final response, so clients using them should send `wait=0`. If the object does not come online in time the answer is `409 Conflict`, and staging continues.
 
 **Example:**
 

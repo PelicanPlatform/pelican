@@ -81,17 +81,20 @@ func newRecallFixture(t *testing.T, http2 bool, cfg server_utils.OriginExportArc
 
 	export, err := newArchiveExport(server_utils.OriginExport{FederationPrefix: "/archive", Archive: &cfg}, be)
 	require.NoError(t, err)
-	archiveSvc = origin_archive.NewService(db, []*origin_archive.Export{export}, origin_archive.ServiceOptions{
+	svc := origin_archive.NewService(db, []*origin_archive.Export{export}, origin_archive.ServiceOptions{
 		EndpointURL: "https://origin.example" + origin_archive.APIPath,
 		Authorizer:  stagerAuthorizer{},
 		Config:      origin_archive.Config{BatchWindow: time.Millisecond, PollInterval: time.Millisecond},
 		KeepAlive:   20 * time.Millisecond,
 	})
+	archiveSvc = svc
 	t.Cleanup(func() {
-		archiveSvc.Stop()
-		archiveSvc = nil
+		svc.Stop()
+		if archiveSvc == svc {
+			archiveSvc = nil
+		}
 	})
-	archiveSvc.Start(context.Background())
+	svc.Start(context.Background())
 
 	engine := gin.New()
 	handler := &webdav.Handler{FileSystem: be.FileSystem(), LockSystem: webdav.NewMemLS(), Prefix: "/archive"}
@@ -258,6 +261,42 @@ func TestRecallOnRead(t *testing.T) {
 	made, released := f.requests(t)
 	assert.EqualValues(t, 1, made)
 	assert.Zero(t, released)
+}
+
+func TestReadAfterFollowingReleases(t *testing.T) {
+	// The documented flow: ask without waiting, follow the request, then
+	// read the object once it is online.
+	f := newRecallFixture(t, false, server_utils.OriginExportArchive{})
+	ask := map[string]string{archive.RecallHeader: "wait=0"}
+	f.get(t, "cold", "stager", ask, nil).wantProblem(t, http.StatusConflict, archive.ProblemNearline)
+	require.Eventually(t, func() bool { return f.fake.finishRestore("cold") }, 10*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		var completed int64
+		require.NoError(t, f.db.Table("archive_stage_files").Where("state = ?", archive.StateCompleted).Count(&completed).Error)
+		return completed == 1
+	}, 10*time.Second, 10*time.Millisecond)
+
+	res := f.get(t, "cold", "stager", ask, nil)
+	require.Equal(t, http.StatusOK, res.StatusCode, res.body)
+	assert.Equal(t, "cold data", res.body)
+	require.Eventually(t, func() bool {
+		made, released := f.requests(t)
+		return made == 1 && released == 1
+	}, 10*time.Second, 10*time.Millisecond)
+}
+
+func TestRecallNotStartedForHopelessReads(t *testing.T) {
+	f := newRecallFixture(t, false, server_utils.OriginExportArchive{})
+	wait := archive.RecallHeader
+	res := f.get(t, "cold", "stager", map[string]string{wait: "wait=60", "If-Match": `"not-the-etag"`}, nil)
+	assert.Equal(t, http.StatusPreconditionFailed, res.StatusCode, res.body)
+	res = f.get(t, "cold", "stager", map[string]string{wait: "wait=60", "Range": "bytes=100-200"}, nil)
+	assert.Equal(t, http.StatusRequestedRangeNotSatisfiable, res.StatusCode, res.body)
+	assert.NotEmpty(t, res.Header.Get("Content-Range"))
+	assert.Empty(t, res.interim)
+	made, _ := f.requests(t)
+	assert.Zero(t, made)
+	assert.Empty(t, f.fake.restored())
 }
 
 func TestRecallOnReadDisabled(t *testing.T) {

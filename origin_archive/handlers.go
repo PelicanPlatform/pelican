@@ -100,6 +100,11 @@ type Service struct {
 	// waiting reads.
 	done <-chan struct{}
 	wg   sync.WaitGroup
+	// bg is the work that background runs.  stopMu orders it against
+	// Stop, which waits for it.
+	bg      sync.WaitGroup
+	stopMu  sync.Mutex
+	stopped bool
 
 	readers readers
 }
@@ -111,9 +116,10 @@ func NewService(db *gorm.DB, exports []*Export, opts ServiceOptions) *Service {
 		opts.KeepAlive = defaultKeepAlive
 	}
 	return &Service{
-		engine: NewEngine(db, exports, opts.Config),
-		db:     db,
-		opts:   opts,
+		engine:  NewEngine(db, exports, opts.Config),
+		db:      db,
+		opts:    opts,
+		readers: readers{limits: startLimits{timeout: recallStartTimeout, minWait: minStartWait}},
 	}
 }
 
@@ -130,10 +136,31 @@ func (s *Service) Start(ctx context.Context) {
 
 // Stop ends the engine and waits for it.
 func (s *Service) Stop() {
+	s.stopMu.Lock()
+	s.stopped = true
+	s.stopMu.Unlock()
 	if s.cancel != nil {
 		s.cancel()
 	}
 	s.wg.Wait()
+	s.bg.Wait()
+}
+
+// background runs fn without making the caller wait, and Stop waits for it.
+// Once the service has stopped, fn runs at once instead.
+func (s *Service) background(fn func()) {
+	s.stopMu.Lock()
+	if s.stopped {
+		s.stopMu.Unlock()
+		fn()
+		return
+	}
+	s.bg.Add(1)
+	s.stopMu.Unlock()
+	go func() {
+		defer s.bg.Done()
+		fn()
+	}()
 }
 
 // RegisterRoutes adds discovery and the Tape REST API to an engine.

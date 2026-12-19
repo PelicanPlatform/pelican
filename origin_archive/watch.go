@@ -20,9 +20,11 @@ package origin_archive
 
 import (
 	"database/sql"
+	"strconv"
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/archive"
@@ -51,11 +53,19 @@ func (e *Engine) update(now time.Time, fn func(tx *gorm.DB, touched map[string]b
 	return err
 }
 
+// maxWatchersPerRequest bounds the event streams and waiting reads on one
+// request.  Each is woken by every change to the request, and a client that
+// holds a request's capability could otherwise open them without limit.
+const maxWatchersPerRequest = 64
+
 // watchers holds the channels to signal when a request changes.  A signal
 // says only that something changed; the watcher reads what.
 type watchers struct {
 	mu    sync.Mutex
 	byReq map[string]map[chan struct{}]struct{}
+	// reads lets the watchers a change wakes together share one read of
+	// the request.
+	reads singleflight.Group
 }
 
 func (w *watchers) notify(touched map[string]bool) {
@@ -74,13 +84,19 @@ func (w *watchers) notify(touched map[string]bool) {
 // Watch returns a channel that is signalled after each change to a request,
 // and a function that ends the watch.  Changes close together may share a
 // signal.  To miss nothing, start the watch and then read the request.
-func (e *Engine) Watch(id string) (<-chan struct{}, func()) {
+//
+// It returns ok false, and nothing to end, if the request already has as many
+// watchers as it may.
+func (e *Engine) Watch(id string) (changed <-chan struct{}, stop func(), ok bool) {
 	w := &e.watchers
 	ch := make(chan struct{}, 1)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.byReq == nil {
 		w.byReq = map[string]map[chan struct{}]struct{}{}
+	}
+	if len(w.byReq[id]) >= maxWatchersPerRequest {
+		return nil, nil, false
 	}
 	if w.byReq[id] == nil {
 		w.byReq[id] = map[chan struct{}]struct{}{}
@@ -93,7 +109,7 @@ func (e *Engine) Watch(id string) (<-chan struct{}, func()) {
 		if len(w.byReq[id]) == 0 {
 			delete(w.byReq, id)
 		}
-	}
+	}, true
 }
 
 // requestProgress is a request's state, or what has changed in it.
@@ -112,7 +128,22 @@ type requestProgress struct {
 // progress reads a request with the files changed after the sequence number
 // since, in the order they changed; or, if since is negative, with every file,
 // in the order they were submitted.
+//
+// Callers asking the same at the same time, such as the watchers one change
+// wakes, share one read.  Each gets its own requestProgress, but its slices
+// are shared and must not be changed.
 func (e *Engine) progress(id string, since int64) (*requestProgress, error) {
+	v, err, _ := e.watchers.reads.Do(id+"\x00"+strconv.FormatInt(since, 10), func() (any, error) {
+		return e.readProgress(id, since)
+	})
+	if err != nil {
+		return nil, err
+	}
+	p := *v.(*requestProgress)
+	return &p, nil
+}
+
+func (e *Engine) readProgress(id string, since int64) (*requestProgress, error) {
 	var r *stageRequest
 	var files []stageFile
 	// One read-only transaction, so the request and its files agree.

@@ -62,6 +62,10 @@ type fakeBackend struct {
 	batches      [][]RecallSpec
 	cancelled    []string
 	released     []string
+	// hangStat makes Stat wait for its context to end.
+	hangStat bool
+	// releaseGate, if set, holds Release until it is closed.
+	releaseGate chan struct{}
 }
 
 func newFakeBackend() *fakeBackend {
@@ -130,6 +134,11 @@ func (b *fakeBackend) Stat(ctx context.Context, p string) (ObjectInfo, error) {
 		return ObjectInfo{}, err
 	}
 	b.mu.Lock()
+	if b.hangStat {
+		b.mu.Unlock()
+		<-ctx.Done()
+		return ObjectInfo{}, ctx.Err()
+	}
 	defer b.mu.Unlock()
 	if err := b.statErr[p]; err != nil {
 		return ObjectInfo{}, err
@@ -194,6 +203,12 @@ func (b *fakeBackend) CancelRecalls(_ context.Context, ref string, paths []strin
 }
 
 func (b *fakeBackend) Release(_ context.Context, paths []string) error {
+	b.mu.Lock()
+	gate := b.releaseGate
+	b.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.released = append(b.released, paths...)

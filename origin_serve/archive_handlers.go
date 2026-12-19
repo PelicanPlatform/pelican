@@ -34,14 +34,13 @@ import (
 // read, it has that done if the client asked for it and may, and otherwise
 // answers 409 Conflict with a problem document.
 func serveObjectGet(w http.ResponseWriter, handler *webdav.Handler, req *http.Request) {
-	if refused := tryObjectGet(w, handler, req); !refused {
-		return
-	}
 	if recall := recallFromContext(req.Context()); recall != nil {
 		recall.serve(w, handler, req)
 		return
 	}
-	writeNearlineProblem(w)
+	if refused := tryObjectGet(w, handler, req); refused {
+		writeNearlineProblem(w)
+	}
 }
 
 // tryObjectGet runs the WebDAV handler for a GET, unless the object proves to

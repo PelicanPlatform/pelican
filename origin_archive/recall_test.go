@@ -35,9 +35,15 @@ func (f *apiFixture) startRecall(t *testing.T, token, fedPath string, opts archi
 	t.Helper()
 	reader, err := f.service.AuthorizeReader([]string{token}, fedPath)
 	require.NoError(t, err)
-	r, err := f.service.StartRecall(context.Background(), reader, opts)
-	require.NoError(t, err)
+	r := f.service.BeginRead(reader)
+	require.NoError(t, r.Recall(context.Background(), opts))
 	return r
+}
+
+// done ends a read and waits for what that sets off.
+func (f *apiFixture) done(r *ReadRecall, finished bool) {
+	r.Done(finished)
+	f.service.bg.Wait()
 }
 
 func requireProblem(t *testing.T, err error, status int, problemType string) {
@@ -94,18 +100,23 @@ func TestReadsShareARecallUnderWay(t *testing.T) {
 	require.NoError(t, err)
 	for i := range recalls {
 		wg.Go(func() {
-			r, err := f.service.StartRecall(context.Background(), reader, hour)
-			if assert.NoError(t, err) {
+			r := f.service.BeginRead(reader)
+			if assert.NoError(t, r.Recall(context.Background(), hour)) {
 				recalls[i] = r
 			}
 		})
 	}
 	wg.Wait()
 	first := recalls[0]
+	capabilities := 0
 	for _, r := range recalls {
 		require.NotNil(t, r)
 		assert.Equal(t, first.id, r.id)
+		if r.Capability != "" {
+			capabilities++
+		}
 	}
+	assert.Equal(t, 1, capabilities, "only the read that made the request gets its capability")
 
 	later := f.startRecall(t, "alice-jwt", "/tape/cold", archive.RecallOptions{Lifetime: time.Minute})
 	assert.Equal(t, first.id, later.id, "a shorter lifetime is met by the request under way")
@@ -207,7 +218,7 @@ func TestAwaitRecall(t *testing.T) {
 		f.export.Settings.MaxPinnedBytes = 5
 		reader, err := f.service.AuthorizeReader([]string{"alice-jwt"}, "/tape/cold")
 		require.NoError(t, err)
-		_, err = f.service.StartRecall(context.Background(), reader, wait)
+		err = f.service.BeginRead(reader).Recall(context.Background(), wait)
 		requireProblem(t, err, http.StatusInsufficientStorage, "")
 	})
 }
@@ -226,11 +237,128 @@ func TestFinishedReadReleasesItsPin(t *testing.T) {
 	require.Equal(t, archive.StateCompleted, f.states(t, a.id)["/tape/cold"])
 	require.Equal(t, archive.StateCompleted, f.states(t, c.id)["/tape/other"])
 
-	a.Done(true)
+	f.done(a, true)
 	assert.False(t, f.released(t, a.id), "another read still needs the object")
-	b.Done(true)
+	f.done(b, true)
 	assert.True(t, f.released(t, a.id))
-	c.Done(false)
+	f.done(c, false)
 	assert.False(t, f.released(t, c.id), "a read cut short may be resumed")
 	assert.Empty(t, f.service.readers.active)
+}
+
+// recalled has an object recalled for alice, and returns the request.
+func (f *apiFixture) recalled(t *testing.T, fedPath, backendPath string) string {
+	t.Helper()
+	f.backend.setProgress(backendPath, RecallOnline)
+	r := f.startRecall(t, "alice-jwt", fedPath, archive.RecallOptions{})
+	f.settle(t)
+	f.clock.advance(f.cfg.PollInterval)
+	f.step(t)
+	require.Equal(t, archive.StateCompleted, f.states(t, r.id)[fedPath])
+	f.done(r, false)
+	require.False(t, f.released(t, r.id))
+	return r.id
+}
+
+func (f *apiFixture) beginRead(t *testing.T, fedPath string) *ReadRecall {
+	t.Helper()
+	reader, err := f.service.AuthorizeReader([]string{"alice-jwt"}, fedPath)
+	require.NoError(t, err)
+	return f.service.BeginRead(reader)
+}
+
+func TestReadOfOnlineObjectReleasesIt(t *testing.T) {
+	// The documented flow: ask without waiting, follow the request, then
+	// read.  That last read finds the object online, and still releases it.
+	f := newAPIFixture(t)
+	id := f.recalled(t, "/tape/cold", "/cold")
+	f.done(f.beginRead(t, "/tape/cold"), true)
+	assert.True(t, f.released(t, id))
+}
+
+func TestReadThatJoinsIsCountedBeforeItLooks(t *testing.T) {
+	f := newAPIFixture(t)
+	id := f.recalled(t, "/tape/cold", "/cold")
+	a := f.beginRead(t, "/tape/cold")
+	joiner := f.beginRead(t, "/tape/cold") // has not yet found the request
+	f.done(a, true)
+	assert.False(t, f.released(t, id), "a read under way, if not yet joined, still needs the object")
+
+	f.done(joiner, true)
+	assert.True(t, f.released(t, id))
+}
+
+func TestPartialReadKeepsThePinWhicheverEndsFirst(t *testing.T) {
+	for _, partialFirst := range []bool{true, false} {
+		f := newAPIFixture(t)
+		id := f.recalled(t, "/tape/cold", "/cold")
+		whole, partial := f.beginRead(t, "/tape/cold"), f.beginRead(t, "/tape/cold")
+		if partialFirst {
+			f.done(partial, false)
+			f.done(whole, true)
+		} else {
+			f.done(whole, true)
+			f.done(partial, false)
+		}
+		assert.False(t, f.released(t, id), "partial first: %v", partialFirst)
+	}
+}
+
+func TestReleaseAfterReadDoesNotHoldTheRead(t *testing.T) {
+	f := newAPIFixture(t)
+	f.backend.caps.ReleaseFreesSpace = true
+	id := f.recalled(t, "/tape/cold", "/cold")
+	gate := make(chan struct{})
+	f.backend.mu.Lock()
+	f.backend.releaseGate = gate
+	f.backend.mu.Unlock()
+
+	ended := make(chan struct{})
+	go func() {
+		f.beginRead(t, "/tape/cold").Done(true)
+		close(ended)
+	}()
+	select {
+	case <-ended:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the read waited for the archive to release the object")
+	}
+	close(gate)
+	f.service.bg.Wait()
+	assert.True(t, f.released(t, id))
+	assert.Equal(t, []string{"/cold"}, f.backend.released)
+}
+
+func TestRecallStartIsBounded(t *testing.T) {
+	f := newAPIFixture(t)
+	f.service.readers.limits = startLimits{timeout: 200 * time.Millisecond, minWait: 10 * time.Millisecond}
+	f.backend.hangStat = true
+
+	// A read whose client has gone stops waiting for the start.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := f.beginRead(t, "/tape/cold").Recall(ctx, archive.RecallOptions{Wait: time.Hour})
+	assert.ErrorIs(t, err, context.Canceled)
+
+	// A read that will not wait is told the archive is slow.
+	err = f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{})
+	requireProblem(t, err, http.StatusServiceUnavailable, "")
+
+	// And the start itself ends.
+	err = f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{Wait: time.Hour})
+	assert.Error(t, err)
+}
+
+func TestTooManyWaitingReadsAreAnsweredAtOnce(t *testing.T) {
+	f := newAPIFixture(t)
+	r := f.startRecall(t, "alice-jwt", "/tape/cold", archive.RecallOptions{Wait: time.Hour})
+	for range maxWatchersPerRequest {
+		_, stop, ok := f.engine.Watch(r.id)
+		require.True(t, ok)
+		defer stop()
+	}
+	_, _, ok := f.engine.Watch(r.id)
+	assert.False(t, ok)
+	requireProblem(t, r.Await(context.Background(), func(archive.RecallStatus) { t.Error("this read does not wait") }),
+		http.StatusConflict, archive.ProblemNearline)
 }

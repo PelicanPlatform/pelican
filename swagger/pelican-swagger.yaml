@@ -10659,6 +10659,19 @@ paths:
           description: A stream of events
           schema:
             type: string
+        "204":
+          description: >-
+            Last-Event-ID is that of the `complete` event, so there is nothing more to send.
+            This is what stops an EventSource from reconnecting.
+        "429":
+          description: >-
+            The request has as many event streams and waiting reads as it may; poll its
+            status instead.
+          headers:
+            Retry-After:
+              type: integer
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
         "401":
           description: No credential
           schema:
