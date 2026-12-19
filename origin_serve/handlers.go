@@ -61,7 +61,7 @@ var (
 	handlersRegistered  bool              // Tracks whether handlers have been registered
 
 	// globusBackends stores Globus v2 backends for token refresh management.
-	globusBackends map[string]*globusBackend
+	globusBackends map[string]globusBackendGroup
 
 	// poscFilesystems holds the per-export POSC layer so it can be shut
 	// down via ResetHandlers in tests and via cancellation in production.
@@ -715,7 +715,7 @@ func InitializeHandlers(ctx context.Context, exports []server_utils.OriginExport
 	webdavHandlers = make(map[string]*webdav.Handler)
 	exportPrefixMap = make(map[string]string) // Initialize the global map
 	copyEnabledPrefixes = make(map[string]bool)
-	globusBackends = make(map[string]*globusBackend)
+	globusBackends = make(map[string]globusBackendGroup)
 	poscFilesystems = make(map[string]*poscFileSystem)
 
 	// preMultiuserFs maps a federation prefix to the wrapped
@@ -969,7 +969,7 @@ func InitializeHandlers(ctx context.Context, exports []server_utils.OriginExport
 				StoragePrefix: export.StoragePrefix,
 			})
 			backend = gb
-			globusBackends[export.GlobusCollectionID] = gb
+			globusBackends[export.GlobusCollectionID] = append(globusBackends[export.GlobusCollectionID], gb)
 			log.Infof("Initialized native Globus backend for %s (collection: %s)", export.FederationPrefix, export.GlobusCollectionID)
 
 		default:

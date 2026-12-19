@@ -128,9 +128,19 @@ type (
 		S3UrlStyle   string
 
 		// Globus specific options
-		GlobusTransferTokenFile string
+		GlobusExports []GlobusExportConfig
 
 		Exports []server_utils.OriginExport
+	}
+
+	// GlobusExportConfig holds what the HTTP and Globus plugins need to serve one Globus export.
+	GlobusExportConfig struct {
+		FederationPrefix  string
+		StoragePrefix     string
+		CollectionID      string
+		HttpsServer       string
+		TokenFile         string
+		TransferTokenFile string
 	}
 
 	LotmanCfg struct {
@@ -1178,6 +1188,36 @@ func cacheSizeToXrootd(val string) string {
 	return val
 }
 
+// Describe each Globus export for the XRootD config template.
+func getGlobusExportConfigs() ([]GlobusExportConfig, error) {
+	// Set activeOnly to false so that we can use the inactive ones as placeholders
+	exports := origin.GetGlobusExportsValues(false)
+	if len(exports) == 0 {
+		return nil, errors.New("failed to configure XRootD: no Globus collection exported")
+	}
+
+	configs := make([]GlobusExportConfig, 0, len(exports))
+	for _, export := range exports {
+		cfg := GlobusExportConfig{
+			FederationPrefix: export.FederationPrefix,
+			StoragePrefix:    export.StoragePrefix,
+			CollectionID:     export.CollectionID,
+			HttpsServer:      export.HttpsServer,
+		}
+		if cfg.HttpsServer == "" {
+			// FIXME: Once the xrd-http plugin allows the empty server URL, remove this line
+			// For now, put a placeholder here to allow XRootD start without error
+			cfg.HttpsServer = "https://pelicanplatform.org"
+		}
+		if export.Status == origin.GlobusActivated {
+			cfg.TokenFile = export.TokenFile
+			cfg.TransferTokenFile = export.TransferTokenFile
+		}
+		configs = append(configs, cfg)
+	}
+	return configs, nil
+}
+
 func ConfigXrootd(ctx context.Context, isOrigin bool) (string, error) {
 	gid, err := config.GetDaemonGID()
 	if err != nil {
@@ -1311,27 +1351,9 @@ func ConfigXrootd(ctx context.Context, isOrigin bool) (string, error) {
 				xrdConfig.Origin.FederationPrefix = param.Origin_FederationPrefix.GetString()
 			}
 		case "globus":
-			xrdConfig.Origin.StorageType = "globus"
-			// Set activeOnly to false so that we can use the inactive ones as placeholders
-			globusExports := origin.GetGlobusExportsValues(false)
-			// If there's no activated Globus collection, then set the Http config to empty
-			if len(globusExports) == 0 {
-				// If there's no export, we fail the start
-				return "", errors.New("failed to configure XRootD: no Globus collection exported")
-			} else if len(globusExports) > 0 {
-				if globusExports[0].HttpsServer == "" {
-					// FIXME: Once the xrd-http plugin allows the empty server URL, remove this line
-					// For now, put a placeholder here to allow XRootD start without error
-					xrdConfig.Origin.HttpServiceUrl = "https://pelicanplatform.org"
-				} else {
-					xrdConfig.Origin.HttpServiceUrl = globusExports[0].HttpsServer
-				}
-				xrdConfig.Origin.FederationPrefix = globusExports[0].FederationPrefix
-
-				if globusExports[0].Status == origin.GlobusActivated {
-					xrdConfig.Origin.HttpAuthTokenFile = globusExports[0].TokenFile
-					xrdConfig.Origin.GlobusTransferTokenFile = globusExports[0].TransferTokenFile
-				}
+			xrdConfig.Origin.GlobusExports, err = getGlobusExportConfigs()
+			if err != nil {
+				return "", err
 			}
 		}
 
