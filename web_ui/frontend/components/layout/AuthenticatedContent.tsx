@@ -50,6 +50,11 @@ interface AuthenticatedContentProps {
   // server.user_admin via group membership. If both allowedRoles and
   // anyScopes are set, EITHER clears the gate (logical OR).
   anyScopes?: string[];
+  // allowAnonymous shows the children to a caller who is not signed in,
+  // instead of redirecting or prompting. A signed-in caller still goes
+  // through the role, scope and AUP gates. For pages that serve public
+  // data, such as the object browser on an origin with public reads.
+  allowAnonymous?: boolean;
   replace?: boolean;
   children: React.ReactNode;
 }
@@ -62,6 +67,7 @@ interface AuthenticatedContentProps {
  * @param preloadChildren If true then the children will be preloaded even if the user is not authenticated. This is useful for pages that require authentication but want to show a skeleton while loading.
  * @param boxProps The props to pass to the Box component
  * @param allowedRoles The roles that are allowed to see the content
+ * @param allowAnonymous If true then a caller who is not signed in sees the content too
  * @param replace If true then the
  * @param children The content to show if the user is authenticated
  * @constructor
@@ -75,6 +81,7 @@ const AuthenticatedContent = ({
   boxProps,
   allowedRoles,
   anyScopes,
+  allowAnonymous = false,
 }: AuthenticatedContentProps) => {
   if (redirect && promptLogin) {
     throw new Error('redirect XOR promptLogin must be true');
@@ -98,15 +105,18 @@ const AuthenticatedContent = ({
   // calls during the moment between detection and the
   // /aup-redirect useEffect below.
   const needsAup = !!data?.requiresAup;
+  // Anonymous admission waits for /whoami to answer, so a signed-in caller's
+  // children never mount first as anonymous and then again as themselves.
+  const anonymousAllowed = allowAnonymous && data !== undefined && !loggedIn;
   const allowed = useMemo(() => {
-    if (!loggedIn) return false;
+    if (!loggedIn) return anonymousAllowed;
     if (needsAup) return false;
     if (!allowedRoles && !anyScopes) return true;
     const roleOk =
       !!allowedRoles && !!data?.role && allowedRoles.includes(data.role);
     const scopeOk = !!anyScopes && anyScopes.some((s) => hasScope(data, s));
     return roleOk || scopeOk;
-  }, [data, allowedRoles, anyScopes, loggedIn, needsAup]);
+  }, [data, allowedRoles, anyScopes, loggedIn, needsAup, anonymousAllowed]);
 
   useEffect(() => {
     // Keep pathname as is since backend handles the redirect after logging in and needs the full path
@@ -120,10 +130,10 @@ const AuthenticatedContent = ({
   // user is logged in; sending them back to /login would just bounce them
   // here again on the next successful login.
   useEffect(() => {
-    if (!isValidating && !loggedIn && redirect) {
+    if (!isValidating && !loggedIn && redirect && !allowAnonymous) {
       router.replace('/login/?returnURL=' + pageUrl);
     }
-  }, [data, isValidating, loggedIn, pageUrl, redirect, router]);
+  }, [data, isValidating, loggedIn, pageUrl, redirect, router, allowAnonymous]);
 
   // AUP gate. When the server requires an AUP and the caller hasn't
   // accepted the active version, route them to the acceptance page

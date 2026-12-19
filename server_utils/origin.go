@@ -640,6 +640,22 @@ func (b *BaseOrigin) configureExports(o Origin) ([]OriginExport, error) {
 	return b.Exports, nil
 }
 
+// HasPublicReadExport reports whether any of the origin's exports allows
+// public reads, i.e. whether an anonymous caller has anything to browse in the
+// web object browser. An error reading the exports counts as "no".
+func HasPublicReadExport() bool {
+	exports, err := GetOriginExports()
+	if err != nil {
+		return false
+	}
+	for _, e := range exports {
+		if e.Capabilities.PublicReads {
+			return true
+		}
+	}
+	return false
+}
+
 // GetOriginExports is the one-stop shop for parsing/configuring origin exports. It should only touch
 // the yaml the first time it's called, and then return the in-memory value on subsequent calls.
 func GetOriginExports() ([]OriginExport, error) {

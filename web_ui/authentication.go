@@ -671,6 +671,18 @@ func userRecordIsActive(userId string) bool {
 	return user.Status != database.UserStatusInactive
 }
 
+// IsAuthenticatedCaller reports whether the request carries a valid login
+// cookie or bearer token for a user who is still active. It applies the same
+// identity checks as AuthHandler without aborting, for handlers that serve
+// anonymous callers too but narrow what they return.
+func IsAuthenticatedCaller(ctx *gin.Context) bool {
+	user, userId, _, err := GetUserGroups(ctx)
+	if user == "" || err != nil {
+		return false
+	}
+	return userId == "" || userRecordIsActive(userId)
+}
+
 // CurrentAUPVersion lives in web_ui/aup.go alongside the embedded
 // default and source-resolution logic.
 

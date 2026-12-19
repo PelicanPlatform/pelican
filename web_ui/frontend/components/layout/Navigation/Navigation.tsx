@@ -13,34 +13,54 @@ import { getUser } from '@/helpers/login';
 import { Sidebar } from '@/components/layout/Navigation/Sidebar';
 import NavigationConfig from '@/app/navigation';
 import { getServerInfo } from '@/helpers/util';
+import { OriginExportService } from '@/helpers/api/OriginExport';
 import { Box } from '@mui/material';
 import { AppBar } from '@/components/layout/Navigation/AppBar';
 import { ReactNode } from 'react';
 
+/** What adaptToServer needs to know about this server. */
+interface ServerTraits {
+  /** The server belongs to no federation (ServerInfo.standaloneOrigin). */
+  standaloneOrigin: boolean;
+  /** The origin has an export a caller who has not signed in can browse. */
+  originPublicReads: boolean;
+}
+
 /**
- * Recursively removes federationOnly items, pruning any parent or group left
- * standing over nothing.
+ * Adapts a rail to what this server actually runs, recursively, pruning any
+ * parent or group left standing over nothing:
+ *
+ * - On a server that belongs to no federation, federationOnly items go.
+ * - On an origin with a public-read export, publicWithOriginPublicReads items
+ *   stop requiring a login.
  */
-const filterFederationOnly = (
-  entries?: NavigationEntry[]
+const adaptToServer = (
+  entries: NavigationEntry[] | undefined,
+  traits: ServerTraits
 ): NavigationEntry[] | undefined =>
   entries?.flatMap<NavigationEntry>((entry) => {
     if (isNavigationGroup(entry)) {
-      const items = filterItems(entry.items);
+      const items = adaptItems(entry.items, traits);
       return items.length > 0 ? [{ ...entry, items }] : [];
     }
-    return filterItems([entry]);
+    return adaptItems([entry], traits);
   });
 
 /** Item-level variant. Groups never nest, so below the top level everything is an item. */
-const filterItems = (
-  items: StaticNavigationItemProps[]
+const adaptItems = (
+  items: StaticNavigationItemProps[],
+  traits: ServerTraits
 ): StaticNavigationItemProps[] =>
   items
-    .filter((item) => !item.federationOnly)
+    .filter((item) => !(traits.standaloneOrigin && item.federationOnly))
+    .map((item) =>
+      traits.originPublicReads && item.publicWithOriginPublicReads
+        ? { ...item, requiresLogin: false }
+        : item
+    )
     .map((item) =>
       'children' in item
-        ? { ...item, children: filterItems(item.children) }
+        ? { ...item, children: adaptItems(item.children, traits) }
         : item
     )
     .filter((item) => !('children' in item) || item.children.length > 0);
@@ -103,6 +123,20 @@ const Navigation = ({
     { errorRetryCount: 0 }
   );
 
+  // Whether a caller who has not signed in has anything to browse on this
+  // origin, which decides if the rail offers them the Object Browser. Asked of
+  // the origin's own exports endpoint, and only for such a caller on a server
+  // that runs an origin: a signed-in caller is offered it regardless. Keyed on
+  // `servers` rather than showsOriginRail, which cannot recognise a rail that
+  // a server-component layout passes in (it arrives as a serialized copy).
+  const asksPublicReads =
+    user?.authenticated === false && !!servers?.includes('origin');
+  const { data: originPublicReads, error: originPublicReadsError } = useSWR(
+    asksPublicReads ? 'OriginExport.hasPublicReads' : null,
+    OriginExportService.hasPublicReads,
+    { errorRetryCount: 0 }
+  );
+
   // Everything the visibility rules consult arrives over the network, so until
   // all of it has landed the navigation cannot know which destinations belong
   // to this caller. It holds a placeholder for that window rather than
@@ -129,13 +163,19 @@ const Navigation = ({
     (user?.role !== 'admin' ||
       !showsOriginRail ||
       exports !== undefined ||
-      exportsError !== undefined);
+      exportsError !== undefined) &&
+    (!asksPublicReads ||
+      originPublicReads !== undefined ||
+      originPublicReadsError !== undefined);
 
-  // Drop items whose only audience is a Director or Registry when this server
-  // belongs to no federation. Filtering here (rather than inside each
-  // NavigationItem) keeps the Sidebar and AppBar renderers in agreement.
-  if (serverInfo?.standaloneOrigin) {
-    config = filterFederationOnly(config);
+  // Adapt the rail to this server (see adaptToServer). Doing it here rather
+  // than inside each NavigationItem keeps the Sidebar and AppBar renderers in
+  // agreement.
+  if (serverInfo) {
+    config = adaptToServer(config, {
+      standaloneOrigin: serverInfo.standaloneOrigin,
+      originPublicReads: !!originPublicReads,
+    });
   }
 
   return (

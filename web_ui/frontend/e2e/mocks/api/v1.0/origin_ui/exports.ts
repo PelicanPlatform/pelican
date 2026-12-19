@@ -68,3 +68,48 @@ export async function mockExports(
     });
   });
 }
+
+const EXPORT_PREFIXES_URL_PATTERN = '**/api/v1.0/origin_ui/exports/prefixes';
+
+/**
+ * Intercepts GET /api/v1.0/origin_ui/exports/prefixes as the server answers a
+ * caller who has not signed in: the exports that allow public reads, or 401
+ * when there are none.
+ *
+ * That answer is what tells the UI whether such a caller has anything to
+ * browse, which decides if the rail offers them the Object Browser and if its
+ * page lets them in. Registered after `mockExports`, whose pattern also
+ * matches this URL, so this one takes precedence.
+ */
+export async function mockAnonymousExportPrefixes(
+  page: Page,
+  { publicReads = false }: { publicReads?: boolean } = {}
+) {
+  await page.unroute(EXPORT_PREFIXES_URL_PATTERN);
+  await page.route(EXPORT_PREFIXES_URL_PATTERN, (route) => {
+    if (route.request().method() !== 'GET') {
+      route.continue();
+      return;
+    }
+    if (!publicReads) {
+      route.fulfill({
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          status: 'error',
+          msg: 'Authentication required: this origin has no publicly readable exports',
+        }),
+      });
+      return;
+    }
+    route.fulfill({
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prefixes: ['/public'],
+        exports: [{ federationPrefix: '/public', publicRead: true }],
+        originUrl: '',
+      }),
+    });
+  });
+}

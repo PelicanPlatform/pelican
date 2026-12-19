@@ -44,6 +44,10 @@ export type StaticNavigationBaseItemProps = {
   // a Director or Registry -- rendering them standalone would offer the admin
   // a control that can never take effect.
   federationOnly?: boolean;
+  // publicWithOriginPublicReads lifts requiresLogin on a server whose origin
+  // has an export that allows public reads (see OriginExportService.hasPublicReads):
+  // the page then has something to show a caller who has not signed in.
+  publicWithOriginPublicReads?: boolean;
 };
 
 export type StaticNavigationChildItemProps = StaticNavigationBaseItemProps & {

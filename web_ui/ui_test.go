@@ -1640,3 +1640,82 @@ func TestIsSafeRedirectURL(t *testing.T) {
 		})
 	}
 }
+
+// The object browser is the anonymous landing page only on a server that runs
+// an origin and nothing else; alongside other modules the root stays theirs.
+func TestOnlyOriginEnabled(t *testing.T) {
+	origin := server_structs.OriginType.String()
+	assert.True(t, onlyOriginEnabled([]string{origin}))
+	assert.False(t, onlyOriginEnabled(nil))
+	assert.False(t, onlyOriginEnabled([]string{server_structs.CacheType.String()}))
+	assert.False(t, onlyOriginEnabled([]string{origin, server_structs.RegistryType.String()}))
+	assert.False(t, onlyOriginEnabled([]string{server_structs.CacheType.String(), origin}))
+}
+
+// A visitor at the root of the site lands in the object browser only when the
+// server runs just an origin that serves public data and they have not signed
+// in; everyone else is left to the usual routing.
+func TestHandleWebUIRedirectPublicLanding(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
+
+	route := gin.New()
+	route.GET("/view/*requestPath", handleWebUIRedirect, func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
+
+	publicReads := true
+	original := originOnlyWithPublicReads
+	originOnlyWithPublicReads = func() bool { return publicReads }
+	t.Cleanup(func() { originOnlyWithPublicReads = original })
+
+	require.NoError(t, param.IssuerKeysDirectory.Set(filepath.Join(t.TempDir(), "issuer-keys")))
+	require.NoError(t, param.Server_ExternalWebUrl.Set("https://example.com"))
+	_, err := config.GetIssuerPrivateJWK()
+	require.NoError(t, err)
+
+	// Issuer and audience as setLoginCookie stamps them, which is what
+	// GetUserGroups checks a login cookie against.
+	tk := token.NewWLCGToken()
+	tk.Issuer = config.GetLocalIssuerUrl()
+	tk.Subject = "regular-user"
+	tk.Lifetime = 5 * time.Minute
+	tk.AddAudiences(config.GetLocalIssuerUrl())
+	tk.AddScopes(token_scopes.WebUi_Access)
+	tk.Claims = map[string]string{"user_id": "regular-user-id"}
+	signedIn, err := tk.CreateToken()
+	require.NoError(t, err)
+
+	get := func(t *testing.T, target string, cookie string) *http.Response {
+		r := httptest.NewRecorder()
+		req, err := http.NewRequest("GET", target, nil)
+		require.NoError(t, err)
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: "login", Value: cookie})
+		}
+		route.ServeHTTP(r, req)
+		return r.Result()
+	}
+
+	t.Run("anonymous-at-root-lands-in-browser", func(t *testing.T) {
+		res := get(t, "/view/", "")
+		assert.Equal(t, http.StatusFound, res.StatusCode)
+		assert.Equal(t, "/view/origin/client/", res.Header.Get("Location"))
+	})
+
+	t.Run("anonymous-elsewhere-is-not-redirected", func(t *testing.T) {
+		res := get(t, "/view/settings/", "")
+		assert.Equal(t, http.StatusOK, res.StatusCode)
+	})
+
+	t.Run("signed-in-at-root-is-not-redirected", func(t *testing.T) {
+		res := get(t, "/view/", signedIn)
+		assert.Equal(t, http.StatusOK, res.StatusCode)
+	})
+
+	t.Run("anonymous-at-root-without-a-public-origin-only-server-is-not-redirected", func(t *testing.T) {
+		publicReads = false
+		t.Cleanup(func() { publicReads = true })
+		res := get(t, "/view/", "")
+		assert.Equal(t, http.StatusOK, res.StatusCode)
+	})
+}
