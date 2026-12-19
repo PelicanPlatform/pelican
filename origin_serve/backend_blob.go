@@ -39,6 +39,7 @@ import (
 	"gocloud.dev/gcerrors"
 	"golang.org/x/net/webdav"
 
+	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/blobstore"
 	"github.com/pelicanplatform/pelican/local_cache"
 	"github.com/pelicanplatform/pelican/server_utils"
@@ -75,6 +76,12 @@ type BlobBackendOptions struct {
 
 	// Common fields.
 	StoragePrefix string // optional key prefix within the bucket/container
+
+	// ReportLocality publishes each object's locality -- whether its data is
+	// online or must first be recalled from an archive tier -- in the
+	// X-Pelican-Locality header and the WebDAV locality property.  Set for
+	// exports configured with an Archive block.
+	ReportLocality bool
 }
 
 // buildS3BlobURL constructs an s3:// gocloud URL from the backward-compatible
@@ -175,7 +182,7 @@ func newBlobBackend(opts BlobBackendOptions) (*blobBackend, error) {
 		bucket = blob.PrefixedBucket(bucket, prefix)
 	}
 
-	fs := &blobFileSystem{bucket: bucket}
+	fs := &blobFileSystem{bucket: bucket, reportLocality: opts.ReportLocality}
 	return &blobBackend{bucket: bucket, fs: fs}, nil
 }
 
@@ -261,6 +268,8 @@ func contentLengthFromCtx(ctx context.Context) int64 {
 
 type blobFileSystem struct {
 	bucket *blob.Bucket
+	// reportLocality is BlobBackendOptions.ReportLocality.
+	reportLocality bool
 }
 
 // blobKey normalizes a webdav path ("/foo/bar") to a blob key ("foo/bar").
@@ -315,15 +324,23 @@ func (fs *blobFileSystem) OpenFile(ctx context.Context, name string, flag int, _
 		if blobstore.IsNotFound(err) {
 			return nil, os.ErrNotExist
 		}
+		if blobstore.IsArchived(err) {
+			return fs.openNearline(ctx, name, key)
+		}
 		return nil, fmt.Errorf("blob read %q: %w", key, err)
 	}
 
-	return &blobReadFile{
+	f := &blobReadFile{
 		name:   name,
 		reader: reader,
 		size:   reader.Size(),
 		mod:    reader.ModTime(),
-	}, nil
+	}
+	if fs.reportLocality {
+		f.locality = blobstore.ReaderLocality(reader)
+		recordObjectLocality(ctx, f.locality)
+	}
+	return f, nil
 }
 
 // ShowsEntityTag implements versionRangeReader.  A blob's entity tag is
@@ -575,6 +592,9 @@ type blobReadFile struct {
 	size   int64
 	mod    time.Time
 	offset atomic.Int64
+	// locality is reported only when the export asks for it; the zero value
+	// says nothing.
+	locality archive.Locality
 }
 
 func (f *blobReadFile) Read(p []byte) (int, error) {

@@ -1182,6 +1182,13 @@ description: |+
   - S3AccessKeyfile: [OPTIONAL] See `Origin.S3AccessKeyfile` for details
   - S3SecretKeyfile: [OPTIONAL] See `Origin.S3SecretKeyfile` for details
 
+  If Origin.StorageType == "s3v2", the following additional field is available:
+  - Archive: [OPTIONAL] Marks an export whose bucket holds objects in archive storage classes, such as S3 Glacier
+      or a Versity gateway in front of tape. The block currently takes no settings; write `Archive: {}` to enable it.
+      The origin then reports whether each object can be read now or must first be staged, using the
+      `X-Pelican-Locality` response header and a `locality` property in `PROPFIND` responses.
+      Reads of objects that must be staged fail with `409 Conflict` whether or not this is set.
+
   If Origin.StorageType == "globus", the following additional fields are available:
   - GlobusCollectionID: [REQUIRED] See `Origin.GlobusCollectionID` for details
   - GlobusCollectionName: [OPTIONAL] See `Origin.GlobusCollectionName` for details

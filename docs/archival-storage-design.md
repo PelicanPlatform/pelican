@@ -239,7 +239,7 @@ Events replace polling for Pelican's own clients and for the origin's own use of
 
 ### 6.4 Locality on WebDAV
 
-- `HEAD` and `GET` responses for objects in an archive-enabled export carry `X-Pelican-Locality`, for example `X-Pelican-Locality: online, nearline`. Exports without archive support send nothing, so no existing response changes.
+- `HEAD` and `GET` responses for objects in an archive-enabled export carry `X-Pelican-Locality`, for example `X-Pelican-Locality: online, nearline`. Exports without archive support send it only on the `409` of §6.5, which every export returns for a nearline object; before, such a read failed with an opaque `404`.
 - `PROPFIND` reports a `locality` property in a Pelican XML namespace, at depth 0 and 1, so a listing shows which objects are online. A backend that cannot report locality cheaply in a listing omits the property (§7.1).
 - `HEAD` on a nearline object succeeds: size, modification time and ETag are online metadata. So does `HEAD` with `Want-Digest` when the backend has the checksum stored, as tape systems generally do. `pelican object stat` and `ls -l` therefore work on nearline data without recalling it.
 
