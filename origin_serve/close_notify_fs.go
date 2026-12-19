@@ -34,6 +34,8 @@ import (
 	"sync"
 
 	"golang.org/x/net/webdav"
+
+	"github.com/pelicanplatform/pelican/utils"
 )
 
 type closeNotifyFs struct {
@@ -54,7 +56,9 @@ func (c *closeNotifyFs) OpenFile(ctx context.Context, name string, flag int, per
 	if err != nil {
 		return nil, err
 	}
-	if flag&(os.O_CREATE|os.O_WRONLY|os.O_RDWR) == 0 {
+	// Only a write commits an object.  O_RDWR alone is a PROPPATCH, which
+	// changes nothing the hook reports: see utils.OpenReplacesObject.
+	if !utils.OpenReplacesObject(flag) {
 		return f, nil
 	}
 	return &closeNotifyFile{File: f, fs: c, ctx: ctx, finalPath: name}, nil

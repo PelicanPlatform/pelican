@@ -230,6 +230,17 @@ func NewSpecification_FileAlreadyExistsError(err error) *PelicanError {
 	}
 }
 
+func NewSpecification_FileNearlineError(err error) *PelicanError {
+	return &PelicanError{
+		errorType:   "Specification.FileNearline",
+		exitCode:    8,
+		code:        5013,
+		retryable:   false,
+		description: "If the client successfully contacted the server but the desired file's data is in archival storage and must be staged before it can be downloaded.",
+		err:         err,
+	}
+}
+
 func NewTransferError(err error) *PelicanError {
 	return &PelicanError{
 		errorType:   "Transfer",

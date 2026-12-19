@@ -169,3 +169,28 @@ func TestIsNotFound(t *testing.T) {
 		})
 	}
 }
+
+// TestIsArchived pins the error shapes that must read as "the object is in an
+// archive storage class": the SDK's typed error for GetObject, and the generic
+// API error that S3-compatible services such as Versity's gateway produce.
+func TestIsArchived(t *testing.T) {
+	wrap := func(err error) error { return fmt.Errorf("blob (key %q): %w", "a/b", err) }
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"typed InvalidObjectState", wrap(&s3types.InvalidObjectState{}), true},
+		{"generic API error coded InvalidObjectState", wrap(&smithy.GenericAPIError{Code: "InvalidObjectState"}), true},
+		{"absence is not archival", wrap(&s3types.NoSuchKey{}), false},
+		{"access denied is not archival", wrap(&smithy.GenericAPIError{Code: "AccessDenied"}), false},
+		{"unrelated error", errors.New("connection reset"), false},
+		{"nil", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, IsArchived(tt.err))
+		})
+	}
+}

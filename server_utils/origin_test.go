@@ -1109,3 +1109,64 @@ func TestNamespaceAdsFromExports(t *testing.T) {
 		assert.Empty(t, nsAds)
 	})
 }
+
+// TestExportArchiveBlock checks that an export's Archive block is decoded --
+// including the empty form, which is all it holds today -- and that it is
+// refused on storage that cannot report locality.
+func TestExportArchiveBlock(t *testing.T) {
+	const exportsTemplate = `
+Origin:
+  StorageType: %q
+  S3ServiceUrl: "https://example.com"
+  Exports:
+    - S3Bucket: "archive-bucket"
+      FederationPrefix: /archive
+      Capabilities: ["PublicReads"]
+      Archive: {}
+    - S3Bucket: "plain-bucket"
+      FederationPrefix: /plain
+      Capabilities: ["PublicReads"]
+`
+	t.Run("accepted on s3v2", func(t *testing.T) {
+		ResetTestState()
+		defer ResetTestState()
+		exports := setup(t, fmt.Sprintf(exportsTemplate, "s3v2"), false)
+		require.Len(t, exports, 2)
+		assert.NotNil(t, exports[0].Archive, "an empty Archive block must still turn archival support on")
+		assert.Nil(t, exports[1].Archive, "an export without an Archive block must not get one")
+	})
+
+	t.Run("refused on xrootd s3", func(t *testing.T) {
+		ResetTestState()
+		defer ResetTestState()
+		setup(t, fmt.Sprintf(exportsTemplate, "s3"), true)
+	})
+
+	// An s3v2 origin reaching another provider through ObjectProviderURL
+	// cannot report locality there.
+	t.Run("refused on s3v2 with a non-S3 provider", func(t *testing.T) {
+		ResetTestState()
+		defer ResetTestState()
+		require.NoError(t, param.Origin_ObjectProviderURL.Set("gs://some-bucket"))
+		setup(t, fmt.Sprintf(exportsTemplate, "s3v2"), true)
+	})
+
+	t.Run("accepted on s3v2 with an S3 provider", func(t *testing.T) {
+		ResetTestState()
+		defer ResetTestState()
+		require.NoError(t, param.Origin_ObjectProviderURL.Set("s3://some-bucket?region=us-east-1"))
+		exports := setup(t, fmt.Sprintf(exportsTemplate, "s3v2"), false)
+		require.Len(t, exports, 2)
+		assert.NotNil(t, exports[0].Archive)
+	})
+
+	// The refusal above must be for the Archive block and nothing else.
+	t.Run("same xrootd s3 config is valid without it", func(t *testing.T) {
+		ResetTestState()
+		defer ResetTestState()
+		config := strings.Replace(fmt.Sprintf(exportsTemplate, "s3"), "      Archive: {}\n", "", 1)
+		require.NotContains(t, config, "Archive")
+		exports := setup(t, config, false)
+		require.Len(t, exports, 2)
+	})
+}
