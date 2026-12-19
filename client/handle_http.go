@@ -216,6 +216,7 @@ type (
 		Scheme            string                       `json:"scheme"`
 		Source            string                       `json:"source"`
 		Attempts          []TransferResult             `json:"attempts"`
+		Skipped           bool                         `json:"skipped,omitempty"` // The upload was not attempted because the object already exists at the destination
 		DirectorDecision  *server_structs.RedirectInfo `json:"directorDecision,omitempty"`
 	}
 
@@ -345,6 +346,7 @@ type (
 		rejectCollections  bool // If true, error when the remote path is a collection
 		skipAcquire        bool
 		dryRun             bool                            // Enable dry-run mode to display what would be transferred without actually doing it
+		skipExisting       bool                            // An upload whose destination object already exists succeeds without transferring
 		srcURL             *url.URL                        // When a copy job, this is the source URL
 		srcDirResp         server_structs.DirectorResponse // When a copy job, this represents the source directory information
 		srcToken           *tokenGenerator                 // When a copy job, this represents the source token
@@ -437,6 +439,7 @@ type (
 		fedToken          TokenProvider // Federation token; sent as access_token query param to origins (not to the director)
 		cacheMode         bool          // When true, the client queries the director's origin endpoint (/api/v1.0/director/origin/)
 		dryRun            bool          // Enable dry-run mode to display what would be transferred without actually doing it
+		skipExisting      bool          // An upload whose destination object already exists succeeds without transferring
 		rejectCollections bool          // Reject downloads of collections when not in recursive mode
 		work              chan *TransferJob
 		closed            bool
@@ -473,6 +476,7 @@ type (
 	identTransferOptionReader                   struct{}
 	identTransferOptionInPlace                  struct{}
 	identTransferOptionDryRun                   struct{}
+	identTransferOptionSkipExisting             struct{}
 	identTransferOptionForcePrestageAPI         struct{}
 	identTransferOptionByteRange                struct{}
 	identTransferOptionMetadataChannel          struct{}
@@ -1567,6 +1571,8 @@ func applyJobOptions(tj *TransferJob, options []TransferOption) {
 			tj.skipChecksums = opt.Value().(bool)
 		case identTransferOptionDryRun{}:
 			tj.dryRun = opt.Value().(bool)
+		case identTransferOptionSkipExisting{}:
+			tj.skipExisting = opt.Value().(bool)
 		case identTransferOptionMetadataChannel{}:
 			tj.metadataChan = opt.Value().(chan<- TransferMetadata)
 		case identTransferOptionCacheEmbeddedClientMode{}:
@@ -1637,6 +1643,19 @@ func WithInPlace(inPlace bool) TransferOption {
 // performing actual transfers.
 func WithDryRun(enable bool) TransferOption {
 	return option.New(identTransferOptionDryRun{}, enable)
+}
+
+// Create an option to skip uploads whose destination object already exists
+//
+// When enabled, an upload that finds its destination object already present
+// transfers nothing and reports success, with TransferResults.Skipped set,
+// instead of failing.  The existing object is not compared against the local
+// one.  The `skipexisting` query parameter on the destination URL enables the
+// same behavior, as does the Client.SkipExistingUploads configuration
+// parameter.  A destination that is an existing collection is still an
+// error.  This cannot be combined with Client.EnableOverwrites.
+func WithSkipExisting(enable bool) TransferOption {
+	return option.New(identTransferOptionSkipExisting{}, enable)
 }
 
 // Create an option to force use of the Pelican prestage API
@@ -1830,6 +1849,8 @@ func (te *TransferEngine) NewClient(options ...TransferOption) (client *Transfer
 			client.syncLevel = option.Value().(SyncLevel)
 		case identTransferOptionDryRun{}:
 			client.dryRun = option.Value().(bool)
+		case identTransferOptionSkipExisting{}:
+			client.skipExisting = option.Value().(bool)
 		case identTransferOptionCacheEmbeddedClientMode{}:
 			client.cacheMode = option.Value().(bool)
 		case identTransferOptionRejectCollections{}:
@@ -2233,7 +2254,19 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 	// Much of what a job reads -- a byte range, in-place writing, checksum
 	// choices, non-interactive token acquisition -- NewClient does not, so
 	// this is what lets a caller give them to NewClient alone.
+	skipExistingAskedOfJob := false
+	for _, option := range options {
+		if option.Ident() == (identTransferOptionSkipExisting{}) {
+			skipExistingAskedOfJob = option.Value().(bool)
+		}
+	}
 	options = append(slices.Clone(tc.options), options...)
+	skipExistingOptionGiven := false
+	for _, option := range options {
+		if option.Ident() == (identTransferOptionSkipExisting{}) {
+			skipExistingOptionGiven = true
+		}
+	}
 
 	// Checked before anything else, so the refusal costs no discovery or
 	// director round trip.  A recursive download may also be asked for
@@ -2280,6 +2313,7 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 		callback:          tc.callback,
 		skipAcquire:       tc.skipAcquire,
 		dryRun:            tc.dryRun,
+		skipExisting:      tc.skipExisting,
 		syncLevel:         tc.syncLevel,
 		xferType:          transferTypeDownload,
 		uuid:              id,
@@ -2303,6 +2337,10 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 
 	applyTokenOptions(tj.token, nil, upload, options)
 	applyJobOptions(tj, options)
+	if _, exists := copyUrl.Query()[pelican_url.QuerySkipExisting]; exists {
+		tj.skipExisting = true
+		skipExistingAskedOfJob = true
+	}
 
 	// Handle options specific to direct (non-copy) transfers.
 	for _, option := range options {
@@ -2361,6 +2399,32 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 			}
 			tj.objectMetadataBlob.contentType = ct
 		}
+	}
+
+	if tj.skipExisting && !upload {
+		// A setting the client carries for its uploads is not a request made of this download
+		if skipExistingAskedOfJob {
+			log.Warningln("Skipping existing objects only applies to uploads; the request to do so has no effect on this download")
+		}
+		tj.skipExisting = false
+	}
+	// A reader-fed upload has a writer waiting on it, so reporting success without reading it would lose the data
+	if tj.skipExisting && tj.reader != nil {
+		log.Warningln("Skipping existing objects does not apply to an upload from a reader; the request to do so has no effect")
+		tj.skipExisting = false
+	}
+	// A sync job decides for itself what to do with an existing object
+	if tj.skipExisting && tj.syncLevel != SyncNone {
+		log.Warningln("Skipping existing objects does not apply to a sync upload; the request to do so has no effect")
+		tj.skipExisting = false
+	}
+	// The configuration is the default for a job not told either way, and applies only where skipping does
+	if !skipExistingOptionGiven && upload && tj.reader == nil && tj.syncLevel == SyncNone && param.Client_SkipExistingUploads.GetBool() {
+		tj.skipExisting = true
+	}
+	if tj.skipExisting && param.Client_EnableOverwrites.GetBool() {
+		err = error_codes.NewParameterError(errors.New("skipping existing objects (Client.SkipExistingUploads, --skip-existing or ?skipexisting) cannot be combined with Client.EnableOverwrites"))
+		return
 	}
 
 	// Inject the request ID into the job's context so it propagates
@@ -2431,6 +2495,12 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 	} else {
 		tj.dirResp = dirResp
 		tj.token.SetDirectorResponse(&dirResp)
+	}
+
+	// The existence check is a PROPFIND, which needs a token that can read unless the namespace is known to allow public reads.
+	// A token or token file the caller named is not asked, so that discovery does not pass over it for another.
+	if tj.skipExisting && !tj.token.tokenIsExplicit && tj.token.TokenLocation == "" && (directorFailed || dirResp.XPelNsHdr.RequireToken) {
+		tj.token.Operation.Set(config.TokenRead)
 	}
 
 	// For uploads or when director indicates token is required, get a token
@@ -2669,6 +2739,10 @@ func (tc *TransferClient) NewCopyJob(ctx context.Context, src *url.URL, dest *ur
 
 	applyTokenOptions(tj.token, tj.srcToken, false, options)
 	applyJobOptions(tj, options)
+	if _, exists := destPUrl.Query()[pelican_url.QuerySkipExisting]; exists || tj.skipExisting {
+		log.Warningln("Skipping existing objects only applies to uploads; the request to do so has no effect on this copy")
+		tj.skipExisting = false
+	}
 
 	// Resolve the destination director information, using the cache when available.
 	// First try COPY verb so the director filters to origins that support TPC.
@@ -5430,6 +5504,60 @@ func (pw *progressWriter) BytesPerSecond() int64 {
 	return pw.bytesPerSecond.Load()
 }
 
+// closeUnreadUploadReader releases a caller-supplied upload reader that will
+// never be read, so that whoever is feeding it learns why instead of blocking.
+func closeUnreadUploadReader(reader io.ReadCloser, reason error) {
+	if reader == nil {
+		return
+	}
+	if pipe, ok := reader.(*io.PipeReader); ok {
+		pipe.CloseWithError(reason)
+		return
+	}
+	reader.Close()
+}
+
+var (
+	// errNoStatEndpoint reports that the director named nowhere to send a stat.
+	errNoStatEndpoint = errors.New("the director returned neither object servers nor a collections URL")
+	// errStatUnusable reports a stat answer that described neither an object nor a collection.
+	errStatUnusable = errors.New("the PROPFIND response described nothing usable")
+)
+
+// existenceCheckError classifies a failed existence check for an upload that
+// was asked to skip existing objects.  A cancelled check is passed through.  A
+// refused credential is permanent and names what the check needs; a check the
+// origin cannot answer is permanent; anything else is presumed transient
+// unless the check already classified it.
+func existenceCheckError(statErr error, objectPath string) error {
+	if errors.Is(statErr, context.Canceled) {
+		return statErr
+	}
+	status := 0
+	var pathErr *os.PathError
+	if errors.As(statErr, &pathErr) {
+		if se, ok := pathErr.Err.(gowebdav.StatusError); ok {
+			status = se.Status
+		}
+	}
+	var refused *credentialRefusedError
+	if errors.As(statErr, &refused) || status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return error_codes.NewAuthorizationError(errors.Wrapf(statErr,
+			"cannot tell whether %s already exists, so it was not uploaded: the origin refused the check, "+
+				"which needs a token that can read the destination (such as storage.read) as well as write it", objectPath))
+	}
+	wrapped := errors.Wrapf(statErr, "cannot tell whether %s already exists, so it was not uploaded", objectPath)
+	var pe *error_codes.PelicanError
+	if errors.As(statErr, &pe) {
+		return wrapped
+	}
+	if status == http.StatusMethodNotAllowed || errors.Is(statErr, errNoStatEndpoint) || errors.Is(statErr, errStatUnusable) ||
+		errors.Is(statErr, errStatOnCollectionAtCache) {
+		return error_codes.NewSpecificationError(wrapped)
+	}
+	return error_codes.NewTransferError(wrapped)
+}
+
 // Upload a single object to the origin
 func uploadObject(transfer *transferFile) (transferResult TransferResults, err error) {
 	log.Debugln("Uploading file to destination", transfer.remoteURL)
@@ -5444,20 +5572,50 @@ func uploadObject(transfer *transferFile) (transferResult TransferResults, err e
 		return transferResult, nil
 	}
 
-	// Check if the remote object already exists using statHttp
-	// If the job is recursive, we skip this check as the check is already performed in walkDirUpload
-	// If the job is not recursive, we check if the object exists at the origin
-	// Skip this check if Client.EnableOverwrites is enabled
-	if transfer.remoteURL != nil && transfer.job != nil && transfer.job.syncLevel == SyncNone && !transfer.job.recursive && !param.Client_EnableOverwrites.GetBool() {
-		remoteUrl, dirResp, token := transfer.job.remoteURL, transfer.job.dirResp, transfer.job.token
-		_, statErr := statHttp(transfer.ctx, remoteUrl, dirResp, token, nil)
+	// Check if the remote object already exists using statHttp.
+	// A sync job makes its own decision about existing objects in walkDirUpload.
+	// A recursive job leaves existing objects to the origin unless it was asked to skip them.
+	// Client.EnableOverwrites turns the check off.
+	if job := transfer.job; transfer.remoteURL != nil && job != nil && job.syncLevel == SyncNone &&
+		(job.skipExisting || !job.recursive) && !param.Client_EnableOverwrites.GetBool() {
+		remoteUrl, statResp := job.remoteURL, job.dirResp
+		if job.recursive {
+			objUrl := *job.remoteURL
+			objUrl.Path = transfer.remoteURL.Path
+			remoteUrl = &objUrl
+		}
+		// Skipping rests on the answer of the origin this object is uploaded to, so only that origin is asked
+		if job.skipExisting && len(transfer.attempts) > 0 && transfer.attempts[0].Url != nil {
+			target := *transfer.attempts[0].Url
+			target.Path = computeUploadDestPath(transfer.remoteURL.Path, target.Path)
+			target.RawQuery = ""
+			if target.Scheme == "" {
+				target.Scheme = "https"
+			}
+			statResp.ObjectServers = []*url.URL{&target}
+		}
+		// Under skip-existing a 409 is no answer about the object, so it is not read as a collection
+		statInfo, statErr := statHttpImpl(transfer.ctx, remoteUrl, statResp, job.token, nil, false, false, !job.skipExisting)
 		if statErr == nil {
+			// Only an existing object is skipped; an existing collection is not the object being uploaded
+			if job.skipExisting && !statInfo.IsCollection {
+				log.Infoln("Skipping upload of object", remoteUrl.Path, "as it already exists at the destination")
+				transferResult.Skipped = true
+				transferResult.TransferStartTime = time.Now()
+				return transferResult, nil
+			}
 			// Object exists, abort upload
 			transferResult.Error = error_codes.NewSpecification_FileAlreadyExistsError(
 				errors.New("remote object already exists, upload aborted"),
 			)
+			closeUnreadUploadReader(transfer.reader, transferResult.Error)
 			return transferResult, transferResult.Error
 		} else if !errors.Is(statErr, ErrObjectNotFound) {
+			// Skip-existing promises to leave an existing object alone, so an unknown answer cannot become an upload
+			if job.skipExisting {
+				transferResult.Error = existenceCheckError(statErr, remoteUrl.Path)
+				return transferResult, transferResult.Error
+			}
 			// We encountered an unexpected error while checking for object existence.
 			// Log a warning but proceed with the upload; the upload itself may still succeed.
 			log.Warningln("Failed to check if object exists at the origin, proceeding with upload:", statErr)
@@ -6873,7 +7031,7 @@ func deleteHttp(ctx context.Context, remoteUrl *pelican_url.PelicanURL, recursiv
 // on the path of every miss it fills.
 func statHttp(ctx context.Context, dest *pelican_url.PelicanURL, dirResp server_structs.DirectorResponse, token *tokenGenerator, fedToken TokenProvider, preferCollectionsUrlOnly ...bool) (info FileInfo, err error) {
 	useCollectionsOnly := len(preferCollectionsUrlOnly) > 0 && preferCollectionsUrlOnly[0]
-	return statHttpImpl(ctx, dest, dirResp, token, fedToken, useCollectionsOnly, false)
+	return statHttpImpl(ctx, dest, dirResp, token, fedToken, useCollectionsOnly, false, true)
 }
 
 // statHttpImpl is the recursion-safe internals of statHttp.  The
@@ -6883,7 +7041,7 @@ func statHttp(ctx context.Context, dest *pelican_url.PelicanURL, dirResp server_
 // triggers back-to-back would otherwise recurse forever.  After a
 // single fallback we have tried both modes and any remaining failure
 // is reported to the caller.
-func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp server_structs.DirectorResponse, token *tokenGenerator, fedToken TokenProvider, useCollectionsOnly bool, alreadyFellBack bool) (info FileInfo, err error) {
+func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp server_structs.DirectorResponse, token *tokenGenerator, fedToken TokenProvider, useCollectionsOnly bool, alreadyFellBack bool, conflictMeansCollection bool) (info FileInfo, err error) {
 	statHosts := make([]url.URL, 0, 3)
 	collectionsUrl := dirResp.XPelNsHdr.CollectionsUrl
 
@@ -6908,8 +7066,7 @@ func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp ser
 	// that is not a collection.  Callers use IsCollection to decide where a
 	// transfer lands, so a fabricated answer is worse than an error.
 	if len(statHosts) == 0 {
-		return FileInfo{}, errors.Errorf("no endpoint available to stat %s: "+
-			"the director returned neither object servers nor a collections URL", dest.String())
+		return FileInfo{}, errors.Wrapf(errNoStatEndpoint, "no endpoint available to stat %s", dest.String())
 	}
 	type statResults struct {
 		info FileInfo
@@ -7006,7 +7163,7 @@ func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp ser
 					// reading one panics, on this goroutine, where nothing
 					// recovers. Treat it as the failure it is.
 					if file, ok := fsinfo.(*gowebdav.File); fsinfo == nil || (ok && file == nil) {
-						err = errors.Errorf("PROPFIND response from %s described nothing usable for %s", endpoint.Host, endpoint.Path)
+						err = errors.Wrapf(errStatUnusable, "stat of %s at %s", endpoint.Path, endpoint.Host)
 						resultsChan <- statResults{FileInfo{}, err}
 						return
 					}
@@ -7112,14 +7269,14 @@ func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp ser
 		// Retry without preferCollectionsUrlOnly; mark the retry as
 		// already-fell-back so the sibling fallback below cannot then
 		// flip us back to collections-only and ping-pong.
-		return statHttpImpl(ctx, dest, dirResp, token, fedToken, false, true)
+		return statHttpImpl(ctx, dest, dirResp, token, fedToken, false, true, conflictMeansCollection)
 	}
 	// Fallback: if no host succeeded, at least one stat host was a cache
 	// that returned 409 on what is likely a collection, and the director
 	// gave us a collections URL, retry via the collections URL (origin
 	// WebDAV endpoint) which does serve directory listings.
-	if !success && sawConflict && !useCollectionsOnly && collectionsUrl != nil && !alreadyFellBack {
-		return statHttpImpl(ctx, dest, dirResp, token, fedToken, true, true)
+	if !success && sawConflict && conflictMeansCollection && !useCollectionsOnly && collectionsUrl != nil && !alreadyFellBack {
+		return statHttpImpl(ctx, dest, dirResp, token, fedToken, true, true, conflictMeansCollection)
 	}
 	// Past both fallbacks, a 409 is still an answer rather than just a failure:
 	// it is how an XRootD cache says "collection" to a PROPFIND. Reaching here
@@ -7129,7 +7286,7 @@ func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp ser
 	// collection reached through an XRootD cache stats as a plain error, and
 	// the callers that ask "is this a collection" conclude that it is not,
 	// which is how the cache came to store a listing as the object.
-	if !success && sawConflict {
+	if !success && sawConflict && conflictMeansCollection {
 		success = true
 		info = FileInfo{Name: dest.Path, IsCollection: true}
 	}
