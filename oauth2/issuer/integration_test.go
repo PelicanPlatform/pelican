@@ -435,6 +435,10 @@ func TestIntegrationDynamicClientRegistration(t *testing.T) {
 	assert.NotEmpty(t, regResult["client_id"], "registered client should have client_id")
 	assert.NotEmpty(t, regResult["client_secret"], "registered client should have client_secret")
 	assert.Equal(t, "My Test App", regResult["client_name"])
+	// The client may be granted staging, so that archive commands work
+	// with tokens from this issuer.
+	scope, _ := regResult["scope"].(string)
+	assert.Contains(t, strings.Fields(scope), "storage.stage:/")
 }
 
 func TestIntegrationIssuerDiscovery(t *testing.T) {
@@ -458,6 +462,7 @@ func TestIntegrationIssuerDiscovery(t *testing.T) {
 	assert.Equal(t, serviceURI+"/authorize", discovery["authorization_endpoint"])
 	assert.Equal(t, serviceURI+"/device_authorization", discovery["device_authorization_endpoint"])
 	assert.Equal(t, serviceURI+"/.well-known/issuer.jwks", discovery["jwks_uri"])
+	assert.Contains(t, discovery["scopes_supported"], "storage.stage:/")
 
 	// Verify that the advertised signing algorithm matches the actual key type.
 	// This is critical: if the discovery document says RS256 but we sign with ES256,

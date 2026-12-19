@@ -251,6 +251,9 @@ func AcquireToken(issuerUrl string, entry *config.PrefixEntry, dirResp server_st
 	if opts.Operation.IsEnabled(config.TokenRead) || opts.Operation.IsEnabled(config.TokenSharedRead) || opts.Operation.IsEnabled(config.TokenList) {
 		storageScopes = append(storageScopes, "storage.read:"+pathCleaned)
 	}
+	if opts.Operation.IsEnabled(config.TokenStage) {
+		storageScopes = append(storageScopes, "storage.stage:"+pathCleaned)
+	}
 	storageScope := strings.Join(storageScopes, " ")
 	log.Debugln("Requesting a credential with the following scope:", storageScope)
 

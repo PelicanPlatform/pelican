@@ -1,0 +1,38 @@
+---
+title: pelican archive release
+---
+
+## pelican archive release
+
+Say that staged objects are no longer needed online
+
+### Synopsis
+
+Say that a request's objects are no longer needed online: those named, or all of
+them.  Objects not yet staged are cancelled.
+
+```
+pelican archive release {request} [object ...] [flags]
+```
+
+### Options
+
+```
+  -h, --help           help for release
+  -t, --token string   Token file to use
+```
+
+### Options inherited from parent commands
+
+```
+      --config string       config file (default is $HOME/.config/pelican/pelican.yaml)
+  -d, --debug               Enable debug log messages
+  -f, --federation string   Pelican federation to utilize
+      --json                output results in JSON format
+  -L, --log string          Specified log output file
+      --version             Print the version and exit
+```
+
+### SEE ALSO
+
+* [pelican archive](/commands-reference/pelican/archive/)	 - Bring objects online from archival storage

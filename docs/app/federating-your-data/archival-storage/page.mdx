@@ -90,6 +90,39 @@ curl https://origin.example.org:8443/.well-known/wlcg-tape-rest-api
 The endpoint is `https://origin.example.org:8443/api/v1.0/archive`.
 Paths in every request are federation paths, the same ones clients use to read the objects.
 
+### With the Pelican client
+
+The `pelican archive` commands stage objects by their federation URLs, finding the Origin of each through the federation:
+
+```bash copy
+pelican archive info pelican://federation.example.org/lab/archive/run1.tar
+pelican archive stage --lifetime 48h --wait \
+  pelican://federation.example.org/lab/archive/run1.tar \
+  pelican://federation.example.org/lab/archive/run2.tar
+```
+
+`info` says whether each object is `online`, `nearline` or both.
+`stage` prints the URL of each stage request it makes, and with `--wait` reports progress until every object is online or has failed.
+`--lifetime` sets how long the objects stay online, and `--hint name=value` passes a [hint](#hints) to the archive.
+
+To come back to a request later, have `stage` write it to a file:
+
+```bash copy
+pelican archive stage --request-file run1.json pelican://federation.example.org/lab/archive/run1.tar
+pelican archive status --wait run1.json
+pelican object get pelican://federation.example.org/lab/archive/run1.tar .
+pelican archive release run1.json
+```
+
+The file holds each request's [capability](#request-capabilities), so `status`, `cancel` and `release` work with it and no token; it is created readable only by its owner.
+`status`, `cancel` and `release` also accept a request's URL, and `cancel` and `release` can be limited to some of the request's objects by naming them after it.
+
+`pelican object get --stage` stages whatever it is asked to download that is nearline, waits for it, downloads, and then releases what it staged.
+`--stage-lifetime` sets how long staged objects stay online, which matters when staging many objects takes longer than the Origin's `DefaultPinLifetime`: the download starts only once all of them are online.
+If the download fails, the objects stay online for their lifetime, so a second try need not wait again.
+
+The rest of this section describes the HTTP interface the client uses, for other clients.
+
 ### Authorization
 
 Staging spends archive drive time or money, so it needs a token with the `storage.stage` scope covering every path in the request.
@@ -98,6 +131,17 @@ A request with any path the token does not cover is refused whole with `403 Forb
 
 A token from one of the export's issuers can carry the scope like any other; for example, `storage.stage:/` covers the whole export.
 See [Generating Tokens](/federating-your-data/generating-tokens).
+When the Origin's own issuer grants tokens, the `stage` action in an [`Issuer.AuthorizationTemplates`](/parameters#Issuer-AuthorizationTemplates) rule grants `storage.stage` on its prefix:
+
+```yaml
+Issuer:
+  AuthorizationTemplates:
+    - actions: ["read", "stage"]
+      prefix: /lab/archive
+      groups: ["lab-members"]
+```
+
+The first time someone stages objects with the Pelican client, it may ask them to log in again, so that their token can carry the scope.
 
 ### Submitting a request
 

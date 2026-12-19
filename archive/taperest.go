@@ -170,6 +170,12 @@ type StageComplete struct {
 	CompletedAt int64 `json:"completedAt"`
 }
 
+// FormatISO8601Duration writes a duration for ParseISO8601Duration, rounding a
+// fraction of a second up.
+func FormatISO8601Duration(d time.Duration) string {
+	return fmt.Sprintf("PT%dS", int64((d+time.Second-1)/time.Second))
+}
+
 var iso8601Duration = regexp.MustCompile(`^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$`)
 
 // maxISO8601Duration bounds what ParseISO8601Duration accepts, about 146

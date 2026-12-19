@@ -473,7 +473,7 @@ func (p *OIDCProvider) EnsureClient(ctx context.Context, clientID, secret string
 		RedirectURIs:  redirectURIs,
 		GrantTypes:    fosite.Arguments{"authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"},
 		ResponseTypes: fosite.Arguments{"code", "token", "id_token"},
-		Scopes:        fosite.Arguments{"openid", "offline_access", "wlcg", "storage.read:/", "storage.modify:/", "storage.create:/"},
+		Scopes:        append(fosite.Arguments{"openid", "offline_access", "wlcg"}, storageScopes...),
 		Audience:      fosite.Arguments{WLCGAudienceAny},
 		Public:        false,
 	}
@@ -564,7 +564,7 @@ func (p *OIDCProvider) EnsurePublicClient(ctx context.Context, clientID string, 
 		RedirectURIs:  redirectURIs,
 		GrantTypes:    fosite.Arguments{"authorization_code", "urn:ietf:params:oauth:grant-type:device_code"},
 		ResponseTypes: fosite.Arguments{"code"},
-		Scopes:        fosite.Arguments{"openid", "wlcg", "storage.read:/", "storage.modify:/", "storage.create:/"},
+		Scopes:        append(fosite.Arguments{"openid", "wlcg"}, storageScopes...),
 		Audience:      fosite.Arguments{WLCGAudienceAny},
 		Public:        true,
 	}

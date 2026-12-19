@@ -1,0 +1,445 @@
+/***************************************************************
+ *
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you
+ * may not use this file except in compliance with the License.  You may
+ * obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ ***************************************************************/
+
+package client
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pkg/errors"
+	log "github.com/sirupsen/logrus"
+	"golang.org/x/sync/errgroup"
+
+	"github.com/pelicanplatform/pelican/archive"
+)
+
+const (
+	// maxEventSize bounds one event.  The largest is the snapshot of a
+	// request that names every object it may.
+	maxEventSize = 64 << 20
+	// maxReconnectDelay caps the wait between tries of an origin that does
+	// not answer, and followGiveUp how long that may go on.  Staging takes
+	// hours, so a restart of the origin should not end the wait.
+	maxReconnectDelay = time.Minute
+	followGiveUp      = 30 * time.Minute
+)
+
+// StageProgress counts the objects of one or more stage requests.  Those in
+// none of its other counts are still waiting.
+type StageProgress struct {
+	Total, Online, Failed, Cancelled int
+}
+
+// Waiting is the number of objects yet to be staged.
+func (p StageProgress) Waiting() int {
+	return p.Total - p.Online - p.Failed - p.Cancelled
+}
+
+// Add counts a request's files.
+func (p *StageProgress) Add(st *archive.StageStatus) {
+	if st == nil {
+		return
+	}
+	p.Total += len(st.Files)
+	for _, f := range st.Files {
+		switch f.State {
+		case archive.StateCompleted:
+			p.Online++
+		case archive.StateFailed:
+			p.Failed++
+		case archive.StateCancelled:
+			p.Cancelled++
+		}
+	}
+}
+
+// Follow waits until no file of a stage request will change further, and
+// returns its final status.  It calls changed, if that is not nil, when it
+// first learns the request's state and at each change; the status it passes is
+// valid only during the call.
+//
+// It rides out lost connections and restarts of the origin.
+func (ac *ArchiveClient) Follow(ctx context.Context, req ArchiveRequest, changed func(*archive.StageStatus)) (*archive.StageStatus, error) {
+	if changed == nil {
+		changed = func(*archive.StageStatus) {}
+	}
+	cred, err := ac.credential(req)
+	if err != nil {
+		return nil, err
+	}
+	s := &eventStream{ac: ac, url: req.URL + "/events", credential: cred, changed: changed}
+	delay := ac.reconnectDelay
+	lastHeard := time.Now()
+	for {
+		heard, status, err := s.read(ctx)
+		if s.complete {
+			return s.status, nil
+		}
+		if ctx.Err() != nil {
+			return s.status, ctx.Err()
+		}
+		switch {
+		case errors.Is(err, errBadEvents):
+			// Connecting again would only bring the same.
+			return s.status, err
+		case heard:
+			delay = ac.reconnectDelay
+			lastHeard = time.Now()
+		case s.status == nil && (status == http.StatusNotFound || status == http.StatusMethodNotAllowed):
+			// Either there is no such request, or the origin does not
+			// offer events.  Asking for the request's status tells which.
+			return ac.poll(ctx, req, changed)
+		case status == http.StatusTooManyRequests || status == http.StatusNoContent:
+			// The request has as many watchers as it may, or has no
+			// more events to send; either way, its status says the rest.
+			return ac.poll(ctx, req, changed)
+		case status >= 400 && status < 500 && status != http.StatusRequestTimeout:
+			return s.status, errors.Wrap(err, "failed to follow the stage request")
+		case time.Since(lastHeard) > followGiveUp:
+			return s.status, errors.Wrap(err, "gave up following the stage request")
+		}
+		log.Debugf("Archival storage: reconnecting to the events of %s in %s: %v", req.URL, delay, err)
+		if err := sleep(ctx, delay); err != nil {
+			return s.status, err
+		}
+		delay = min(2*delay, maxReconnectDelay)
+	}
+}
+
+// poll is Follow for an origin that does not offer events.
+func (ac *ArchiveClient) poll(ctx context.Context, req ArchiveRequest, changed func(*archive.StageStatus)) (*archive.StageStatus, error) {
+	var last StageProgress
+	lastHeard := time.Now()
+	for first := true; ; first = false {
+		st, err := ac.Status(ctx, req)
+		switch {
+		case err == nil:
+			lastHeard = time.Now()
+			var p StageProgress
+			p.Add(st)
+			if first || p != last {
+				changed(st)
+				last = p
+			}
+			if p.Waiting() == 0 {
+				return st, nil
+			}
+		case ctx.Err() != nil:
+			return nil, ctx.Err()
+		case first || !IsRetryable(err) || time.Since(lastHeard) > followGiveUp:
+			return nil, err
+		}
+		if err := sleep(ctx, ac.pollInterval); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// eventStream reads a stage request's events, over as many connections as it
+// takes, and keeps the request's state up to date with them.
+type eventStream struct {
+	ac         *ArchiveClient
+	url        string
+	credential string
+	changed    func(*archive.StageStatus)
+
+	status   *archive.StageStatus
+	index    map[string]int // of each path in status.Files
+	lastID   string
+	complete bool
+}
+
+// errBadEvents reports a stream that makes no sense.
+var errBadEvents = errors.New("the origin sent events this client cannot use")
+
+// read connects and reads events until the stream ends.  heard is true if any
+// of the stream arrived, and otherwise status is the origin's answer, if any.
+func (s *eventStream) read(ctx context.Context) (heard bool, status int, err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	header := map[string]string{"Accept": "text/event-stream"}
+	if s.lastID != "" {
+		header["Last-Event-ID"] = s.lastID
+	}
+	resp, err := s.ac.send(ctx, http.MethodGet, s.url, s.credential, nil, header)
+	if err != nil {
+		return false, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, resp.StatusCode, archiveError(resp)
+	}
+
+	// The origin sends a comment now and then when it has nothing else to
+	// say, so silence means the connection is dead.
+	idle := time.AfterFunc(s.ac.idleTimeout, cancel)
+	defer idle.Stop()
+
+	r := bufio.NewReader(resp.Body)
+	var event, id string
+	var data strings.Builder
+	for {
+		line, err := readLine(r, maxEventSize-data.Len())
+		if err != nil {
+			return heard, resp.StatusCode, err
+		}
+		heard = true
+		idle.Reset(s.ac.idleTimeout)
+		if line == "" {
+			if data.Len() > 0 {
+				if err := s.apply(event, data.String()); err != nil {
+					return true, resp.StatusCode, err
+				}
+				if id != "" {
+					s.lastID = id
+				}
+				if s.complete {
+					return true, resp.StatusCode, nil
+				}
+			}
+			event, id = "", ""
+			data.Reset()
+			continue
+		}
+		field, value, _ := strings.Cut(line, ":")
+		value = strings.TrimPrefix(value, " ")
+		switch field {
+		case "event":
+			event = value
+		case "id":
+			id = value
+		case "data":
+			if data.Len() > 0 {
+				data.WriteByte('\n')
+			}
+			data.WriteString(value)
+		}
+	}
+}
+
+// readLine reads a line of at most limit bytes, without its ending.
+func readLine(r *bufio.Reader, limit int) (string, error) {
+	var line []byte
+	for {
+		part, err := r.ReadSlice('\n')
+		line = append(line, part...)
+		if len(line) > limit {
+			return "", errors.Wrap(errBadEvents, "an event is too large")
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return "", err
+		}
+		return strings.TrimRight(string(line), "\r\n"), nil
+	}
+}
+
+// apply brings the request's state up to date with an event.
+func (s *eventStream) apply(event, data string) error {
+	switch event {
+	case archive.EventSnapshot:
+		var st archive.StageStatus
+		if err := json.Unmarshal([]byte(data), &st); err != nil {
+			return errors.Wrap(errBadEvents, err.Error())
+		}
+		s.status = &st
+		s.index = make(map[string]int, len(st.Files))
+		for i, f := range st.Files {
+			s.index[f.Path] = i
+		}
+		s.changed(s.status)
+	case archive.EventFile:
+		var f archive.StageFileStatus
+		if err := json.Unmarshal([]byte(data), &f); err != nil {
+			return errors.Wrap(errBadEvents, err.Error())
+		}
+		if i, ok := s.index[f.Path]; ok {
+			s.status.Files[i] = f
+			s.changed(s.status)
+		}
+	case archive.EventComplete:
+		var c archive.StageComplete
+		if err := json.Unmarshal([]byte(data), &c); err != nil {
+			return errors.Wrap(errBadEvents, err.Error())
+		}
+		if s.status == nil {
+			return errors.Wrap(errBadEvents, "it ended a request it had not described")
+		}
+		s.status.CompletedAt = &c.CompletedAt
+		s.complete = true
+	}
+	return nil
+}
+
+// FollowAll follows several stage requests at once and returns their final
+// statuses, in the same order.  It calls report, if that is not nil, as their
+// combined progress changes, never twice at once.
+func (ac *ArchiveClient) FollowAll(ctx context.Context, reqs []ArchiveRequest, report func(StageProgress)) ([]*archive.StageStatus, error) {
+	out := make([]*archive.StageStatus, len(reqs))
+	var mu sync.Mutex
+	each := make([]StageProgress, len(reqs))
+	var last StageProgress
+	eg, egCtx := errgroup.WithContext(ctx)
+	for i, req := range reqs {
+		eg.Go(func() error {
+			st, err := ac.Follow(egCtx, req, func(st *archive.StageStatus) {
+				mu.Lock()
+				defer mu.Unlock()
+				each[i] = StageProgress{}
+				each[i].Add(st)
+				var sum StageProgress
+				for _, p := range each {
+					sum.Total += p.Total
+					sum.Online += p.Online
+					sum.Failed += p.Failed
+					sum.Cancelled += p.Cancelled
+				}
+				if report != nil && sum != last {
+					last = sum
+					report(sum)
+				}
+			})
+			out[i] = st
+			return err
+		})
+	}
+	err := eg.Wait()
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	return out, err
+}
+
+// StageForDownload stages whichever of some download sources are nearline,
+// with everything beneath them if recursive is true, and waits until they can
+// be read.  It returns the requests that hold them online, which the caller
+// should delete once it has read them.  It returns none if there was nothing
+// to stage.
+//
+// Objects that cannot be staged are logged and otherwise left for the download
+// to report, so that they do not stop the rest.
+func (ac *ArchiveClient) StageForDownload(ctx context.Context, sources []string, recursive bool, opts StageOptions, report func(StageProgress)) ([]ArchiveRequest, error) {
+	objects := sources
+	if recursive {
+		var err error
+		if objects, err = ac.expand(ctx, sources); err != nil {
+			return nil, err
+		}
+	}
+	groups, err := ac.group(ctx, objects)
+	if err != nil {
+		return nil, err
+	}
+	info, err := ac.infoOf(ctx, groups)
+	if err != nil {
+		return nil, err
+	}
+	var nearline []*archiveGroup
+	for _, g := range groups {
+		wanted := *g
+		wanted.objects = nil
+		for _, o := range g.objects {
+			if i := info[o.name]; i.Error != "" {
+				log.Debugf("Archival storage: not staging %s: %s", o.name, i.Error)
+			} else if i.Locality.Nearline {
+				// Including those also online, so that they stay so.
+				wanted.objects = append(wanted.objects, o)
+			}
+		}
+		if len(wanted.objects) > 0 {
+			nearline = append(nearline, &wanted)
+		}
+	}
+	if len(nearline) == 0 {
+		return nil, nil
+	}
+	reqs, err := ac.stageGroups(ctx, nearline, opts)
+	if err != nil {
+		return reqs, err
+	}
+	statuses, err := ac.FollowAll(ctx, reqs, report)
+	if err != nil {
+		return reqs, err
+	}
+	for _, st := range statuses {
+		for _, f := range st.Files {
+			if f.State != archive.StateCompleted {
+				log.Warningf("%s was not staged: %s", f.Path, stageOutcome(f))
+			}
+		}
+	}
+	return reqs, nil
+}
+
+func stageOutcome(f archive.StageFileStatus) string {
+	if f.Error != "" {
+		return f.Error
+	}
+	return strings.ToLower(string(f.State))
+}
+
+// expand lists the objects beneath each source, leaving out empty ones, which
+// have no data to stage.
+func (ac *ArchiveClient) expand(ctx context.Context, sources []string) ([]string, error) {
+	var objects []string
+	options := append(append([]TransferOption{}, ac.options...), WithRecursive(true))
+	for _, source := range sources {
+		base, err := ParseRemoteAsPUrl(ctx, source)
+		if err != nil {
+			return nil, err
+		}
+		err = ac.te.Walk(ctx, source, func(info FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if !info.IsCollection && info.Size > 0 {
+				u := *base
+				u.Path, u.RawQuery = info.Name, ""
+				objects = append(objects, u.GetRawUrl().String())
+			}
+			return nil
+		}, options...)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to list %s", source)
+		}
+	}
+	return objects, nil
+}

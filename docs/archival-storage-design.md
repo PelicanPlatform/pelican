@@ -301,7 +301,7 @@ Cache-Control: no-store
 
 The immediate `409` with `Location` and `Retry-After` gives a client without Pelican code the same result with a loop, and the event stream gives Pelican's own client prompt notice without polling.
 
-A recall-on-read `GET` goes from the client directly to the origin, as a `PUT` does (§10.3).
+A recall-on-read `GET` goes from the client directly to the origin, as a `PUT` does.
 
 ### 6.6 Writes and archive hints
 
@@ -547,10 +547,10 @@ Pins are what an archive's online tier, or an S3 restore bill, is made of, so th
 
 ### 10.3 Client
 
-- A new command group, `pelican archive`, with `stage` (`--lifetime`, `--wait`, `--hint`), `status` (following the event stream), `cancel`, `release`, `info` and `usage`. It is separate from `pelican object prestage`, which warms caches, so the two are not confused. `stage` prints the request ID and capability; `status`, `cancel` and `release` accept either.
-- `pelican object get --stage` sends its `GET` directly to the origin with `X-Pelican-Recall`, follows the event stream of the request named in the `409`, and reads again once it completes.
-- `pelican object put --hint key=value` sends archive hints.
-- `pelican object stat` and `ls -l` show locality.
+- A new command group, `pelican archive`, with `stage` (`--lifetime`, `--wait`, `--hint`, `--request-file`), `status` (following the event stream), `cancel`, `release` and `info`. It is separate from `pelican object prestage`, which warms caches, so the two are not confused. Objects are named by federation URL; the client finds each object's origin by asking the director for origin routing (a `PROPFIND`, which needs no `DirectReads`), reads its Tape REST discovery document, and makes one request per origin, split at its `maxFilesPerRequest`. A request is named by its URL or by a request file (mode 0600) holding the URL and capability of each request; text output prints only URLs, since the capability is a secret.
+- `pelican object get --stage` looks up the locality of everything it will download, stages the nearline objects in bulk through Tape REST, follows the event streams (falling back to polling), downloads through caches as usual, and deletes the requests after a successful download. This replaces an earlier plan to hold one `GET` per object open with `X-Pelican-Recall`: a bulk request lets the archive order recalls by tape, does not depend on proxies tolerating long-held responses, and leaves the transfer engine unchanged. `X-Pelican-Recall` remains for clients that speak only HTTP. The cost is that downloads start only once everything is online, so pins could expire first if staging spans more than their lifetime; `--stage-lifetime` lengthens them.
+- Tokens: the client asks for `storage.stage` only for a staging operation. A dynamically registered client that lacks the scope is registered again; tokens from the old registration are kept until they expire. The embedded issuer advertises and registers `storage.stage:/`, and `stage` is an action in `AuthorizationTemplates`.
+- Not yet: `pelican archive usage` (no usage endpoint yet), `pelican object put --hint` (the server does not yet take hints on write), and locality in `pelican object stat` and `ls -l` (the WebDAV client exposes no custom properties).
 
 ### 10.4 Transfer server
 

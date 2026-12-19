@@ -1,0 +1,603 @@
+/***************************************************************
+ *
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you
+ * may not use this file except in compliance with the License.  You may
+ * obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ ***************************************************************/
+
+package client
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/lestrrat-go/jwx/v2/jwa"
+	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/net/webdav"
+	"gorm.io/gorm"
+
+	"github.com/pelicanplatform/pelican/archive"
+	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/database"
+	dbutils "github.com/pelicanplatform/pelican/database/utils"
+	"github.com/pelicanplatform/pelican/origin_archive"
+	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/server_structs"
+	"github.com/pelicanplatform/pelican/server_utils"
+	"github.com/pelicanplatform/pelican/test_utils"
+	"github.com/pelicanplatform/pelican/token"
+	"github.com/pelicanplatform/pelican/token_scopes"
+)
+
+// testArchive is a backend that keeps what it is given nearline until told to
+// bring it online.
+type testArchive struct {
+	mu      sync.Mutex
+	objects map[string]origin_archive.ObjectInfo
+	online  map[string]bool // recalls that have finished
+	failed  map[string]string
+	hints   map[string]map[string]string
+	pins    map[string]int64
+	statErr error
+}
+
+func (a *testArchive) put(p string, size int64, loc archive.Locality) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.objects[p] = origin_archive.ObjectInfo{Size: size, Locality: loc}
+}
+
+func (a *testArchive) finish(paths ...string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, p := range paths {
+		a.online[p] = true
+	}
+}
+
+func (a *testArchive) asked(p string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, ok := a.pins[p]
+	return ok
+}
+
+func (a *testArchive) Capabilities() origin_archive.Capabilities {
+	return origin_archive.Capabilities{}
+}
+
+func (a *testArchive) Stat(_ context.Context, p string) (origin_archive.ObjectInfo, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.statErr != nil {
+		return origin_archive.ObjectInfo{}, a.statErr
+	}
+	info, ok := a.objects[p]
+	if !ok {
+		return info, fs.ErrNotExist
+	}
+	return info, nil
+}
+
+func (a *testArchive) ValidateHints(map[string]string) error { return nil }
+
+func (a *testArchive) SubmitRecalls(_ context.Context, batch []origin_archive.RecallSpec) (string, []origin_archive.RecallStatus, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, r := range batch {
+		a.pins[r.Path] = r.PinLifetimeSeconds
+		a.hints[r.Path] = r.Hints
+	}
+	return "ref", nil, nil
+}
+
+func (a *testArchive) RecallStatus(_ context.Context, _ string, paths []string) ([]origin_archive.RecallStatus, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]origin_archive.RecallStatus, len(paths))
+	for i, p := range paths {
+		out[i].Path = p
+		if msg := a.failed[p]; msg != "" {
+			out[i].Progress, out[i].Error = origin_archive.RecallFailed, msg
+		} else if a.online[p] {
+			out[i].Progress = origin_archive.RecallOnline
+		}
+	}
+	return out, nil
+}
+
+func (a *testArchive) CancelRecalls(context.Context, string, []string) error { return nil }
+func (a *testArchive) Release(context.Context, []string) error               { return nil }
+
+// scopeAuthorizer trusts every token to say what it grants on /protected,
+// and whose it is; accounts are in db.
+type scopeAuthorizer struct {
+	db *gorm.DB
+}
+
+func (a scopeAuthorizer) User(t string, create bool) (string, error) {
+	tok, err := token.UnsafeParseClaims(t)
+	if err != nil {
+		return "", origin_archive.ErrNoIdentity
+	}
+	u, err := database.UserForIdentity(a.db, tok.Subject(), tok.Issuer(), create)
+	if err != nil || u == nil {
+		return "", err
+	}
+	return u.ID, nil
+}
+
+func (scopeAuthorizer) Allowed(t string, scope token_scopes.TokenScope, fedPath string) bool {
+	tok, err := token.UnsafeParseClaims(t)
+	if err != nil {
+		return false
+	}
+	scopes, _ := tok.Get("scope")
+	for _, s := range strings.Fields(fmt.Sprint(scopes)) {
+		authz, resource, _ := parseScope(s)
+		if authz == scope.String() && strings.HasPrefix(strings.TrimPrefix(fedPath, "/protected"), resource) {
+			return true
+		}
+	}
+	return false
+}
+
+// archiveFed is a federation of one server: a discovery document, a director
+// that redirects to itself, an origin's listings, and the origin's real
+// archive service in front of a testArchive.
+type archiveFed struct {
+	server  *httptest.Server
+	backend *testArchive
+	files   webdav.FileSystem
+	// noArchive makes the origin one without archival storage, noEvents one
+	// whose archive service does not stream events, and busyEvents one with
+	// too many streams open already.
+	noArchive, noEvents, busyEvents atomic.Bool
+	// posts counts the stage requests received.
+	posts atomic.Int32
+	// streams counts the event streams opened.
+	streams atomic.Int32
+	te      *TransferEngine
+}
+
+func (f *archiveFed) url(p string) string {
+	return "pelican://" + strings.TrimPrefix(f.server.URL, "https://") + p
+}
+
+func newArchiveFed(t *testing.T) *archiveFed {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
+	test_utils.InitClient(t, map[param.Param]any{param.TLSSkipVerify: true})
+	ctx, cancel, _ := test_utils.TestContext(context.Background(), t)
+	t.Cleanup(cancel)
+
+	db, err := dbutils.InitSQLiteDB(filepath.Join(t.TempDir(), "archive.sqlite"))
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	require.NoError(t, dbutils.MigrateDB(sqlDB, database.EmbedUniversalMigrations, "universal_migrations"))
+	require.NoError(t, dbutils.MigrateServerSpecificDB(sqlDB, database.EmbedOriginMigrations, "origin_migrations", "origin"))
+
+	f := &archiveFed{
+		backend: &testArchive{
+			objects: map[string]origin_archive.ObjectInfo{},
+			online:  map[string]bool{},
+			failed:  map[string]string{},
+			hints:   map[string]map[string]string{},
+			pins:    map[string]int64{},
+		},
+		files: webdav.NewMemFS(),
+	}
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	f.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.serve(w, r, router)
+	}))
+	t.Cleanup(f.server.Close)
+
+	export, err := origin_archive.NewExport("/protected", f.backend, &server_utils.OriginExportArchive{MaxFilesPerRequest: 3})
+	require.NoError(t, err)
+	svc := origin_archive.NewService(db, []*origin_archive.Export{export}, origin_archive.ServiceOptions{
+		Sitename:    "TEST_ORIGIN",
+		EndpointURL: f.server.URL + origin_archive.APIPath,
+		Authorizer:  scopeAuthorizer{db: db},
+		Config:      origin_archive.Config{BatchWindow: time.Millisecond, PollInterval: time.Millisecond},
+		KeepAlive:   50 * time.Millisecond,
+	})
+	svc.RegisterRoutes(router)
+	svc.Start(ctx)
+	t.Cleanup(svc.Stop)
+
+	f.te, err = NewTransferEngine(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = f.te.Shutdown() })
+	return f
+}
+
+func (f *archiveFed) serve(w http.ResponseWriter, r *http.Request, origin http.Handler) {
+	const directorPrefix = "/api/v1.0/director/origin"
+	const listings = "/listings"
+	switch {
+	case r.URL.Path == "/.well-known/pelican-configuration":
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"director_endpoint": f.server.URL})
+	case strings.HasPrefix(r.URL.Path, directorPrefix) || (r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/protected")):
+		w.Header().Set("Server", "pelican/7.99.0")
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, directorPrefix) {
+			// As for an export that does not allow direct reads.
+			http.Error(w, "no origin serves this", http.StatusMethodNotAllowed)
+			return
+		}
+		writeTokenHintHeaders(w.Header())
+		collections, _ := url.Parse(f.server.URL + listings)
+		w.Header().Set(server_structs.XPelNs{}.GetName(),
+			"namespace=/protected, require-token=true, collections-url="+collections.String())
+		target := f.server.URL + strings.TrimPrefix(r.URL.Path, directorPrefix)
+		w.Header().Set("Link", fmt.Sprintf(`<%s>; rel="duplicate"; pri=1; depth=1`, target))
+		w.Header().Set("Location", target)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	case strings.HasPrefix(r.URL.Path, listings):
+		(&webdav.Handler{Prefix: listings, FileSystem: f.files, LockSystem: webdav.NewMemLS()}).ServeHTTP(w, r)
+	case f.noArchive.Load():
+		http.NotFound(w, r)
+	case strings.HasSuffix(r.URL.Path, "/events"):
+		if f.noEvents.Load() {
+			http.NotFound(w, r)
+			return
+		}
+		if f.busyEvents.Load() {
+			archive.WriteProblem(w, archive.Problem{Title: "Too many watchers", Status: http.StatusTooManyRequests})
+			return
+		}
+		f.streams.Add(1)
+		origin.ServeHTTP(w, r)
+	default:
+		if strings.HasSuffix(r.URL.Path, "/stage") {
+			f.posts.Add(1)
+		}
+		origin.ServeHTTP(w, r)
+	}
+}
+
+// client returns an archive client holding a token with the given scopes.
+func (f *archiveFed) client(t *testing.T, scopes string) *ArchiveClient {
+	t.Helper()
+	tok, err := jwt.NewBuilder().Issuer(hintedIssuer).Subject("alice").
+		Expiration(time.Now().Add(time.Hour)).
+		Claim("scope", scopes).Claim("wlcg.ver", "1.0").Build()
+	require.NoError(t, err)
+	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.HS256, []byte("nobody checks")))
+	require.NoError(t, err)
+	ac := f.te.NewArchiveClient(WithToken(string(signed)), WithAcquireToken(false))
+	ac.reconnectDelay = time.Millisecond
+	ac.pollInterval = 10 * time.Millisecond
+	t.Cleanup(ac.Close)
+	return ac
+}
+
+const stageAndRead = "storage.stage:/ storage.read:/"
+
+func testContext(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func TestArchiveClientStagesAndFollows(t *testing.T) {
+	f := newArchiveFed(t)
+	ctx := testContext(t)
+	ac := f.client(t, stageAndRead)
+	for i := range 4 {
+		f.backend.put(fmt.Sprintf("/run%d", i), 10, archive.LocalityNearline)
+	}
+	var objects []string
+	for i := range 4 {
+		objects = append(objects, f.url(fmt.Sprintf("/protected/run%d", i)))
+	}
+	// Naming an object twice, or asking for a direct read, changes nothing.
+	objects = append(objects, f.url("/protected/run0?directread"))
+
+	reqs, err := ac.Stage(ctx, objects, StageOptions{Lifetime: 90 * time.Minute, Hints: map[string]string{"project": "survey"}})
+	require.NoError(t, err)
+	require.Len(t, reqs, 2, "the origin takes three files in a request")
+	for _, r := range reqs {
+		assert.Equal(t, archive.CapabilityManage, archive.ClassifyCapability(r.Capability))
+	}
+
+	var seen []StageProgress
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		statuses, err := ac.FollowAll(ctx, reqs, func(p StageProgress) { seen = append(seen, p) })
+		assert.NoError(t, err)
+		if assert.Len(t, statuses, 2) && assert.NotNil(t, statuses[0]) {
+			assert.Len(t, statuses[0].Files, 3)
+			assert.NotNil(t, statuses[0].CompletedAt)
+		}
+	}()
+	require.Eventually(t, func() bool { return f.backend.asked("/run3") && f.backend.asked("/run0") }, 10*time.Second, 5*time.Millisecond)
+	f.backend.finish("/run0", "/run1", "/run2", "/run3")
+	<-done
+	require.NotEmpty(t, seen)
+	assert.Equal(t, StageProgress{Total: 4, Online: 4}, seen[len(seen)-1])
+	assert.Zero(t, seen[len(seen)-1].Waiting())
+	assert.Equal(t, int64(5400), f.backend.pins["/run1"])
+	assert.Equal(t, map[string]string{"project": "survey"}, f.backend.hints["/run1"])
+
+	// The capability is enough to manage the request, without the token.
+	other := f.client(t, "storage.read:/")
+	require.NoError(t, other.Release(ctx, reqs[0], nil))
+	require.NoError(t, other.Delete(ctx, reqs[1]))
+	_, err = other.Status(ctx, reqs[1])
+	require.ErrorContains(t, err, "No such stage request")
+	assert.False(t, IsRetryable(err))
+
+	// So is the token of the user who made it, without the capability.
+	st, err := ac.Status(ctx, ArchiveRequest{URL: reqs[0].URL})
+	require.NoError(t, err)
+	assert.Len(t, st.Files, 3)
+}
+
+func TestArchiveClientCancelsNamedFiles(t *testing.T) {
+	f := newArchiveFed(t)
+	ctx := testContext(t)
+	ac := f.client(t, stageAndRead)
+	f.backend.put("/a", 10, archive.LocalityNearline)
+	f.backend.put("/b", 10, archive.LocalityNearline)
+	reqs, err := ac.Stage(ctx, []string{f.url("/protected/a"), f.url("/protected/b")}, StageOptions{})
+	require.NoError(t, err)
+	require.Len(t, reqs, 1)
+
+	require.NoError(t, ac.Cancel(ctx, reqs[0], []string{"/protected/b"}))
+	st, err := ac.Status(ctx, reqs[0])
+	require.NoError(t, err)
+	assert.NotEqual(t, archive.StateCancelled, st.Files[0].State)
+	assert.Equal(t, archive.StateCancelled, st.Files[1].State)
+
+	require.NoError(t, ac.Cancel(ctx, reqs[0], nil))
+	final, err := ac.Follow(ctx, reqs[0], nil)
+	require.NoError(t, err)
+	var p StageProgress
+	p.Add(final)
+	assert.Equal(t, StageProgress{Total: 2, Cancelled: 2}, p)
+}
+
+// Losing the connection must neither end the wait nor lose a change.
+func TestFollowRidesOutLostConnections(t *testing.T) {
+	f := newArchiveFed(t)
+	ctx := testContext(t)
+	ac := f.client(t, stageAndRead)
+	f.backend.put("/a", 10, archive.LocalityNearline)
+	reqs, err := ac.Stage(ctx, []string{f.url("/protected/a")}, StageOptions{})
+	require.NoError(t, err)
+
+	started := make(chan struct{}, 10)
+	result := make(chan *archive.StageStatus, 1)
+	go func() {
+		st, err := ac.Follow(ctx, reqs[0], func(st *archive.StageStatus) {
+			if st.Files[0].State == archive.StateStarted {
+				started <- struct{}{}
+			}
+		})
+		assert.NoError(t, err)
+		result <- st
+	}()
+	<-started
+	before := f.streams.Load()
+	f.server.CloseClientConnections()
+	require.Eventually(t, func() bool { return f.streams.Load() > before }, 10*time.Second, time.Millisecond)
+	f.backend.finish("/a")
+	st := <-result
+	require.NotNil(t, st)
+	assert.Equal(t, archive.StateCompleted, st.Files[0].State)
+}
+
+func TestFollowPollsWithoutEvents(t *testing.T) {
+	f := newArchiveFed(t)
+	f.noEvents.Store(true)
+	ctx := testContext(t)
+	ac := f.client(t, stageAndRead)
+	f.backend.put("/a", 10, archive.LocalityNearline)
+	f.backend.finish("/a")
+	reqs, err := ac.Stage(ctx, []string{f.url("/protected/a")}, StageOptions{})
+	require.NoError(t, err)
+	st, err := ac.Follow(ctx, reqs[0], nil)
+	require.NoError(t, err)
+	assert.Equal(t, archive.StateCompleted, st.Files[0].State)
+
+	// A request that does not exist is an error, not something to wait for.
+	_, err = ac.Follow(ctx, ArchiveRequest{URL: reqs[0].URL + "x", Capability: reqs[0].Capability}, nil)
+	require.ErrorContains(t, err, "No such stage request")
+}
+
+func TestFollowPollsWhenStreamsAreBusy(t *testing.T) {
+	f := newArchiveFed(t)
+	f.busyEvents.Store(true)
+	ctx := testContext(t)
+	ac := f.client(t, stageAndRead)
+	f.backend.put("/a", 10, archive.LocalityNearline)
+	f.backend.finish("/a")
+	reqs, err := ac.Stage(ctx, []string{f.url("/protected/a")}, StageOptions{})
+	require.NoError(t, err)
+	st, err := ac.Follow(ctx, reqs[0], nil)
+	require.NoError(t, err)
+	assert.Equal(t, archive.StateCompleted, st.Files[0].State)
+}
+
+// A stream that stays silent is dead, even if its connection is not, and one
+// that makes no sense is not worth reading again.
+func TestFollowDistrustsStreams(t *testing.T) {
+	f := newArchiveFed(t)
+	ac := f.client(t, stageAndRead)
+	ac.idleTimeout = 50 * time.Millisecond
+	var tries atomic.Int32
+	snapshot := `{"id":"1","createdAt":1,"files":[{"path":"/protected/a","state":"STARTED"}]}`
+	svr := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch {
+		case r.URL.Path == "/stage/garbled/events":
+			tries.Add(1)
+			_, _ = fmt.Fprint(w, "event: snapshot\ndata: not json\n\n")
+		case r.Header.Get("Last-Event-ID") == "":
+			_, _ = fmt.Fprintf(w, "id: 7\nevent: snapshot\ndata: %s\n\n", snapshot)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		default:
+			assert.Equal(t, "7", r.Header.Get("Last-Event-ID"))
+			// Events may have Windows line endings and data on several lines.
+			_, _ = fmt.Fprint(w, "id: 8\r\nevent: file\r\ndata: {\"path\":\"/protected/a\",\r\ndata: \"state\":\"COMPLETED\"}\r\n\r\n"+
+				"event: complete\ndata: {\"completedAt\":5}\n\n")
+		}
+	}))
+	defer svr.Close()
+
+	st, err := ac.Follow(testContext(t), ArchiveRequest{URL: svr.URL + "/stage/1", Capability: "c"}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, archive.StateCompleted, st.Files[0].State)
+	assert.Equal(t, int64(5), *st.CompletedAt)
+
+	_, err = ac.Follow(testContext(t), ArchiveRequest{URL: svr.URL + "/stage/garbled", Capability: "c"}, nil)
+	require.ErrorIs(t, err, errBadEvents)
+	assert.Equal(t, int32(1), tries.Load())
+}
+
+func TestArchiveInfo(t *testing.T) {
+	f := newArchiveFed(t)
+	ctx := testContext(t)
+	f.backend.put("/cold", 10, archive.LocalityNearline)
+	f.backend.put("/warm", 10, archive.LocalityOnline)
+	f.backend.put("/both", 10, archive.LocalityOnlineNearline)
+	names := []string{"/protected/cold", "/protected/missing", "/protected/both", "/protected/warm", "/protected/cold"}
+	var objects []string
+	for _, n := range names {
+		objects = append(objects, f.url(n))
+	}
+	// Reading is enough to ask.
+	info, err := f.client(t, "storage.read:/").Info(ctx, objects)
+	require.NoError(t, err)
+	require.Len(t, info, len(objects))
+	for i, want := range []string{"nearline", "", "online, nearline", "online", "nearline"} {
+		assert.Equal(t, objects[i], info[i].Object)
+		assert.Equal(t, want, info[i].Locality.String())
+	}
+	assert.Equal(t, "no such object", info[1].Error)
+}
+
+func TestArchiveClientErrors(t *testing.T) {
+	f := newArchiveFed(t)
+	ctx := testContext(t)
+	f.backend.put("/a", 10, archive.LocalityNearline)
+
+	_, err := f.client(t, "storage.read:/").Stage(ctx, []string{f.url("/protected/a")}, StageOptions{})
+	require.ErrorContains(t, err, "storage.stage")
+	assert.False(t, IsRetryable(err))
+
+	f.backend.mu.Lock()
+	f.backend.statErr = origin_archive.ErrUnavailable
+	f.backend.mu.Unlock()
+	_, err = f.client(t, stageAndRead).Stage(ctx, []string{f.url("/protected/a")}, StageOptions{})
+	require.ErrorContains(t, err, "unavailable")
+	assert.True(t, IsRetryable(err))
+
+	f.noArchive.Store(true)
+	ac := f.client(t, stageAndRead)
+	_, err = ac.Stage(ctx, []string{f.url("/protected/a")}, StageOptions{})
+	require.ErrorIs(t, err, ErrNoArchive)
+	// Having nothing to stage is no reason not to download.
+	reqs, err := ac.StageForDownload(ctx, []string{f.url("/protected/a")}, false, StageOptions{}, nil)
+	require.NoError(t, err)
+	assert.Empty(t, reqs)
+}
+
+func TestStageForDownload(t *testing.T) {
+	f := newArchiveFed(t)
+	ctx := testContext(t)
+	ac := f.client(t, stageAndRead)
+
+	write := func(p string, size int) {
+		file, err := f.files.OpenFile(ctx, p, 0x242 /* read, write, create, truncate */, 0600)
+		require.NoError(t, err)
+		_, err = file.Write(make([]byte, size))
+		require.NoError(t, err)
+		require.NoError(t, file.Close())
+	}
+	for _, d := range []string{"/protected", "/protected/run", "/protected/run/sub"} {
+		require.NoError(t, f.files.Mkdir(ctx, d, 0700))
+	}
+	for p, loc := range map[string]archive.Locality{
+		"/run/cold":     archive.LocalityNearline,
+		"/run/sub/cold": archive.LocalityNearline,
+		"/run/lost":     archive.LocalityNearline,
+		"/run/warm":     archive.LocalityOnline,
+	} {
+		write("/protected"+p, 10)
+		f.backend.put(p, 10, loc)
+	}
+	write("/protected/run/empty", 0)
+	f.backend.put("/run/empty", 0, archive.LocalityEmpty)
+	f.backend.finish("/run/cold", "/run/sub/cold")
+	f.backend.failed["/run/lost"] = "the tape is damaged"
+
+	var last StageProgress
+	reqs, err := ac.StageForDownload(ctx, []string{f.url("/protected/run")}, true, StageOptions{}, func(p StageProgress) { last = p })
+	require.NoError(t, err, "one object that cannot be staged must not stop the others")
+	require.Len(t, reqs, 1)
+	assert.Equal(t, StageProgress{Total: 3, Online: 2, Failed: 1}, last)
+	assert.False(t, f.backend.asked("/run/warm"))
+
+	// With nothing nearline, nothing is asked of the archive.
+	posts := f.posts.Load()
+	reqs, err = f.client(t, "storage.read:/").StageForDownload(ctx, []string{f.url("/protected/run/warm")}, false, StageOptions{}, nil)
+	require.NoError(t, err)
+	assert.Empty(t, reqs)
+	assert.Equal(t, posts, f.posts.Load())
+}
+
+func TestStageTokens(t *testing.T) {
+	stage := config.TokenGenerationOpts{Operation: config.TokenStage}
+	both := config.TokenGenerationOpts{Operation: config.TokenStage | config.TokenRead}
+	assert.True(t, hasAcceptableScope("storage.stage:/a", true, false, "/a/b", stage))
+	assert.False(t, hasAcceptableScope("storage.read:/ storage.modify:/ storage.create:/", true, false, "/a/b", stage),
+		"no other scope implies staging")
+	assert.False(t, hasAcceptableScope("storage.stage:/", true, false, "/a/b", both))
+	assert.True(t, hasAcceptableScope("storage.stage:/ storage.read:/a", true, false, "/a/b", both))
+
+	// A registration made before the user staged anything cannot obtain
+	// storage.stage, whatever the user may do.
+	entry := &config.PrefixEntry{ClientRegistration: config.ClientRegistration{
+		ClientID: "id", ClientSecret: "secret", ClientScopes: []string{"storage.read:/"},
+	}}
+	assert.True(t, registrationSuffices(entry, config.TokenRead))
+	assert.False(t, registrationSuffices(entry, config.TokenStage))
+	entry.ClientScopes = append(entry.ClientScopes, stageClientScope)
+	assert.True(t, registrationSuffices(entry, config.TokenStage))
+	entry.ClientSecret = ""
+	assert.False(t, registrationSuffices(entry, config.TokenRead))
+}
