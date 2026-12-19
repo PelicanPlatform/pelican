@@ -63,11 +63,13 @@ type (
 		err error
 	}
 
-	// cachedTokenInfo stores authorization scopes, user info, and issuer for a token
+	// cachedTokenInfo stores authorization scopes, user info, and identity for
+	// a token.  Subject is set only when the token's signature was verified.
 	cachedTokenInfo struct {
 		Scopes   []token_scopes.ResourceScope
 		UserInfo *userInfo
 		Issuer   string
+		Subject  string
 	}
 
 	acls []token_scopes.ResourceScope
@@ -374,7 +376,10 @@ func (ac *authConfig) SetTokenHintHeaders(hdr http.Header, resource string) {
 }
 
 // Given a token, calculate the corresponding access control list
-func (ac *authConfig) getAcls(token string) (newAcls acls, err error) {
+// getAcls returns what a token grants on this origin's exports.  verified is
+// true when the token's signature and claims were checked, which is so for
+// every non-empty token once exports are configured.
+func (ac *authConfig) getAcls(token string) (newAcls acls, verified bool, err error) {
 	exports := ac.exports.Load()
 	if exports == nil {
 		return
@@ -383,6 +388,7 @@ func (ac *authConfig) getAcls(token string) (newAcls acls, err error) {
 	if err != nil {
 		return
 	}
+	verified = token != ""
 
 	newAcls = make(acls, 0)
 	for _, export := range *exports {
@@ -428,17 +434,19 @@ func (ac *authConfig) getAcls(token string) (newAcls acls, err error) {
 }
 
 func (ac *authConfig) loader(cache *ttlcache.Cache[string, cachedTokenInfo], tokenStr string) *ttlcache.Item[string, cachedTokenInfo] {
-	acls, err := ac.getAcls(tokenStr)
+	acls, verified, err := ac.getAcls(tokenStr)
 	if err != nil {
 		// If the token is not a valid one signed by a known issuer, do not keep it in memory (avoids a DoS)
 		log.Warningln("Rejecting invalid token:", err)
 		return nil
 	}
 
-	// Extract issuer from the token (claims are unverified at this point; used only for logging)
-	issuer := ""
+	issuer, subject := "", ""
 	if tok, err := token.UnsafeParseClaims(tokenStr); err == nil {
 		issuer = tok.Issuer()
+		if verified {
+			subject = tok.Subject()
+		}
 	}
 
 	// Extract user information from the token at cache time (only once)
@@ -454,6 +462,7 @@ func (ac *authConfig) loader(cache *ttlcache.Cache[string, cachedTokenInfo], tok
 		Scopes:   acls,
 		UserInfo: userInfo,
 		Issuer:   issuer,
+		Subject:  subject,
 	}
 	item := cache.Set(tokenStr, info, ttlcache.DefaultTTL)
 	return item

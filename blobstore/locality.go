@@ -19,7 +19,9 @@
 package blobstore
 
 import (
+	"net/http"
 	"regexp"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -40,12 +42,54 @@ func AttributesLocality(attrs *blob.Attributes) archive.Locality {
 	if !attrs.As(&head) {
 		return archive.Locality{}
 	}
+	head.ContentLength = &attrs.Size
+	return HeadLocality(&head)
+}
+
+// HeadLocality reports where an object's data is, from S3's answer to a
+// HeadObject.
+func HeadLocality(head *s3.HeadObjectOutput) archive.Locality {
+	if head == nil {
+		return archive.Locality{}
+	}
+	var size int64
+	if head.ContentLength != nil {
+		size = *head.ContentLength
+	}
 	return s3Locality(s3Object{
 		storageClass:  string(head.StorageClass),
 		archiveStatus: head.ArchiveStatus,
 		restore:       deref(head.Restore),
-		size:          attrs.Size,
+		size:          size,
 	})
+}
+
+// RestoredUntil is when the online copy that a restore made of an object
+// expires, from S3's answer to a HeadObject.  It is zero when there is no such
+// copy, as for an object that is online in its own right.
+func RestoredUntil(head *s3.HeadObjectOutput) time.Time {
+	if head == nil {
+		return time.Time{}
+	}
+	restore := deref(head.Restore)
+	if !restoreCompleted(restore) {
+		return time.Time{}
+	}
+	t, err := http.ParseTime(restoreExpiryRe.FindStringSubmatch(restore)[1])
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// RestoreInProgress reports whether S3 is restoring an object, from its
+// answer to a HeadObject.
+func RestoreInProgress(head *s3.HeadObjectOutput) bool {
+	if head == nil {
+		return false
+	}
+	m := restoreOngoingRe.FindStringSubmatch(deref(head.Restore))
+	return m != nil && m[1] == "true"
 }
 
 // ReaderLocality reports where an object's data is, given that a reader for it
@@ -125,7 +169,7 @@ func isArchiveClass(class string) bool {
 
 var (
 	restoreOngoingRe = regexp.MustCompile(`ongoing-request\s*=\s*"(true|false)"`)
-	restoreExpiryRe  = regexp.MustCompile(`expiry-date\s*=\s*"[^"]+"`)
+	restoreExpiryRe  = regexp.MustCompile(`expiry-date\s*=\s*"([^"]+)"`)
 )
 
 // restoreCompleted reports whether an x-amz-restore header describes a

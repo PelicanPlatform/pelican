@@ -92,3 +92,56 @@ func IsArchived(err error) bool {
 	var apiErr smithy.APIError
 	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "InvalidObjectState"
 }
+
+// IsRestoreInProgress reports whether a RestoreObject failed only because a
+// restore of the object is already under way.
+func IsRestoreInProgress(err error) bool {
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "RestoreAlreadyInProgress"
+}
+
+// IsAccessDenied reports whether S3 refused a request for want of permission.
+// S3 says this of an object that does not exist, too, to a caller who may not
+// list the bucket.
+func IsAccessDenied(err error) bool {
+	var respErr *awshttp.ResponseError
+	return errors.As(err, &respErr) && respErr.HTTPStatusCode() == http.StatusForbidden && !IsCredentialProblem(err)
+}
+
+// IsCredentialProblem reports whether S3 refused a request because of the
+// credentials or the clock of whoever made it, which says nothing about the
+// object asked for.  Only an error with a body can say so: a failed HeadObject
+// has none.
+func IsCredentialProblem(err error) bool {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.ErrorCode() {
+	case "ExpiredToken", "ExpiredTokenException", "InvalidAccessKeyId", "InvalidToken",
+		"RequestExpired", "RequestTimeTooSkewed", "SignatureDoesNotMatch", "TokenRefreshRequired":
+		return true
+	}
+	return false
+}
+
+// IsTransient reports whether an S3 failure may succeed if retried: the
+// service was unreachable, overloaded or failed internally.  An operation the
+// service does not implement is not transient.
+func IsTransient(err error) bool {
+	if err == nil {
+		return false
+	}
+	var respErr *awshttp.ResponseError
+	if errors.As(err, &respErr) {
+		code := respErr.HTTPStatusCode()
+		return code == http.StatusTooManyRequests ||
+			code >= http.StatusInternalServerError && code != http.StatusNotImplemented
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.ErrorFault() == smithy.FaultServer
+	}
+	// No answer from the service at all.
+	return true
+}

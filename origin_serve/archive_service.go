@@ -1,0 +1,101 @@
+/***************************************************************
+ *
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you
+ * may not use this file except in compliance with the License.  You may
+ * obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ ***************************************************************/
+
+package origin_serve
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/pelicanplatform/pelican/database"
+	"github.com/pelicanplatform/pelican/origin_archive"
+	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/server_utils"
+	"github.com/pelicanplatform/pelican/token_scopes"
+)
+
+// archiveAuthorizer answers the archive service's questions with the origin's
+// token validation.
+type archiveAuthorizer struct{}
+
+func (archiveAuthorizer) Identity(token string) (issuer, subject string, ok bool) {
+	ac := GetAuthConfig()
+	if ac == nil || token == "" {
+		return "", "", false
+	}
+	item := ac.tokenAuthz.Get(token)
+	if item == nil {
+		return "", "", false
+	}
+	info := item.Value()
+	if info.Issuer == "" || info.Subject == "" {
+		return "", "", false
+	}
+	return info.Issuer, info.Subject, true
+}
+
+func (archiveAuthorizer) Allowed(token string, scope token_scopes.TokenScope, fedPath string) bool {
+	ac := GetAuthConfig()
+	if ac == nil {
+		return false
+	}
+	// Public reads, as authMiddleware grants them.  Nothing else is ever
+	// granted without a token: in particular, never storage.stage.
+	if scope == token_scopes.Wlcg_Storage_Read {
+		if exports := ac.exports.Load(); exports != nil {
+			for _, export := range *exports {
+				if export.Capabilities.PublicReads && hasPathPrefix(fedPath, export.FederationPrefix) {
+					return true
+				}
+			}
+		}
+	}
+	if token == "" {
+		return false
+	}
+	return ac.authorize(scope, fedPath, token)
+}
+
+// newArchiveExport builds the archive service's view of an s3v2 export with
+// an Archive block.
+func newArchiveExport(export server_utils.OriginExport, be *blobBackend) (*origin_archive.Export, error) {
+	if be.s3Client == nil {
+		return nil, fmt.Errorf("export %s has an Archive block, which needs an S3 bucket", export.FederationPrefix)
+	}
+	backend, err := origin_archive.NewS3Backend(be.s3Client, be.s3Bucket, be.keyPrefix, export.Archive.S3)
+	if err != nil {
+		return nil, fmt.Errorf("archive settings of export %s: %w", export.FederationPrefix, err)
+	}
+	return origin_archive.NewExport(export.FederationPrefix, backend, export.Archive)
+}
+
+// newArchiveService returns the archive service over the given exports.
+func newArchiveService(exports []*origin_archive.Export) (*origin_archive.Service, error) {
+	if database.ServerDatabase == nil {
+		return nil, fmt.Errorf("exports with an Archive block need the server database, which is not open")
+	}
+	return origin_archive.NewService(database.ServerDatabase, exports, origin_archive.ServiceOptions{
+		Sitename:    param.Xrootd_Sitename.GetString(),
+		EndpointURL: strings.TrimSuffix(param.Server_ExternalWebUrl.GetString(), "/") + origin_archive.APIPath,
+		Authorizer:  archiveAuthorizer{},
+		Config: origin_archive.Config{
+			BatchWindow: param.Origin_ArchiveBatchWindow.GetDuration(),
+			Retention:   param.Origin_ArchiveRequestRetention.GetDuration(),
+		},
+	}), nil
+}

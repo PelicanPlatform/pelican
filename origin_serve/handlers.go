@@ -44,6 +44,7 @@ import (
 	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/identity"
 	"github.com/pelicanplatform/pelican/metrics"
+	"github.com/pelicanplatform/pelican/origin_archive"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
@@ -92,6 +93,10 @@ var (
 	// objectMetaAccess is the origin-wide atime debouncer. Same
 	// nil-when-disabled rule as objectMetaDAO.
 	objectMetaAccess *accessDebouncer
+
+	// archiveSvc is the archive service: stage requests and the Tape REST
+	// API.  nil when no export has an Archive block.
+	archiveSvc *origin_archive.Service
 )
 
 const (
@@ -245,6 +250,10 @@ func ResetHandlers() {
 	if metadataCtl != nil {
 		metadataCtl.Stop()
 		metadataCtl = nil
+	}
+	if archiveSvc != nil {
+		archiveSvc.Stop()
+		archiveSvc = nil
 	}
 	if objectMetaPruner != nil {
 		objectMetaPruner.Stop()
@@ -828,6 +837,7 @@ func InitializeHandlers(ctx context.Context, exports []server_utils.OriginExport
 	// Determine storage type for filesystem creation
 	storageType := server_structs.OriginStorageType(param.Origin_StorageType.GetString())
 
+	var archiveExports []*origin_archive.Export
 	for _, export := range exports {
 		var backend server_utils.OriginBackend
 
@@ -894,6 +904,13 @@ func InitializeHandlers(ctx context.Context, exports []server_utils.OriginExport
 				return fmt.Errorf("failed to create blob backend for %s: %w", export.FederationPrefix, blobErr)
 			}
 			backend = blobBe
+			if export.Archive != nil {
+				ae, err := newArchiveExport(export, blobBe)
+				if err != nil {
+					return err
+				}
+				archiveExports = append(archiveExports, ae)
+			}
 			if blobURL != "" {
 				log.Infof("Initialized blob backend for %s (url: %s)", export.FederationPrefix, utils.RedactURLCredentials(blobURL))
 			} else {
@@ -1137,6 +1154,15 @@ func InitializeHandlers(ctx context.Context, exports []server_utils.OriginExport
 	// half-built map while a worker resumes queued rows on restart.
 	if metadataCtl != nil {
 		metadataCtl.Start(ctx)
+	}
+
+	if len(archiveExports) > 0 {
+		svc, err := newArchiveService(archiveExports)
+		if err != nil {
+			return err
+		}
+		archiveSvc = svc
+		archiveSvc.Start(ctx)
 	}
 
 	return nil
@@ -1410,6 +1436,10 @@ func RegisterHandlers(engine *gin.Engine, directorEnabled bool) error {
 	}
 
 	registerRootOptions(engine)
+
+	if archiveSvc != nil {
+		archiveSvc.RegisterRoutes(engine)
+	}
 
 	handlersRegistered = true
 	return nil

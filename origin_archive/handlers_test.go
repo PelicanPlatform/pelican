@@ -1,0 +1,384 @@
+/***************************************************************
+ *
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you
+ * may not use this file except in compliance with the License.  You may
+ * obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ ***************************************************************/
+
+package origin_archive
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/pelicanplatform/pelican/archive"
+	"github.com/pelicanplatform/pelican/database"
+	"github.com/pelicanplatform/pelican/token_scopes"
+)
+
+// fakeAuthorizer knows a few tokens, each with an identity and the path
+// prefixes it may stage and read.  The empty token may read /tape/public.
+type fakeAuthorizer struct {
+	tokens map[string]fakeToken
+}
+
+type fakeToken struct {
+	subject string
+	stage   []string
+	read    []string
+}
+
+func (a *fakeAuthorizer) Identity(token string) (string, string, bool) {
+	t, ok := a.tokens[token]
+	return "https://issuer.example", t.subject, ok
+}
+
+func (a *fakeAuthorizer) Allowed(token string, scope token_scopes.TokenScope, fedPath string) bool {
+	if scope == token_scopes.Wlcg_Storage_Read && strings.HasPrefix(fedPath, "/tape/public/") {
+		return true
+	}
+	t, ok := a.tokens[token]
+	if !ok {
+		return false
+	}
+	prefixes := t.read
+	if scope == token_scopes.Wlcg_Storage_Stage {
+		prefixes = t.stage
+	}
+	for _, p := range prefixes {
+		if fedPath == p || strings.HasPrefix(fedPath, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+type apiFixture struct {
+	*engineFixture
+	router  *gin.Engine
+	service *Service
+}
+
+func newAPIFixture(t *testing.T) *apiFixture {
+	gin.SetMode(gin.TestMode)
+	f := newEngineFixture(t, nil)
+	f.backend.put("/cold", 10, archive.LocalityNearline)
+	f.backend.put("/other", 10, archive.LocalityNearline)
+	f.backend.put("/public/cold", 10, archive.LocalityNearline)
+	authz := &fakeAuthorizer{tokens: map[string]fakeToken{
+		"alice-jwt":   {subject: "alice", stage: []string{"/tape"}, read: []string{"/tape"}},
+		"bob-jwt":     {subject: "bob", stage: []string{"/tape"}, read: []string{"/tape"}},
+		"reader-jwt":  {subject: "reader", read: []string{"/tape"}},
+		"partial-jwt": {subject: "partial", stage: []string{"/tape/cold"}},
+	}}
+	svc := NewService(f.db, []*Export{f.export}, ServiceOptions{
+		Sitename:    "TEST_ORIGIN",
+		EndpointURL: "https://origin.example:8443" + APIPath,
+		Authorizer:  authz,
+		Config:      f.cfg,
+	})
+	// The service's engine replaces the fixture's, so that steps drive it.
+	f.engine = svc.engine
+	router := gin.New()
+	svc.RegisterRoutes(router)
+	return &apiFixture{engineFixture: f, router: router, service: svc}
+}
+
+func (f *apiFixture) do(t *testing.T, method, target, token string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var r *http.Request
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		require.NoError(t, err)
+		r = httptest.NewRequest(method, target, strings.NewReader(string(encoded)))
+		r.Header.Set("Content-Type", "application/json")
+	} else {
+		r = httptest.NewRequest(method, target, nil)
+	}
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	f.router.ServeHTTP(rec, r)
+	return rec
+}
+
+// stage submits paths as alice and returns the response.
+func (f *apiFixture) stage(t *testing.T, paths ...string) archive.StageResponse {
+	t.Helper()
+	req := archive.StageRequest{}
+	for _, p := range paths {
+		req.Files = append(req.Files, archive.StageRequestFile{Path: p})
+	}
+	rec := f.do(t, http.MethodPost, APIPath+"/stage", "alice-jwt", req)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var resp archive.StageResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	return resp
+}
+
+func assertProblem(t *testing.T, rec *httptest.ResponseRecorder, status int) {
+	t.Helper()
+	assert.Equal(t, status, rec.Code, rec.Body.String())
+	assert.Equal(t, archive.ProblemContentType, rec.Header().Get("Content-Type"))
+	var p archive.Problem
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &p))
+	assert.Equal(t, status, p.Status)
+	assert.NotEmpty(t, p.Title)
+}
+
+func TestAPIDiscovery(t *testing.T) {
+	f := newAPIFixture(t)
+	rec := f.do(t, http.MethodGet, archive.TapeRESTDiscoveryPath, "", nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var d archive.TapeRESTDiscovery
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &d))
+	assert.Equal(t, "TEST_ORIGIN", d.Sitename)
+	require.Len(t, d.Endpoints, 1)
+	assert.Equal(t, "https://origin.example:8443/api/v1.0/archive", d.Endpoints[0].URI)
+	assert.Equal(t, "v1", d.Endpoints[0].Version)
+}
+
+func TestAPIStageNeedsStageScopeOnEveryPath(t *testing.T) {
+	f := newAPIFixture(t)
+	body := archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape/cold"}, {Path: "/tape/other"}}}
+
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "", body), http.StatusUnauthorized)
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "forged-jwt", body), http.StatusUnauthorized)
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", archive.ManageCapabilityPrefix+"abc", body), http.StatusUnauthorized)
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "reader-jwt", body), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "partial-jwt", body), http.StatusForbidden)
+	public := archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape/public/cold"}}}
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "", public), http.StatusUnauthorized)
+
+	var n int64
+	require.NoError(t, f.db.Model(&stageRequest{}).Count(&n).Error)
+	assert.Zero(t, n, "a refused request leaves nothing behind")
+}
+
+func TestAPIStageRefusesMalformedRequests(t *testing.T) {
+	f := newAPIFixture(t)
+	for name, body := range map[string]any{
+		"not json":       "nonsense",
+		"bad lifetime":   archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape/cold", DiskLifetime: "P1M"}}},
+		"dotted path":    archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape/x/../cold"}}},
+		"no files":       archive.StageRequest{},
+		"metadata shape": map[string]any{"files": []any{map[string]any{"path": "/tape/cold", "targetedMetadata": map[string]any{"TEST_ORIGIN": "flat"}}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "alice-jwt", body), http.StatusBadRequest)
+		})
+	}
+}
+
+func TestAPIStage(t *testing.T) {
+	f := newAPIFixture(t)
+	body := map[string]any{"files": []any{map[string]any{
+		"path":         "/tape/cold",
+		"diskLifetime": "PT2H",
+		"targetedMetadata": map[string]any{
+			"TEST_ORIGIN": map[string]any{"family": "raw", "copies": 2},
+			"ELSEWHERE":   map[string]any{"ignored": true},
+		},
+	}}}
+	rec := f.do(t, http.MethodPost, APIPath+"/stage", "alice-jwt", body)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var resp archive.StageResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.NotEmpty(t, resp.RequestID)
+	assert.Equal(t, archive.CapabilityManage, archive.ClassifyCapability(resp.Capability))
+	assert.Equal(t, "https://origin.example:8443/api/v1.0/archive/stage/"+resp.RequestID, rec.Header().Get("Location"))
+
+	f.settle(t)
+	batches := f.backend.submitted()
+	require.Len(t, batches, 1)
+	assert.Equal(t, RecallSpec{
+		Path:               "/cold",
+		PinLifetimeSeconds: int64((2 * time.Hour).Seconds()),
+		Hints:              map[string]string{"family": "raw", "copies": "2"},
+	}, batches[0][0])
+}
+
+func TestAPIStatusAccess(t *testing.T) {
+	f := newAPIFixture(t)
+	resp := f.stage(t, "/tape/cold")
+	status, err := archive.StatusCapability(resp.Capability)
+	require.NoError(t, err)
+	target := APIPath + "/stage/" + resp.RequestID
+
+	for name, token := range map[string]string{
+		"owner":               "alice-jwt",
+		"manage capability":   resp.Capability,
+		"derived status view": status,
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := f.do(t, http.MethodGet, target, token, nil)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var st archive.StageStatus
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &st))
+			assert.Equal(t, resp.RequestID, st.ID)
+			require.Len(t, st.Files, 1)
+			assert.Equal(t, archive.StateSubmitted, st.Files[0].State)
+		})
+	}
+
+	other := f.stage(t, "/tape/other")
+	otherStatus, err := archive.StatusCapability(other.Capability)
+	require.NoError(t, err)
+	assertProblem(t, f.do(t, http.MethodGet, target, "", nil), http.StatusUnauthorized)
+	assertProblem(t, f.do(t, http.MethodGet, target, "bob-jwt", nil), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodGet, target, other.Capability, nil), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodGet, target, otherStatus, nil), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/no-such-request", "alice-jwt", nil), http.StatusNotFound)
+}
+
+func TestAPICancelReleaseDelete(t *testing.T) {
+	f := newAPIFixture(t)
+	resp := f.stage(t, "/tape/cold", "/tape/other")
+	status, err := archive.StatusCapability(resp.Capability)
+	require.NoError(t, err)
+	paths := archive.PathsRequest{Paths: []string{"/tape/cold"}}
+
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage/"+resp.RequestID+"/cancel", status, paths), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage/"+resp.RequestID+"/cancel", "bob-jwt", paths), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage/"+resp.RequestID+"/cancel", resp.Capability,
+		archive.PathsRequest{Paths: []string{"/tape/elsewhere"}}), http.StatusBadRequest)
+
+	rec := f.do(t, http.MethodPost, APIPath+"/stage/"+resp.RequestID+"/cancel", resp.Capability, paths)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, archive.StateCancelled, f.states(t, resp.RequestID)["/tape/cold"])
+
+	rec = f.do(t, http.MethodPost, APIPath+"/release/"+resp.RequestID, "alice-jwt", archive.PathsRequest{Paths: []string{"/tape/other"}})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, archive.StateCancelled, f.states(t, resp.RequestID)["/tape/other"], "releasing a file still waiting cancels it")
+
+	assertProblem(t, f.do(t, http.MethodDelete, APIPath+"/stage/"+resp.RequestID, status, nil), http.StatusForbidden)
+	rec = f.do(t, http.MethodDelete, APIPath+"/stage/"+resp.RequestID, resp.Capability, nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID, resp.Capability, nil), http.StatusNotFound)
+}
+
+func TestAPIArchiveInfo(t *testing.T) {
+	f := newAPIFixture(t)
+	body := archive.PathsRequest{Paths: []string{"/tape/cold", "/tape/public/cold", "/tape/missing", "/tape/../etc"}}
+
+	var got []archive.ArchiveInfoEntry
+	rec := f.do(t, http.MethodPost, APIPath+"/archiveinfo", "", body)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.Len(t, got, 4)
+	assert.Equal(t, archive.ArchiveInfoEntry{Path: "/tape/cold", Error: "permission denied"}, got[0])
+	assert.Equal(t, archive.ArchiveInfoEntry{Path: "/tape/public/cold", Locality: "TAPE"}, got[1])
+	assert.NotEmpty(t, got[3].Error)
+
+	rec = f.do(t, http.MethodPost, APIPath+"/archiveinfo", "reader-jwt", body)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	got = nil
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	assert.Equal(t, archive.ArchiveInfoEntry{Path: "/tape/cold", Locality: "TAPE"}, got[0])
+	assert.Equal(t, "/tape/missing", got[2].Path)
+	assert.Equal(t, "no such object", got[2].Error)
+}
+
+func TestAPIArchiveInfoIsBounded(t *testing.T) {
+	f := newAPIFixture(t) // MaxFilesPerRequest is 100
+	paths := make([]string, 150)
+	for i := range paths {
+		paths[i] = fmt.Sprintf("/tape/missing%d", i)
+	}
+	rec := f.do(t, http.MethodPost, APIPath+"/archiveinfo", "reader-jwt", archive.PathsRequest{Paths: paths})
+	require.Equal(t, http.StatusOK, rec.Code, "asking too much is not an error")
+	var got []archive.ArchiveInfoEntry
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.Len(t, got, 100)
+	assert.Equal(t, "/tape/missing99", got[99].Path)
+
+	// Nothing past the limit is even read.
+	body := io.MultiReader(strings.NewReader(`{"ignored":[1],"paths":["/a"`), strings.NewReader(strings.Repeat(`,"/a"`, 99)), failingReader{t})
+	got2, err := readPaths(bufio.NewReaderSize(body, 16), 100)
+	require.NoError(t, err)
+	assert.Len(t, got2, 100)
+
+	for _, bad := range []string{``, `[]`, `{}`, `{"paths":"/a"}`, `{"paths":[1]}`, `{"paths":["/a"`, `{"paths":null}`} {
+		_, err := readPaths(strings.NewReader(bad), 100)
+		assert.Error(t, err, bad)
+	}
+}
+
+type failingReader struct{ t *testing.T }
+
+func (r failingReader) Read([]byte) (int, error) {
+	r.t.Error("read past the limit")
+	return 0, io.ErrUnexpectedEOF
+}
+
+func TestAPIBearerSchemeIgnoresCase(t *testing.T) {
+	f := newAPIFixture(t)
+	resp := f.stage(t, "/tape/cold")
+	r := httptest.NewRequest(http.MethodGet, APIPath+"/stage/"+resp.RequestID, nil)
+	r.Header.Set("Authorization", "bearer alice-jwt")
+	rec := httptest.NewRecorder()
+	f.router.ServeHTTP(rec, r)
+	assert.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestAPIAuthorizesTheCleanedPath(t *testing.T) {
+	f := newAPIFixture(t)
+	body := archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape//cold"}}}
+	rec := f.do(t, http.MethodPost, APIPath+"/stage", "partial-jwt", body)
+	assert.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	body.Files[0].Path = "/tape//other"
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "partial-jwt", body), http.StatusForbidden)
+}
+
+func TestAPIInactiveAccountIsRefused(t *testing.T) {
+	f := newAPIFixture(t)
+	resp := f.stage(t, "/tape/cold")
+	require.NoError(t, f.db.Model(&database.User{}).Where("sub = ?", "alice").Update("status", database.UserStatusInactive).Error)
+	body := archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape/cold"}}}
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "alice-jwt", body), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID, "alice-jwt", nil), http.StatusForbidden)
+}
+
+func TestConcurrentFirstRequestsShareAUser(t *testing.T) {
+	f := newAPIFixture(t)
+	for round := range 10 {
+		subject := fmt.Sprintf("https://orcid.example/%d", round)
+		ids := make([]string, 8)
+		var wg sync.WaitGroup
+		for i := range ids {
+			wg.Go(func() {
+				id, err := f.service.lookupUser("https://issuer.example", subject, true)
+				assert.NoError(t, err)
+				ids[i] = id
+			})
+		}
+		wg.Wait()
+		for _, id := range ids {
+			assert.Equal(t, ids[0], id)
+		}
+	}
+}
