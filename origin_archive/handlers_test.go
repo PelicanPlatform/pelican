@@ -316,8 +316,9 @@ func TestAPIArchiveInfoIsBounded(t *testing.T) {
 	require.Len(t, got, 100)
 	assert.Equal(t, "/tape/missing99", got[99].Path)
 
-	// Nothing past the limit is even read.
-	body := io.MultiReader(strings.NewReader(`{"ignored":[1],"paths":["/a"`), strings.NewReader(strings.Repeat(`,"/a"`, 99)), failingReader{t})
+	// Nothing past the limit is read, beyond the one byte that some
+	// versions of encoding/json look at to see that a string has ended.
+	body := io.MultiReader(strings.NewReader(`{"ignored":[1],"paths":["/a"`), strings.NewReader(strings.Repeat(`,"/a"`, 99)), strings.NewReader(`,`), failingReader{t})
 	got2, err := readPaths(bufio.NewReaderSize(body, 16), 100)
 	require.NoError(t, err)
 	assert.Len(t, got2, 100)

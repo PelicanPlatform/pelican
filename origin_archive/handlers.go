@@ -451,6 +451,13 @@ func readPaths(r io.Reader, limit int) ([]string, error) {
 			}
 			paths = append(paths, p)
 		}
+		// Short of the limit, the array has to be closed: some versions of
+		// encoding/json report no More at the end of a truncated body.
+		if len(paths) < limit {
+			if t, err := dec.Token(); err != nil || t != json.Delim(']') {
+				return nil, notPaths
+			}
+		}
 		return paths, nil
 	}
 	return nil, notPaths
