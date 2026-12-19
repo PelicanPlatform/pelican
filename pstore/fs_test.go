@@ -752,3 +752,19 @@ func TestGenerationFromETag(t *testing.T) {
 	assert.Empty(t, generationFromETag(""))
 	assert.Equal(t, "gen", generationFromETag(etagFor("gen")))
 }
+
+// TestFSPropertyOpenLeavesObjectIntact checks that a bare O_RDWR open -- how
+// WebDAV opens a file to change its properties -- does not install a new,
+// empty version of the object when the handle closes.
+func TestFSPropertyOpenLeavesObjectIntact(t *testing.T) {
+	fsys := newTestFS(t)
+	require.NoError(t, afero.WriteFile(fsys, "/obj", []byte("precious"), 0644))
+
+	f, err := fsys.OpenFile("/obj", os.O_RDWR, 0)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	got, err := afero.ReadFile(fsys, "/obj")
+	require.NoError(t, err)
+	assert.Equal(t, "precious", string(got))
+}
