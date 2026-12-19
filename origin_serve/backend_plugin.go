@@ -26,6 +26,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -210,7 +211,10 @@ func (c *pluginChecksummer) GetDigests(relativePath string, wantDigest string) (
 //     socket, leaving the same data path as the httpsv2 backend.  A
 //     delegation is kept on the open file and reused for each later range
 //     until it expires or the storage refuses it; then the origin asks the
-//     plugin for a fresh one, once.
+//     plugin for a fresh one, once.  A delegation may instead list the
+//     chunks a stored object is split into; then each read is a range GET
+//     inside one chunk, and crossing into the next chunk reopens the read
+//     through this same path, so reuse and refresh apply per chunk.
 //
 // A read that can carry a descriptor goes over a connection of its own,
 // closed after the response: Go's HTTP client may return a pooled connection
@@ -282,6 +286,9 @@ func (d *pluginReader) open(f *httpsReadFile) (io.ReadCloser, error) {
 	if err := target.Validate(); err != nil {
 		return nil, fmt.Errorf("storage plugin sent an unusable delegation: %w", err)
 	}
+	if size := target.Size(); size >= 0 && size != f.contentLength {
+		return nil, fmt.Errorf("storage plugin's delegation covers %d bytes of an object that lists as %d", size, f.contentLength)
+	}
 	body, _, err := d.fetchDelegated(f.ctx, &target, f.offset)
 	if err != nil {
 		return nil, err
@@ -302,19 +309,42 @@ func delegationUsable(target *storage_plugin.DelegatedRead, now time.Time) bool 
 // Nothing from the client's request is forwarded: the storage service sees
 // only what the plugin put in the delegation.
 func (d *pluginReader) fetchDelegated(ctx context.Context, target *storage_plugin.DelegatedRead, offset int64) (body io.ReadCloser, retry bool, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.URL, nil)
+	targetURL, targetOffset := target.URL, offset
+	var chunk *storage_plugin.DelegatedChunk
+	var lastChunk bool
+	if len(target.Chunks) > 0 {
+		i, ok := findChunk(target.Chunks, offset)
+		if !ok {
+			if offset == target.Size() {
+				return http.NoBody, false, nil
+			}
+			return nil, false, fmt.Errorf("delegated read at offset %d is past the end of a %d-byte object", offset, target.Size())
+		}
+		chunk = &target.Chunks[i]
+		lastChunk = i == len(target.Chunks)-1
+		targetURL, targetOffset = chunk.URL, chunk.Start+(offset-chunk.Offset)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, false, err
 	}
 	for k, v := range target.Header {
 		req.Header.Set(k, v)
 	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+	if chunk != nil {
+		for k, v := range chunk.Header {
+			req.Header.Set(k, v)
+		}
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", targetOffset, chunk.Start+chunk.Length-1))
+	} else {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", targetOffset))
+	}
 	resp, err := d.delegateClient.Do(req)
 	if err != nil {
 		return nil, false, fmt.Errorf("delegated read failed: %w", err)
 	}
-	if err := checkRangeResponse(resp, offset); err != nil {
+	if err := checkRangeResponse(resp, targetOffset); err != nil {
 		resp.Body.Close()
 		switch resp.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone:
@@ -322,5 +352,62 @@ func (d *pluginReader) fetchDelegated(ctx context.Context, target *storage_plugi
 		}
 		return nil, retry, fmt.Errorf("delegated read: %w", err)
 	}
-	return resp.Body, false, nil
+	if chunk == nil {
+		return resp.Body, false, nil
+	}
+	return &chunkBody{
+		body:      resp.Body,
+		remaining: chunk.Length - (offset - chunk.Offset),
+		last:      lastChunk,
+	}, false, nil
 }
+
+// findChunk returns the index of the chunk holding object byte offset.
+func findChunk(chunks []storage_plugin.DelegatedChunk, offset int64) (int, bool) {
+	i := sort.Search(len(chunks), func(i int) bool { return chunks[i].Offset+chunks[i].Length > offset })
+	return i, i < len(chunks) && chunks[i].Offset <= offset
+}
+
+// errChunkEnd is returned with the last bytes of a chunk that is not the
+// object's last.  httpsReadFile.Read then closes the chunk's body and opens
+// the next read at the new offset, through pluginReader.open, so the next
+// chunk gets the same reuse and refresh rules as the first.
+var errChunkEnd = errors.New("end of delegated chunk")
+
+// chunkBody reads exactly one chunk's remaining bytes from a target's
+// response, ignoring anything the target sends past the chunk's end.
+type chunkBody struct {
+	body      io.ReadCloser
+	remaining int64
+	last      bool
+}
+
+func (c *chunkBody) Read(p []byte) (int, error) {
+	if c.remaining == 0 {
+		return 0, c.endErr()
+	}
+	if int64(len(p)) > c.remaining {
+		p = p[:c.remaining]
+	}
+	n, err := c.body.Read(p)
+	c.remaining -= int64(n)
+	if errors.Is(err, io.EOF) {
+		if c.remaining > 0 {
+			return n, fmt.Errorf("delegated chunk ended %d bytes early: %w", c.remaining, io.ErrUnexpectedEOF)
+		}
+		err = nil
+	}
+	if err == nil && c.remaining == 0 {
+		err = c.endErr()
+	}
+	return n, err
+}
+
+func (c *chunkBody) endErr() error {
+	if c.last {
+		return io.EOF
+	}
+	return errChunkEnd
+}
+
+func (c *chunkBody) Close() error { return c.body.Close() }

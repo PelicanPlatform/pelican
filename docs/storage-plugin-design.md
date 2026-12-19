@@ -98,20 +98,51 @@ Cache-Control: no-store
  "expires": "2026-12-19T15:04:05Z"}
 ```
 
-| Field     | Meaning                                                                                           |
-| --------- | ------------------------------------------------------------------------------------------------- |
-| `url`     | Absolute `https` URL to `GET`. Required.                                                          |
-| `header`  | Headers to send with the `GET`, such as a credential or signature. May not set `Range` or `Host`. |
-| `expires` | Optional. After this time the origin asks the plugin again instead of reusing the delegation.     |
+| Field     | Meaning                                                                                             |
+| --------- | --------------------------------------------------------------------------------------------------- |
+| `url`     | Absolute `https` URL to `GET`. Exactly one of `url` and `chunks` is required.                       |
+| `chunks`  | The pieces the object is stored in (§4.5.1).                                                        |
+| `header`  | Headers to send with every `GET`, such as a credential or signature. May not set `Range` or `Host`. |
+| `expires` | Optional. After this time the origin asks the plugin again instead of reusing the delegation.       |
 
 The origin then `GET`s `url` itself with `header` and its own `Range: bytes=N-`, and streams the response to the client. The target must therefore serve any byte range of the object, answering `206` (or `200` for a range starting at 0).
+
+The body is limited to 1 MiB.
+
+#### 4.5.1 Chunked objects
+
+Storage that keeps an object in pieces (multipart uploads, fixed-size blocks, several objects packed into one blob) answers with `chunks` instead of `url`:
+
+```json
+{"chunks": [
+   {"offset": 0,       "length": 8388608, "url": "https://storage.example/obj/part0"},
+   {"offset": 8388608, "length": 4194304, "url": "https://storage.example/pack7", "start": 1048576,
+    "header": {"X-Pack-Key": "…"}}
+ ],
+ "header": {"X-Api-Key": "…"},
+ "expires": "2026-12-19T15:04:05Z"}
+```
+
+| Field    | Meaning                                                                                                       |
+| -------- | ------------------------------------------------------------------------------------------------------------- |
+| `offset` | Where the chunk begins in the object.                                                                         |
+| `length` | The chunk's size in bytes; positive.                                                                          |
+| `url`    | Absolute `https` URL holding the chunk.                                                                       |
+| `start`  | Optional, default 0. Where the chunk begins in the target.                                                    |
+| `header` | Optional. Headers for this chunk only, added to the delegation's `header` and replacing any of the same name. |
+
+The chunks must cover the object exactly and in order: the first starts at offset 0, each starts where the one before it ends, and the last ends at the object's size as the plugin lists it. The origin checks this before using any of them and fails the read otherwise, so a wrong map is an error rather than wrong bytes.
+
+To read object byte *N* in a chunk, the origin sends `Range: bytes=S-E` to the chunk's `url`, with *S* = `start` + (*N* − `offset`) and *E* = `start` + `length` − 1. It stops after the chunk's last byte even if the target sends more, and fails the read if the target sends fewer. When a read reaches the end of a chunk, the origin opens the next chunk the same way it opens any read, so the reuse and refresh rules below apply to each chunk: a signature that lapses midway through a download is refreshed when the read reaches the next chunk.
+
+Chunks must be plain byte ranges of the object. A compressed or encrypted chunk cannot be mapped onto object offsets; a plugin should stream such an object, or decode it into a pipe and pass that (§4.6).
 
 Rules the origin follows:
 
 - **Reuse.** A delegation is kept on the open file and reused for every later range the client reads through it, until 5 seconds before `expires`. One client download costs one plugin round trip, however many ranges it reads.
 - **Refresh.** If the target answers `401`, `403`, `404` or `410` to a reused delegation, the origin asks the plugin for a fresh one, once. A fresh delegation that fails is an error; there is no loop.
 - **Isolation.** Nothing from the client's request reaches the target: not its token, not the `X-Pelican-*` headers. The target sees only what the plugin put in the delegation.
-- **Transport security.** `url` must be `https`, and the origin refuses redirects to anything else. The origin verifies the target's certificate with the same trust store it uses for its other outbound connections.
+- **Transport security.** Every `url` must be `https`, and the origin refuses redirects to anything else. The origin verifies the target's certificate with the same trust store it uses for its other outbound connections.
 - **Opt-in per request.** A plugin may delegate some objects and stream others, for example objects its storage cannot serve by range. A request without `X-Pelican-Delegate-Accept` must always get the bytes, so a plugin stays testable with plain `curl`.
 
 Writes are not delegated yet (§9).

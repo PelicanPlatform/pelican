@@ -773,28 +773,38 @@ type httpsReadFile struct {
 }
 
 func (f *httpsReadFile) Read(p []byte) (int, error) {
-	if f.local == nil && f.body == nil {
-		var body io.ReadCloser
-		var err error
-		if f.fs.pluginReads != nil {
-			// May set f.local instead of returning a body.
-			body, err = f.fs.pluginReads.open(f)
-		} else {
-			body, err = f.openUpstream()
+	for {
+		if f.local == nil && f.body == nil {
+			var body io.ReadCloser
+			var err error
+			if f.fs.pluginReads != nil {
+				// May set f.local instead of returning a body.
+				body, err = f.fs.pluginReads.open(f)
+			} else {
+				body, err = f.openUpstream()
+			}
+			if err != nil {
+				return 0, err
+			}
+			f.body = body
 		}
-		if err != nil {
-			return 0, err
+		if f.local != nil {
+			n, err := f.local.ReadAt(p, f.offset)
+			f.offset += int64(n)
+			return n, err
 		}
-		f.body = body
-	}
-	if f.local != nil {
-		n, err := f.local.ReadAt(p, f.offset)
+		n, err := f.body.Read(p)
 		f.offset += int64(n)
-		return n, err
+		if !errors.Is(err, errChunkEnd) {
+			return n, err
+		}
+		// A delegated chunk is done; the next read opens the one after it.
+		f.body.Close()
+		f.body = nil
+		if n > 0 {
+			return n, nil
+		}
 	}
-	n, err := f.body.Read(p)
-	f.offset += int64(n)
-	return n, err
 }
 
 // openUpstream opens a GET with a Range header starting at the current

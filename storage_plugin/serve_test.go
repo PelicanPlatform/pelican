@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -158,6 +159,21 @@ func TestDelegatedReadValidate(t *testing.T) {
 		"header CRLF":  {&DelegatedRead{URL: "https://h/p", Header: map[string]string{"X-A": "a\r\nX-B: b"}}, false},
 		"empty header": {&DelegatedRead{URL: "https://h/p", Header: map[string]string{"": "a"}}, false},
 		"nil":          {nil, false},
+		"neither":      {&DelegatedRead{Header: map[string]string{"X-A": "a"}}, false},
+		"both": {&DelegatedRead{URL: "https://h/p",
+			Chunks: []DelegatedChunk{{Offset: 0, Length: 1, URL: "https://h/c"}}}, false},
+		"chunks": {&DelegatedRead{Chunks: []DelegatedChunk{
+			{Offset: 0, Length: 10, URL: "https://h/c0"},
+			{Offset: 10, Length: 5, URL: "https://h/blob", Start: 100, Header: map[string]string{"X-A": "b"}},
+		}}, true},
+		"chunk not at zero": {&DelegatedRead{Chunks: []DelegatedChunk{{Offset: 1, Length: 1, URL: "https://h/c"}}}, false},
+		"chunk gap":         {&DelegatedRead{Chunks: []DelegatedChunk{{Offset: 0, Length: 2, URL: "https://h/a"}, {Offset: 3, Length: 1, URL: "https://h/b"}}}, false},
+		"chunk overlap":     {&DelegatedRead{Chunks: []DelegatedChunk{{Offset: 0, Length: 2, URL: "https://h/a"}, {Offset: 1, Length: 1, URL: "https://h/b"}}}, false},
+		"empty chunk":       {&DelegatedRead{Chunks: []DelegatedChunk{{Offset: 0, Length: 0, URL: "https://h/a"}}}, false},
+		"negative start":    {&DelegatedRead{Chunks: []DelegatedChunk{{Offset: 0, Length: 1, URL: "https://h/a", Start: -1}}}, false},
+		"chunk overflow":    {&DelegatedRead{Chunks: []DelegatedChunk{{Offset: 0, Length: 1, URL: "https://h/a", Start: math.MaxInt64}}}, false},
+		"plain http chunk":  {&DelegatedRead{Chunks: []DelegatedChunk{{Offset: 0, Length: 1, URL: "http://h/a"}}}, false},
+		"chunk sets range":  {&DelegatedRead{Chunks: []DelegatedChunk{{Offset: 0, Length: 1, URL: "https://h/a", Header: map[string]string{"Range": "x"}}}}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := tc.d.Validate()
