@@ -39,9 +39,11 @@ import (
 // an object's.  The label values are typed, so a call site cannot pass a
 // value the metric does not document.
 //
-// pstore (an origin's data store) shares the storage layer but runs none of
-// these transfers; it suppresses the one metric the storage layer itself
-// counts, the write fence's (see StorageManager.SuppressCacheMetrics).
+// A store that is not a cache's suppresses them all (see
+// StorageManager.SuppressCacheMetrics): pstore (an origin's data store),
+// which shares the storage layer but runs none of these transfers, and a
+// SourcedCache (an origin's cache of its backend), whose fetchers fill from
+// the origin's own storage rather than from the federation.
 
 // fillOutcome is how a background fill ended: the "outcome" label of
 // cacheFillsEndedTotal.

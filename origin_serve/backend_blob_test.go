@@ -19,8 +19,12 @@
 package origin_serve
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 
@@ -28,6 +32,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"gocloud.dev/blob"
 	"gocloud.dev/blob/memblob"
+
+	"github.com/pelicanplatform/pelican/local_cache"
 )
 
 // ---------------------------------------------------------------------------
@@ -811,4 +817,78 @@ func TestBlobWriteFile_WithContentLengthHint(t *testing.T) {
 	data, err := io.ReadAll(rf)
 	require.NoError(t, err)
 	assert.Equal(t, "hinted write", string(data))
+}
+
+// ---------------------------------------------------------------------------
+// ReadVersionRange
+// ---------------------------------------------------------------------------
+
+// The S3 read is conditional on the version, and checks the version it was
+// sent in case the service does not evaluate the condition.
+func TestBlobReadVersionRange_S3(t *testing.T) {
+	const content = "0123456789"
+	for _, tc := range []struct {
+		name            string
+		honorsCondition bool
+		sendsETag       bool
+		current         string
+		wantErr         error
+	}{
+		{"current version", true, true, `"e-1"`, nil},
+		{"replaced version", true, true, `"e-2"`, local_cache.ErrSourceVersionChanged},
+		// Only the If-Match can catch this one.
+		{"replaced version, no ETag in the response", true, false, `"e-2"`, local_cache.ErrSourceVersionChanged},
+		{"replaced version, condition ignored", false, true, `"e-2"`, local_cache.ErrSourceVersionChanged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if match := r.Header.Get("If-Match"); tc.honorsCondition && match != "" && match != tc.current {
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusPreconditionFailed)
+					fmt.Fprint(w, `<Error><Code>PreconditionFailed</Code></Error>`)
+					return
+				}
+				if tc.sendsETag {
+					w.Header().Set("ETag", tc.current)
+				}
+				assert.Equal(t, "bytes=2-5", r.Header.Get("Range"))
+				w.Header().Set("Content-Range", "bytes 2-5/10")
+				w.Header().Set("Content-Length", "4")
+				w.WriteHeader(http.StatusPartialContent)
+				fmt.Fprint(w, content[2:6])
+			}))
+			defer server.Close()
+			backend, err := newBlobBackend(BlobBackendOptions{
+				ServiceURL: server.URL, Region: "us-east-1", Bucket: "bucket", AccessKey: "key", SecretKey: "secret",
+			})
+			require.NoError(t, err)
+
+			var got bytes.Buffer
+			err = backend.fs.ReadVersionRange(t.Context(), "/obj", &got, 2, 5, `"e-1"`)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				assert.Empty(t, got.Bytes(), "nothing of another version is delivered")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "2345", got.String())
+		})
+	}
+}
+
+// Other providers' reads are checked against the object's attributes.
+func TestBlobReadVersionRange_Attributes(t *testing.T) {
+	fs, bucket := newMemBlobFS(t)
+	require.NoError(t, bucket.WriteAll(t.Context(), "obj", []byte("0123456789"), nil))
+	attrs, err := bucket.Attributes(t.Context(), "obj")
+	require.NoError(t, err)
+
+	var got bytes.Buffer
+	require.NoError(t, fs.ReadVersionRange(t.Context(), "/obj", &got, 2, 5, attrs.ETag))
+	assert.Equal(t, "2345", got.String())
+
+	got.Reset()
+	require.ErrorIs(t, fs.ReadVersionRange(t.Context(), "/obj", &got, 2, 5, `"another"`), local_cache.ErrSourceVersionChanged)
+	assert.Empty(t, got.Bytes())
+	require.ErrorIs(t, fs.ReadVersionRange(t.Context(), "/gone", &got, 2, 5, attrs.ETag), local_cache.ErrSourceVersionChanged)
 }

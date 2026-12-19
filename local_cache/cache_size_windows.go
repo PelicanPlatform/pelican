@@ -9,17 +9,23 @@ import (
 	"github.com/pelicanplatform/pelican/param"
 )
 
-func getCacheSize(_ string, _ *CacheDB, _ StorageID) (cacheSize uint64, err error) {
+func getCacheSize(cacheDir string, db *CacheDB, storageID StorageID) (cacheSize uint64, err error) {
 	sizeStr := param.LocalCache_Size.GetString()
 	if sizeStr == "" || sizeStr == "0" {
-		log.Warningln("Cache size is unset and Pelican is unable to determine filesystem size; using 10GB as the default")
-		sizeStr = "10GB"
+		return filesystemCacheSize(cacheDir, db, storageID)
 	}
-	var signedCacheSize int64
-	signedCacheSize, err = units.ParseStrictBytes(sizeStr)
+	signedCacheSize, err := units.ParseStrictBytes(sizeStr)
 	if err != nil {
-		return
+		return 0, err
 	}
-	cacheSize = uint64(signedCacheSize)
-	return
+	return uint64(signedCacheSize), nil
+}
+
+// filesystemCacheSize sizes a cache directory to its filesystem, whatever
+// LocalCache.Size says.  Pelican cannot determine a filesystem's size on
+// Windows, so it uses 10GB.
+func filesystemCacheSize(_ string, _ *CacheDB, _ StorageID) (uint64, error) {
+	log.Warningln("Cache size is unset and Pelican is unable to determine filesystem size; using 10GB as the default")
+	size, err := units.ParseStrictBytes("10GB")
+	return uint64(size), err
 }

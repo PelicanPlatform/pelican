@@ -271,3 +271,35 @@ func TestParseCacheControl_UnknownDirectives(t *testing.T) {
 		assert.False(t, cd.NoStore())
 	})
 }
+
+// A record's Cache-Control must come back as it was stored -- max-age=0
+// ("revalidate on every use") included, which is not the same as no
+// max-age at all.
+func TestCacheMetadataCacheControlRoundTrip(t *testing.T) {
+	for _, header := range []string{
+		"no-store",
+		"private, must-revalidate",
+		"max-age=60",
+		"max-age=0",
+		"s-maxage=0",
+		"max-age=0, must-revalidate",
+		"no-cache, max-age=300",
+	} {
+		t.Run(header, func(t *testing.T) {
+			var meta CacheMetadata
+			meta.SetCacheControl(header)
+			assert.Equal(t, ParseCacheControl(header), meta.GetCacheDirectives())
+		})
+	}
+
+	var meta CacheMetadata
+	meta.SetCacheControl("max-age=0")
+	assert.Equal(t, "max-age=0", meta.GetCacheControlHeader())
+	freshness, ok := meta.GetCacheDirectives().Freshness()
+	assert.True(t, ok, "max-age=0 is a freshness directive")
+	assert.Zero(t, freshness)
+
+	// Nor does it take the default policy's expiry.
+	meta.LastValidated = time.Now()
+	assert.Equal(t, meta.LastValidated, meta.ComputeExpires())
+}
