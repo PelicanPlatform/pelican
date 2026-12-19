@@ -46,6 +46,7 @@ const (
 	DefaultPinLifetime        = 24 * time.Hour
 	DefaultMaxPinLifetime     = 7 * 24 * time.Hour
 	DefaultMaxFilesPerRequest = 10000
+	DefaultMaxRecallWait      = 6 * time.Hour
 )
 
 // Settings are an export's archive limits; see server_utils.OriginExportArchive.
@@ -57,7 +58,18 @@ type Settings struct {
 	MaxPinnedBytesPerIdentity   uint64
 	MaxPinnedObjectsPerIdentity int64
 	MaxPinnedBytes              uint64
+	MaxRecallWait               time.Duration
+	DisableRecallOnRead         bool
 	Hints                       map[string]string
+}
+
+// pinLifetime is the lifetime a pin gets when the request asks for this one,
+// zero meaning it did not say.
+func (s Settings) pinLifetime(asked time.Duration) time.Duration {
+	if asked == 0 {
+		asked = s.DefaultPinLifetime
+	}
+	return min(asked, s.MaxPinLifetime)
 }
 
 // SettingsFromConfig fills in the defaults for an export's Archive block.
@@ -69,6 +81,8 @@ func SettingsFromConfig(cfg *server_utils.OriginExportArchive) Settings {
 		MaxPinnedBytesPerIdentity:   uint64(cfg.MaxPinnedBytesPerIdentity),
 		MaxPinnedObjectsPerIdentity: cfg.MaxPinnedObjectsPerIdentity,
 		MaxPinnedBytes:              uint64(cfg.MaxPinnedBytes),
+		MaxRecallWait:               cfg.MaxRecallWait,
+		DisableRecallOnRead:         cfg.DisableRecallOnRead,
 		Hints:                       cfg.Hints,
 	}
 	if s.DefaultPinLifetime <= 0 {
@@ -82,6 +96,9 @@ func SettingsFromConfig(cfg *server_utils.OriginExportArchive) Settings {
 	}
 	if s.MaxFilesPerRequest <= 0 {
 		s.MaxFilesPerRequest = DefaultMaxFilesPerRequest
+	}
+	if s.MaxRecallWait <= 0 {
+		s.MaxRecallWait = DefaultMaxRecallWait
 	}
 	return s
 }
@@ -152,6 +169,8 @@ const (
 // about with a specific status.
 type RequestError struct {
 	Status int
+	// Type is the problem type, if the error has one of its own.
+	Type   string
 	Title  string
 	Detail string
 }
@@ -161,6 +180,11 @@ func (e *RequestError) Error() string {
 		return e.Title
 	}
 	return e.Title + ": " + e.Detail
+}
+
+// Problem is the error as a problem document.
+func (e *RequestError) Problem() archive.Problem {
+	return archive.Problem{Type: e.Type, Title: e.Title, Status: e.Status, Detail: e.Detail}
 }
 
 func badRequest(format string, args ...any) error {
@@ -195,6 +219,8 @@ type Engine struct {
 	// infoSlots bounds the lookups all archive info requests make at once,
 	// since anyone who may read can make them.
 	infoSlots chan struct{}
+
+	watchers watchers
 }
 
 // backoff spaces out tries of something that is failing.
@@ -240,22 +266,6 @@ func NewEngine(db *gorm.DB, exports []*Export, cfg Config) *Engine {
 
 		infoSlots: make(chan struct{}, 2*statConcurrency),
 	}
-}
-
-// update changes the database in one transaction, with the engine's lock held.
-// fn names in touched the requests whose files it changes, and update marks
-// finished any of them with nothing left to do.  Every change to a file's
-// state goes through here.
-func (e *Engine) update(now time.Time, fn func(tx *gorm.DB, touched map[string]bool) error) error {
-	touched := map[string]bool{}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.db.Transaction(func(tx *gorm.DB) error {
-		if err := fn(tx, touched); err != nil {
-			return err
-		}
-		return completeRequests(tx, keys(touched), now)
-	})
 }
 
 func (e *Engine) now() time.Time { return e.cfg.Now().UTC() }
@@ -355,6 +365,11 @@ func (e *Engine) maxFiles() int {
 // Submit creates a stage request for userID.  The caller has already checked
 // that userID may stage every path.
 func (e *Engine) Submit(ctx context.Context, userID string, files []SubmitFile) (*Submitted, error) {
+	return e.submit(ctx, userID, files, false)
+}
+
+// submit is Submit; onRead marks a request that a read of its one file made.
+func (e *Engine) submit(ctx context.Context, userID string, files []SubmitFile, onRead bool) (*Submitted, error) {
 	if len(files) == 0 {
 		return nil, badRequest("a stage request needs at least one file")
 	}
@@ -411,17 +426,10 @@ func (e *Engine) Submit(ctx context.Context, userID string, files []SubmitFile) 
 		}
 		row.Hints = string(encoded)
 
-		lifetime := f.PinLifetime
-		if lifetime < 0 {
+		if f.PinLifetime < 0 {
 			return nil, badRequest("the pin lifetime of %q is negative", f.Path)
 		}
-		if lifetime == 0 {
-			lifetime = ex.Settings.DefaultPinLifetime
-		}
-		if lifetime > ex.Settings.MaxPinLifetime {
-			lifetime = ex.Settings.MaxPinLifetime
-		}
-		row.PinLifetimeSeconds = int64(math.Ceil(lifetime.Seconds()))
+		row.PinLifetimeSeconds = int64(math.Ceil(ex.Settings.pinLifetime(f.PinLifetime).Seconds()))
 
 		eg.Go(func() error {
 			info, err := ex.Backend.Stat(egCtx, rel)
@@ -463,6 +471,7 @@ func (e *Engine) Submit(ctx context.Context, userID string, files []SubmitFile) 
 		CreatedAt:     now,
 		ManageCapHash: archive.HashCapability(manage),
 		StatusCapHash: archive.HashCapability(status),
+		OnRead:        onRead,
 	}
 	for i := range rows {
 		rows[i].RequestID = req.ID
@@ -1347,31 +1356,11 @@ func (e *Engine) Lookup(id string) (*Request, error) {
 
 // Status reports a request in Tape REST's shape.
 func (e *Engine) Status(id string) (*archive.StageStatus, error) {
-	r, err := findRequest(e.db, id)
+	p, err := e.progress(id, -1)
 	if err != nil {
 		return nil, err
 	}
-	var files []stageFile
-	if err := e.db.Where("request_id = ?", id).Order("ordinal").Find(&files).Error; err != nil {
-		return nil, err
-	}
-	st := &archive.StageStatus{
-		ID:          r.ID,
-		CreatedAt:   r.CreatedAt.Unix(),
-		StartedAt:   unixPtr(r.StartedAt),
-		CompletedAt: unixPtr(r.CompletedAt),
-		Files:       make([]archive.StageFileStatus, len(files)),
-	}
-	for i, f := range files {
-		st.Files[i] = archive.StageFileStatus{
-			Path:       f.Path,
-			State:      f.State,
-			Error:      f.Error,
-			StartedAt:  unixPtr(f.StartedAt),
-			FinishedAt: unixPtr(f.FinishedAt),
-		}
-	}
-	return st, nil
+	return &p.Status, nil
 }
 
 // Cancel cancels the named files of a request.  Files already in a final
