@@ -468,13 +468,14 @@ New tables in the server database, through a goose migration:
 
 ```
 users (existing)
-  └──< archive_stage_requests   (id uuid, user_id FK, export, created_at, started_at, completed_at,
-  │                              manage_cap_hash, status_cap_hash, hints json, seq)
-  │        └──< archive_stage_files  (request_id FK, path, size, state, error, seq,
+  └──< archive_stage_requests   (id uuid, user_id FK, created_at, started_at, completed_at,
+  │                              manage_cap_hash, status_cap_hash, seq)
+  │        └──< archive_stage_files  (request_id FK, path, ordinal, export, size, pin_lifetime,
+  │                                   hints json, state, error, admitted, needs_recall, seq,
   │                                   started_at, finished_at, pin_expires_at, released_at)
-  │                                   UNIQUE(request_id, path)
-archive_recalls                 (export, path, state, backend_batch_ref, attempts,
-                                 submitted_at, completed_at, error)   PK(export, path)
+  │                                   PK(request_id, path)
+archive_recalls                 (export, path, state, batch_ref, attempts,
+                                 queued_at, submitted_at)   PK(export, path)
 archive_flushes                 (export, path, etag, hints json, state, attempts, last_error)   -- origin-buffered only
 ```
 

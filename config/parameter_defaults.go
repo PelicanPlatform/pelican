@@ -520,6 +520,10 @@ func SetParameterDefaults(v *viper.Viper, isRoot bool, isOSDF bool) {
 		val = strings.ReplaceAll(val, "${ConfigBase}", v.GetString(param.ConfigBase.GetName()))
 		v.SetDefault(param.OIDC_ClientSecretFile.GetName(), val)
 	}
+	// Origin.ArchiveBatchWindow
+	v.SetDefault(param.Origin_ArchiveBatchWindow.GetName(), "30s")
+	// Origin.ArchiveRequestRetention
+	v.SetDefault(param.Origin_ArchiveRequestRetention.GetName(), "168h")
 	// Origin.ConcurrencyDegradedThreshold
 	v.SetDefault(param.Origin_ConcurrencyDegradedThreshold.GetName(), 90)
 	// Origin.DefaultChecksumTypes

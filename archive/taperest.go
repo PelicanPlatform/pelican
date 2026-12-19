@@ -1,0 +1,173 @@
+/***************************************************************
+ *
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you
+ * may not use this file except in compliance with the License.  You may
+ * obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ ***************************************************************/
+
+package archive
+
+import (
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strconv"
+	"time"
+)
+
+// The WLCG Tape REST API, version 1, as Pelican serves it.  These are the
+// wire shapes only; field names follow the specification, so the tape-specific
+// ones (diskLifetime, DISK, TAPE) stay confined to this file and to
+// Locality.TapeREST.
+
+// TapeRESTDiscoveryPath is where a server publishes its Tape REST endpoints.
+const TapeRESTDiscoveryPath = "/.well-known/wlcg-tape-rest-api"
+
+// FileState is the state of one file in a stage request.
+type FileState string
+
+const (
+	StateSubmitted FileState = "SUBMITTED"
+	StateStarted   FileState = "STARTED"
+	StateCompleted FileState = "COMPLETED"
+	StateFailed    FileState = "FAILED"
+	StateCancelled FileState = "CANCELLED"
+)
+
+// Terminal reports whether a file in this state will change no further.
+func (s FileState) Terminal() bool {
+	switch s {
+	case StateCompleted, StateFailed, StateCancelled:
+		return true
+	}
+	return false
+}
+
+// TapeRESTDiscovery is the document at TapeRESTDiscoveryPath.
+type TapeRESTDiscovery struct {
+	Sitename    string                      `json:"sitename"`
+	Description string                      `json:"description,omitempty"`
+	Endpoints   []TapeRESTDiscoveryEndpoint `json:"endpoints"`
+}
+
+// TapeRESTDiscoveryEndpoint is one API version a server offers.
+type TapeRESTDiscoveryEndpoint struct {
+	URI      string         `json:"uri"`
+	Version  string         `json:"version"`
+	Metadata map[string]any `json:"metadata,omitempty"`
+}
+
+// StageRequest is the body of POST stage.
+type StageRequest struct {
+	Files []StageRequestFile `json:"files"`
+}
+
+// StageRequestFile is one file of a stage request.
+type StageRequestFile struct {
+	Path string `json:"path"`
+	// DiskLifetime is an ISO 8601 duration: how long the online copy is
+	// needed.  Pelican calls this the pin lifetime.
+	DiskLifetime string `json:"diskLifetime,omitempty"`
+	// TargetedMetadata is keyed by site name; an endpoint uses only its own
+	// entry.
+	TargetedMetadata map[string]json.RawMessage `json:"targetedMetadata,omitempty"`
+}
+
+// StageResponse is the body of a 201 answer to POST stage.
+type StageResponse struct {
+	RequestID string `json:"requestId"`
+	// Capability is Pelican's addition: a secret that by itself authorizes
+	// managing the request.  See NewManageCapability.
+	Capability string `json:"capability,omitempty"`
+}
+
+// StageStatus is the body of GET stage/{id}.  Times are seconds since the
+// epoch.
+type StageStatus struct {
+	ID          string            `json:"id"`
+	CreatedAt   int64             `json:"createdAt"`
+	StartedAt   *int64            `json:"startedAt,omitempty"`
+	CompletedAt *int64            `json:"completedAt,omitempty"`
+	Files       []StageFileStatus `json:"files"`
+}
+
+// StageFileStatus is one file of a StageStatus.  Pelican always reports
+// State, never the specification's alternative onDisk, because State also
+// reports failure and cancellation.
+type StageFileStatus struct {
+	Path       string    `json:"path"`
+	State      FileState `json:"state"`
+	Error      string    `json:"error,omitempty"`
+	StartedAt  *int64    `json:"startedAt,omitempty"`
+	FinishedAt *int64    `json:"finishedAt,omitempty"`
+}
+
+// PathsRequest is the body of POST stage/{id}/cancel, POST release/{id} and
+// POST archiveinfo.
+type PathsRequest struct {
+	Paths []string `json:"paths"`
+}
+
+// ArchiveInfoEntry is one element of the answer to POST archiveinfo.  Locality
+// is in Tape REST's vocabulary; see Locality.TapeREST.
+type ArchiveInfoEntry struct {
+	Path     string `json:"path"`
+	Locality string `json:"locality,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+// Problem is an RFC 7807 (RFC 9457) problem document, which Tape REST uses
+// for errors and Pelican uses for archive errors generally.
+type Problem struct {
+	Type   string `json:"type,omitempty"`
+	Title  string `json:"title"`
+	Status int    `json:"status"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// ProblemContentType is the media type of a Problem.
+const ProblemContentType = "application/problem+json"
+
+var iso8601Duration = regexp.MustCompile(`^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$`)
+
+// ParseISO8601Duration parses the subset of ISO 8601 durations that names an
+// exact length of time: weeks, days, hours, minutes and seconds, such as
+// "P1D", "PT12H" or "P1DT30M".  Years and months are refused, since they have
+// no fixed length.
+func ParseISO8601Duration(s string) (time.Duration, error) {
+	m := iso8601Duration.FindStringSubmatch(s)
+	if m == nil || s == "P" || s == "PT" || (len(s) > 0 && s[len(s)-1] == 'T') {
+		return 0, fmt.Errorf("invalid ISO 8601 duration %q", s)
+	}
+	var d time.Duration
+	units := []time.Duration{7 * 24 * time.Hour, 24 * time.Hour, time.Hour, time.Minute}
+	for i, unit := range units {
+		if m[i+1] == "" {
+			continue
+		}
+		n, err := strconv.ParseInt(m[i+1], 10, 64)
+		if err != nil || n > int64(1<<62)/int64(unit) {
+			return 0, fmt.Errorf("invalid ISO 8601 duration %q", s)
+		}
+		d += time.Duration(n) * unit
+	}
+	if m[5] != "" {
+		secs, err := strconv.ParseFloat(m[5], 64)
+		if err != nil || secs > float64(1<<62)/float64(time.Second) {
+			return 0, fmt.Errorf("invalid ISO 8601 duration %q", s)
+		}
+		d += time.Duration(secs * float64(time.Second))
+	}
+	return d, nil
+}

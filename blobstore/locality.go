@@ -40,12 +40,36 @@ func AttributesLocality(attrs *blob.Attributes) archive.Locality {
 	if !attrs.As(&head) {
 		return archive.Locality{}
 	}
+	head.ContentLength = &attrs.Size
+	return HeadLocality(&head)
+}
+
+// HeadLocality reports where an object's data is, from S3's answer to a
+// HeadObject.
+func HeadLocality(head *s3.HeadObjectOutput) archive.Locality {
+	if head == nil {
+		return archive.Locality{}
+	}
+	var size int64
+	if head.ContentLength != nil {
+		size = *head.ContentLength
+	}
 	return s3Locality(s3Object{
 		storageClass:  string(head.StorageClass),
 		archiveStatus: head.ArchiveStatus,
 		restore:       deref(head.Restore),
-		size:          attrs.Size,
+		size:          size,
 	})
+}
+
+// RestoreInProgress reports whether S3 is restoring an object, from its
+// answer to a HeadObject.
+func RestoreInProgress(head *s3.HeadObjectOutput) bool {
+	if head == nil {
+		return false
+	}
+	m := restoreOngoingRe.FindStringSubmatch(deref(head.Restore))
+	return m != nil && m[1] == "true"
 }
 
 // ReaderLocality reports where an object's data is, given that a reader for it
