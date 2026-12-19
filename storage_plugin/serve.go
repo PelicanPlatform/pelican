@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -108,6 +109,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
+		}
+		// Without a type, http.ServeContent reads the start of the file to
+		// guess one and then seeks back, which for most plugins means
+		// opening the object twice.  The origin does not use the plugin's
+		// type: it makes its own guess for clients.
+		if w.Header().Get("Content-Type") == "" && mime.TypeByExtension(path.Ext(name)) == "" {
+			w.Header().Set("Content-Type", "application/octet-stream")
 		}
 	}
 	h.dav.ServeHTTP(w, r)

@@ -154,11 +154,20 @@ func TestPluginFDRangeGet(t *testing.T) {
 		"pipe":         pipeOf(fdContent, -1, -1),
 	} {
 		t.Run(name, func(t *testing.T) {
-			b, _ := newFDBackend(t, readFD)
+			b, plugin := newFDBackend(t, readFD)
 			handler := &webdav.Handler{FileSystem: b.FileSystem(), LockSystem: webdav.NewMemLS()}
+
+			// "/obj" has no extension, so ServeContent sniffs its start
+			// and seeks back; that must not run the plugin's stream again.
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/obj", nil))
+			assert.Equal(t, http.StatusOK, rec.Code)
+			assert.Equal(t, fdContent, rec.Body.String())
+			assert.EqualValues(t, 1, plugin.calls.Load(), "one full GET is one ReadFD")
+
 			req := httptest.NewRequest(http.MethodGet, "/obj", nil)
 			req.Header.Set("Range", "bytes=6-13")
-			rec := httptest.NewRecorder()
+			rec = httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
 			assert.Equal(t, http.StatusPartialContent, rec.Code)
 			assert.Equal(t, fdContent[6:14], rec.Body.String())

@@ -35,6 +35,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/webdav"
 
+	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/storage_plugin"
 )
 
@@ -57,6 +58,7 @@ type chunkedStorage struct {
 	mu        sync.Mutex
 	signature string
 	requests  []string
+	leaked    []string
 }
 
 func newChunkedStorage() *chunkedStorage {
@@ -74,6 +76,7 @@ func (s *chunkedStorage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	sig := s.signature
 	s.requests = append(s.requests, r.URL.Path+" "+r.Header.Get("Range"))
+	s.leaked = append(s.leaked, leakedHeaders(r.Header)...)
 	s.mu.Unlock()
 	content, ok := s.objects[r.URL.Path]
 	switch {
@@ -159,7 +162,8 @@ func newChunkedBackend(t *testing.T, chunks func(storageURL string) []storage_pl
 
 func TestPluginBackendChunkedDelegation(t *testing.T) {
 	b, plugin, storage := newChunkedBackend(t, nil)
-	f, err := b.FileSystem().OpenFile(context.Background(), "/obj", os.O_RDONLY, 0)
+	ctx := server_utils.WithPelicanHeaders(context.Background(), &server_utils.PelicanHeaders{JobId: "job-7", Timeout: "30s"})
+	f, err := b.FileSystem().OpenFile(ctx, "/obj", os.O_RDONLY, 0)
 	require.NoError(t, err)
 	defer f.Close()
 
@@ -186,6 +190,9 @@ func TestPluginBackendChunkedDelegation(t *testing.T) {
 	assert.Empty(t, storage.takeRequests(), "a read at the end of the object fetches nothing")
 
 	assert.EqualValues(t, 1, plugin.calls.Load(), "one chunk map serves every range of the open file")
+	storage.mu.Lock()
+	defer storage.mu.Unlock()
+	assert.Empty(t, storage.leaked, "nothing from the client's request reaches the storage")
 }
 
 // TestPluginBackendChunkedRefreshAtBoundary checks that a chunk map refused

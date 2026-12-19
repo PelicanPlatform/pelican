@@ -44,7 +44,7 @@ func startTestPluginBinary(t *testing.T, dir string) *pluginSupervisor {
 	// inherits the test's environment, as a real plugin inherits the
 	// origin's.
 	t.Setenv("ORIGIN_SERVE_TEST_STORAGE_PLUGIN_DIR", dir)
-	sup, err := startPluginSupervisor(context.Background(), []string{os.Args[0], "-test.run=^$"})
+	sup, err := startPluginSupervisor(context.Background(), []string{os.Args[0], "-test.run=^$"}, nil)
 	require.NoError(t, err)
 	t.Cleanup(sup.Stop)
 	return sup
@@ -79,6 +79,40 @@ func TestPluginSupervisorRunsAndRestartsPlugin(t *testing.T) {
 	assert.Equal(t, "survives a restart", readAt(t, b.FileSystem(), "/kept.txt", 0))
 }
 
+// TestPluginSupervisorRunsAsUser starts the plugin as an explicit user.  A
+// test cannot switch users without root, so it names its own: that still
+// runs the code that hands the socket to the user and sets the plugin's
+// credentials, which a root origin that drops privileges relies on.
+func TestPluginSupervisorRunsAsUser(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ORIGIN_SERVE_TEST_STORAGE_PLUGIN_DIR", dir)
+	me := &pluginUser{uid: os.Getuid(), gid: os.Getgid()}
+	sup, err := startPluginSupervisor(context.Background(), []string{os.Args[0], "-test.run=^$"}, me)
+	require.NoError(t, err)
+	t.Cleanup(sup.Stop)
+
+	for _, p := range []string{filepath.Dir(sup.SocketPath()), sup.SocketPath()} {
+		info, err := os.Lstat(p)
+		require.NoError(t, err)
+		st := info.Sys().(*syscall.Stat_t)
+		assert.EqualValues(t, me.uid, st.Uid, p)
+		assert.EqualValues(t, me.gid, st.Gid, p)
+	}
+	b := newPluginBackend(pluginBackendOptions{SocketPath: sup.SocketPath(), StoragePrefix: "/", Supervisor: sup})
+	require.Eventually(t, func() bool { return b.CheckAvailability() == nil }, 30*time.Second, 50*time.Millisecond)
+	writeMemFile(t, b.FileSystem(), "/x", "served")
+	assert.Equal(t, "served", readAt(t, b.FileSystem(), "/x", 0))
+}
+
+func TestPluginRunAsOnlyWhenDroppingPrivileges(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("checks the unprivileged case")
+	}
+	u, err := pluginRunAs()
+	require.NoError(t, err)
+	assert.Nil(t, u, "an origin that is not root keeps its user, and so does its plugin")
+}
+
 func TestPluginSupervisorStopCleansUp(t *testing.T) {
 	sup := startTestPluginBinary(t, t.TempDir())
 	require.Eventually(t, func() bool { return sup.ready() == nil }, 30*time.Second, 50*time.Millisecond)
@@ -94,7 +128,7 @@ func TestPluginSupervisorStopCleansUp(t *testing.T) {
 }
 
 func TestPluginSupervisorReportsFailedStart(t *testing.T) {
-	sup, err := startPluginSupervisor(context.Background(), []string{filepath.Join(t.TempDir(), "no-such-plugin")})
+	sup, err := startPluginSupervisor(context.Background(), []string{filepath.Join(t.TempDir(), "no-such-plugin")}, nil)
 	require.NoError(t, err)
 	t.Cleanup(sup.Stop)
 

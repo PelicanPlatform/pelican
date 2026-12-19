@@ -143,6 +143,8 @@ Rules the origin follows:
 - **Refresh.** If the target answers `401`, `403`, `404` or `410` to a reused delegation, the origin asks the plugin for a fresh one, once. A fresh delegation that fails is an error; there is no loop.
 - **Isolation.** Nothing from the client's request reaches the target: not its token, not the `X-Pelican-*` headers. The target sees only what the plugin put in the delegation.
 - **Transport security.** Every `url` must be `https`, and the origin refuses redirects to anything else. The origin verifies the target's certificate with the same trust store it uses for its other outbound connections.
+- **Redirects.** The origin follows a target's redirects. On a redirect to a different host it sends only its own `Range`, not the delegation's `header`: those headers are credentials for the host the plugin named, and a storage service that redirects to a CDN or a presigned URL must not pass them on.
+- **Checked answers.** A `206` must carry a `Content-Range` starting at the requested offset and, for a single `url`, giving the object's size; a `200` must be exactly the object's size. Some storage services answer an error with a `200` and a short text body, which would otherwise be served as the object's first bytes.
 - **Opt-in per request.** A plugin may delegate some objects and stream others, for example objects its storage cannot serve by range. A request without `X-Pelican-Delegate-Accept` must always get the bytes, so a plugin stays testable with plain `curl`.
 
 Writes are not delegated yet (§9).
@@ -174,6 +176,7 @@ Rules both sides follow:
 - **The plugin keeps its copy until the origin hangs up.** The origin closes the connection as soon as it has taken the descriptor. If the plugin closed its copy sooner, the descriptor's only reference could be in flight, and macOS's collector for in-flight Unix sockets has been seen to discard a passed socket's buffered data in that window. `storage_plugin` handles this; a plugin in another language should do the same.
 - **Close-on-exec.** The origin marks a received descriptor close-on-exec. On Linux this is atomic with receipt; macOS has no such flag, so there is a brief window in which a process the origin starts on another thread could inherit it.
 - **Cancellation.** The origin reads a pipe or socket without blocking, so a client that goes away interrupts the read.
+- **Early close.** The origin closes a passed pipe or socket as soon as it no longer needs it, which may be before the end: the client went away, or moved to another offset. A plugin writing into it must expect `EPIPE`, and a plugin not written in Go must ignore `SIGPIPE`.
 
 In Go, implementing `storage_plugin.FDReader` is enough; `ReadFD` is called with the object's name and the read's starting offset.
 
@@ -189,13 +192,15 @@ Because the origin's copy of the socket stays open across plugin restarts:
 - no restart ever finds a stale socket file in its way;
 - the plugin cannot get the socket's location or permissions wrong.
 
+An origin started as root with `Server.DropPrivileges` starts its plugin before it gives up root. So that the first plugin and every restart run alike, and the origin can still reach the socket once it is unprivileged, the plugin always runs as `Server.UnprivilegedUser`, and that user owns the socket and its directory.
+
 ### 5.2 Restarts
 
 A plugin that exits is restarted after a delay that starts at 1 second and doubles with each quick exit, up to 30 seconds; a run that lasts a minute resets it. While no plugin process is running, the origin answers requests with `503` and the reason (for example, the last exit status) instead of letting them wait.
 
 ### 5.3 Shutdown
 
-When the origin shuts down it sends the plugin `SIGTERM` and kills it 10 seconds later if it has not exited. An origin that crashes cannot do that, so a plugin must also exit when its parent goes away; `storage_plugin.Serve` does this by watching its parent process ID.
+When the origin shuts down it sends the plugin `SIGTERM` and kills it 10 seconds later if it has not exited; the origin does not exit until the plugin has, and its socket is removed. An origin that crashes cannot do that, so a plugin must also exit when its parent goes away. On Linux the kernel sends the plugin `SIGTERM` when the origin dies; elsewhere, `storage_plugin.Serve` watches its parent process ID.
 
 ### 5.4 Logs
 
@@ -302,4 +307,5 @@ Supporting only regular files was also considered. It would be simpler, since a 
 ## 10. Changes outside the plugin backend
 
 - The `httpsv2` backend's read path now treats a `200` answer to a `Range: bytes=N-` request with `N > 0` as an error. It used to accept it, and served the object from its start at the wrong offset.
+- The read path shared by `httpsv2` and plugins keeps the first 512 bytes of a read that starts at offset 0, and a seek moves the stream only when the next read needs it. `http.ServeContent` reads those bytes to guess a content type, seeks to the end to learn the size, and seeks back; each of those used to open a new upstream request, and now none does. For a pipe a plugin passed, it used to run the plugin's producer twice.
 - The `httpsv2` backend probes its upstream with `OPTIONS` on every request. The plugin backend probes until it gets an answer and then keeps the result; the `httpsv2` behavior is unchanged here.

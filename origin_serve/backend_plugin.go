@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -111,12 +112,25 @@ func newPluginBackend(opts pluginBackendOptions) *pluginBackend {
 	return &pluginBackend{fs: fs, supervisor: opts.Supervisor}
 }
 
+// refuseInsecureRedirect is the CheckRedirect for delegated reads.  It
+// refuses redirects off https, and on a redirect to another host it drops
+// every header except the origin's own Range: the headers a plugin puts in
+// a delegation are credentials for the host it named, and Go would
+// otherwise copy all but Authorization and Cookie to wherever the storage
+// redirects, such as a CDN or a presigned-URL host.
 func refuseInsecureRedirect(req *http.Request, via []*http.Request) error {
 	if req.URL.Scheme != "https" {
 		return fmt.Errorf("refusing to follow a delegated read's redirect to %s URL", req.URL.Scheme)
 	}
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
+	}
+	if len(via) > 0 && req.URL.Host != via[0].URL.Host {
+		kept := http.Header{}
+		if r := via[0].Header.Values("Range"); len(r) > 0 {
+			kept["Range"] = r
+		}
+		req.Header = kept
 	}
 	return nil
 }
@@ -230,7 +244,7 @@ type pluginReader struct {
 func (d *pluginReader) open(f *httpsReadFile) (io.ReadCloser, error) {
 	if f.delegated != nil {
 		if delegationUsable(f.delegated, time.Now()) {
-			body, retry, err := d.fetchDelegated(f.ctx, f.delegated, f.offset)
+			body, retry, err := d.fetchDelegated(f.ctx, f.delegated, f.offset, f.contentLength)
 			if err == nil || !retry {
 				return body, err
 			}
@@ -289,7 +303,7 @@ func (d *pluginReader) open(f *httpsReadFile) (io.ReadCloser, error) {
 	if size := target.Size(); size >= 0 && size != f.contentLength {
 		return nil, fmt.Errorf("storage plugin's delegation covers %d bytes of an object that lists as %d", size, f.contentLength)
 	}
-	body, _, err := d.fetchDelegated(f.ctx, &target, f.offset)
+	body, _, err := d.fetchDelegated(f.ctx, &target, f.offset, f.contentLength)
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +322,12 @@ func delegationUsable(target *storage_plugin.DelegatedRead, now time.Time) bool 
 //
 // Nothing from the client's request is forwarded: the storage service sees
 // only what the plugin put in the delegation.
-func (d *pluginReader) fetchDelegated(ctx context.Context, target *storage_plugin.DelegatedRead, offset int64) (body io.ReadCloser, retry bool, err error) {
+//
+// size is the object's size as the plugin lists it, or -1 if unknown.  The
+// answer is checked against it, because a storage service may answer an
+// error with a 200 and a short text body that would otherwise be served as
+// the object's first bytes.
+func (d *pluginReader) fetchDelegated(ctx context.Context, target *storage_plugin.DelegatedRead, offset, size int64) (body io.ReadCloser, retry bool, err error) {
 	targetURL, targetOffset := target.URL, offset
 	var chunk *storage_plugin.DelegatedChunk
 	var lastChunk bool
@@ -352,6 +371,16 @@ func (d *pluginReader) fetchDelegated(ctx context.Context, target *storage_plugi
 		}
 		return nil, retry, fmt.Errorf("delegated read: %w", err)
 	}
+	// A chunk's target may be larger than the chunk, so only the object as
+	// a whole has a size to check against.
+	wantTotal := size
+	if chunk != nil {
+		wantTotal = -1
+	}
+	if err := checkDelegatedRange(resp, targetOffset, wantTotal); err != nil {
+		resp.Body.Close()
+		return nil, false, err
+	}
 	if chunk == nil {
 		return resp.Body, false, nil
 	}
@@ -360,6 +389,31 @@ func (d *pluginReader) fetchDelegated(ctx context.Context, target *storage_plugi
 		remaining: chunk.Length - (offset - chunk.Offset),
 		last:      lastChunk,
 	}, false, nil
+}
+
+// checkDelegatedRange checks that a delegated read's answer holds the bytes
+// asked for: a 206 must start at offset and, when wantTotal is known, report
+// it as the target's size; a 200 must be wantTotal bytes long.
+func checkDelegatedRange(resp *http.Response, offset, wantTotal int64) error {
+	if resp.StatusCode == http.StatusOK {
+		if wantTotal >= 0 && resp.ContentLength >= 0 && resp.ContentLength != wantTotal {
+			return fmt.Errorf("delegated read returned %d bytes for a %d-byte object", resp.ContentLength, wantTotal)
+		}
+		return nil
+	}
+	cr := resp.Header.Get("Content-Range")
+	var start, end int64
+	var total string
+	if _, err := fmt.Sscanf(cr, "bytes %d-%d/%s", &start, &end, &total); err != nil {
+		return fmt.Errorf("delegated read answered 206 with an unusable Content-Range %q", cr)
+	}
+	if start != offset {
+		return fmt.Errorf("delegated read returned bytes from %d for a read from %d", start, offset)
+	}
+	if wantTotal >= 0 && total != "*" && total != strconv.FormatInt(wantTotal, 10) {
+		return fmt.Errorf("delegated read's target holds %s bytes, but the object lists as %d", total, wantTotal)
+	}
+	return nil
 }
 
 // findChunk returns the index of the chunk holding object byte offset.
