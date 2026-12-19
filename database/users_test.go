@@ -259,6 +259,30 @@ func TestLookupOrBootstrapUserDisambiguatesWhenAllCandidatesCollide(t *testing.T
 	assert.NotEqual(t, "alice", u.Username)
 }
 
+// Two first requests from one identity may both find no account.  The one that
+// loses the race to create it must use the winner's, not fail or take another
+// username.
+func TestLookupOrBootstrapUserUsesAccountCreatedMeanwhile(t *testing.T) {
+	db := setupCollectionTestDB(t)
+
+	var winner *User
+	require.NoError(t, db.Callback().Create().Before("gorm:begin_transaction").Register("test:race", func(tx *gorm.DB) {
+		if winner != nil {
+			return
+		}
+		winner = &User{} // keeps the insert below from coming back here
+		u, err := CreateUser(db, "alice", "alice@idp", "https://idp.example", CreatorSelf())
+		if assert.NoError(t, err) {
+			winner = u
+		}
+	}))
+
+	u, err := LookupOrBootstrapUser(db, "alice@idp", "https://idp.example", "Alice", []string{"alice", "alicia"})
+	require.NoError(t, err)
+	assert.Equal(t, winner.ID, u.ID)
+	assert.Equal(t, "alice", u.Username)
+}
+
 func TestLookupOrBootstrapUserSyntheticNameWhenNoCandidatesUseable(t *testing.T) {
 	db := setupCollectionTestDB(t)
 	// Every candidate sanitises to "" → the function must still produce

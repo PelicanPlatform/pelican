@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -49,8 +50,11 @@ type fakeArchiveS3 struct {
 	bucket   string
 	objects  map[string]*fakeArchiveObject
 	restores []fakeRestore
-	// broken keys answer 503.
+	// broken keys answer 503, or 403 with the given code.
 	broken map[string]bool
+	denied map[string]string
+	// noRestore answers 501 to RestoreObject.
+	noRestore bool
 }
 
 type fakeArchiveObject struct {
@@ -68,7 +72,7 @@ type fakeRestore struct {
 const restoredCopy = `ongoing-request="false", expiry-date="Fri, 25 Dec 2026 00:00:00 GMT"`
 
 func newFakeArchiveS3(t *testing.T) (*fakeArchiveS3, *s3.Client) {
-	f := &fakeArchiveS3{bucket: "tapes", objects: map[string]*fakeArchiveObject{}, broken: map[string]bool{}}
+	f := &fakeArchiveS3{bucket: "tapes", objects: map[string]*fakeArchiveObject{}, broken: map[string]bool{}, denied: map[string]string{}}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
 	client := s3.New(s3.Options{
@@ -115,7 +119,15 @@ func (f *fakeArchiveS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if code := f.denied[key]; code != "" {
+		s3Error(w, http.StatusForbidden, code)
+		return
+	}
+
 	switch {
+	case r.Method == http.MethodPost && f.noRestore:
+		s3Error(w, http.StatusNotImplemented, "NotImplemented")
+
 	case r.Method == http.MethodGet && key == "" && r.URL.Query().Get("list-type") == "2":
 		prefix := r.URL.Query().Get("prefix")
 		var b strings.Builder
@@ -322,6 +334,60 @@ func TestS3BackendRecallStatus(t *testing.T) {
 	fake.mu.Lock()
 	fake.broken["data/cold"] = true
 	fake.mu.Unlock()
-	_, err = b.RecallStatus(context.Background(), "s3", []string{"/cold"})
+	fake.denied["data/warm"] = "AccessDenied"
+	got, err = b.RecallStatus(context.Background(), "s3", []string{"/cold", "/warm", "/thawed"})
+	require.NoError(t, err)
+	assert.Equal(t, RecallUnknown, got[0].Progress)
+	assert.Equal(t, RecallStopped, got[1].Progress)
+	assert.Equal(t, RecallOnline, got[2].Progress, "trouble with one object says nothing about another")
+	assert.Equal(t, time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC), got[2].OnlineUntil.UTC())
+}
+
+func TestS3BackendTellsRefusalsApart(t *testing.T) {
+	fake, b := newTestS3Backend(t, server_utils.OriginExportArchiveS3{})
+	ctx := context.Background()
+	fake.put("data/cold", 10, "GLACIER", "")
+
+	// Denied access to one object fails that object, without quoting S3.
+	fake.denied["data/gone"] = "AccessDenied"
+	_, err := b.Stat(ctx, "/gone")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrUnavailable)
+	assert.NotContains(t, err.Error(), "data/")
+	_, refused, err := b.SubmitRecalls(ctx, []RecallSpec{{Path: "/cold"}, {Path: "/gone"}})
+	require.NoError(t, err)
+	require.Len(t, refused, 1)
+	assert.Equal(t, "/gone", refused[0].Path)
+
+	// A credential that has expired is nothing to do with the object.
+	fake.denied["data/gone"] = "ExpiredToken"
+	fake.denied[""] = "ExpiredToken"
+	_, err = b.Stat(ctx, "/gone")
+	assert.ErrorIs(t, err, ErrUnavailable)
+	_, _, err = b.SubmitRecalls(ctx, []RecallSpec{{Path: "/gone"}})
 	assert.Error(t, err)
+
+	// A service without RestoreObject will not grow it.
+	fake.put("data/never", 10, "GLACIER", "")
+	fake.noRestore = true
+	_, refused, err = b.SubmitRecalls(ctx, []RecallSpec{{Path: "/never"}})
+	require.NoError(t, err)
+	require.Len(t, refused, 1)
+	assert.Contains(t, refused[0].Error, "NotImplemented")
+}
+
+func TestS3BackendRootIsADirectory(t *testing.T) {
+	_, client := newFakeArchiveS3(t)
+	b, err := NewS3Backend(client, "tapes", "", server_utils.OriginExportArchiveS3{})
+	require.NoError(t, err)
+	info, err := b.Stat(context.Background(), "/")
+	require.NoError(t, err)
+	assert.True(t, info.IsDir)
+}
+
+func TestS3RecallLastsWholeDays(t *testing.T) {
+	_, b := newTestS3Backend(t, server_utils.OriginExportArchiveS3{})
+	lasts := b.Capabilities().RecallLasts
+	assert.Equal(t, 24*time.Hour, lasts(time.Minute))
+	assert.Equal(t, 48*time.Hour, lasts(24*time.Hour))
 }

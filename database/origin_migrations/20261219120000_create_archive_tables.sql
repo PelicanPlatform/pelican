@@ -2,7 +2,9 @@
 -- +goose StatementBegin
 -- Stage requests against archive-enabled exports (WLCG Tape REST "stage").
 -- Capabilities are stored only as hashes.  seq is the request's event
--- sequence number: it advances on every file state change.
+-- sequence number: it advances on every file state change.  A request its
+-- owner deleted is kept, with deleted_at set and out of every client's reach,
+-- while its files still count against quotas.
 CREATE TABLE archive_stage_requests (
     id              TEXT     PRIMARY KEY,
     user_id         TEXT     NOT NULL REFERENCES users(id),
@@ -11,7 +13,8 @@ CREATE TABLE archive_stage_requests (
     completed_at    DATETIME,
     manage_cap_hash TEXT     NOT NULL,
     status_cap_hash TEXT     NOT NULL,
-    seq             INTEGER  NOT NULL DEFAULT 0
+    seq             INTEGER  NOT NULL DEFAULT 0,
+    deleted_at      DATETIME
 );
 CREATE INDEX idx_archive_requests_user ON archive_stage_requests(user_id);
 CREATE INDEX idx_archive_requests_completed ON archive_stage_requests(completed_at);
@@ -22,7 +25,10 @@ CREATE INDEX idx_archive_requests_completed ON archive_stage_requests(completed_
 -- federation paths; export is the federation prefix of the export that
 -- holds the object, or empty when no archive-enabled export does.
 -- admitted is set once the file fits its submitter's pin quota;
--- needs_recall says whether the backend must act before the pin holds.
+-- needs_recall says whether the backend had to act, or is expected to have
+-- to, before the pin holds.  charged_until is how long a file that is no
+-- longer waiting counts against quotas: to the end of its pin, or of the
+-- online copy made for it where the archive cannot end that early.
 CREATE TABLE archive_stage_files (
     request_id           TEXT     NOT NULL REFERENCES archive_stage_requests(id),
     path                 TEXT     NOT NULL,
@@ -40,6 +46,7 @@ CREATE TABLE archive_stage_files (
     finished_at          DATETIME,
     pin_expires_at       DATETIME,
     released_at          DATETIME,
+    charged_until        DATETIME,
     PRIMARY KEY (request_id, path)
 );
 CREATE INDEX idx_archive_files_object ON archive_stage_files(export, path);
@@ -47,8 +54,10 @@ CREATE INDEX idx_archive_files_state ON archive_stage_files(state);
 
 -- Recalls in flight: one per object, shared by every request waiting on it.
 -- A row exists from the moment an admitted file needs its object recalled
--- until the object is online or the recall has failed.
+-- until the object is online or the recall has failed.  id tells a recall from
+-- later ones of the same object.
 CREATE TABLE archive_recalls (
+    id           TEXT     NOT NULL UNIQUE,
     export       TEXT     NOT NULL,
     path         TEXT     NOT NULL,
     state        TEXT     NOT NULL,

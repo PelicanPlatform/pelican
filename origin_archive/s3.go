@@ -20,6 +20,7 @@ package origin_archive
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"math"
@@ -29,6 +30,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/blobstore"
@@ -121,32 +124,70 @@ func (b *S3Backend) key(p string) string {
 
 // Capabilities implements Backend.
 func (b *S3Backend) Capabilities() Capabilities {
-	return Capabilities{LifetimeIsDeadline: true}
+	return Capabilities{RecallLasts: func(pinLifetime time.Duration) time.Duration {
+		return time.Duration(restoreDays(int64(pinLifetime/time.Second))) * 24 * time.Hour
+	}}
 }
 
 // Stat implements Backend.  A path with no object but with objects below it
 // is a directory.
 func (b *S3Backend) Stat(ctx context.Context, p string) (ObjectInfo, error) {
-	head, err := b.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &b.bucket, Key: aws.String(b.key(p))})
-	if err == nil {
-		return ObjectInfo{Size: aws.ToInt64(head.ContentLength), Locality: blobstore.HeadLocality(head)}, nil
+	key := b.key(p)
+	if key == "" {
+		return ObjectInfo{IsDir: true}, nil
 	}
-	if !blobstore.IsNotFound(err) {
-		return ObjectInfo{}, err
+	head, headErr := b.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &b.bucket, Key: &key})
+	if headErr == nil {
+		return ObjectInfo{
+			Size:        aws.ToInt64(head.ContentLength),
+			Locality:    blobstore.HeadLocality(head),
+			OnlineUntil: blobstore.RestoredUntil(head),
+		}, nil
 	}
-	dir := strings.TrimSuffix(b.key(p), "/") + "/"
-	list, lerr := b.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+	if blobstore.IsTransient(headErr) {
+		return ObjectInfo{}, unavailable(headErr)
+	}
+	// If S3 refused the HeadObject rather than failing to find the object,
+	// the listing is also what says why, since a HeadObject's error has no
+	// body.
+	dir := strings.TrimSuffix(key, "/") + "/"
+	list, err := b.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
 		Bucket:  &b.bucket,
 		Prefix:  &dir,
 		MaxKeys: aws.Int32(1),
 	})
-	if lerr != nil {
-		return ObjectInfo{}, lerr
-	}
-	if len(list.Contents) > 0 || len(list.CommonPrefixes) > 0 {
+	switch {
+	case err == nil && len(list.Contents)+len(list.CommonPrefixes) > 0:
 		return ObjectInfo{IsDir: true}, nil
+	case err != nil && (blobstore.IsTransient(err) || blobstore.IsCredentialProblem(err)):
+		return ObjectInfo{}, unavailable(err)
+	case blobstore.IsNotFound(headErr):
+		return ObjectInfo{}, fmt.Errorf("%s: %w", p, fs.ErrNotExist)
 	}
-	return ObjectInfo{}, fmt.Errorf("%s: %w", p, fs.ErrNotExist)
+	return ObjectInfo{}, errors.New(clientMessage(p, headErr))
+}
+
+// unavailable marks an error as one that may pass.
+func unavailable(err error) error {
+	return fmt.Errorf("%w: %w", ErrUnavailable, err)
+}
+
+// clientMessage explains to a client why S3 refused something to do with an
+// object.  S3's own words, which can name the bucket and the origin's account,
+// go to the log.
+func clientMessage(p string, err error) string {
+	log.Warnf("Archive service: S3 refused a request about %s: %v", p, err)
+	switch {
+	case blobstore.IsNotFound(err):
+		return "no such object"
+	case blobstore.IsAccessDenied(err):
+		return "the archive denied the origin access to the object, which may not exist"
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) && apiErr.ErrorCode() != "" {
+		return "the archive refused the request: " + apiErr.ErrorCode()
+	}
+	return "the archive refused the request"
 }
 
 // ValidateHints implements Backend.
@@ -226,14 +267,16 @@ func (b *S3Backend) SubmitRecalls(ctx context.Context, batch []RecallSpec) (stri
 func (b *S3Backend) restore(ctx context.Context, spec RecallSpec) (string, error) {
 	key := b.key(spec.Path)
 	head, err := b.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &b.bucket, Key: &key})
-	if err != nil {
-		if blobstore.IsNotFound(err) {
-			return "no such object", nil
-		}
-		if blobstore.IsTransient(err) {
-			return "", err
-		}
-		return err.Error(), nil
+	switch {
+	case err == nil:
+	case blobstore.IsNotFound(err):
+		return clientMessage(spec.Path, err), nil
+	case blobstore.IsTransient(err):
+		return "", err
+	default:
+		// Refused, without saying why.  Asking for the restore anyway gets
+		// an answer that does.
+		head = &s3.HeadObjectOutput{}
 	}
 
 	tier := b.tier
@@ -264,12 +307,10 @@ func (b *S3Backend) restore(ctx context.Context, spec RecallSpec) (string, error
 		// restoring, most likely because it moved since it was looked
 		// at.  The status check will find it online, or not.
 		return "", nil
-	case blobstore.IsNotFound(err):
-		return "no such object", nil
-	case blobstore.IsTransient(err):
+	case blobstore.IsTransient(err), blobstore.IsCredentialProblem(err):
 		return "", err
 	default:
-		return err.Error(), nil
+		return clientMessage(spec.Path, err), nil
 	}
 }
 
@@ -286,12 +327,18 @@ func (b *S3Backend) RecallStatus(ctx context.Context, _ string, paths []string) 
 			case blobstore.IsNotFound(err):
 				out[i] = RecallStatus{Path: p, Progress: RecallFailed, Error: "object removed during recall"}
 				return nil
+			case blobstore.IsTransient(err):
+				out[i] = RecallStatus{Path: p, Progress: RecallUnknown}
+				return nil
 			default:
-				return err
+				// Submitting it again will find out why, and fail it if
+				// it should fail.
+				out[i] = RecallStatus{Path: p, Progress: RecallStopped, Error: clientMessage(p, err)}
+				return nil
 			}
 			switch {
 			case blobstore.HeadLocality(head).Online:
-				out[i] = RecallStatus{Path: p, Progress: RecallOnline}
+				out[i] = RecallStatus{Path: p, Progress: RecallOnline, OnlineUntil: blobstore.RestoredUntil(head)}
 			case blobstore.RestoreInProgress(head):
 				out[i] = RecallStatus{Path: p, Progress: RecallInProgress}
 			default:

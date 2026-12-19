@@ -81,11 +81,7 @@ func newArchiveExport(export server_utils.OriginExport, be *blobBackend) (*origi
 	if err != nil {
 		return nil, fmt.Errorf("archive settings of export %s: %w", export.FederationPrefix, err)
 	}
-	return &origin_archive.Export{
-		FederationPrefix: export.FederationPrefix,
-		Backend:          backend,
-		Settings:         origin_archive.SettingsFromConfig(export.Archive),
-	}, nil
+	return origin_archive.NewExport(export.FederationPrefix, backend, export.Archive)
 }
 
 // newArchiveService returns the archive service over the given exports.

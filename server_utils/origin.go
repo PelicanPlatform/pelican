@@ -957,6 +957,10 @@ func validateArchive(e *OriginExport, storageType server_structs.OriginStorageTy
 			return errors.Wrapf(ErrInvalidOriginConfig,
 				"export %s has an Archive block, but archival storage is supported only for S3, not for an object provider URL of scheme %q",
 				e.FederationPrefix, providerScheme(provider))
+		} else if q := u.Query(); q.Has("prefix") || q.Has("key") {
+			return errors.Wrapf(ErrInvalidOriginConfig,
+				"export %s has an Archive block, which does not work with the prefix or key parameter of an object provider URL; use the export's StoragePrefix instead",
+				e.FederationPrefix)
 		}
 	}
 	// The storage cache answers reads from its own copies and fills them

@@ -10408,7 +10408,19 @@ paths:
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "403":
-          description: The token does not grant `storage.stage` on every path
+          description: >-
+            The token does not grant `storage.stage` on every path, or the submitter's
+            account is not active
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "429":
+          description: >-
+            The submitter has too many files waiting to be staged; `Retry-After` says when
+            to try again
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "503":
+          description: The archive is unavailable
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "507":
@@ -10569,7 +10581,9 @@ paths:
             $ref: "#/definitions/ArchivePaths"
       responses:
         "200":
-          description: One entry per path, in order
+          description: >-
+            One entry per path, in order. Paths beyond the origin's limit on files per
+            request are left out.
           schema:
             type: array
             items:

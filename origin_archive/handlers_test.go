@@ -19,10 +19,14 @@
 package origin_archive
 
 import (
+	"bufio"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +35,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pelicanplatform/pelican/archive"
+	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/token_scopes"
 )
 
@@ -300,9 +305,80 @@ func TestAPIArchiveInfo(t *testing.T) {
 
 func TestAPIArchiveInfoIsBounded(t *testing.T) {
 	f := newAPIFixture(t) // MaxFilesPerRequest is 100
-	paths := make([]string, 101)
+	paths := make([]string, 150)
 	for i := range paths {
-		paths[i] = "/tape/cold"
+		paths[i] = fmt.Sprintf("/tape/missing%d", i)
 	}
-	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/archiveinfo", "reader-jwt", archive.PathsRequest{Paths: paths}), http.StatusBadRequest)
+	rec := f.do(t, http.MethodPost, APIPath+"/archiveinfo", "reader-jwt", archive.PathsRequest{Paths: paths})
+	require.Equal(t, http.StatusOK, rec.Code, "asking too much is not an error")
+	var got []archive.ArchiveInfoEntry
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.Len(t, got, 100)
+	assert.Equal(t, "/tape/missing99", got[99].Path)
+
+	// Nothing past the limit is even read.
+	body := io.MultiReader(strings.NewReader(`{"ignored":[1],"paths":["/a"`), strings.NewReader(strings.Repeat(`,"/a"`, 99)), failingReader{t})
+	got2, err := readPaths(bufio.NewReaderSize(body, 16), 100)
+	require.NoError(t, err)
+	assert.Len(t, got2, 100)
+
+	for _, bad := range []string{``, `[]`, `{}`, `{"paths":"/a"}`, `{"paths":[1]}`, `{"paths":["/a"`, `{"paths":null}`} {
+		_, err := readPaths(strings.NewReader(bad), 100)
+		assert.Error(t, err, bad)
+	}
+}
+
+type failingReader struct{ t *testing.T }
+
+func (r failingReader) Read([]byte) (int, error) {
+	r.t.Error("read past the limit")
+	return 0, io.ErrUnexpectedEOF
+}
+
+func TestAPIBearerSchemeIgnoresCase(t *testing.T) {
+	f := newAPIFixture(t)
+	resp := f.stage(t, "/tape/cold")
+	r := httptest.NewRequest(http.MethodGet, APIPath+"/stage/"+resp.RequestID, nil)
+	r.Header.Set("Authorization", "bearer alice-jwt")
+	rec := httptest.NewRecorder()
+	f.router.ServeHTTP(rec, r)
+	assert.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestAPIAuthorizesTheCleanedPath(t *testing.T) {
+	f := newAPIFixture(t)
+	body := archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape//cold"}}}
+	rec := f.do(t, http.MethodPost, APIPath+"/stage", "partial-jwt", body)
+	assert.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	body.Files[0].Path = "/tape//other"
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "partial-jwt", body), http.StatusForbidden)
+}
+
+func TestAPIInactiveAccountIsRefused(t *testing.T) {
+	f := newAPIFixture(t)
+	resp := f.stage(t, "/tape/cold")
+	require.NoError(t, f.db.Model(&database.User{}).Where("sub = ?", "alice").Update("status", database.UserStatusInactive).Error)
+	body := archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape/cold"}}}
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "alice-jwt", body), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID, "alice-jwt", nil), http.StatusForbidden)
+}
+
+func TestConcurrentFirstRequestsShareAUser(t *testing.T) {
+	f := newAPIFixture(t)
+	for round := range 10 {
+		subject := fmt.Sprintf("https://orcid.example/%d", round)
+		ids := make([]string, 8)
+		var wg sync.WaitGroup
+		for i := range ids {
+			wg.Go(func() {
+				id, err := f.service.lookupUser("https://issuer.example", subject, true)
+				assert.NoError(t, err)
+				ids[i] = id
+			})
+		}
+		wg.Wait()
+		for _, id := range ids {
+			assert.Equal(t, ids[0], id)
+		}
+	}
 }

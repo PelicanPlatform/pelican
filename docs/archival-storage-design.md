@@ -187,7 +187,8 @@ Under `uri` it implements `stage`, `stage/{id}`, `stage/{id}/cancel`, `DELETE st
 - **Per-file progress uses `state`**, never `onDisk`, because `state` also reports failure and cancellation. The specification requires clients to accept either.
 - **Request IDs** are random UUIDs.
 - **Errors** use the RFC 7807 shape the specification requires, rather than Pelican's usual API error format.
-- **Limits.** A request with more files than the export's limit gets `400`. A request that could never fit the submitter's pin quota gets `507` (§9.3). An identity over its in-flight limit gets `429` with `Retry-After`, as the cache's prestage API already does.
+- **Limits.** A request with more files than the export's limit gets `400`. A request that could never fit the submitter's pin quota gets `507` (§9.3). A user with too many files waiting gets `429` with `Retry-After`, as the cache's prestage API already does. Archive info never fails for asking too much, which the specification forbids; it answers for the first paths, up to the limit.
+- **Deviations.** Two, both deliberate. `startedAt` is absent from a request until one of its files starts, because there is no true value to give before then, although the specification makes it mandatory. A request carrying an unknown `pelican.` hint, or an entry for this site that is not an object, gets `400`, although the specification forbids refusing site-specific metadata (§6.6).
 - **`targetedMetadata`** under the origin's `sitename` is passed to the backend as opaque hints, with the reserved keys of §6.6.
 
 ### 6.2 Request capabilities
@@ -206,7 +207,7 @@ Content-Type: application/json
 - A **manage** capability allows `GET`, events, `cancel`, `release` and `DELETE` on its request, and nothing else. It cannot add files, read data, or lengthen pins, so it can only reduce what the request costs.
 - A **status** capability, which allows only `GET` and events, is derived from the manage capability by the holder, offline: `HMAC-SHA256(manage, "status")`, with the `status` prefix. A user can hand a monitor read-only access without asking the server for anything.
 - The origin stores only hashes of both, and both die with the request (`DELETE`, or the retention period of §9.1).
-- The submitting user, and origin administrators, can still manage the request with an ordinary token, which is all a Tape REST client like FTS needs.
+- The submitting user can still manage the request with an ordinary token, which is all a Tape REST client like FTS needs. Origin administrators will be able to as well; that is not implemented yet.
 - Capabilities are redacted from logs like tokens.
 
 The extra `capability` field is the only change to a Tape REST response body; JSON clients ignore fields they do not know.
@@ -233,7 +234,7 @@ data: {"completedAt":…}
 - The stream opens with a `snapshot` of the whole request, then sends one `file` event per state change, and ends with `complete` once every file is terminal.
 - Event IDs are a per-request sequence number stored with each file's state (§9.1). A client reconnecting with `Last-Event-ID` gets only later changes, so a dropped connection loses nothing and repeats nothing.
 - A `: keepalive` comment is sent every 15 seconds so idle connections are not cut by intermediaries.
-- Authorization is the same as for `GET stage/{id}`: the submitting user, an administrator, or a capability.
+- Authorization is the same as for `GET stage/{id}`: the submitting user, an administrator (once implemented, §8), or a capability.
 
 Events replace polling for Pelican's own clients and for the origin's own use of plugins (§7.5). Plain Tape REST clients keep polling, which still works.
 
@@ -318,16 +319,16 @@ X-Pelican-Archive-Hints: family="raw-o4", activity="t0_export"
 
 Each archive-capable backend reports:
 
-| Capability             | Meaning                                                                   |
-| ---------------------- | ------------------------------------------------------------------------- |
-| shape                  | Backend-buffered or origin-buffered (§5.3).                               |
-| locality on stat       | Locality is known from a single-object stat.                              |
-| locality in listings   | Locality is known for every entry of a listing at no extra cost.          |
-| bulk locality          | A batch query is cheaper than per-object stats.                           |
-| archive confirmation   | It can tell an online object with an archive copy from one without.       |
-| cancel                 | A recall in progress can be stopped.                                      |
-| release                | Releasing frees the online copy early; otherwise release only drops pins. |
-| lifetime is a deadline | The online copy expires by itself, as an S3 restore does.                 |
+| Capability           | Meaning                                                                   |
+| -------------------- | ------------------------------------------------------------------------- |
+| shape                | Backend-buffered or origin-buffered (§5.3).                               |
+| locality on stat     | Locality is known from a single-object stat.                              |
+| locality in listings | Locality is known for every entry of a listing at no extra cost.          |
+| bulk locality        | A batch query is cheaper than per-object stats.                           |
+| archive confirmation | It can tell an online object with an archive copy from one without.       |
+| cancel               | A recall in progress can be stopped.                                      |
+| release              | Releasing frees the online copy early; otherwise release only drops pins. |
+| recall lasts         | How long a recall's online copy lasts, where it expires by itself.        |
 
 and implements, in Go, something close to:
 
@@ -457,7 +458,8 @@ Lustre HSM, GPFS with Spectrum Archive, ScoutFS without the Versity gateway, and
 
 - **Reading never stages.** No read scope, public export or cache credential can start a recall. Only `storage.stage` can, and it is never implied by anything else.
 - A stage request that is not authorized for every path is rejected whole with `403`, without per-file detail, so that a request cannot probe which paths exist. The specification prefers per-file errors for *data* problems, and allows a request-level `403`.
-- Identity is `(issuer, subject)`, resolved through `database.GetOrCreateUser` as the transfer server does. An FTS service token is one user, and FTS keeps its own per-user bookkeeping, as it does at every tape site.
+- Access for origin administrators is not implemented yet.
+- Identity is `(issuer, subject)`, resolved to a Pelican account, which is created at the first request. A second identity linked to an account is not yet recognized as that account; that waits for the unified identity lookup of [PR #3683](https://github.com/PelicanPlatform/pelican/pull/3683). An FTS service token is one user, and FTS keeps its own per-user bookkeeping, as it does at every tape site.
 - Staging spends drive time or money, so it is never anonymous, and it is bounded by the quotas of §9.3.
 
 ## 9. Origin internals
@@ -469,19 +471,21 @@ New tables in the server database, through a goose migration:
 ```
 users (existing)
   └──< archive_stage_requests   (id uuid, user_id FK, created_at, started_at, completed_at,
-  │                              manage_cap_hash, status_cap_hash, seq)
+  │                              deleted_at, manage_cap_hash, status_cap_hash, seq)
   │        └──< archive_stage_files  (request_id FK, path, ordinal, export, size, pin_lifetime,
   │                                   hints json, state, error, admitted, needs_recall, seq,
-  │                                   started_at, finished_at, pin_expires_at, released_at)
+  │                                   started_at, finished_at, pin_expires_at, released_at,
+  │                                   charged_until)
   │                                   PK(request_id, path)
-archive_recalls                 (export, path, state, batch_ref, attempts,
+archive_recalls                 (id, export, path, state, batch_ref, attempts,
                                  queued_at, submitted_at)   PK(export, path)
 archive_flushes                 (export, path, etag, hints json, state, attempts, last_error)   -- origin-buffered only
 ```
 
 - There is no separate pin table. An object is pinned while any `archive_stage_files` row for it is unreleased, not cancelled, and has `pin_expires_at` in the future. The pin and the request file are one row, so they cannot disagree.
 - `seq` on a file row is the request's sequence number at its last change, which is the event ID of §6.3; resuming a stream is a range query.
-- Requests are deleted by `DELETE`, or a retention period (`Origin.ArchiveRequestRetention`, for example 7 days) after `completed_at`, and their capabilities with them.
+- Requests are deleted by `DELETE`, or a retention period (`Origin.ArchiveRequestRetention`, for example 7 days) after `completed_at`, and their capabilities with them. A deleted request whose files still count against quotas (§9.3) is only marked with `deleted_at`, which hides it from every client, and goes once they no longer do.
+- `archive_recalls.id` tells one recall of an object from a later one, so that a late answer from the backend about the first is not taken for the second.
 - After a restart the origin reloads outstanding recalls and resumes their batches, resubmitting any the backend no longer knows (§7.1).
 
 ### 9.2 Online tier integration (origin-buffered)
@@ -503,14 +507,16 @@ Pins are what an archive's online tier, or an S3 restore bill, is made of, so th
 - An object's size is known at submission from its metadata, which is online even when the object is not.
 - **Quotas delay; they do not fail.** A request is admitted whole, and files beyond the submitter's headroom stay `SUBMITTED`, recalled in submission order as earlier pins of the same user are released, cancelled or expire.
 - A request that could never fit, because it alone exceeds a per-user limit, is rejected with `507 Insufficient Storage` and a problem document naming the limit.
-- An object pinned by several requests is charged to each requester, since each would keep it online by itself.
+- An object pinned by several users is charged to each, since each would keep it online by itself. Several requests of one user for the same object are charged once.
+- Where a recall cannot be stopped and its copy cannot be evicted early, as with S3, cancelling, releasing or deleting does not refund it: the charge (`charged_until`) lasts until the copy expires. Otherwise a user could restore without limit by submitting and cancelling.
 - Recall-on-read requests (§6.5) count like any other. Capabilities charge nothing new, because they cannot add files or extend pins.
 - For S3 and Versity, pinned bytes are restored bytes, so the quota bounds the restore bill as well as the space.
 - Usage is visible to each user at `GET <uri>/usage`, and to administrators per user in the web UI and metrics. Per-group quotas, using Pelican's user groups, are future work.
 
 ### 9.4 Other limits and metrics
 
-- Per user: maximum files per request and maximum in-flight recalls.
+- Per user: maximum files per request, and maximum files waiting, which is ten times that.
+- A recall that the archive does not accept, or stops answering about, is given up after three days.
 - Per origin: maximum concurrent backend recalls and flushes.
 - Metrics: requests by state, recalls in flight, recall latency, pinned bytes and objects per export, flush backlog (bytes and oldest age), recall failures by reason, and waiting recall-on-read `GET`s.
 

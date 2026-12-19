@@ -2573,6 +2573,14 @@ func LookupOrBootstrapUser(db *gorm.DB, sub, issuer, displayName string, usernam
 		if !isUniqueConstraintError(createErr) {
 			return nil, createErr
 		}
+		// The collision may be with this very identity, if another request
+		// created its account since we looked for it.  That account is the
+		// one to use.
+		if err := db.Where("sub = ? AND issuer = ?", sub, issuer).First(existing).Error; err == nil {
+			return existing, nil
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
+		}
 		// Username taken by some other account; try the next candidate.
 	}
 
