@@ -48,6 +48,17 @@ func (o *PluginOrigin) validateStoragePrefix(prefix string) error {
 	return validatePathLikePrefix(prefix)
 }
 
+// handleVolumeMountsExtra undoes the host-path cleaning that export volumes
+// get.  server_structs.ParseExportVolume cleans a volume's storage half as a
+// local path, which on Windows turns "/data" into "\data"; a plugin's
+// prefix is a slash-separated path in the plugin's namespace.
+func (o *PluginOrigin) handleVolumeMountsExtra() error {
+	for i := range o.Exports {
+		o.Exports[i].StoragePrefix = filepath.ToSlash(o.Exports[i].StoragePrefix)
+	}
+	return nil
+}
+
 // validateExtra requires exactly one way of reaching the plugin.
 func (o *PluginOrigin) validateExtra(_ *OriginExport, _ int) error {
 	command := param.Origin_StoragePluginCommand.GetStringSlice()
