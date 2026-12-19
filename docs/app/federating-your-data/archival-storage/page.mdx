@@ -1,0 +1,208 @@
+import { Callout } from 'nextra/components'
+
+# Serving Archival Storage
+
+Some buckets hold objects that cannot be read until they are brought back from archival storage: objects in the S3 Glacier Flexible Retrieval or Deep Archive storage classes, objects that S3 Intelligent-Tiering has moved to an archive tier, or objects behind a Versity gateway whose data is only on tape.
+An Origin can serve such a bucket and let clients ask for objects to be brought online, or *staged*, before they read them.
+
+To turn this on, add an `Archive` block to the export.
+The Origin then:
+
+- reports where each object's data is, so clients can tell an object they can read now from one they must stage first;
+- refuses a read of an object that is not online with `409 Conflict`, rather than failing in a way the client cannot interpret;
+- offers a staging API that follows the [WLCG Tape REST API](https://github.com/wlcg-storage/wlcg-tape-rest-api), so tools such as FTS can use it unchanged.
+
+## Requirements
+
+- The Origin must use the `s3v2` storage type, against S3 or an S3-compatible service.
+  An `Archive` block on any other storage type, or with an `Origin.ObjectProviderURL` that is not an `s3://` URL, is refused at startup.
+- Staging uses the Origin's server database, which every Origin has.
+
+## Configuration
+
+```yaml filename="pelican.yaml" copy
+Origin:
+  StorageType: s3v2
+  Exports:
+    - FederationPrefix: /lab/archive
+      S3Bucket: lab-archive
+      StoragePrefix: /
+      Capabilities: ["Reads", "Listings"]
+      Archive:
+        DefaultPinLifetime: 24h
+        MaxPinLifetime: 168h
+        MaxFilesPerRequest: 10000
+        MaxPinnedBytesPerUser: 10TB
+        MaxPinnedObjectsPerUser: 100000
+        MaxPinnedBytes: 200TB
+        Hints:
+          project: survey-2026
+        S3:
+          RestoreTier: Bulk
+          AllowedRestoreTiers: [Bulk, Standard]
+```
+
+Every setting is optional; `Archive: {}` enables archive support with the defaults.
+
+| Setting                       | Default | Meaning                                                                                                     |
+| ----------------------------- | ------- | ----------------------------------------------------------------------------------------------------------- |
+| `DefaultPinLifetime`          | `24h`   | How long a staged object stays online when the request does not say.                                       |
+| `MaxPinLifetime`              | `168h`  | The longest a request may keep an object online; longer requests are shortened to this.                    |
+| `MaxFilesPerRequest`          | `10000` | The most files one stage request may name in this export.                                                   |
+| `MaxPinnedBytesPerUser`       | none    | Bytes one user may have online or waiting to come online.                                                   |
+| `MaxPinnedObjectsPerUser`     | none    | The same limit, in objects.                                                                                 |
+| `MaxPinnedBytes`              | none    | Bytes all users together may have online or waiting to come online.                                         |
+| `Hints`                       | none    | Hints sent with every recall from this export; see [Hints](#hints).                                         |
+| `S3.RestoreTier`              | `Bulk`  | The S3 restore tier used when a request names none: `Bulk`, `Standard` or `Expedited`.                      |
+| `S3.AllowedRestoreTiers`      | none    | Further tiers a request may ask for. Faster tiers cost more, so by default only `RestoreTier` is allowed. |
+
+Sizes accept suffixes such as `GB` and `TB`.
+Two settings apply to the whole Origin: [`Origin.ArchiveBatchWindow`](/parameters#Origin-ArchiveBatchWindow) and [`Origin.ArchiveRequestRetention`](/parameters#Origin-ArchiveRequestRetention).
+
+## Where an object's data is
+
+A `HEAD` of an object in an export with an `Archive` block returns its *locality* in the `X-Pelican-Locality` header, and a `PROPFIND` returns the same value as the `locality` property in the `https://pelicanplatform.org/webdav` namespace.
+
+| Locality           | Meaning                                                                  |
+| ------------------ | ------------------------------------------------------------------------ |
+| `online`           | The object can be read now.                                              |
+| `nearline`         | The object must be staged before it can be read.                         |
+| `online, nearline` | The object can be read now, and its archive copy is also kept.           |
+| `empty`            | The object has no data.                                                   |
+
+A `GET` of a `nearline` object fails with `409 Conflict` and a problem document of type `https://pelicanplatform.org/errors/object-nearline`.
+The Pelican client reports this as error code 5013 rather than retrying.
+
+<Callout type="info">
+Caches do not yet pass the `409` through, so a read through a cache of an object that is not online fails without this explanation.
+Read from the Origin directly, or stage the object first.
+</Callout>
+
+## Staging objects
+
+The Origin publishes its staging endpoint at `/.well-known/wlcg-tape-rest-api` on its own URL:
+
+```bash copy
+curl https://origin.example.org:8443/.well-known/wlcg-tape-rest-api
+```
+
+The endpoint is `https://origin.example.org:8443/api/v1.0/archive`.
+Paths in every request are federation paths, the same ones clients use to read the objects.
+
+### Authorization
+
+Staging spends archive drive time or money, so it needs a token with the `storage.stage` scope covering every path in the request.
+This is so even for an export with public reads: reading never stages, and no read permission implies `storage.stage`.
+A request with any path the token does not cover is refused whole with `403 Forbidden`.
+
+A token from one of the export's issuers can carry the scope like any other; for example, `storage.stage:/` covers the whole export.
+See [Generating Tokens](/federating-your-data/generating-tokens).
+
+### Submitting a request
+
+```bash copy
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  https://origin.example.org:8443/api/v1.0/archive/stage \
+  -d '{"files": [{"path": "/lab/archive/run1.tar", "diskLifetime": "P2D"},
+                 {"path": "/lab/archive/run2.tar"}]}'
+```
+
+`diskLifetime` is how long the object should stay online once staged, as an ISO 8601 duration such as `PT12H` or `P2D`.
+The answer is `201 Created`:
+
+```json
+{"requestId": "5f0c8a4e-…", "capability": "pelican-stage-v1.manage.Zm9v…"}
+```
+
+### Following a request
+
+```bash copy
+curl -H "Authorization: Bearer $TOKEN" \
+  https://origin.example.org:8443/api/v1.0/archive/stage/5f0c8a4e-…
+```
+
+Each file moves through `SUBMITTED`, `STARTED`, and then `COMPLETED`, `FAILED` or `CANCELLED`.
+A file whose object cannot be staged -- it does not exist, is a directory, is empty, or lies outside every export with an `Archive` block -- fails at once with an explanation.
+Once a file is `COMPLETED`, its object can be read until its pin lifetime ends.
+
+### Cancelling, releasing and deleting
+
+```bash
+# Stop staging files that are no longer needed.
+curl -X POST … /api/v1.0/archive/stage/$ID/cancel -d '{"paths": ["/lab/archive/run2.tar"]}'
+# Say that staged files are no longer needed online.
+curl -X POST … /api/v1.0/archive/release/$ID -d '{"paths": ["/lab/archive/run1.tar"]}'
+# Forget the request entirely.
+curl -X DELETE … /api/v1.0/archive/stage/$ID
+```
+
+Releasing a file that has not yet been staged cancels it.
+A finished request is kept for [`Origin.ArchiveRequestRetention`](/parameters#Origin-ArchiveRequestRetention) after its last pin ends, so its outcome can still be read.
+
+### Asking where objects are
+
+```bash copy
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  https://origin.example.org:8443/api/v1.0/archive/archiveinfo \
+  -d '{"paths": ["/lab/archive/run1.tar"]}'
+```
+
+This needs only read access, and answers in the Tape REST vocabulary: `TAPE` for `nearline`, `DISK` for `online`, and `DISK_AND_TAPE` for `online, nearline`.
+
+## Request capabilities
+
+The `capability` in the answer to a stage request is a secret that by itself allows reading, cancelling, releasing and deleting that one request.
+Present it as a bearer token in place of your own:
+
+```bash copy
+curl -H "Authorization: Bearer $CAPABILITY" \
+  https://origin.example.org:8443/api/v1.0/archive/stage/$ID
+```
+
+A capability cannot add files, lengthen pins or read data, so handing one to a workflow system can only reduce what the request costs.
+
+To give someone read-only access to a request, derive its *status capability* from the manage capability.
+No call to the Origin is needed:
+
+```bash copy
+printf 'pelican-stage-v1.status.%s\n' \
+  "$(printf status | openssl dgst -sha256 -hmac "$CAPABILITY" -binary | base64 | tr '+/' '-_' | tr -d '=')"
+```
+
+A status capability allows only reading the request.
+Both capabilities stop working when the request is deleted or expires.
+Treat them like tokens: anyone who has one can use it.
+
+## Pin quotas
+
+A staged object is *pinned* while some request still wants it online.
+The quotas in the `Archive` block limit what a user, or all users together, may have pinned or waiting to be staged.
+
+- Quotas delay staging rather than fail it: files beyond the quota stay `SUBMITTED`, and are staged in the order they were requested as earlier pins are released, cancelled or expire.
+- A request that by itself exceeds a quota could never be staged, so it is refused with `507 Insufficient Storage` and a problem document naming the limit.
+- An object pinned by several requests counts against each of them.
+
+For S3, pinned bytes are restored bytes, so the quotas also bound the restore bill.
+
+## Hints
+
+A request may pass hints to the archive, in the Tape REST `targetedMetadata` field under the Origin's site name, [`Xrootd.Sitename`](/parameters#Xrootd-Sitename):
+
+```json
+{"files": [{"path": "/lab/archive/run1.tar",
+            "targetedMetadata": {"LAB_ORIGIN": {"pelican.restoreTier": "Standard"}}}]}
+```
+
+Hints whose names begin with `pelican.` are reserved for Pelican; an unknown one is refused.
+Pelican currently defines one:
+
+| Hint                  | Meaning                                                                                     |
+| --------------------- | ------------------------------------------------------------------------------------------- |
+| `pelican.restoreTier` | The S3 restore tier for this file. It must be the default tier or one of the allowed tiers. |
+
+## S3 specifics
+
+- A restore keeps its copy online at least as long as the pin, rounded up to whole days.
+  When the restored copy of an object staged earlier would expire before a new pin ends, the Origin restores it again to extend it.
+- An object in an Intelligent-Tiering archive tier stays online once restored, until S3 archives it again; `Expedited` restores are not available for it.
+- S3 cannot stop a restore once started, so cancelling a request stops waiting for its objects but does not stop their restores.

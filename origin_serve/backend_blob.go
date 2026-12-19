@@ -54,6 +54,13 @@ import (
 type blobBackend struct {
 	bucket *blob.Bucket
 	fs     *blobFileSystem
+
+	// s3Client, s3Bucket and keyPrefix name the bucket again for the
+	// archive service, which needs S3 operations gocloud does not offer.
+	// s3Client is nil for a bucket that is not S3.
+	s3Client  *s3.Client
+	s3Bucket  string
+	keyPrefix string
 }
 
 // BlobBackendOptions groups the parameters needed to construct a blob backend.
@@ -120,8 +127,10 @@ func newBlobBackend(opts BlobBackendOptions) (*blobBackend, error) {
 	ctx := context.Background()
 
 	var (
-		bucket *blob.Bucket
-		err    error
+		bucket   *blob.Bucket
+		s3Client *s3.Client
+		s3Bucket string
+		err      error
 	)
 
 	switch {
@@ -132,7 +141,8 @@ func newBlobBackend(opts BlobBackendOptions) (*blobBackend, error) {
 		// environment, which meant two S3 exports configured against
 		// different accounts would clobber one another -- whichever was
 		// initialized last won.
-		bucket, _, err = blobstore.OpenS3(ctx, blobstore.S3Options{
+		s3Bucket = opts.Bucket
+		bucket, s3Client, err = blobstore.OpenS3(ctx, blobstore.S3Options{
 			ServiceURL: opts.ServiceURL,
 			Region:     opts.Region,
 			Bucket:     opts.Bucket,
@@ -173,6 +183,9 @@ func newBlobBackend(opts BlobBackendOptions) (*blobBackend, error) {
 		if err != nil {
 			return nil, err
 		}
+		if u, perr := url.Parse(blobURL); perr == nil && u.Scheme == "s3" && bucket.As(&s3Client) {
+			s3Bucket = u.Host
+		}
 	}
 
 	// If a storagePrefix is configured, scope all operations to it.
@@ -183,7 +196,7 @@ func newBlobBackend(opts BlobBackendOptions) (*blobBackend, error) {
 	}
 
 	fs := &blobFileSystem{bucket: bucket, reportLocality: opts.ReportLocality}
-	return &blobBackend{bucket: bucket, fs: fs}, nil
+	return &blobBackend{bucket: bucket, fs: fs, s3Client: s3Client, s3Bucket: s3Bucket, keyPrefix: prefix}, nil
 }
 
 func (b *blobBackend) CheckAvailability() error {

@@ -39,6 +39,7 @@ import (
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/token"
+	"github.com/pelicanplatform/pelican/utils"
 )
 
 var originExports []OriginExport
@@ -85,11 +86,45 @@ type (
 	}
 
 	// OriginExportArchive configures an export backed by archival storage.
-	//
-	// It has no settings yet; its presence turns on locality reporting.  The
-	// staging API described in docs/archival-storage-design.md adds its
-	// settings here.
-	OriginExportArchive struct{}
+	// Its presence turns on locality reporting and the staging API; see
+	// docs/archival-storage-design.md.  Zero values take the defaults the
+	// archive service documents; a zero limit means no limit.
+	OriginExportArchive struct {
+		// DefaultPinLifetime is how long a staged object stays pinned
+		// online when the request does not say.
+		DefaultPinLifetime time.Duration `json:"defaultPinLifetime,omitempty" mapstructure:"defaultpinlifetime" yaml:"DefaultPinLifetime"`
+		// MaxPinLifetime caps the pin lifetime a request may ask for.
+		MaxPinLifetime time.Duration `json:"maxPinLifetime,omitempty" mapstructure:"maxpinlifetime" yaml:"MaxPinLifetime"`
+		// MaxFilesPerRequest caps the files in one stage request.
+		MaxFilesPerRequest int `json:"maxFilesPerRequest,omitempty" mapstructure:"maxfilesperrequest" yaml:"MaxFilesPerRequest"`
+		// MaxPinnedBytesPerUser caps the bytes one user may have
+		// pinned or awaiting recall.
+		MaxPinnedBytesPerUser ByteSize `json:"maxPinnedBytesPerUser,omitempty" mapstructure:"maxpinnedbytesperuser" yaml:"MaxPinnedBytesPerUser"`
+		// MaxPinnedObjectsPerUser is the same limit, in objects.
+		MaxPinnedObjectsPerUser int64 `json:"maxPinnedObjectsPerUser,omitempty" mapstructure:"maxpinnedobjectsperuser" yaml:"MaxPinnedObjectsPerUser"`
+		// MaxPinnedBytes caps the bytes pinned by all users together.
+		MaxPinnedBytes ByteSize `json:"maxPinnedBytes,omitempty" mapstructure:"maxpinnedbytes" yaml:"MaxPinnedBytes"`
+		// Hints are passed to the backend with every recall, beneath any
+		// the request supplies.
+		Hints map[string]string `json:"hints,omitempty" mapstructure:"hints" yaml:"Hints"`
+		// S3 holds settings for exports whose storage type is s3v2.
+		S3 OriginExportArchiveS3 `json:"s3,omitempty" mapstructure:"s3" yaml:"S3"`
+	}
+
+	// OriginExportArchiveS3 configures recalls from S3 archive storage
+	// classes.
+	OriginExportArchiveS3 struct {
+		// RestoreTier is the restore tier used when a request names none:
+		// Bulk, Standard or Expedited.
+		RestoreTier string `json:"restoreTier,omitempty" mapstructure:"restoretier" yaml:"RestoreTier"`
+		// AllowedRestoreTiers lists the tiers a request may name.  Faster
+		// tiers cost more, so by default only RestoreTier is allowed.
+		AllowedRestoreTiers []string `json:"allowedRestoreTiers,omitempty" mapstructure:"allowedrestoretiers" yaml:"AllowedRestoreTiers"`
+	}
+
+	// ByteSize is a number of bytes, written in configuration as an integer
+	// or with a suffix such as "10GB"; see utils.ParseBytes.
+	ByteSize uint64
 
 	// OriginExportMetadata is the per-export override block for Origin.Metadata.*
 	// settings that are namespace-scoped. Concurrency / rate-limit / batcher
@@ -220,7 +255,23 @@ func OriginExportsDecoderHook() mapstructure.DecodeHookFunc {
 	return mapstructure.ComposeDecodeHookFunc(
 		StringListToCapsHookFunc(),
 		IssuerUrlsHookFunc(),
+		mapstructure.StringToTimeDurationHookFunc(),
+		ByteSizeHookFunc(),
 	)
+}
+
+// ByteSizeHookFunc decodes a ByteSize from a string such as "10GB".
+func ByteSizeHookFunc() mapstructure.DecodeHookFuncType {
+	return func(from reflect.Type, to reflect.Type, data any) (any, error) {
+		if to != reflect.TypeOf(ByteSize(0)) || from.Kind() != reflect.String {
+			return data, nil
+		}
+		n, err := utils.ParseBytes(data.(string))
+		if err != nil {
+			return nil, errors.Wrapf(err, "invalid size %q", data)
+		}
+		return ByteSize(n), nil
+	}
 }
 
 func logDetectedExportVolumes() {

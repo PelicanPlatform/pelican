@@ -92,3 +92,29 @@ func IsArchived(err error) bool {
 	var apiErr smithy.APIError
 	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "InvalidObjectState"
 }
+
+// IsRestoreInProgress reports whether a RestoreObject failed only because a
+// restore of the object is already under way.
+func IsRestoreInProgress(err error) bool {
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "RestoreAlreadyInProgress"
+}
+
+// IsTransient reports whether an S3 failure may succeed if retried: the
+// service was unreachable, overloaded or failed internally.
+func IsTransient(err error) bool {
+	if err == nil {
+		return false
+	}
+	var respErr *awshttp.ResponseError
+	if errors.As(err, &respErr) {
+		code := respErr.HTTPStatusCode()
+		return code >= http.StatusInternalServerError || code == http.StatusTooManyRequests
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.ErrorFault() == smithy.FaultServer
+	}
+	// No answer from the service at all.
+	return true
+}
