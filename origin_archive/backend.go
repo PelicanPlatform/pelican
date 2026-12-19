@@ -30,6 +30,9 @@ package origin_archive
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
+	"time"
 
 	"github.com/pelicanplatform/pelican/archive"
 )
@@ -39,6 +42,9 @@ type ObjectInfo struct {
 	Size     int64
 	IsDir    bool
 	Locality archive.Locality
+	// OnlineUntil is when the online copy will expire by itself, or zero if
+	// it will not or the backend does not know.
+	OnlineUntil time.Time
 }
 
 // Capabilities says what a backend can do beyond the minimum.
@@ -48,10 +54,12 @@ type Capabilities struct {
 	// ReleaseFreesSpace is true when releasing a pin lets the backend drop
 	// the online copy early; otherwise a release only drops the pin.
 	ReleaseFreesSpace bool
-	// LifetimeIsDeadline is true when an online copy made by a recall
-	// expires by itself, as an S3 restore does.  An object already online
-	// is then recalled again, so that its online copy outlives the pin.
-	LifetimeIsDeadline bool
+	// RecallLasts is set when the online copy a recall makes lasts for a
+	// fixed time, as an S3 restore's does, however soon its pins end.  It
+	// gives that time for a pin of the given lifetime.  Cancelling or
+	// releasing such a recall saves nothing, so it goes on counting against
+	// quotas until then.
+	RecallLasts func(pinLifetime time.Duration) time.Duration
 }
 
 // RecallSpec asks for one object to be brought online.
@@ -77,6 +85,9 @@ const (
 	// is not online: the recall was lost or failed silently.  The service
 	// submits it again a bounded number of times.
 	RecallStopped
+	// RecallUnknown means the backend could not say this time.  The service
+	// asks again.
+	RecallUnknown
 	// RecallFailed means the recall failed and will not succeed if retried.
 	RecallFailed
 )
@@ -85,6 +96,9 @@ const (
 type RecallStatus struct {
 	Path     string
 	Progress RecallProgress
+	// OnlineUntil is when the copy of an object that is online will expire;
+	// see ObjectInfo.
+	OnlineUntil time.Time
 	// Error explains a failure, for the client.
 	Error string
 }
@@ -93,8 +107,10 @@ type RecallStatus struct {
 // the export.  Implementations must be safe for concurrent use.
 type Backend interface {
 	Capabilities() Capabilities
-	// Stat describes an object without reading it, returning an error
-	// satisfying errors.Is(err, fs.ErrNotExist) when there is none.
+	// Stat describes an object without reading it.  Its error is
+	// fs.ErrNotExist when there is no such object and ErrUnavailable when
+	// asking again later may help; any other is final, and is shown to the
+	// client.
 	Stat(ctx context.Context, path string) (ObjectInfo, error)
 	// ValidateHints refuses hints the backend would reject, such as a
 	// restore tier the export does not allow, so that a request carrying
@@ -103,9 +119,11 @@ type Backend interface {
 	// SubmitRecalls hands the backend a batch, which it may order as it
 	// likes.  It returns a reference for later calls, and the objects it
 	// refused outright, each with Progress RecallFailed.  An error means
-	// nothing was submitted.
+	// nothing was submitted, and the service will try again.
 	SubmitRecalls(ctx context.Context, batch []RecallSpec) (ref string, refused []RecallStatus, err error)
 	// RecallStatus reports the progress of objects submitted under ref.
+	// Trouble with one object belongs in its status, not in the error, so
+	// that it does not hold up the rest.
 	RecallStatus(ctx context.Context, ref string, paths []string) ([]RecallStatus, error)
 	// CancelRecalls stops recalls no request is waiting for any more.  It
 	// is called only when Capabilities().Cancel is true.
@@ -115,6 +133,9 @@ type Backend interface {
 	// true.
 	Release(ctx context.Context, paths []string) error
 }
+
+// ErrUnavailable reports that a backend could not be asked just now.
+var ErrUnavailable = errors.New("archival storage is unavailable")
 
 // ErrInvalidHint reports a hint the backend or the service refuses.
 var ErrInvalidHint = errors.New("invalid archive hint")
@@ -129,6 +150,26 @@ const (
 	HintRestoreTier = "pelican.restoreTier"
 )
 
-var knownPelicanHints = map[string]bool{
-	HintRestoreTier: true,
+var knownPelicanHints = []string{HintRestoreTier}
+
+// CanonicalHints spells Pelican's own hints as this package does, whatever
+// their case, and refuses any it does not know.  Hints from configuration
+// always need this, because configuration keys arrive in lower case.
+func CanonicalHints(hints map[string]string) (map[string]string, error) {
+	out := make(map[string]string, len(hints))
+	for k, v := range hints {
+		if len(k) >= len(reservedHintPrefix) && strings.EqualFold(k[:len(reservedHintPrefix)], reservedHintPrefix) {
+			known := false
+			for _, name := range knownPelicanHints {
+				if strings.EqualFold(k, name) {
+					k, known = name, true
+				}
+			}
+			if !known {
+				return nil, fmt.Errorf("%w: %q is in the reserved %q namespace but is not defined", ErrInvalidHint, k, reservedHintPrefix)
+			}
+		}
+		out[k] = v
+	}
+	return out, nil
 }

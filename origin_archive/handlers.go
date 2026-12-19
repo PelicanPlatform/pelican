@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -34,15 +35,22 @@ import (
 
 	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/database"
+	"github.com/pelicanplatform/pelican/token"
 	"github.com/pelicanplatform/pelican/token_scopes"
 )
 
 // APIPath is where the Tape REST endpoint is served.
 const APIPath = "/api/v1.0/archive"
 
-// maxRequestBody bounds the JSON a client may send: enough for the largest
-// stage request an export allows with long paths and some metadata.
-const maxRequestBody = 64 << 20
+const (
+	// maxRequestBody bounds the JSON a client may send: enough for the
+	// largest stage request an export allows with long paths and some
+	// metadata.
+	maxRequestBody = 64 << 20
+	// maxInfoBody is the same for archive info, which takes only paths, and
+	// takes them from anyone.
+	maxInfoBody = 16 << 20
+)
 
 // Authorizer answers the service's questions about bearer tokens, using the
 // origin's own token validation.
@@ -117,17 +125,8 @@ func (s *Service) RegisterRoutes(r gin.IRouter) {
 	g.POST("/archiveinfo", s.archiveInfo)
 }
 
-// maxFiles is the most files any one request may name.
-func (s *Service) maxFiles() int {
-	n := 0
-	for _, ex := range s.engine.exports {
-		n = max(n, ex.Settings.MaxFilesPerRequest)
-	}
-	return n
-}
-
 func (s *Service) discovery(c *gin.Context) {
-	maxFiles := s.maxFiles()
+	maxFiles := s.engine.maxFiles()
 	c.JSON(http.StatusOK, archive.TapeRESTDiscovery{
 		Sitename:    s.opts.Sitename,
 		Description: "Pelican origin archive endpoint",
@@ -151,6 +150,9 @@ func problem(c *gin.Context, status int, title, detail string) {
 func fail(c *gin.Context, err error) {
 	var re *RequestError
 	if errors.As(err, &re) {
+		if re.Status == http.StatusTooManyRequests {
+			c.Header("Retry-After", "60")
+		}
 		problem(c, re.Status, re.Title, re.Detail)
 		return
 	}
@@ -159,7 +161,7 @@ func fail(c *gin.Context, err error) {
 }
 
 func bearer(c *gin.Context) string {
-	t, _ := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ")
+	t, _ := token.CutBearerPrefix(strings.TrimSpace(c.GetHeader("Authorization")))
 	return strings.TrimSpace(t)
 }
 
@@ -176,19 +178,23 @@ func readJSON(c *gin.Context, v any) bool {
 // lookupUser finds the user a token's identity is linked to, creating it if
 // create is true.  It returns "" when there is none.
 func (s *Service) lookupUser(issuer, subject string, create bool) (string, error) {
+	u := &database.User{}
+	var err error
 	if create {
-		u, err := database.LookupOrBootstrapUser(s.db, subject, issuer, "", []string{subject})
-		if err != nil {
-			return "", err
+		u, err = database.LookupOrBootstrapUser(s.db, subject, issuer, "", []string{subject})
+	} else {
+		err = s.db.Where("sub = ? AND issuer = ?", subject, issuer).Take(u).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", nil
 		}
-		return u.ID, nil
 	}
-	var u database.User
-	err := s.db.Where("sub = ? AND issuer = ?", subject, issuer).Take(&u).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return "", nil
+	if err != nil {
+		return "", err
 	}
-	return u.ID, err
+	if u.Status == database.UserStatusInactive {
+		return "", &RequestError{Status: http.StatusForbidden, Title: "Forbidden", Detail: "the account is inactive at this origin"}
+	}
+	return u.ID, nil
 }
 
 func (s *Service) stage(c *gin.Context) {
@@ -209,11 +215,12 @@ func (s *Service) stage(c *gin.Context) {
 	}
 	files := make([]SubmitFile, len(req.Files))
 	for i, f := range req.Files {
-		if _, err := CleanFederationPath(f.Path); err != nil {
+		clean, err := CleanFederationPath(f.Path)
+		if err != nil {
 			fail(c, err)
 			return
 		}
-		files[i].Path = f.Path
+		files[i].Path = clean
 		if f.DiskLifetime != "" {
 			d, err := archive.ParseISO8601Duration(f.DiskLifetime)
 			if err != nil {
@@ -381,13 +388,9 @@ func (s *Service) stageDelete(c *gin.Context) {
 }
 
 func (s *Service) archiveInfo(c *gin.Context) {
-	var body archive.PathsRequest
-	if !readJSON(c, &body) {
-		return
-	}
-	// Every path costs a lookup in the archive.
-	if limit := s.maxFiles(); len(body.Paths) > limit {
-		fail(c, badRequest("%d paths exceed the limit of %d per request", len(body.Paths), limit))
+	paths, err := readPaths(http.MaxBytesReader(c.Writer, c.Request.Body, maxInfoBody), s.engine.maxFiles())
+	if err != nil {
+		fail(c, badRequest("%v", err))
 		return
 	}
 	token := bearer(c)
@@ -396,16 +399,16 @@ func (s *Service) archiveInfo(c *gin.Context) {
 	}
 	var allowed []string
 	denied := map[int]bool{}
-	for i, p := range body.Paths {
-		if _, err := CleanFederationPath(p); err == nil && !s.opts.Authorizer.Allowed(token, token_scopes.Wlcg_Storage_Read, p) {
+	for i, p := range paths {
+		if clean, err := CleanFederationPath(p); err == nil && !s.opts.Authorizer.Allowed(token, token_scopes.Wlcg_Storage_Read, clean) {
 			denied[i] = true
 			continue
 		}
 		allowed = append(allowed, p)
 	}
 	info := s.engine.ArchiveInfo(c.Request.Context(), allowed)
-	out := make([]archive.ArchiveInfoEntry, len(body.Paths))
-	for i, p := range body.Paths {
+	out := make([]archive.ArchiveInfoEntry, len(paths))
+	for i, p := range paths {
 		if denied[i] {
 			out[i] = archive.ArchiveInfoEntry{Path: p, Error: "permission denied"}
 			continue
@@ -413,4 +416,42 @@ func (s *Service) archiveInfo(c *gin.Context) {
 		out[i], info = info[0], info[1:]
 	}
 	c.JSON(http.StatusOK, out)
+}
+
+// readPaths reads a PathsRequest, stopping after limit paths.  The Tape REST
+// specification forbids an error for asking about too many files, and has the
+// server answer for those it can.  Reading no further also means that an
+// oversized request, which needs no authorization, costs little.
+func readPaths(r io.Reader, limit int) ([]string, error) {
+	notPaths := errors.New(`the body is not a JSON object with an array "paths"`)
+	dec := json.NewDecoder(r)
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, notPaths
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return nil, notPaths
+		}
+		if key != "paths" {
+			var ignored json.RawMessage
+			if err := dec.Decode(&ignored); err != nil {
+				return nil, notPaths
+			}
+			continue
+		}
+		if t, err := dec.Token(); err != nil || t != json.Delim('[') {
+			return nil, notPaths
+		}
+		paths := []string{}
+		for len(paths) < limit && dec.More() {
+			var p string
+			if err := dec.Decode(&p); err != nil {
+				return nil, notPaths
+			}
+			paths = append(paths, p)
+		}
+		return paths, nil
+	}
+	return nil, notPaths
 }

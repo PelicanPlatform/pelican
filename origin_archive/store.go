@@ -40,6 +40,7 @@ type stageRequest struct {
 	ManageCapHash string
 	StatusCapHash string
 	Seq           int64
+	DeletedAt     *time.Time
 }
 
 func (stageRequest) TableName() string { return "archive_stage_requests" }
@@ -61,6 +62,7 @@ type stageFile struct {
 	FinishedAt         *time.Time
 	PinExpiresAt       *time.Time
 	ReleasedAt         *time.Time
+	ChargedUntil       *time.Time
 }
 
 func (stageFile) TableName() string { return "archive_stage_files" }
@@ -72,16 +74,29 @@ func (f *stageFile) hintMap() map[string]string {
 	return hints
 }
 
+// pinLifetime is how long the file's pin lasts once its object is online.
+func (f *stageFile) pinLifetime() time.Duration {
+	return time.Duration(f.PinLifetimeSeconds) * time.Second
+}
+
 type recallState string
 
 const (
+	// recallUnchecked is for an object that was online when the file was
+	// submitted, which may have been long ago; whether that is still so has
+	// to be checked first.
+	recallUnchecked recallState = "unchecked"
 	// recallQueued is waiting for the batch window to close.
 	recallQueued recallState = "queued"
+	// recallSubmitting is being handed to the backend, which may or may not
+	// have it yet.
+	recallSubmitting recallState = "submitting"
 	// recallSubmitted has been handed to the backend.
 	recallSubmitted recallState = "submitted"
 )
 
 type recallRow struct {
+	ID          string
 	Export      string `gorm:"primaryKey"`
 	Path        string `gorm:"primaryKey"`
 	State       recallState
@@ -93,44 +108,76 @@ type recallRow struct {
 
 func (recallRow) TableName() string { return "archive_recalls" }
 
+// begun reports whether the backend may already be working on the recall.
+func (rc *recallRow) begun() bool {
+	return rc.State == recallSubmitting || rc.State == recallSubmitted
+}
+
 // pinCharge is what a set of pins costs: the quantities the quotas limit.
 type pinCharge struct {
 	Bytes   uint64
 	Objects int64
 }
 
-// chargedFiles selects the files that count against quotas: admitted, still
-// wanted, and not past their pin's expiry.  A file awaiting its recall counts
-// as much as one whose pin holds, so that a quota bounds what recalls cost as
-// well as what pins keep online.
+// chargedFiles selects the files that count against quotas: those admitted and
+// waiting, and those whose charge has yet to run out; see completeFile and
+// endFile.  A file awaiting its recall counts as much as one whose pin holds,
+// so that a quota bounds what recalls cost as well as what pins keep online.
 func chargedFiles(tx *gorm.DB, now time.Time) *gorm.DB {
 	return tx.Model(&stageFile{}).
-		Where("archive_stage_files.admitted = ? AND archive_stage_files.released_at IS NULL", true).
-		Where("archive_stage_files.state IN ?", []archive.FileState{archive.StateSubmitted, archive.StateStarted, archive.StateCompleted}).
-		Where("archive_stage_files.pin_expires_at IS NULL OR archive_stage_files.pin_expires_at > ?", now)
+		Where("archive_stage_files.admitted = ?", true).
+		Where("(archive_stage_files.state IN ? OR archive_stage_files.charged_until > ?)",
+			[]archive.FileState{archive.StateSubmitted, archive.StateStarted}, now)
 }
 
-// usageByUser returns each user's charge on an export.
-func usageByUser(tx *gorm.DB, export string, now time.Time) (map[string]pinCharge, error) {
+// userCharges is what each user is charged for on an export, object by object.
+// A user is charged once for an object, however many requests for it they
+// make, so that one who cancels a request and repeats it does not pay twice
+// for one recall.
+type userCharges map[string]map[string]int64
+
+func loadCharges(tx *gorm.DB, export string, now time.Time) (userCharges, error) {
 	var rows []struct {
-		UserID  string
-		Bytes   int64
-		Objects int64
+		UserID string
+		Path   string
+		Size   int64
 	}
 	err := chargedFiles(tx, now).
-		Select("archive_stage_requests.user_id AS user_id, COALESCE(SUM(archive_stage_files.size), 0) AS bytes, COUNT(*) AS objects").
+		Select("archive_stage_requests.user_id AS user_id, archive_stage_files.path AS path, MAX(archive_stage_files.size) AS size").
 		Joins("JOIN archive_stage_requests ON archive_stage_requests.id = archive_stage_files.request_id").
 		Where("archive_stage_files.export = ?", export).
-		Group("archive_stage_requests.user_id").
+		Group("archive_stage_requests.user_id, archive_stage_files.path").
 		Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}
-	usage := make(map[string]pinCharge, len(rows))
+	charges := userCharges{}
 	for _, r := range rows {
-		usage[r.UserID] = pinCharge{Bytes: uint64(r.Bytes), Objects: r.Objects}
+		charges.add(r.UserID, r.Path, r.Size)
 	}
-	return usage, nil
+	return charges, nil
+}
+
+func (c userCharges) add(user, path string, size int64) {
+	if c[user] == nil {
+		c[user] = map[string]int64{}
+	}
+	c[user][path] = size
+}
+
+func (c userCharges) has(user, path string) bool {
+	_, ok := c[user][path]
+	return ok
+}
+
+// of sums a user's charges.
+func (c userCharges) of(user string) pinCharge {
+	var sum pinCharge
+	for _, size := range c[user] {
+		sum.Bytes += uint64(size)
+		sum.Objects++
+	}
+	return sum
 }
 
 func unixPtr(t *time.Time) *int64 {

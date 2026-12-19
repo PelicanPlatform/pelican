@@ -1160,6 +1160,17 @@ Origin:
 		assert.NotNil(t, exports[0].Archive)
 	})
 
+	// The archive code addresses objects by the export's StoragePrefix alone,
+	// so a prefix added by the provider URL would make it act on others.
+	for _, parameter := range []string{"prefix=some/folder/", "key=some-object"} {
+		t.Run("refused on a provider URL with "+parameter, func(t *testing.T) {
+			ResetTestState()
+			defer ResetTestState()
+			require.NoError(t, param.Origin_ObjectProviderURL.Set("s3://some-bucket?region=us-east-1&"+parameter))
+			setup(t, fmt.Sprintf(exportsTemplate, "s3v2"), true)
+		})
+	}
+
 	// The refusal above must be for the Archive block and nothing else.
 	t.Run("same xrootd s3 config is valid without it", func(t *testing.T) {
 		ResetTestState()

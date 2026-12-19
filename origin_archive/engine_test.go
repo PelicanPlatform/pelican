@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -37,6 +38,7 @@ import (
 	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/database"
 	dbutils "github.com/pelicanplatform/pelican/database/utils"
+	"github.com/pelicanplatform/pelican/server_utils"
 )
 
 // fakeBackend is an archive whose every answer the test scripts.
@@ -47,9 +49,15 @@ type fakeBackend struct {
 	progress  map[string]RecallProgress // default RecallInProgress
 	refuse    map[string]string
 	submitErr error
-	batches   [][]RecallSpec
-	cancelled []string
-	released  []string
+	statErr   map[string]error
+	until     map[string]time.Time // when recalled copies expire
+	// Each is called, once, without the lock, while the engine waits for
+	// the answer to the call it is named for.
+	duringSubmit func()
+	duringStatus func()
+	batches      [][]RecallSpec
+	cancelled    []string
+	released     []string
 }
 
 func newFakeBackend() *fakeBackend {
@@ -57,7 +65,27 @@ func newFakeBackend() *fakeBackend {
 		objects:  map[string]ObjectInfo{},
 		progress: map[string]RecallProgress{},
 		refuse:   map[string]string{},
+		statErr:  map[string]error{},
+		until:    map[string]time.Time{},
 	}
+}
+
+// interrupt runs and clears a duringX hook.
+func (b *fakeBackend) interrupt(hook *func()) {
+	b.mu.Lock()
+	f := *hook
+	*hook = nil
+	b.mu.Unlock()
+	if f != nil {
+		f()
+	}
+}
+
+// set changes the backend under its lock.
+func (b *fakeBackend) set(f func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	f()
 }
 
 func (b *fakeBackend) put(p string, size int64, loc archive.Locality) {
@@ -83,6 +111,9 @@ func (b *fakeBackend) Capabilities() Capabilities { return b.caps }
 func (b *fakeBackend) Stat(_ context.Context, p string) (ObjectInfo, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if err := b.statErr[p]; err != nil {
+		return ObjectInfo{}, err
+	}
 	info, ok := b.objects[p]
 	if !ok {
 		return ObjectInfo{}, fmt.Errorf("%s: %w", p, fs.ErrNotExist)
@@ -98,6 +129,7 @@ func (b *fakeBackend) ValidateHints(hints map[string]string) error {
 }
 
 func (b *fakeBackend) SubmitRecalls(_ context.Context, batch []RecallSpec) (string, []RecallStatus, error) {
+	b.interrupt(&b.duringSubmit)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.submitErr != nil {
@@ -115,11 +147,12 @@ func (b *fakeBackend) SubmitRecalls(_ context.Context, batch []RecallSpec) (stri
 
 func (b *fakeBackend) RecallStatus(_ context.Context, _ string, paths []string) ([]RecallStatus, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	out := make([]RecallStatus, len(paths))
 	for i, p := range paths {
-		out[i] = RecallStatus{Path: p, Progress: b.progress[p]}
+		out[i] = RecallStatus{Path: p, Progress: b.progress[p], OnlineUntil: b.until[p]}
 	}
+	b.mu.Unlock()
+	b.interrupt(&b.duringStatus)
 	return out, nil
 }
 
@@ -166,15 +199,47 @@ type engineFixture struct {
 	cfg     Config
 }
 
+// migratedDB is an empty, migrated database file, made once and copied for
+// each test, since migrating takes far longer than most tests do.
+var migratedDB = sync.OnceValues(func() ([]byte, error) {
+	dir, err := os.MkdirTemp("", "archive-db")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	file := filepath.Join(dir, "template.sqlite")
+	db, err := dbutils.InitSQLiteDB(file)
+	if err != nil {
+		return nil, err
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		return nil, err
+	}
+	if err := dbutils.MigrateDB(sqlDB, database.EmbedUniversalMigrations, "universal_migrations"); err != nil {
+		return nil, err
+	}
+	if err := dbutils.MigrateServerSpecificDB(sqlDB, database.EmbedOriginMigrations, "origin_migrations", "origin"); err != nil {
+		return nil, err
+	}
+	// Closing the last connection folds the write-ahead log into the file.
+	if err := sqlDB.Close(); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(file)
+})
+
 func newTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, err := dbutils.InitSQLiteDB(filepath.Join(t.TempDir(), "archive.sqlite"))
+	template, err := migratedDB()
+	require.NoError(t, err)
+	file := filepath.Join(t.TempDir(), "archive.sqlite")
+	require.NoError(t, os.WriteFile(file, template, 0600))
+	db, err := dbutils.InitSQLiteDB(file)
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	require.NoError(t, dbutils.MigrateDB(sqlDB, database.EmbedUniversalMigrations, "universal_migrations"))
-	require.NoError(t, dbutils.MigrateServerSpecificDB(sqlDB, database.EmbedOriginMigrations, "origin_migrations", "origin"))
 	return db
 }
 
@@ -272,8 +337,9 @@ func TestSubmitRefusesMalformedRequests(t *testing.T) {
 	for name, files := range map[string][]SubmitFile{
 		"empty":             nil,
 		"relative path":     {{Path: "tape/a"}},
-		"uncanonical path":  {{Path: "/tape/../tape/a"}},
-		"duplicate path":    {{Path: "/tape/a"}, {Path: "/tape/a"}},
+		"dotted path":       {{Path: "/tape/../tape/a"}},
+		"duplicate path":    {{Path: "/tape/a"}, {Path: "/tape//a"}},
+		"too many foreign":  {{Path: "/x/a"}, {Path: "/x/b"}, {Path: "/x/c"}},
 		"too many files":    {{Path: "/tape/a"}, {Path: "/tape/b"}, {Path: "/tape/c"}},
 		"negative lifetime": {{Path: "/tape/a", PinLifetime: -time.Second}},
 		"undefined pelican hint": {{Path: "/tape/a", Hints: map[string]string{
@@ -329,18 +395,23 @@ func TestOnlineObjectCompletesWithoutARecall(t *testing.T) {
 
 func TestOnlineCopyThatExpiresIsRecalledAgain(t *testing.T) {
 	f := newEngineFixture(t, nil)
-	f.backend.caps.LifetimeIsDeadline = true
 	f.backend.put("/thawed", 10, archive.LocalityOnlineNearline)
+	f.backend.objects["/thawed"] = ObjectInfo{Size: 10, Locality: archive.LocalityOnlineNearline,
+		OnlineUntil: f.clock.Now().Add(30 * time.Minute)} // the default pin is an hour
+	f.backend.put("/thawed-long", 10, archive.LocalityOnlineNearline)
+	f.backend.objects["/thawed-long"] = ObjectInfo{Size: 10, Locality: archive.LocalityOnlineNearline,
+		OnlineUntil: f.clock.Now().Add(48 * time.Hour)}
 	f.backend.put("/warm", 10, archive.LocalityOnline)
 	alice := f.user(t, "alice")
 
-	s := f.submit(t, alice, "/tape/thawed", "/tape/warm")
+	s := f.submit(t, alice, "/tape/thawed", "/tape/thawed-long", "/tape/warm")
 	f.settle(t)
 	batches := f.backend.submitted()
 	require.Len(t, batches, 1)
 	require.Len(t, batches[0], 1)
-	assert.Equal(t, "/thawed", batches[0][0].Path, "only the copy that expires is recalled")
+	assert.Equal(t, "/thawed", batches[0][0].Path, "only the copy that expires too soon is recalled")
 	assert.Equal(t, archive.StateCompleted, f.states(t, s.ID)["/tape/warm"])
+	assert.Equal(t, archive.StateCompleted, f.states(t, s.ID)["/tape/thawed-long"])
 }
 
 func TestRecallLifecycle(t *testing.T) {
@@ -497,9 +568,10 @@ func TestSubmitFailureLeavesRecallQueued(t *testing.T) {
 	require.Error(t, f.engine.step(context.Background()))
 	assert.Equal(t, archive.StateSubmitted, f.states(t, s.ID)["/tape/cold"])
 
-	f.backend.mu.Lock()
-	f.backend.submitErr = nil
-	f.backend.mu.Unlock()
+	f.backend.set(func() { f.backend.submitErr = nil })
+	f.step(t)
+	assert.Empty(t, f.backend.submitted(), "a failing archive is given time")
+	f.clock.advance(f.cfg.PollInterval)
 	f.step(t)
 	assert.Len(t, f.backend.submitted(), 1)
 	assert.Equal(t, archive.StateStarted, f.states(t, s.ID)["/tape/cold"])
@@ -716,4 +788,367 @@ func TestSequenceAdvancesWithEachChange(t *testing.T) {
 	f.backend.setProgress("/a", RecallOnline)
 	f.settle(t)
 	assert.Equal(t, []int64{2, 3}, seq())
+}
+
+// restoring makes the backend one whose online copies last a fixed number of
+// days, whatever becomes of their pins, as S3's do.
+func (f *engineFixture) restoring() {
+	f.backend.caps.RecallLasts = func(pin time.Duration) time.Duration {
+		return (pin/(24*time.Hour) + 1) * 24 * time.Hour
+	}
+}
+
+func (f *engineFixture) submitFor(t *testing.T, user, path string, lifetime time.Duration) *Submitted {
+	t.Helper()
+	f.clock.advance(time.Millisecond)
+	s, err := f.engine.Submit(context.Background(), user, []SubmitFile{{Path: path, PinLifetime: lifetime}})
+	require.NoError(t, err)
+	return s
+}
+
+func (f *engineFixture) pinEnds(t *testing.T, id string) time.Time {
+	t.Helper()
+	var file stageFile
+	require.NoError(t, f.db.Where("request_id = ?", id).Take(&file).Error)
+	require.NotNil(t, file.PinExpiresAt)
+	return file.PinExpiresAt.UTC()
+}
+
+func TestRecallDoesNotShortenOtherPin(t *testing.T) {
+	f := newEngineFixture(t, nil)
+	f.backend.put("/cold", 10, archive.LocalityNearline)
+	f.backend.setProgress("/cold", RecallOnline)
+	alice, bob := f.user(t, "alice"), f.user(t, "bob")
+	f.submitFor(t, alice, "/tape/cold", 20*time.Hour)
+	f.settle(t)
+
+	f.submitFor(t, bob, "/tape/cold", time.Hour)
+	f.settle(t)
+	batches := f.backend.submitted()
+	require.Len(t, batches, 2)
+	assert.InDelta(t, (20 * time.Hour).Seconds(), batches[1][0].PinLifetimeSeconds, 300,
+		"the second recall must last as long as alice's pin still needs")
+}
+
+func TestCopyThatExpiresTooSoonIsExtended(t *testing.T) {
+	f := newEngineFixture(t, nil)
+	f.backend.put("/cold", 10, archive.LocalityNearline)
+	alice, bob := f.user(t, "alice"), f.user(t, "bob")
+	a := f.submitFor(t, alice, "/tape/cold", time.Hour)
+	f.settle(t)
+	b := f.submitFor(t, bob, "/tape/cold", 20*time.Hour) // joins alice's recall
+	f.step(t)
+	require.Equal(t, archive.StateStarted, f.states(t, b.ID)["/tape/cold"])
+
+	f.backend.set(func() {
+		f.backend.progress["/cold"] = RecallOnline
+		f.backend.until["/cold"] = f.clock.Now().Add(5 * time.Hour)
+	})
+	f.settle(t)
+	assert.Equal(t, archive.StateCompleted, f.states(t, a.ID)["/tape/cold"])
+	assert.Equal(t, archive.StateStarted, f.states(t, b.ID)["/tape/cold"], "the copy will not last for bob's pin")
+
+	f.backend.set(func() { f.backend.until["/cold"] = f.clock.Now().Add(48 * time.Hour) })
+	f.settle(t)
+	batches := f.backend.submitted()
+	require.Len(t, batches, 2, "the copy is extended for bob")
+	assert.Equal(t, int64((20 * time.Hour).Seconds()), batches[1][0].PinLifetimeSeconds)
+	assert.Equal(t, archive.StateCompleted, f.states(t, b.ID)["/tape/cold"])
+	assert.Equal(t, f.clock.Now().Add(20*time.Hour), f.pinEnds(t, b.ID))
+}
+
+func TestPinEndsWithACopyThatCannotBeExtended(t *testing.T) {
+	f := newEngineFixture(t, nil) // MaxAttempts is 2
+	f.backend.put("/cold", 10, archive.LocalityNearline)
+	until := f.clock.Now().Add(3 * time.Hour)
+	f.backend.set(func() {
+		f.backend.progress["/cold"] = RecallOnline
+		f.backend.until["/cold"] = until
+	})
+	s := f.submitFor(t, f.user(t, "alice"), "/tape/cold", 20*time.Hour)
+	f.settle(t)
+	assert.Equal(t, archive.StateStarted, f.states(t, s.ID)["/tape/cold"])
+	f.settle(t)
+	assert.Equal(t, archive.StateCompleted, f.states(t, s.ID)["/tape/cold"], "the object is online, after all")
+	assert.Equal(t, until, f.pinEnds(t, s.ID), "but the pin does not claim more than the archive gives")
+	assert.Len(t, f.backend.submitted(), 2)
+}
+
+func TestOneObjectInTroubleDoesNotHoldUpTheRest(t *testing.T) {
+	f := newEngineFixture(t, func(_ *Settings, c *Config) { c.GiveUpAfter = 5 * time.Hour })
+	f.backend.put("/good", 10, archive.LocalityNearline)
+	f.backend.put("/odd", 10, archive.LocalityNearline)
+	s := f.submit(t, f.user(t, "alice"), "/tape/good", "/tape/odd")
+	f.backend.setProgress("/good", RecallOnline)
+	f.backend.setProgress("/odd", RecallUnknown)
+	f.settle(t)
+	assert.Equal(t, archive.StateCompleted, f.states(t, s.ID)["/tape/good"])
+	assert.Equal(t, archive.StateStarted, f.states(t, s.ID)["/tape/odd"])
+	f.clock.advance(6 * time.Hour)
+	f.step(t)
+	assert.Equal(t, archive.StateFailed, f.states(t, s.ID)["/tape/odd"], "it is not waited for without end")
+}
+
+func TestObjectThatCannotBeLookedUpDoesNotHoldUpRecalls(t *testing.T) {
+	f := newEngineFixture(t, nil)
+	f.backend.put("/odd", 10, archive.LocalityOnline)
+	f.backend.put("/cold", 10, archive.LocalityNearline)
+	alice := f.user(t, "alice")
+	f.submit(t, alice, "/tape/odd")
+	f.backend.set(func() { f.backend.statErr["/odd"] = ErrUnavailable })
+	s := f.submit(t, alice, "/tape/cold")
+	for range 3 {
+		require.ErrorIs(t, f.engine.step(context.Background()), ErrUnavailable)
+		f.clock.advance(5 * f.cfg.PollInterval)
+	}
+	assert.Equal(t, archive.StateStarted, f.states(t, s.ID)["/tape/cold"])
+}
+
+func TestSubmitToleratesOneRefusedObject(t *testing.T) {
+	f := newEngineFixture(t, nil)
+	f.backend.put("/good", 10, archive.LocalityOnline)
+	f.backend.statErr["/odd"] = errors.New("access denied")
+	alice := f.user(t, "alice")
+	s := f.submit(t, alice, "/tape/good", "/tape/odd")
+	st, err := f.engine.Status(s.ID)
+	require.NoError(t, err)
+	assert.Equal(t, archive.StateSubmitted, st.Files[0].State)
+	assert.Equal(t, archive.StateFailed, st.Files[1].State)
+	assert.Equal(t, "access denied", st.Files[1].Error)
+
+	f.backend.statErr["/odd"] = fmt.Errorf("%w: at 10.1.2.3", ErrUnavailable)
+	_, err = f.engine.Submit(context.Background(), alice, []SubmitFile{{Path: "/tape/odd"}})
+	assert.Equal(t, http.StatusServiceUnavailable, requestStatus(t, err))
+	assert.NotContains(t, err.Error(), "10.1.2.3", "the archive's own errors go to the log")
+}
+
+func TestDeadArchiveIsGivenUpOn(t *testing.T) {
+	f := newEngineFixture(t, func(_ *Settings, c *Config) {
+		c.GiveUpAfter = 5 * time.Hour
+		c.Retention = 24 * time.Hour
+	})
+	f.backend.put("/cold", 10, archive.LocalityNearline)
+	f.backend.put("/warm", 10, archive.LocalityOnline)
+	s := f.submit(t, f.user(t, "alice"), "/tape/cold", "/tape/warm")
+	f.backend.set(func() {
+		f.backend.submitErr = errors.New("archive down")
+		f.backend.statErr["/warm"] = ErrUnavailable
+	})
+	tries := 0
+	count := func() { tries++ }
+	for range 8 * 60 { // minutes
+		f.backend.set(func() { f.backend.duringSubmit = count })
+		_ = f.engine.step(context.Background())
+		f.clock.advance(time.Minute)
+	}
+	assert.Equal(t, map[string]archive.FileState{
+		"/tape/cold": archive.StateFailed,
+		"/tape/warm": archive.StateFailed,
+	}, f.states(t, s.ID))
+	assert.Less(t, tries, 40, "tries are spaced out")
+}
+
+func TestObjectThatLeftOnlineStorageWhileWaitingIsRecalled(t *testing.T) {
+	f := newEngineFixture(t, func(s *Settings, _ *Config) { s.MaxPinnedObjectsPerIdentity = 1 })
+	f.backend.put("/a", 10, archive.LocalityOnline)
+	f.backend.put("/b", 10, archive.LocalityOnline)
+	alice := f.user(t, "alice")
+	first := f.submit(t, alice, "/tape/a")
+	second := f.submit(t, alice, "/tape/b")
+	f.step(t)
+	f.backend.put("/b", 10, archive.LocalityNearline)
+	require.NoError(t, f.engine.Release(context.Background(), first.ID, []string{"/tape/a"}))
+	f.settle(t)
+	assert.Equal(t, archive.StateStarted, f.states(t, second.ID)["/tape/b"])
+	assert.Len(t, f.backend.submitted(), 1)
+}
+
+func TestConfigurationChangesDoNotStrandRequests(t *testing.T) {
+	f := newEngineFixture(t, nil)
+	f.backend.put("/waiting", 10, archive.LocalityNearline)
+	f.backend.put("/large", 100, archive.LocalityNearline)
+	f.backend.put("/small", 10, archive.LocalityNearline)
+	alice := f.user(t, "alice")
+	s := f.submit(t, alice, "/tape/waiting")
+	f.settle(t)
+
+	// The export is replaced by another.
+	other := &Export{FederationPrefix: "/other", Backend: f.backend, Settings: f.export.Settings}
+	f.engine = NewEngine(f.db, []*Export{other}, f.cfg)
+	f.step(t)
+	assert.Equal(t, archive.StateFailed, f.states(t, s.ID)["/tape/waiting"])
+	var recalls int64
+	require.NoError(t, f.db.Model(&recallRow{}).Count(&recalls).Error)
+	assert.Zero(t, recalls)
+
+	// Its quota is lowered below the size of a file that is waiting.
+	f.engine = NewEngine(f.db, []*Export{f.export}, f.cfg)
+	s = f.submit(t, alice, "/tape/large", "/tape/small")
+	f.export.Settings.MaxPinnedBytes = 50
+	f.settle(t)
+	assert.Equal(t, archive.StateFailed, f.states(t, s.ID)["/tape/large"])
+	assert.Equal(t, archive.StateStarted, f.states(t, s.ID)["/tape/small"])
+}
+
+func TestStaleAnswersDoNotTouchALaterRecall(t *testing.T) {
+	f := newEngineFixture(t, nil)
+	f.backend.caps.Cancel = true
+	f.backend.put("/cold", 10, archive.LocalityNearline)
+	alice, bob := f.user(t, "alice"), f.user(t, "bob")
+	var b *Submitted
+	replace := func(a *Submitted) func() {
+		return func() {
+			require.NoError(t, f.engine.Delete(context.Background(), a.ID))
+			b = f.submit(t, bob, "/tape/cold")
+			require.NoError(t, f.engine.admit(f.clock.Now()))
+		}
+	}
+
+	// While the archive is being asked how alice's recall is going.
+	a := f.submit(t, alice, "/tape/cold")
+	f.settle(t)
+	f.backend.set(func() {
+		f.backend.progress["/cold"] = RecallFailed
+		f.backend.duringStatus = replace(a)
+	})
+	f.clock.advance(f.cfg.PollInterval)
+	f.step(t)
+	assert.Equal(t, archive.StateSubmitted, f.states(t, b.ID)["/tape/cold"])
+	require.NoError(t, f.engine.Delete(context.Background(), b.ID))
+
+	// While it is being handed to the archive.
+	f.backend.setProgress("/cold", RecallInProgress)
+	a = f.submit(t, alice, "/tape/cold")
+	f.step(t)
+	f.backend.set(func() {
+		f.backend.cancelled = nil
+		f.backend.duringSubmit = replace(a)
+	})
+	f.clock.advance(f.cfg.BatchWindow)
+	f.step(t)
+	assert.Equal(t, archive.StateSubmitted, f.states(t, b.ID)["/tape/cold"])
+	assert.Len(t, f.backend.cancelled, 1, "the archive is told that nobody wants alice's recall")
+}
+
+func TestRecallThatCannotBeStoppedGoesOnCounting(t *testing.T) {
+	f := newEngineFixture(t, func(s *Settings, _ *Config) { s.MaxPinnedObjectsPerIdentity = 1 })
+	f.restoring()
+	alice := f.user(t, "alice")
+	for i := range 5 {
+		f.backend.put(fmt.Sprintf("/cold%d", i), 10, archive.LocalityNearline)
+	}
+	for i := range 5 {
+		s := f.submit(t, alice, fmt.Sprintf("/tape/cold%d", i))
+		f.settle(t)
+		require.NoError(t, f.engine.Delete(context.Background(), s.ID))
+		_, err := f.engine.Lookup(s.ID)
+		require.ErrorIs(t, err, ErrRequestNotFound)
+		_, err = f.engine.Status(s.ID)
+		require.ErrorIs(t, err, ErrRequestNotFound)
+	}
+	assert.Len(t, f.backend.submitted(), 1, "deleting a request does not undo what it cost")
+
+	// Asking again for the object already paid for costs nothing more.
+	again := f.submit(t, alice, "/tape/cold0")
+	f.settle(t)
+	assert.Equal(t, archive.StateStarted, f.states(t, again.ID)["/tape/cold0"])
+	require.NoError(t, f.engine.Delete(context.Background(), again.ID))
+
+	f.clock.advance(25 * time.Hour)
+	last := f.submit(t, alice, "/tape/cold4")
+	f.settle(t)
+	assert.Equal(t, archive.StateStarted, f.states(t, last.ID)["/tape/cold4"], "the charge ends with the copy")
+	var kept int64
+	require.NoError(t, f.db.Model(&stageRequest{}).Count(&kept).Error)
+	assert.EqualValues(t, 1, kept, "deleted requests go once they stop counting")
+}
+
+func TestReleaseOfARestoredCopyKeepsCounting(t *testing.T) {
+	f := newEngineFixture(t, func(s *Settings, _ *Config) { s.MaxPinnedObjectsPerIdentity = 1 })
+	f.restoring()
+	f.backend.put("/cold", 10, archive.LocalityNearline)
+	f.backend.put("/warm", 10, archive.LocalityOnline)
+	f.backend.setProgress("/cold", RecallOnline)
+	alice := f.user(t, "alice")
+	ctx := context.Background()
+
+	// An object that was online already cost nothing, so releasing it frees
+	// the quota at once.
+	warm := f.submit(t, alice, "/tape/warm")
+	f.step(t)
+	require.Equal(t, archive.StateCompleted, f.states(t, warm.ID)["/tape/warm"])
+	require.NoError(t, f.engine.Release(ctx, warm.ID, []string{"/tape/warm"}))
+	cold := f.submit(t, alice, "/tape/cold")
+	f.settle(t)
+	require.Equal(t, archive.StateCompleted, f.states(t, cold.ID)["/tape/cold"])
+	require.NoError(t, f.engine.Release(ctx, cold.ID, []string{"/tape/cold"}))
+	warm = f.submit(t, alice, "/tape/warm")
+	f.step(t)
+	assert.Equal(t, archive.StateSubmitted, f.states(t, warm.ID)["/tape/warm"])
+	f.clock.advance(25 * time.Hour)
+	f.step(t)
+	assert.Equal(t, archive.StateCompleted, f.states(t, warm.ID)["/tape/warm"])
+}
+
+func TestTooManyWaitingFiles(t *testing.T) {
+	f := newEngineFixture(t, func(s *Settings, _ *Config) {
+		s.MaxFilesPerRequest = 1
+		s.MaxPinnedObjectsPerIdentity = 1
+	})
+	alice, bob := f.user(t, "alice"), f.user(t, "bob")
+	for i := range maxWaitingRequests {
+		f.backend.put(fmt.Sprintf("/cold%d", i), 10, archive.LocalityNearline)
+		f.submit(t, alice, fmt.Sprintf("/tape/cold%d", i))
+	}
+	_, err := f.engine.Submit(context.Background(), alice, []SubmitFile{{Path: "/tape/cold0"}})
+	assert.Equal(t, http.StatusTooManyRequests, requestStatus(t, err))
+	f.submit(t, bob, "/tape/cold0")
+}
+
+func TestSharedRecallTakesTheFirstRequestsHints(t *testing.T) {
+	f := newEngineFixture(t, nil)
+	alice, bob := f.user(t, "alice"), f.user(t, "bob")
+	for i := range 8 {
+		p := fmt.Sprintf("/cold%d", i)
+		f.backend.put(p, 10, archive.LocalityNearline)
+		for _, who := range []string{alice, bob} {
+			f.clock.advance(time.Millisecond)
+			_, err := f.engine.Submit(context.Background(), who, []SubmitFile{{Path: "/tape" + p, Hints: map[string]string{"who": who}}})
+			require.NoError(t, err)
+		}
+	}
+	f.settle(t)
+	for _, spec := range f.backend.submitted()[0] {
+		assert.Equal(t, alice, spec.Hints["who"], spec.Path)
+	}
+}
+
+func TestPathsAreCleaned(t *testing.T) {
+	f := newEngineFixture(t, nil)
+	f.backend.put("/dir/cold", 10, archive.LocalityNearline)
+	s := f.submit(t, f.user(t, "alice"), "//tape//dir/cold/")
+	assert.Equal(t, archive.StateSubmitted, f.states(t, s.ID)["/tape/dir/cold"])
+	info := f.engine.ArchiveInfo(context.Background(), []string{"/tape//dir/cold", "/tape/dir/cold"})
+	assert.Equal(t, []archive.ArchiveInfoEntry{
+		{Path: "/tape//dir/cold", Locality: "TAPE"},
+		{Path: "/tape/dir/cold", Locality: "TAPE"},
+	}, info, "answers name paths as the client did")
+	require.NoError(t, f.engine.Cancel(context.Background(), s.ID, []string{"/tape//dir/cold"}))
+	assert.Equal(t, archive.StateCancelled, f.states(t, s.ID)["/tape/dir/cold"])
+}
+
+func TestExportHints(t *testing.T) {
+	backend := newFakeBackend()
+	// Configuration keys arrive in lower case.
+	ex, err := NewExport("/tape", backend, &server_utils.OriginExportArchive{Hints: map[string]string{"pelican.restoretier": "Standard", "family": "raw"}})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{HintRestoreTier: "Standard", "family": "raw"}, ex.Settings.Hints)
+	hints, err := mergeHints(ex, map[string]string{"Pelican.RestoreTier": "Bulk"})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{HintRestoreTier: "Bulk", "family": "raw"}, hints)
+
+	for _, bad := range []string{"pelican.restoreteir", "site.forbidden"} {
+		_, err = NewExport("/tape", backend, &server_utils.OriginExportArchive{Hints: map[string]string{bad: "x"}})
+		assert.ErrorIs(t, err, ErrInvalidHint, bad)
+	}
 }

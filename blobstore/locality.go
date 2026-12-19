@@ -19,7 +19,9 @@
 package blobstore
 
 import (
+	"net/http"
 	"regexp"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -60,6 +62,24 @@ func HeadLocality(head *s3.HeadObjectOutput) archive.Locality {
 		restore:       deref(head.Restore),
 		size:          size,
 	})
+}
+
+// RestoredUntil is when the online copy that a restore made of an object
+// expires, from S3's answer to a HeadObject.  It is zero when there is no such
+// copy, as for an object that is online in its own right.
+func RestoredUntil(head *s3.HeadObjectOutput) time.Time {
+	if head == nil {
+		return time.Time{}
+	}
+	restore := deref(head.Restore)
+	if !restoreCompleted(restore) {
+		return time.Time{}
+	}
+	t, err := http.ParseTime(restoreExpiryRe.FindStringSubmatch(restore)[1])
+	if err != nil {
+		return time.Time{}
+	}
+	return t
 }
 
 // RestoreInProgress reports whether S3 is restoring an object, from its
@@ -149,7 +169,7 @@ func isArchiveClass(class string) bool {
 
 var (
 	restoreOngoingRe = regexp.MustCompile(`ongoing-request\s*=\s*"(true|false)"`)
-	restoreExpiryRe  = regexp.MustCompile(`expiry-date\s*=\s*"[^"]+"`)
+	restoreExpiryRe  = regexp.MustCompile(`expiry-date\s*=\s*"([^"]+)"`)
 )
 
 // restoreCompleted reports whether an x-amz-restore header describes a

@@ -16,6 +16,7 @@ The Origin then:
 
 - The Origin must use the `s3v2` storage type, against S3 or an S3-compatible service.
   An `Archive` block on any other storage type, or with an `Origin.ObjectProviderURL` that is not an `s3://` URL, is refused at startup.
+  So is an `Origin.ObjectProviderURL` with a `prefix` or `key` parameter; use the export's `StoragePrefix` instead.
 - Staging uses the Origin's server database, which every Origin has.
 
 ## Configuration
@@ -123,6 +124,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 Each file moves through `SUBMITTED`, `STARTED`, and then `COMPLETED`, `FAILED` or `CANCELLED`.
 A file whose object cannot be staged -- it does not exist, is a directory, is empty, or lies outside every export with an `Archive` block -- fails at once with an explanation.
+If the archive itself is unavailable, the file waits and the Origin keeps trying for three days before failing it.
 Once a file is `COMPLETED`, its object can be read until its pin lifetime ends.
 
 ### Cancelling, releasing and deleting
@@ -147,6 +149,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
   -d '{"paths": ["/lab/archive/run1.tar"]}'
 ```
 
+One request answers for at most as many paths as the Origin's largest `MaxFilesPerRequest`; the answer leaves out any paths after those, so ask for them in another request.
 This needs only read access, and answers in the Tape REST vocabulary: `TAPE` for `nearline`, `DISK` for `online`, and `DISK_AND_TAPE` for `online, nearline`.
 
 ## Request capabilities
@@ -180,9 +183,13 @@ The quotas in the `Archive` block limit what an identity, or all identities toge
 
 - Quotas delay staging rather than fail it: files beyond the quota stay `SUBMITTED`, and are staged in the order they were requested as earlier pins are released, cancelled or expire.
 - A request that by itself exceeds a quota could never be staged, so it is refused with `507 Insufficient Storage` and a problem document naming the limit.
-- An object pinned by several requests counts against each of them.
+- An object that several of one identity's requests pin counts once for that identity; each other identity that pins it is charged as well.
+- Where the archive cannot take an object offline early, as with S3, a file counts until its restored copy expires, even if it is released or cancelled, or its request is deleted, before then.
 
 For S3, pinned bytes are restored bytes, so the quotas also bound the restore bill.
+
+Apart from quotas, an identity may have only ten times the largest `MaxFilesPerRequest` files waiting to be staged.
+A request that would go over this is refused with `429 Too Many Requests`.
 
 ## Hints
 
@@ -193,12 +200,15 @@ A request may pass hints to the archive, in the Tape REST `targetedMetadata` fie
             "targetedMetadata": {"LAB_ORIGIN": {"pelican.restoreTier": "Standard"}}}]}
 ```
 
-Hints whose names begin with `pelican.` are reserved for Pelican; an unknown one is refused.
+Hints whose names begin with `pelican.` are reserved for Pelican.
+A request with an unknown one is refused, and an Origin with one in its `Hints` setting does not start.
 Pelican currently defines one:
 
 | Hint                  | Meaning                                                                                     |
 | --------------------- | ------------------------------------------------------------------------------------------- |
 | `pelican.restoreTier` | The S3 restore tier for this file. It must be the default tier or one of the allowed tiers. |
+
+The names of hints in the `Hints` setting reach the archive in lower case, except for those Pelican defines.
 
 ## S3 specifics
 
