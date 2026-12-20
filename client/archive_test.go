@@ -185,8 +185,9 @@ type archiveFed struct {
 	// connections dropped.
 	down    atomic.Bool
 	dropped atomic.Int32
-	// posts counts the stage requests received.
-	posts atomic.Int32
+	// posts counts the stage requests received, and deletes the requests
+	// deleted.
+	posts, deletes atomic.Int32
 	// streams counts the event streams opened.
 	streams atomic.Int32
 	te      *TransferEngine
@@ -298,6 +299,9 @@ func (f *archiveFed) serve(w http.ResponseWriter, r *http.Request, origin http.H
 	default:
 		if strings.HasSuffix(r.URL.Path, "/stage") {
 			f.posts.Add(1)
+		}
+		if r.Method == http.MethodDelete {
+			f.deletes.Add(1)
 		}
 		origin.ServeHTTP(w, r)
 	}
@@ -664,6 +668,30 @@ func TestStageForDownload(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, reqs, 1)
 	assert.True(t, f.backend.asked("/run/frozen"))
+}
+
+// Giving up the wait, as on Ctrl-C, must not leave behind requests that hold
+// objects online for nobody.
+func TestStageForDownloadCleansUpWhenCancelled(t *testing.T) {
+	f := newArchiveFed(t)
+	ac := f.client(t, stageAndRead)
+	f.backend.put("/cold", 10, archive.LocalityNearline)
+	ctx, cancel := context.WithCancel(testContext(t))
+	result := make(chan error, 1)
+	go func() {
+		reqs, err := ac.StageForDownload(ctx, []string{f.url("/protected/cold")}, false, StageOptions{}, nil)
+		assert.Empty(t, reqs, "the caller has nothing left to delete")
+		result <- err
+	}()
+	require.Eventually(t, func() bool { return f.backend.asked("/cold") }, 10*time.Second, time.Millisecond)
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-testContext(t).Done():
+		t.Fatal("the wait did not end")
+	}
+	assert.Equal(t, int32(1), f.deletes.Load())
 }
 
 func TestStageTokens(t *testing.T) {

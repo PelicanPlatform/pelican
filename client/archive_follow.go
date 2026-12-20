@@ -387,9 +387,16 @@ func (ac *ArchiveClient) followAll(ctx context.Context, reqs []ArchiveRequest, r
 // Staging only spares the download a wait, so whatever stops an object being
 // staged, from failing to find its origin to the origin refusing to stage it,
 // is logged and otherwise left for the download, so that it does not stop the
-// rest.  The only error is the cancellation of ctx, returned with the requests
-// made by then.
-func (ac *ArchiveClient) StageForDownload(ctx context.Context, sources []string, recursive bool, opts StageOptions, report func(StageProgress)) ([]ArchiveRequest, error) {
+// rest.  The only error is the cancellation of ctx, when it deletes the
+// requests it had made, so that nothing it is no longer waiting for is held
+// online.
+func (ac *ArchiveClient) StageForDownload(ctx context.Context, sources []string, recursive bool, opts StageOptions, report func(StageProgress)) (reqs []ArchiveRequest, err error) {
+	defer func() {
+		if err != nil {
+			ac.deleteAbandoned(ctx, reqs)
+			reqs = nil
+		}
+	}()
 	notStaging := func(what string, err error) {
 		log.Warningf("Not bringing %s online first: %v", what, err)
 	}
@@ -438,7 +445,6 @@ func (ac *ArchiveClient) StageForDownload(ctx context.Context, sources []string,
 			nearline = append(nearline, &wanted)
 		}
 	}
-	var reqs []ArchiveRequest
 	for _, g := range nearline {
 		made, err := ac.stageGroups(ctx, []*archiveGroup{g}, opts)
 		reqs = append(reqs, made...)
@@ -467,6 +473,22 @@ func (ac *ArchiveClient) StageForDownload(ctx context.Context, sources []string,
 		}
 	}
 	return reqs, nil
+}
+
+// abandonedDeleteTimeout bounds deleting requests no longer wanted, once the
+// wait for them has been called off.
+const abandonedDeleteTimeout = 30 * time.Second
+
+// deleteAbandoned deletes stage requests that ctx, now done, was waiting for,
+// and names those it cannot.
+func (ac *ArchiveClient) deleteAbandoned(ctx context.Context, reqs []ArchiveRequest) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonedDeleteTimeout)
+	defer cancel()
+	for _, r := range reqs {
+		if err := ac.Delete(ctx, r); err != nil {
+			log.Warningf("Failed to delete the stage request %s, whose objects stay online for their lifetime: %v", r.URL, err)
+		}
+	}
 }
 
 func stageOutcome(f archive.StageFileStatus) string {

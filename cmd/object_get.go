@@ -349,6 +349,7 @@ func getMain(cmd *cobra.Command, args []string) {
 		ac := engine.NewArchiveClient(tokenOpts...)
 		defer ac.Close()
 		staged, err := ac.StageForDownload(ctx, source, isRecursive, client.StageOptions{Lifetime: stageLifetime}, reportStaging)
+		// This fails only when cancelled, having deleted what it staged.
 		if err != nil {
 			if handleCredentialPasswordError(err) {
 				os.Exit(1)
