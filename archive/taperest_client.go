@@ -80,6 +80,10 @@ type TapeRESTOptions struct {
 	// MaxEventSize bounds one event (64 MiB).  The largest is the
 	// snapshot of a request that names every object it may.
 	MaxEventSize int
+	// MaxAnswerSize bounds the body of a successful answer (64 MiB), the
+	// largest being the status of, or archive information for, as many
+	// files as a request may name.
+	MaxAnswerSize int
 }
 
 func (o TapeRESTOptions) withDefaults() TapeRESTOptions {
@@ -100,6 +104,9 @@ func (o TapeRESTOptions) withDefaults() TapeRESTOptions {
 	}
 	if o.MaxEventSize <= 0 {
 		o.MaxEventSize = 64 << 20
+	}
+	if o.MaxAnswerSize <= 0 {
+		o.MaxAnswerSize = 64 << 20
 	}
 	if o.Retryable == nil {
 		o.Retryable = defaultRetryable
@@ -415,7 +422,12 @@ func (c *TapeRESTClient) call(ctx context.Context, method, where string, in, out
 	if out == nil {
 		return resp.StatusCode, nil
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	limited := &io.LimitedReader{R: resp.Body, N: int64(c.opts.MaxAnswerSize) + 1}
+	err = json.NewDecoder(limited).Decode(out)
+	if limited.N <= 0 {
+		return resp.StatusCode, fmt.Errorf("the answer from %s is larger than %d bytes", resp.Request.URL.Host, c.opts.MaxAnswerSize)
+	}
+	if err != nil {
 		return resp.StatusCode, fmt.Errorf("the answer from %s is not what the Tape REST API promises: %w", resp.Request.URL.Host, err)
 	}
 	return resp.StatusCode, nil

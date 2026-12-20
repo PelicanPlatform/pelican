@@ -364,3 +364,22 @@ func TestTapeRESTPollRetriesAndNoCredentialEnds(t *testing.T) {
 	_, err = c.WithCredential(noCred).Follow(testContext(t), "r1", nil)
 	assert.ErrorIs(t, err, archive.ErrNoCredential)
 }
+
+// An answer larger than the client will hold is refused, not decoded.
+func TestTapeRESTAnswerSizeBound(t *testing.T) {
+	fake := taperesttest.New()
+	paths := make([]string, 50)
+	for i := range paths {
+		paths[i] = fmt.Sprintf("/object-with-a-longish-name-%03d", i)
+		fake.Put(paths[i], archive.LocalityNearline)
+	}
+	tc, _ := fakeClient(t, fake, nil, archive.TapeRESTOptions{MaxAnswerSize: 1 << 10})
+	_, err := tc.ArchiveInfo(testContext(t), paths)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "larger than")
+
+	tc, _ = fakeClient(t, fake, nil, archive.TapeRESTOptions{})
+	entries, err := tc.ArchiveInfo(testContext(t), paths)
+	require.NoError(t, err)
+	assert.Len(t, entries, len(paths))
+}
