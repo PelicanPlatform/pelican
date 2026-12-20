@@ -296,3 +296,35 @@ func TestScriptArchiveRestageWaitsForRunningRecall(t *testing.T) {
 	assert.Empty(t, ft.plugin.cancels, "no recall is left registered")
 	ft.plugin.mu.Unlock()
 }
+
+// A directory a client names after an object's online copy, which it can do
+// from the object's ETag, cannot reach that copy when it is renamed or
+// removed.
+func TestScriptArchiveDirectoryCannotNameAnOnlineCopy(t *testing.T) {
+	ft := newFakeTape(t, RecallPerFile, "")
+	ft.put("/obj", "the online copy", nil)
+	ft.waitLocality("/obj", "online, nearline")
+	collide := "/obj%23" + strings.Trim(ft.etag("/obj"), `"`)
+
+	intact := func(step string) {
+		t.Helper()
+		code, body := ft.get("/obj")
+		assert.Equal(t, http.StatusOK, code, step)
+		assert.Equal(t, "the online copy", body, step)
+	}
+	for _, step := range []struct {
+		method string
+		target string
+		header http.Header
+	}{
+		{"MKCOL", collide, nil},
+		{"MOVE", collide, http.Header{"Destination": {ft.srv.URL + "/moved"}}},
+		{"MKCOL", collide, nil},
+		{http.MethodDelete, collide, nil},
+	} {
+		resp := ft.do(step.method, step.target, nil, step.header)
+		resp.Body.Close()
+		require.Less(t, resp.StatusCode, 300, step.method)
+		intact(step.method)
+	}
+}

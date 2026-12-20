@@ -308,13 +308,20 @@ func (p *Plugin) tracked(fn func() error) error {
 // dataDirPath locates the directory of online copies of a directory; and
 // recordPath locates the record of an object or the records of a directory.
 // name is what cleanName returns.
+//
+// An online copy is named for its object, a "#" and its ETag.  Every "#" in a
+// name is escaped first, so no directory, which a client names, can take the
+// name of an object's online copy, whose ETag a client is told.
 func (p *Plugin) dataPath(name, etag string) string {
 	return p.dataDirPath(name) + "#" + etag
 }
 
 func (p *Plugin) dataDirPath(name string) string {
-	return filepath.Join(p.dataDir, filepath.FromSlash(name))
+	return filepath.Join(p.dataDir, filepath.FromSlash(dataNameEscaper.Replace(name)))
 }
+
+// dataNameEscaper escapes "#", and "%" so that the escaping is one to one.
+var dataNameEscaper = strings.NewReplacer("%", "%25", "#", "%23")
 
 func (p *Plugin) recordPath(name string) string {
 	return filepath.Join(p.recordDir, filepath.FromSlash(name))
