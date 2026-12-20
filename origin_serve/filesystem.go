@@ -127,7 +127,8 @@ type writeAborter interface {
 // on by the filesystem (closing the file), and neither has a reference to the
 // other: webdav.handlePut opens the file itself, from a context the handler
 // supplied. The guard is that reference, planted in the context on the way
-// down and populated by aferoFileSystem.OpenFile on the way back.
+// down and populated by the backend's OpenFile (aferoFileSystem.OpenFile, or
+// the blob backend's) on the way back.
 type writeGuard struct {
 	mu   sync.Mutex
 	file writeAborter
@@ -135,8 +136,10 @@ type writeGuard struct {
 }
 
 // register records the file a PUT is writing to. A failure that arrived before
-// the file was opened is applied immediately, so the two orderings agree.
-func (g *writeGuard) register(f afero.File) {
+// the file was opened is applied immediately, so the two orderings agree. The
+// file is an afero.File or a webdav.File, depending on which kind of
+// filesystem the backend serves; one that cannot abort is ignored.
+func (g *writeGuard) register(f any) {
 	aborter, ok := f.(writeAborter)
 	if !ok {
 		return

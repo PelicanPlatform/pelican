@@ -336,7 +336,7 @@ So the origin refuses the request before the handler ever runs. `server_utils.Ca
 
 Two limits:
 
-- The check needs a declared `Content-Length`. A chunked-encoding PUT has no length to test, runs until the write fails, and still surfaces as 405. Fixing that means changing how write errors are reported for every backend, which is out of scope here.
+- The check needs a declared `Content-Length`. A chunked-encoding PUT has no length to test and runs until the write fails; the origin then maps that failure from the error the `Logger` callback captured (507 when the store is full), and reports any write failure without a more specific mapping as 500 rather than the handler's 405.
 - The check is advisory. A concurrent write can consume the headroom between the check and the reservation, so the store enforces its own limit independently; the pre-flight only improves the common case.
 
 ### 7.2 Path-based quotas are out of scope

@@ -1253,10 +1253,9 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 			handleGetWithETag(c, handler, modifiedReq, relPath, backend, exportPrefixMap[federationPrefix])
 		} else if c.Request.Method == http.MethodPut {
 			// Refuse a PUT that cannot fit before the client streams a
-			// body the backend would only discard.  The WebDAV handler
-			// reports a mid-stream write failure as 405 Method Not
-			// Allowed, which tells the client nothing useful; catching it
-			// here yields a correct 507 with a reason.
+			// body the backend would only discard.  A mid-stream write
+			// failure would otherwise surface only once the body had been
+			// sent; catching it here yields a 507 with a reason up front.
 			if !checkBackendCapacity(c, backend) {
 				return
 			}
@@ -1516,6 +1515,12 @@ func serveWebDAV(dw *deferredHeaderWriter, handler *webdav.Handler, req *http.Re
 		return
 	}
 	status := statusForBackendError(captured, conditional)
+	if status == 0 && req.Method == http.MethodPut && dw.code == http.StatusMethodNotAllowed {
+		// handlePut answers 405 for exactly one thing: writing, stat-ing or
+		// closing the new file failed.  The method is allowed; the server
+		// failed to store the object, and a client must be told so.
+		status = http.StatusInternalServerError
+	}
 	if status == 0 || status == dw.code {
 		return
 	}
@@ -1646,8 +1651,9 @@ func handlePutWithETag(c *gin.Context, handler *webdav.Handler, req *http.Reques
 	serveWebDAV(dw, handler, req, conditional)
 
 	// A body that failed mid-stream must never be reported as a success, even
-	// if the backend could not be told to discard it.
-	if failed := guard.failed(); failed != nil && dw.code >= 200 && dw.code < 300 {
+	// if the backend could not be told to discard it.  Nor is it the server's
+	// failure: the write failed because the body did, so a 5xx becomes a 400.
+	if failed := guard.failed(); failed != nil && ((dw.code >= 200 && dw.code < 300) || dw.code >= 500) {
 		log.Warnf("PUT of %s failed while reading the request body: %v", req.URL.Path, failed)
 		dw.code = http.StatusBadRequest
 		dw.buf = []byte("Request body ended prematurely")

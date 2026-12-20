@@ -237,8 +237,9 @@ type blobCtxKey int
 const blobContentLengthKey blobCtxKey = iota
 
 // ContextWithContentLength returns a child context carrying the expected
-// upload size.  The blob filesystem's OpenFile will use this to hint the
-// underlying writer, enabling single-PUT uploads for small objects.
+// upload size.  The blob filesystem's OpenFile uses it to size the
+// underlying writer's upload parts, so that very large objects stay within
+// the store's part-count limit.
 func ContextWithContentLength(ctx context.Context, size int64) context.Context {
 	return context.WithValue(ctx, blobContentLengthKey, size)
 }
@@ -559,28 +560,83 @@ type blobWriteFile struct {
 	mu     sync.Mutex
 	writer *blob.Writer
 	closed bool
+	// cancel cancels the writer's context, which is how gocloud abandons a
+	// write: Close then fails instead of committing the object.
+	cancel context.CancelFunc
+
+	abortMu  sync.Mutex
+	abortErr error
+}
+
+// Upload part sizing.  S3 is the strictest of the blob drivers: every part of
+// a multipart upload but the last must be at least 5 MiB (and the AWS upload
+// manager refuses a smaller part size outright, before sending a byte), and an
+// upload may have at most 10,000 parts.  Its default part size is the 5 MiB
+// minimum, which caps an upload at about 50 GB.
+const (
+	blobMinUploadPartSize int64 = 5 << 20
+	blobMaxUploadParts    int64 = 10000
+	// blobMaxObjectSize is S3's largest object, 5 TiB.  A larger declared
+	// size cannot succeed anyway, so it must not raise the part size --
+	// and with it the memory the upload holds -- any further.
+	blobMaxObjectSize int64 = 5 << 40
+)
+
+// blobWriterBufferSize returns the blob.WriterOptions.BufferSize for an upload
+// of size bytes, where a negative size means the length is unknown.
+//
+// BufferSize is the size of each upload part, not of the object, and the
+// driver holds several part buffers at once.  Zero, which keeps the driver's
+// default, is right for every object whose parts fit under S3's part-count
+// limit at the default size; small objects then go up in a single request on
+// every driver.  Only a larger object gets a bigger part, just big enough to
+// stay within the limit.
+func blobWriterBufferSize(size int64) int {
+	if size <= blobMinUploadPartSize*blobMaxUploadParts {
+		return 0
+	}
+	size = min(size, blobMaxObjectSize)
+	return int((size + blobMaxUploadParts - 1) / blobMaxUploadParts)
 }
 
 // newBlobWriteFile opens a blob.Writer immediately.  If the context
 // carries a content-length hint (see ContextWithContentLength), it is
-// used to size the driver's upload buffer — small objects that fit in
-// a single part avoid multipart overhead entirely.
+// used to size the driver's upload parts (see blobWriterBufferSize).
 func newBlobWriteFile(ctx context.Context, bucket *blob.Bucket, key, name string) (*blobWriteFile, error) {
-	var opts blob.WriterOptions
-	if hint := contentLengthFromCtx(ctx); hint > 0 {
-		// Set the buffer to the exact object size when it is small
-		// enough for a single-part upload. The S3 driver will issue
-		// a simple PutObject instead of a multipart sequence.
-		const maxSinglePart = 5 * 1024 * 1024 * 1024 // 5 GiB S3 single-part limit
-		if hint <= maxSinglePart {
-			opts.BufferSize = int(hint)
-		}
+	opts := blob.WriterOptions{
+		BufferSize: blobWriterBufferSize(contentLengthFromCtx(ctx)),
 	}
-	w, err := bucket.NewWriter(ctx, key, &opts)
+	writeCtx, cancel := context.WithCancel(ctx)
+	w, err := bucket.NewWriter(writeCtx, key, &opts)
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf("blob open for write %q: %w", key, err)
 	}
-	return &blobWriteFile{name: name, writer: w}, nil
+	f := &blobWriteFile{name: name, writer: w, cancel: cancel}
+	// webdav's handlePut closes the file even when the request body broke
+	// off, and Close would commit the truncated object; let the handler's
+	// guard tell this file to abandon the upload instead.
+	if guard := writeGuardFromCtx(ctx); guard != nil {
+		guard.register(f)
+	}
+	return f, nil
+}
+
+// AbortWrite implements writeAborter: the data written so far is incomplete,
+// so the upload is abandoned and Close reports err rather than committing.
+func (f *blobWriteFile) AbortWrite(err error) {
+	f.abortMu.Lock()
+	if f.abortErr == nil {
+		f.abortErr = err
+	}
+	f.abortMu.Unlock()
+	f.cancel()
+}
+
+func (f *blobWriteFile) abortError() error {
+	f.abortMu.Lock()
+	defer f.abortMu.Unlock()
+	return f.abortErr
 }
 
 func (f *blobWriteFile) Write(p []byte) (int, error) {
@@ -599,6 +655,15 @@ func (f *blobWriteFile) Close() error {
 		return nil
 	}
 	f.closed = true
+	defer f.cancel()
+	if abortErr := f.abortError(); abortErr != nil {
+		// The context is already cancelled, so this abandons the upload
+		// rather than finalising it.  An S3 multipart upload already
+		// begun is left incomplete, not aborted: the AWS upload manager
+		// sends its abort on the same cancelled context.
+		_ = f.writer.Close()
+		return fmt.Errorf("upload of %q abandoned: %w", f.name, abortErr)
+	}
 	// Close flushes buffered data and finalises the upload.
 	// If nothing was written the driver creates a zero-byte object.
 	return f.writer.Close()
