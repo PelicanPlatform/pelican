@@ -139,13 +139,15 @@ func (rr *recallOnRead) serve(w http.ResponseWriter, handler *webdav.Handler, re
 
 	var re *origin_archive.RequestError
 	if errors.As(err, &re) && re.Type == archive.ProblemNearline {
-		// Tell the client how to follow the request.  The capability goes
-		// here as well as on the interim response, since many clients
-		// discard those.
-		w.Header().Set(archive.RecallStatusHeader, read.Status().String())
-		if read.Capability != "" {
-			w.Header().Set(archive.RequestCapabilityHeader, read.Capability)
-			w.Header().Set("Cache-Control", "no-store")
+		// Tell the client how to follow the request, if there is one.
+		// The capability goes here as well as on the interim response,
+		// since many clients discard those.
+		if status, ok := read.Status(); ok {
+			w.Header().Set(archive.RecallStatusHeader, status.String())
+			if read.Capability != "" {
+				w.Header().Set(archive.RequestCapabilityHeader, read.Capability)
+				w.Header().Set("Cache-Control", "no-store")
+			}
 		}
 		w.Header().Set(archive.LocalityHeader, archive.LocalityNearline.String())
 	}

@@ -89,9 +89,10 @@ type ReadRecall struct {
 	state archive.FileState
 }
 
-// Status describes the recall, for archive.RecallStatusHeader.
-func (r *ReadRecall) Status() archive.RecallStatus {
-	return archive.RecallStatus{State: r.state, RequestURL: r.svc.requestURL(r.id)}
+// Status describes the recall, for archive.RecallStatusHeader.  It returns
+// false if the read has no stage request to describe.
+func (r *ReadRecall) Status() (archive.RecallStatus, bool) {
+	return archive.RecallStatus{State: r.state, RequestURL: r.svc.requestURL(r.id)}, r.id != ""
 }
 
 // BeginRead starts a read by a Reader, whether or not its object proves to
@@ -141,10 +142,18 @@ func (r *ReadRecall) Recall(ctx context.Context, opts archive.RecallOptions) err
 	// find each other's request.
 	key := fmt.Sprintf("%s\x00%s\x00%s\x00%d", r.key.issuer, r.key.subject, r.key.path, lifetime)
 	started := s.readers.starting.DoChan(key, func() (any, error) {
+		// It uses the database, so Stop waits for it.
+		end, ok := s.track()
+		if !ok {
+			return nil, errShuttingDown
+		}
+		defer end()
 		// One read's disconnecting must not fail the others', but an
-		// archive that does not answer must not hold them all for ever.
+		// archive that does not answer must not hold them all for ever,
+		// nor hold up the origin's shutdown.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.readers.limits.timeout)
 		defer cancel()
+		defer context.AfterFunc(s.life, cancel)()
 		userID, err := s.lookupUser(r.key.issuer, r.key.subject, true)
 		if err != nil {
 			return nil, err
@@ -163,7 +172,7 @@ func (r *ReadRecall) Recall(ctx context.Context, opts archive.RecallOptions) err
 	case <-ctx.Done():
 		return ctx.Err() // the start carries on for any other read
 	case <-s.done:
-		return nearlineError("The origin is shutting down.")
+		return errShuttingDown
 	case <-slow.C:
 		return &RequestError{Status: http.StatusServiceUnavailable, Title: "Archive is not answering",
 			Detail: "The archive was too slow to answer for the object to be staged; try again later."}
@@ -179,6 +188,11 @@ func (r *ReadRecall) Recall(ctx context.Context, opts archive.RecallOptions) err
 	r.wait -= time.Since(begun)
 	return nil
 }
+
+// errShuttingDown refuses a read that would start a recall while the origin
+// shuts down.  It made no stage request.
+var errShuttingDown = &RequestError{Status: http.StatusServiceUnavailable, Title: "Origin is shutting down",
+	Detail: "The origin is shutting down; try again later."}
 
 // recallForRead returns a stage request for one object, either a new one or
 // one that an earlier read by the same user made and that is still under way.
@@ -244,7 +258,8 @@ func (r *ReadRecall) Await(ctx context.Context, report func(archive.RecallStatus
 		if r.wait <= 0 {
 			return nearlineError("The object is being staged; read it again once that completes.")
 		}
-		report(r.Status())
+		status, _ := r.Status()
+		report(status)
 		select {
 		case <-changed:
 		case <-keepAlive.C:

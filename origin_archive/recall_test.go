@@ -374,3 +374,24 @@ func TestTooManyWaitingReadsAreAnsweredAtOnce(t *testing.T) {
 	requireProblem(t, r.Await(context.Background(), func(archive.RecallStatus) { t.Error("this read does not wait") }),
 		http.StatusConflict, archive.ProblemNearline)
 }
+
+func TestStopEndsRecallStarts(t *testing.T) {
+	f := newAPIFixture(t)
+	f.service.readers.limits = startLimits{timeout: time.Hour, minWait: time.Hour}
+	f.backend.hangStat = true
+	f.service.Start(context.Background())
+	r := f.beginRead(t, "/tape/cold")
+	done := make(chan error, 1)
+	go func() { done <- r.Recall(context.Background(), archive.RecallOptions{Wait: time.Hour}) }()
+	require.Eventually(t, func() bool { return f.backend.hangingStats() == 1 }, 20*time.Second, time.Millisecond)
+
+	f.service.Stop()
+	assert.Zero(t, f.backend.hangingStats(), "starting a recall went on after the service stopped")
+	// No request was made, so the read cannot be told of one.
+	requireProblem(t, <-done, http.StatusServiceUnavailable, "")
+	_, ok := r.Status()
+	assert.False(t, ok)
+
+	err := f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{Wait: time.Hour})
+	requireProblem(t, err, http.StatusServiceUnavailable, "")
+}

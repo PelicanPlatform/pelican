@@ -62,8 +62,10 @@ type fakeBackend struct {
 	batches      [][]RecallSpec
 	cancelled    []string
 	released     []string
-	// hangStat makes Stat wait for its context to end.
+	// hangStat makes Stat wait for its context to end; hanging counts the
+	// calls waiting.
 	hangStat bool
+	hanging  int
 	// releaseGate, if set, holds Release until it is closed.
 	releaseGate chan struct{}
 }
@@ -121,6 +123,12 @@ func (b *fakeBackend) setProgress(p string, pr RecallProgress) {
 	b.progress[p] = pr
 }
 
+func (b *fakeBackend) hangingStats() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.hanging
+}
+
 func (b *fakeBackend) submitted() [][]RecallSpec {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -135,8 +143,10 @@ func (b *fakeBackend) Stat(ctx context.Context, p string) (ObjectInfo, error) {
 	}
 	b.mu.Lock()
 	if b.hangStat {
+		b.hanging++
 		b.mu.Unlock()
 		<-ctx.Done()
+		b.set(func() { b.hanging-- })
 		return ObjectInfo{}, ctx.Err()
 	}
 	defer b.mu.Unlock()

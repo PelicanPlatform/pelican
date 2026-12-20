@@ -96,8 +96,9 @@ type Service struct {
 	opts   ServiceOptions
 
 	cancel context.CancelFunc
-	// done is closed when the service stops, which ends event streams and
-	// waiting reads.
+	// life ends when the service stops; done is its Done channel, which ends
+	// event streams and waiting reads.
+	life context.Context
 	done <-chan struct{}
 	wg   sync.WaitGroup
 	// bg is the work that background runs.  stopMu orders it against
@@ -119,6 +120,7 @@ func NewService(db *gorm.DB, exports []*Export, opts ServiceOptions) *Service {
 		engine:  NewEngine(db, exports, opts.Config),
 		db:      db,
 		opts:    opts,
+		life:    context.Background(),
 		readers: readers{limits: startLimits{timeout: recallStartTimeout, minWait: minStartWait}},
 	}
 }
@@ -126,7 +128,7 @@ func NewService(db *gorm.DB, exports []*Export, opts ServiceOptions) *Service {
 // Start runs the engine until Stop.
 func (s *Service) Start(ctx context.Context) {
 	ctx, s.cancel = context.WithCancel(ctx)
-	s.done = ctx.Done()
+	s.life, s.done = ctx, ctx.Done()
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -149,18 +151,27 @@ func (s *Service) Stop() {
 // background runs fn without making the caller wait, and Stop waits for it.
 // Once the service has stopped, fn runs at once instead.
 func (s *Service) background(fn func()) {
-	s.stopMu.Lock()
-	if s.stopped {
-		s.stopMu.Unlock()
+	end, ok := s.track()
+	if !ok {
 		fn()
 		return
 	}
-	s.bg.Add(1)
-	s.stopMu.Unlock()
 	go func() {
-		defer s.bg.Done()
+		defer end()
 		fn()
 	}()
+}
+
+// track counts work that Stop must wait for, and returns the function to call
+// when it ends.  Once the service has stopped, it returns false instead.
+func (s *Service) track() (end func(), ok bool) {
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
+	if s.stopped {
+		return nil, false
+	}
+	s.bg.Add(1)
+	return s.bg.Done, true
 }
 
 // RegisterRoutes adds discovery and the Tape REST API to an engine.
