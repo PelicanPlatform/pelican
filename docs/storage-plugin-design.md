@@ -223,14 +223,19 @@ type Archiver interface {
 	// Recall brings a batch online, calling done once per item; ctx ends when every
 	// item in the batch is cancelled.
 	Recall(ctx context.Context, batch []RecallItem, done func(name string, err error))
-	// Release says that nothing pins the objects any more.
+	// Release says that a release or a deleted request left the objects with
+	// no pin; a pin that merely expires is not reported (see PinWatcher).
 	Release(ctx context.Context, names []string) error
 }
 ```
 
-Optionally, `RecallCanceler` stops single items of a batch, and `PinWatcher` lets the plugin ask whether a stage request still holds an object before evicting it. `ArchiveHints(ctx)` gives a `PUT`'s hints to `OpenFile`. The handler keeps the Tape REST bookkeeping: it stats each staged path, completes objects that are already readable at once, merges requests for the same object into one recall, calls `Recall` once per stage request, holds pins for the requested lifetime, and forgets finished requests after an hour.
+Optionally, `RecallCanceler` stops single items of a batch, and `PinWatcher` lets the plugin ask whether a stage request still holds an object before evicting it. `ArchiveHints(ctx)` gives a `PUT`'s hints to `OpenFile`. A `GET` of an object that leaves the online tier between the handler's locality check and its open is still refused with `409`, since nothing has been sent yet. The handler keeps the Tape REST bookkeeping: it stats each staged path, completes objects that are already readable at once, merges requests for the same object into one recall, calls `Recall` once per stage request, holds pins for the requested lifetime, and forgets finished requests after an hour.
 
 `pelican-server storage-plugin script-archive` is the plugin Pelican ships on this interface (§7.6 of the archival design).
+
+### 4.8 Aborted uploads
+
+`golang.org/x/net/webdav` closes the file it opened for a `PUT` whether or not the request's body arrived, so a filesystem cannot tell a finished upload from an aborted one by `Close` alone. The handler therefore watches every `PUT` body, and `storage_plugin.UploadComplete(ctx)` tells a filesystem, in `Close`, whether the body was read to its end without error and as long as its `Content-Length` said, and how long it was. A filesystem that must never replace an object with part of an upload commits only then; the script archive plugin does. It returns false for anything but a `PUT`, such as a WebDAV `COPY`, which such a filesystem therefore refuses.
 
 ## 5. Process lifecycle
 

@@ -589,9 +589,11 @@ MaxConcurrent: 4
 | `MaxConcurrent`   | `4`                         | The most `Recall` processes at once, and separately the most `Archive` and the most `Remove` processes.                       |
 
 Percentages work on Linux and macOS only.
+The scripts must be given as absolute paths, and the plugin does not start unless each exists and, except on Windows, is executable.
 The export's `StoragePrefix` should be `/`, or a directory created in the plugin first, since the plugin starts with nothing in it.
 
 The scripts run as the plugin's user, with the plugin's environment; see [The Plugin's Environment](/federating-your-data/plugin-backend#the-plugins-environment).
+When the plugin stops, it stops every script it is running, with anything the script started.
 Each is called as follows:
 
 - `archive.sh <path> <online-file>`, once an object is written, prints the object's archive ID, any text that identifies the archive copy, on the first line of its output.
@@ -609,6 +611,8 @@ When one fails, the end of what it printed to its standard error becomes the err
 Cancelling a stage request stops the `Recall` process of an object in `per-file` mode; in `batch` mode the process stops once every object in it is cancelled.
 Hints reach `archive.sh` and `recall.sh` as environment variables named `ARCHIVE_HINT_` followed by the hint's name in capitals, with characters other than letters and digits replaced by `_`: the hint `family` becomes `ARCHIVE_HINT_FAMILY`.
 In `batch` mode, `recall.sh` gets each object's hints in its JSON line instead.
+An upload with two hints that would become the same variable, such as `a.b` and `a_b`, is refused.
+An upload that does not arrive whole leaves the object as it was.
 
 The plugin remembers which objects are archived and online across restarts, but not which are staged: after a restart, it may evict an object that a stage request still holds, and a read of it is then refused until it is staged again.
 
