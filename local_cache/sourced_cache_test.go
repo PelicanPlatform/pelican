@@ -490,6 +490,42 @@ func TestSourcedCacheEvictionSparesRetainedObjects(t *testing.T) {
 	assert.Nil(t, meta, "an object no longer retained is evicted")
 }
 
+// TestSourcedCacheRetainerFromTheStart checks that a retainer given when the
+// cache is opened is in place, so that objects kept across a restart are
+// kept from the first eviction on.
+func TestSourcedCacheRetainerFromTheStart(t *testing.T) {
+	dir := t.TempDir()
+	c := openTestSourcedCache(t, dir)
+	for _, key := range []string{"test://scope/kept", "test://scope/free"} {
+		data := testData(100_000)
+		ih := publishTestObject(t, c, key, `"v1"`, len(data))
+		assert.Equal(t, data, readAllFrom(t, c, ih, newFakeBlockSource(`"v1"`, data)))
+	}
+	require.NoError(t, c.Close())
+
+	InitIssuerKeyForTests(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	egrp, _ := errgroup.WithContext(ctx)
+	t.Cleanup(func() {
+		cancel()
+		_ = egrp.Wait()
+	})
+	c, err := OpenSourcedCache(ctx, egrp, SourcedCacheConfig{
+		Dir:      dir,
+		MaxSize:  1 << 30,
+		Retainer: func(key string) bool { return key == "test://scope/kept" },
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	_, _, err = c.eviction.ForcePurgeToBytes(0)
+	require.NoError(t, err)
+	for key, want := range map[string]bool{"test://scope/kept": true, "test://scope/free": false} {
+		_, meta, err := c.Lookup(key)
+		require.NoError(t, err)
+		assert.Equal(t, want, meta != nil, "after a full purge, is %s still there?", key)
+	}
+}
+
 // TestSourcedCacheRetainedObjectsDoNotStallEviction checks that objects a
 // retainer keeps, however many of them sit at the head of the LRU order, do
 // not stop eviction from reaching the objects behind them, and that a pass

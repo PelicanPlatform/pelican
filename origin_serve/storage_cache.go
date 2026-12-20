@@ -139,11 +139,12 @@ type storageCache struct {
 	maxSize uint64
 
 	// tiers are the layers that are an archive's online tier, by scope,
-	// and scopes counts the layers of each scope; see
-	// storage_cache_archive.go.
-	tiersMu sync.Mutex
-	tiers   map[string]*cacheOnlineTier
-	scopes  map[string]int
+	// and scopes counts the layers of each scope; tiersKnown is set once
+	// every export has its layer.  See storage_cache_archive.go.
+	tiersMu    sync.Mutex
+	tiers      map[string]*cacheOnlineTier
+	scopes     map[string]int
+	tiersKnown bool
 }
 
 // storageCacheMutation records that a write through this origin is changing,
@@ -168,19 +169,7 @@ func (m *storageCacheMutation) covers(scope, p string) bool {
 // newStorageCache opens the cache.  It is closed when ctx is done; egrp runs
 // its background work.
 func newStorageCache(ctx context.Context, egrp *errgroup.Group, cfg storageCacheConfig) (*storageCache, error) {
-	store, err := local_cache.OpenSourcedCache(ctx, egrp, local_cache.SourcedCacheConfig{
-		Dir:     cfg.Dir,
-		MaxSize: cfg.MaxSize,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to open the storage cache in %s: %w", cfg.Dir, err)
-	}
-	egrp.Go(func() error {
-		<-ctx.Done()
-		return store.Close()
-	})
-	return &storageCache{
-		store: store,
+	c := &storageCache{
 		policy: cache_control.Policy{
 			DefaultMaxAge: cfg.DefaultMaxAge,
 			JitterPercent: cfg.JitterPercent,
@@ -190,7 +179,23 @@ func newStorageCache(ctx context.Context, egrp *errgroup.Group, cfg storageCache
 		},
 		fetchSem: make(chan struct{}, max(cfg.MaxConcurrentFetches, 1)),
 		maxSize:  cfg.MaxSize,
-	}, nil
+	}
+	// The retainer is in place before eviction first runs, so that the
+	// pinned copies of online tiers survive a restart; see knowTiers.
+	store, err := local_cache.OpenSourcedCache(ctx, egrp, local_cache.SourcedCacheConfig{
+		Dir:      cfg.Dir,
+		MaxSize:  cfg.MaxSize,
+		Retainer: c.retains,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to open the storage cache in %s: %w", cfg.Dir, err)
+	}
+	egrp.Go(func() error {
+		<-ctx.Done()
+		return store.Close()
+	})
+	c.store = store
+	return c, nil
 }
 
 // isFresh reports whether a copy may be served without asking the backend.
@@ -290,6 +295,9 @@ func (c *storageCache) newScopedLayer(federationPrefix, scopeID string, upstream
 	}
 	sum := sha256.Sum256([]byte(scopeID))
 	scope := hex.EncodeToString(sum[:8])
+	if tier {
+		scope = tierScopePrefix + scope
+	}
 	c.tiersMu.Lock()
 	defer c.tiersMu.Unlock()
 	if c.tiers[scope] != nil || (tier && c.scopes[scope] > 0) {

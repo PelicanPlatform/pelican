@@ -341,19 +341,55 @@ func TestOnlineTierIsPrivateToItsExport(t *testing.T) {
 	assert.Equal(t, []string{"/archive/cold", "/archive2/cold"}, asked, "each archive is asked about its own copies")
 }
 
-// TestOnlineTierScopeIsNotShared checks that no layer can be made over the
-// scope of an online tier, nor a tier over a scope already in use.
+// TestOnlineTierScopeIsNotShared checks that no other layer can share the
+// scope of an online tier.
 func TestOnlineTierScopeIsNotShared(t *testing.T) {
 	upstream := newFakeUpstream()
-	cache, _, _ := newTestTierLayer(t, upstream, time.Hour, "/archive")
+	cache, layer, _ := newTestTierLayer(t, upstream, time.Hour, "/archive")
 	_, _, err := cache.newTierLayer("/archive/", "backend", upstream)
 	assert.Error(t, err, "a second tier for the same export")
-	_, err = cache.newLayer("/plain", "backend\x00archive\x00/archive", upstream)
-	assert.Error(t, err, "a plain layer over a tier's scope")
-	_, err = cache.newScopedLayer("/archive3", "shared", upstream, false)
+	plain, err := cache.newLayer("/plain", "backend\x00archive\x00/archive", upstream)
 	require.NoError(t, err)
-	_, err = cache.newScopedLayer("/archive3", "shared", upstream, true)
-	assert.Error(t, err, "a tier over a scope that a plain layer uses")
+	assert.NotEqual(t, layer.scope, plain.scope, "a plain layer never has a tier's scope")
+	plain, err = cache.newScopedLayer("/archive3", "shared", upstream, false)
+	require.NoError(t, err)
+	_, tier, err := cache.newTierLayer("/archive3", "shared", upstream)
+	require.NoError(t, err)
+	assert.NotEqual(t, plain.scope, tier.layer.scope)
+}
+
+// TestOnlineTierKeepsCopiesAcrossARestart checks that after a restart, the
+// copies of an online tier are kept from the start, before the exports have
+// their layers again, and that once they do, the copies of a tier that no
+// export has any more are not.
+func TestOnlineTierKeepsCopiesAcrossARestart(t *testing.T) {
+	local_cache.InitIssuerKeyForTests(t)
+	dir := t.TempDir()
+	upstream := newFakeUpstream()
+	upstream.put("/cold", "cold data", `"v1"`)
+	cache, stop := openTestStorageCache(t, dir, time.Hour)
+	layer, tier, err := cache.newTierLayer("/archive", "backend", upstream)
+	require.NoError(t, err)
+	plain, err := cache.newLayer("/plain", "backend", upstream)
+	require.NoError(t, err)
+	release, err := tier.Fill(t.Context(), "/cold", noSizeLimit)
+	require.NoError(t, err)
+	release()
+	tierKey, plainKey := layer.key("/cold"), plain.key("/cold")
+	stop()
+
+	cache, stop = openTestStorageCache(t, dir, time.Hour)
+	assert.True(t, cache.retains(tierKey), "before the exports have their layers, a tier's copy is kept")
+	assert.False(t, cache.retains(plainKey), "a plain copy never is")
+	cache.knowTiers()
+	assert.False(t, cache.retains(tierKey), "no export has the tier any more")
+	stop()
+
+	cache, _ = openTestStorageCache(t, dir, time.Hour)
+	_, _, err = cache.newTierLayer("/archive", "backend", upstream)
+	require.NoError(t, err)
+	cache.knowTiers()
+	assert.True(t, cache.retains(tierKey), "the tier is back, and keeps its copies until the service can say")
 }
 
 // newOnlineTierRecallFixture runs an origin whose export /archive is

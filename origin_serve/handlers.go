@@ -1264,6 +1264,10 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 		metadataCtl.Start(ctx)
 	}
 
+	if storageCacheMgr != nil {
+		storageCacheMgr.knowTiers()
+	}
+
 	// Pins in an online tier cannot be evicted, so the storage cache must be
 	// able to hold everything the exports may pin below the level eviction
 	// brings it down to; otherwise every pass would evict all else, and

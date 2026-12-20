@@ -60,6 +60,9 @@ type SourcedCacheConfig struct {
 	// FillIdleTimeout is how long a background fill goes on once no reader
 	// of its object is open; 0 means LocalCache.PrefetchTimeout.
 	FillIdleTimeout time.Duration
+	// Retainer, when set, is in place from the start, before eviction
+	// first runs; see SetRetainer.
+	Retainer func(key string) bool
 }
 
 // SourceObject describes a version of an object as its source reports it.
@@ -170,6 +173,9 @@ func OpenSourcedCache(ctx context.Context, egrp *errgroup.Group, cfg SourcedCach
 		prefetchSem:     make(chan struct{}, 1),
 	}
 	c.ctx, c.cancel = context.WithCancel(ctx)
+	if cfg.Retainer != nil {
+		c.SetRetainer(cfg.Retainer)
+	}
 	// The loops run on a group of the cache's own, so that Close can wait
 	// for them before it closes the database under them.
 	db.StartGC(c.ctx, &c.loops)

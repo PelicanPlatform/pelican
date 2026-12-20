@@ -84,6 +84,11 @@ func (c *storageCache) newTierLayer(federationPrefix, backendID string, upstream
 	return l, l.tier, nil
 }
 
+// tierScopePrefix begins the scope of every online tier, so that its copies
+// are known for what they are before the exports are: after a restart,
+// eviction may run before the tiers are made again.
+const tierScopePrefix = "tier-"
+
 // addTierLocked makes the layer the online tier of its export's archive.
 // The caller holds tiersMu.
 func (c *storageCache) addTierLocked(l *storageCacheFS, federationPrefix string) {
@@ -91,9 +96,23 @@ func (c *storageCache) addTierLocked(l *storageCacheFS, federationPrefix string)
 	l.tier = t
 	if c.tiers == nil {
 		c.tiers = map[string]*cacheOnlineTier{}
+		// knowTiers may have removed it.
 		c.store.SetRetainer(c.retains)
 	}
 	c.tiers[l.scope] = t
+}
+
+// knowTiers records that every export has its layer.  Until then, every
+// copy in the scope of an online tier is kept, as one may be pinned; from
+// then on, a copy of a tier that no export has any more is not.  Without
+// tiers, eviction is spared the retainer altogether.
+func (c *storageCache) knowTiers() {
+	c.tiersMu.Lock()
+	defer c.tiersMu.Unlock()
+	c.tiersKnown = true
+	if len(c.tiers) == 0 {
+		c.store.SetRetainer(nil)
+	}
 }
 
 // setPinned tells the tier how to learn whether an object is pinned.
@@ -105,14 +124,14 @@ func (t *cacheOnlineTier) setPinned(pinned func(fedPath string) (bool, error)) {
 // copy in an online tier that a stage request pins.
 func (c *storageCache) retains(key string) bool {
 	u, err := url.Parse(key)
-	if err != nil || u.Scheme != "origin-cache" {
+	if err != nil || u.Scheme != "origin-cache" || !strings.HasPrefix(u.Host, tierScopePrefix) {
 		return false
 	}
 	c.tiersMu.Lock()
-	t := c.tiers[u.Host]
+	t, known := c.tiers[u.Host], c.tiersKnown
 	c.tiersMu.Unlock()
 	if t == nil {
-		return false
+		return !known
 	}
 	return t.retains(u.Path)
 }
