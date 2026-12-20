@@ -1211,6 +1211,13 @@ description: |+
       Archive storage is supported only for S3; an `Origin.ObjectProviderURL` of another kind is refused.
       An export with this block cannot yet be served through the origin storage cache (`Origin.StorageCacheLocation`).
 
+  If Origin.StorageType == "httpsv2" or "globusv2", the following additional field is available:
+  - Archive: [OPTIONAL] Treats the export's storage as an archive whose objects clients stage into the origin's storage
+      cache before reading them. On an httpsv2 export, an `Archive.TapeREST` block instead stages objects at an
+      upstream tape system, such as dCache, through its WLCG Tape REST API; its optional `DiscoveryUrl` and `PathPrefix`
+      say where that API is and where the export's objects are in its namespace. See
+      [Serving Archival Storage](/federating-your-data/archival-storage) for both.
+
   If Origin.StorageType == "globus", the following additional fields are available:
   - GlobusCollectionID: [REQUIRED] See `Origin.GlobusCollectionID` for details
   - GlobusCollectionName: [OPTIONAL] See `Origin.GlobusCollectionName` for details

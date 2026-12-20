@@ -367,6 +367,16 @@ An `httpsv2` export pointed at a tape site's WebDAV door can use that site's own
 
 This is cheap to build and strategic: it turns any WLCG tape site into a Pelican origin with staging, and it is a reference implementation of §7.1 that can be tested against a real dCache.
 
+Built as an `Archive.TapeREST` block on an `httpsv2` export, with an optional discovery URL (default: the well-known document on the `HttpServiceUrl` host) and a path prefix for the upstream's namespace. The protocol client lives in package `archive`, independent of the transport, so the `pelican archive` commands and plugin-fronted archives (§7.5) use the same code:
+
+- **Locality** comes from upstream `archiveinfo`, which dCache, EOS+CTA and StoRM all implement and which batches, rather than from dCache's WebDAV locality property, which only dCache has. Answers are remembered for ten seconds; a listing asks once for all its entries.
+- **Reads are never forwarded for an object that is not online**, since a GET can make the upstream stage it. The read path asks afresh unless the origin itself holds an upstream pin, so an eviction since the last answer is noticed; what remains is the window between that answer and the GET, which the upstream closes by not staging on read for the origin's credential.
+- **An object online upstream that the origin has not pinned** is still staged, since the upstream may evict it at any moment; the stage completes at once and gives the origin a pin. Upstream pins last the requested lifetime plus an hour, from when the origin last saw the object waiting, and are released when no request at the origin still pins the object.
+- **Progress** follows the upstream's event stream where it has one (§6.3) and polls otherwise.
+- The origin's storage cache is not layered over such an export: the upstream's disk is the online tier.
+
+Upstream request IDs are kept in memory only, so a restart loses the ability to release pins made before it early; they end with their lifetime.
+
 ### 7.3 S3 archive classes (`s3v2`)
 
 Backend-buffered and in-process, because the S3 API is mainstream rather than one-off:
@@ -600,7 +610,7 @@ Origin-wide settings are few: `Origin.ArchiveBatchWindow` and `Origin.ArchiveReq
 ## 13. Phasing
 
 1. **Locality.** The vocabulary, `X-Pelican-Locality`, the `PROPFIND` property, the fail-fast `409`, and S3 archive-class and Versity detection. On its own this turns today's opaque error into a clear answer for clients that read from the origin directly; a read through a cache still fails opaquely until caches pass the `409` through (phase 5).
-1. **Staging.** The request engine, tables, capabilities, event streams, pin quotas and the Tape REST facade; `storage.stage` enforcement; recall-on-read; `pelican archive`; and the S3 (with Versity) and upstream Tape REST backends. Test against a real dCache with the harness in the cache tiering work.
+1. **Staging.** The request engine, tables, capabilities, event streams, pin quotas and the Tape REST facade; `storage.stage` enforcement; recall-on-read; `pelican archive`; and the S3 (with Versity) and upstream Tape REST backends (all built). Test against a real dCache with the harness in the cache tiering work.
 1. **Plugins.** Archive support in the plugin protocol and the script archive plugin, which also becomes the CI backend for everything above.
 1. **Origin-buffered exports**: recalls into the origin storage cache as the online tier (built); then flushes, dirty pins, archive confirmation for writes, and a native `pelican://` source.
 1. **Federation.** Director advertisement, cache pass-through, and stage-then-copy in the transfer server.
