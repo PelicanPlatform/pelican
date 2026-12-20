@@ -291,8 +291,24 @@ func (b *TapeRESTBackend) pinnedUntil(up string) time.Time {
 // metadata requests of busy objects do not each ask the upstream.  An error
 // wraps ErrUnavailable: the upstream could not say.
 func (b *TapeRESTBackend) Locality(ctx context.Context, p string) (archive.Locality, error) {
+	return b.locality(ctx, b.UpstreamPath(p), false)
+}
+
+// LocalityForRead is Locality for a read of the object's data, which must
+// never reach the upstream for an object that is not online: the upstream
+// might stage it.  A remembered answer that the object is online is
+// therefore trusted only while an upstream pin of the origin's holds it;
+// otherwise the upstream is asked afresh, since its copy may have gone.
+func (b *TapeRESTBackend) LocalityForRead(ctx context.Context, p string) (archive.Locality, error) {
 	up := b.UpstreamPath(p)
-	return b.loc.get(ctx, up, b.now, b.opts.LocalityTTL, func(ctx context.Context) (archive.Locality, error) {
+	if b.pinnedUntil(up).After(b.now()) {
+		return archive.LocalityOnlineNearline, nil
+	}
+	return b.locality(ctx, up, true)
+}
+
+func (b *TapeRESTBackend) locality(ctx context.Context, up string, distrustOnline bool) (archive.Locality, error) {
+	return b.loc.get(ctx, up, b.now, b.opts.LocalityTTL, distrustOnline, func(ctx context.Context) (archive.Locality, error) {
 		got, err := b.lookup(ctx, []string{up})
 		if err != nil {
 			return archive.Locality{}, err
@@ -868,13 +884,15 @@ func (c *localityCache) forget(key string) {
 	delete(c.entries, key)
 }
 
-// get returns the remembered locality of key, or looks it up.  Only
-// successful lookups are remembered.  Concurrent lookups of one key share
-// the first one's call, which therefore runs on past the first caller's
-// leaving, for at most a minute.
-func (c *localityCache) get(ctx context.Context, key string, now func() time.Time, ttl time.Duration, lookup func(context.Context) (archive.Locality, error)) (archive.Locality, error) {
+// get returns the remembered locality of key, or looks it up.  With
+// distrustOnline, a remembered locality that says the object can be read is
+// looked up again.  Only successful lookups are remembered.  Concurrent
+// lookups of one key share the first one's call, which therefore runs on
+// past the first caller's leaving, for at most a minute.
+func (c *localityCache) get(ctx context.Context, key string, now func() time.Time, ttl time.Duration, distrustOnline bool,
+	lookup func(context.Context) (archive.Locality, error)) (archive.Locality, error) {
 	c.mu.Lock()
-	if e, ok := c.entries[key]; ok && now().Before(e.expires) {
+	if e, ok := c.entries[key]; ok && now().Before(e.expires) && !(distrustOnline && e.loc.Readable()) {
 		c.mu.Unlock()
 		return e.loc, nil
 	}
