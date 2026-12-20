@@ -3110,7 +3110,9 @@ definitions:
         $ref: "#/definitions/TransferJobProgress"
       error:
         type: string
-        description: Error message if the job failed
+        description: >-
+          Why the job failed.
+          For failed transfers it gives how many failed, and the first one's source, destination and error.
 
   TransferJobProgress:
     type: object
