@@ -136,6 +136,7 @@ The legacy XRootD (V1) cache reaches the same lot engine through the `libLotMan`
 That library is shipped as the `pelican-lotman` RPM, which replaces the older C++ `lotman` package and is installed in Pelican's own cache images.
 Both must be the same implementation: the C++ library keeps its lots in a different file under a different schema, so a cache paired with it would write lots the purge plugin never sees.
 Lots do not carry across that cutover and have to be recreated.
+An XRootD cache with LotMan enabled refuses to start while the older C++ library is installed; see the [upgrade notes](/managing-your-server/upgrades#version-26.2) for what to install.
 `Cache.EnableV2` caches need no external library at all.
 
 ## Test Cache Functionality

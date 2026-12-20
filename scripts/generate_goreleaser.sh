@@ -52,6 +52,10 @@ VERSION=${GIT_VERSION#v}
 # than the actual version, e.g. v7.0.0~rc.1-1 < v7.0.0-1)
 RPMVERSION=${VERSION//-/'~'}
 
+# The feature release (major.minor), which pelican-server and pelican-lotman
+# must share.
+FEATURERELEASE=$(echo "${VERSION}" | sed -E 's/^([0-9]+\.[0-9]+).*/\1/')
+
 # Make substitutions into the template file.
 if [[ ! -f ${INPUT} ]]
 then
@@ -61,6 +65,7 @@ fi
 {
     sed -e 's/%VERSION%/'"${VERSION}"'/g' \
         -e 's/%RPMVERSION%/'"${RPMVERSION}"'/g' \
+        -e 's/%FEATURERELEASE%/'"${FEATURERELEASE}"'/g' \
     "${INPUT}" > "${OUTPUT}.tmp" && \
     mv -f "${OUTPUT}.tmp" "${OUTPUT}"
 } || fail 1 "Could not create ${OUTPUT}"

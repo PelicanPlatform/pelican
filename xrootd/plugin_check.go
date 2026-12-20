@@ -515,5 +515,13 @@ func ValidateRequiredPlugins(isOrigin bool, xrdConfig *XrootdConfig) error {
 		)
 	}
 
+	// With every plugin present, make sure the purge plugin will run against
+	// Pelican's lot database rather than the C++ library's.
+	if !isOrigin && xrdConfig.Cache.LotmanCfg.Enabled {
+		if err := validateLotmanLibrary(); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }

@@ -96,6 +96,24 @@ Obsoletes: lotman < 0.2.0
 # library in underneath one. Refuse the pairing instead.
 Conflicts: xrootd-lotman < 0.1.0
 
+# pelican-server refuses to start an XRootD cache with LotMan on a library
+# from another feature release (major.minor), so the two packages have to
+# move together. This package refuses a pelican-server outside its feature
+# release, and provides that release for pelican-server, whose package
+# (.goreleaser.in.yml) refuses any other, to check. A host without
+# pelican-server, or without this package, is unaffected. A build with no
+# release (0, as in Pelican's own images) pins nothing.
+# (The Lua splits on the separators rather than using a pattern: a pattern's
+# '%' would be taken for a macro.)
+%global lotman_feature %{lua: local p = {}; for f in string.gmatch(rpm.expand("%{lotman_release}"), "[^.~^]+") do p[#p + 1] = f end; if tonumber(p[1]) and tonumber(p[2]) then print(p[1] .. "." .. p[2]) end}
+%global lotman_next_feature %{lua: local p = {}; for f in string.gmatch(rpm.expand("%{lotman_release}"), "[^.~^]+") do p[#p + 1] = f end; if tonumber(p[1]) and tonumber(p[2]) then print(p[1] .. "." .. (tonumber(p[2]) + 1)) end}
+%if "%{lotman_feature}" != ""
+Provides:  pelican-lotman-feature-release = %{lotman_feature}
+Conflicts: pelican-server < %{lotman_feature}
+# The tilde takes in the next feature release's pre-releases too.
+Conflicts: pelican-server >= %{lotman_next_feature}~
+%endif
+
 %description
 LotMan tracks data usage in dHTC environments through the "lot" object: a
 reservation over a set of federation paths, carrying byte and object quotas
@@ -119,6 +137,10 @@ cutover from the C++ library -- lots have to be recreated.
 
 %build
 export CGO_ENABLED=1
+# -X main.pelicanRelease: the Pelican release, which pelican-server reads back
+# out of the library's build information to refuse a library from another
+# release (lotman/cshared/release.go). No -trimpath: it drops that record.
+#
 # -buildvcs=false: the build may run from an exported tarball with no .git,
 # and stamping VCS metadata into a C library buys nothing anyway.
 #
@@ -130,7 +152,7 @@ export CGO_ENABLED=1
 go build \
     -buildvcs=false \
     -buildmode=c-shared \
-    -ldflags "-s -w -extldflags '-Wl,-soname,libLotMan.so'" \
+    -ldflags "-s -w -X main.pelicanRelease=%{lotman_release} -extldflags '-Wl,-soname,libLotMan.so'" \
     -o libLotMan.so \
     ./lotman/cshared
 

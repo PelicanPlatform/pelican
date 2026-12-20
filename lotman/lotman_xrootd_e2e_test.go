@@ -40,6 +40,7 @@ import (
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/test_utils"
+	"github.com/pelicanplatform/pelican/xrootd"
 )
 
 // readProcMapsAsUser reads /proc/<pid>/maps with the calling thread's
@@ -162,6 +163,23 @@ func buildGoLotManSO(t *testing.T, dir string) string {
 	return out
 }
 
+// installedLotmanLibrary returns the libLotMan.so the purge plugin loads when
+// nothing overrides the loader's search, skipping the test when there is none
+// or when it is one pelican-server would refuse to start the cache on.
+func installedLotmanLibrary(t *testing.T) string {
+	path, err := xrootd.LotmanLibraryForPurgePlugin()
+	if path == "" {
+		t.Skip("LOTMAN_E2E_USE_SYSTEM_SO=1, but no libLotMan.so is installed")
+	}
+	if err != nil {
+		t.Skipf("LOTMAN_E2E_USE_SYSTEM_SO=1, but pelican-server refuses the installed library: %v", err)
+	}
+	// The process maps name the file itself, not a link to it.
+	resolved, err := filepath.EvalSymlinks(path)
+	require.NoError(t, err)
+	return resolved
+}
+
 // TestV1Cache_LoadsGoLotManSharedLibrary spins up a V1 (XRootD) cache with
 // LotMan enabled and an LD_LIBRARY_PATH that prefers a freshly-built Go
 // libLotMan.so. It then proves the XRootD process actually loaded THAT library
@@ -187,9 +205,11 @@ func TestV1Cache_LoadsGoLotManSharedLibrary(t *testing.T) {
 	server_utils.ResetTestState()
 	defer server_utils.ResetTestState()
 
-	// Diagnostic toggle: when set, skip the Go .so override and let the purge
-	// plugin load the system C++ libLotMan.so, to isolate whether a purge crash
-	// is in our library or the plugin itself.
+	// Diagnostic toggle: when set, skip the freshly built library and let the
+	// purge plugin load the installed one, to tell a problem in the packaged
+	// library apart from one in the build under test. pelican-server refuses to
+	// start the cache on any libLotMan that is not Pelican's (the C++ lotman
+	// package among them), so there is nothing to test on such a host.
 	useSystemSO := os.Getenv("LOTMAN_E2E_USE_SYSTEM_SO") == "1"
 
 	// Build the Go C-ABI library and make the dynamic loader prefer it over the
@@ -201,7 +221,9 @@ func TestV1Cache_LoadsGoLotManSharedLibrary(t *testing.T) {
 	// nested, per-user path (notably on macOS) that is awkward to expose to the
 	// unprivileged xrootd user.
 	var soPath string
-	if !useSystemSO {
+	if useSystemSO {
+		soPath = installedLotmanLibrary(t)
+	} else {
 		soDir, err := os.MkdirTemp("/tmp", "pelican-lotmanso-")
 		require.NoError(t, err)
 		require.NoError(t, os.Chmod(soDir, 0o755))
@@ -253,10 +275,10 @@ func TestV1Cache_LoadsGoLotManSharedLibrary(t *testing.T) {
 	require.NotNil(t, ft)
 	require.NotEmpty(t, ft.Pids, "expected xrootd subprocess pids")
 
-	// Requirement 1: prove the cache xrootd's purge plugin loaded OUR freshly
-	// built Go libLotMan.so (read the maps with the xrootd user's credentials,
-	// since the daemon runs unprivileged and root lacks CAP_SYS_PTRACE).
-	if !useSystemSO {
+	// Requirement 1: prove the cache xrootd's purge plugin loaded the library
+	// under test (read the maps with the xrootd user's credentials, since the
+	// daemon runs unprivileged and root lacks CAP_SYS_PTRACE).
+	{
 		xrootdUID, err := config.GetDaemonUID()
 		require.NoError(t, err)
 		xrootdGID, err := config.GetDaemonGID()
@@ -289,7 +311,7 @@ func TestV1Cache_LoadsGoLotManSharedLibrary(t *testing.T) {
 		require.True(t, foundPurgePlugin,
 			"expected the cache xrootd to have the libXrdPurgeLotMan purge plugin loaded")
 		require.True(t, loadedGoSO,
-			"the cache's purge plugin should have loaded the Go-built %s; libLotMan.so mappings seen: %v", soPath, lotmanMappings)
+			"the cache's purge plugin should have loaded %s; libLotMan.so mappings seen: %v", soPath, lotmanMappings)
 	}
 
 	// --- Requirement 2 & 3: XRootD populates the cache, and the lotman purge

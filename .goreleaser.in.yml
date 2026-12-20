@@ -473,4 +473,12 @@ nfpms:
           - "xrootd-scitokens"
           - "xrootd-voms"
           - "xrdhttp-pelican >= 0.0.11"
+        # pelican-server refuses to start an XRootD cache with LotMan on a
+        # libLotMan from another feature release, so keep an installed
+        # pelican-lotman in step (rpm/pelican-lotman.spec provides its
+        # release; it pins pelican-server the same way). A host without
+        # pelican-lotman provides nothing to conflict with.
+        conflicts:
+          - "pelican-lotman-feature-release < %FEATURERELEASE%"
+          - "pelican-lotman-feature-release > %FEATURERELEASE%"
   # end package pelican-server
