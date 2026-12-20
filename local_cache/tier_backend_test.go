@@ -301,6 +301,57 @@ func (b failingPutBackend) Put(ctx context.Context, key, contentType string, siz
 	return TierObjectInfo{}, errors.New("injected upload failure")
 }
 
+// pausedPutBackend holds each upload until released, saying when one has
+// started.
+type pausedPutBackend struct {
+	TierBackend
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b pausedPutBackend) Put(ctx context.Context, key, contentType string, size int64, body io.Reader) (TierObjectInfo, error) {
+	if key != tierProbeKey {
+		b.started <- struct{}{}
+		<-b.release
+	}
+	return b.TierBackend.Put(ctx, key, contentType, size, body)
+}
+
+// TestTierResubmittedDuringAPassIsQueuedAgain: an object submitted while a
+// worker is already tiering it is queued again once that pass ends, since the
+// pass may have read the object's record before the change that prompted the
+// submission.  Dropping the submission left such an object on local storage
+// until the hourly rescan.
+func TestTierResubmittedDuringAPassIsQueuedAgain(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	env := newMemTierEnv(t, ctx)
+	paused := pausedPutBackend{TierBackend: env.target.backend, started: make(chan struct{}), release: make(chan struct{})}
+	env.target.backend = paused
+
+	hash := InstanceHash(fmt.Sprintf("%064d", 93))
+	storeTestObject(t, ctx, env.storage, hash, make([]byte, 4*BlockDataSize), env.diskID, NamespaceID(1))
+
+	done := make(chan error, 1)
+	go func() { done <- env.uploader.processObject(ctx, hash) }()
+	<-paused.started
+	require.NoError(t, env.uploader.processObject(ctx, hash), "a second pass does not start")
+	assert.Empty(t, env.uploader.queue, "nor is the object queued while the first is under way")
+
+	close(paused.release)
+	require.NoError(t, <-done)
+	select {
+	case queued := <-env.uploader.queue:
+		assert.Equal(t, hash, queued)
+	default:
+		t.Fatal("the object submitted during the pass was not queued again")
+	}
+
+	// A pass nobody asked to repeat queues nothing.
+	require.NoError(t, env.uploader.processObject(ctx, hash))
+	assert.Empty(t, env.uploader.queue)
+}
+
 // TestTierLivenessProbe: a target that stops accepting writes is taken out
 // of rotation and reported through the health framework -- a warning at
 // first, degraded once it keeps failing -- and put back when it recovers.

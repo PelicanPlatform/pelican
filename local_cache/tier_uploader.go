@@ -86,7 +86,11 @@ type tierUploader struct {
 	running sync.WaitGroup
 
 	// inflight guards against two workers tiering the same object at once
-	// (completion notifications can fire more than once per object).
+	// (completion notifications can fire more than once per object).  Its
+	// value records that the object was submitted again while in flight:
+	// the pass under way may have read the object's record before the
+	// change that prompted the submission, so the object is queued once
+	// more when the pass ends.
 	inflightMu sync.Mutex
 	inflight   map[InstanceHash]bool
 	// failures counts each object's failed attempts; see noteUploadFailure.
@@ -580,20 +584,27 @@ func (u *tierUploader) chooseTarget(size int64, sourceURL string, small bool) *t
 //  7. drop the intent
 func (u *tierUploader) processObject(ctx context.Context, instanceHash InstanceHash) error {
 	u.inflightMu.Lock()
-	if u.inflight[instanceHash] {
+	if _, busy := u.inflight[instanceHash]; busy {
+		// Another worker is tiering this object; it queues the object again
+		// when it is done.
+		u.inflight[instanceHash] = true
 		u.inflightMu.Unlock()
-		return nil // another worker is already tiering this object
+		return nil
 	}
 	if u.failures[instanceHash] >= tierMaxUploadAttempts {
 		u.inflightMu.Unlock()
 		return nil // given up on; see noteUploadFailure
 	}
-	u.inflight[instanceHash] = true
+	u.inflight[instanceHash] = false
 	u.inflightMu.Unlock()
 	defer func() {
 		u.inflightMu.Lock()
+		again := u.inflight[instanceHash]
 		delete(u.inflight, instanceHash)
 		u.inflightMu.Unlock()
+		if again {
+			u.MaybeEnqueue(instanceHash)
+		}
 	}()
 
 	meta, err := u.storage.GetMetadata(instanceHash)
