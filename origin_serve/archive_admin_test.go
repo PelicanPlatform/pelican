@@ -86,7 +86,7 @@ func TestArchiveAdminAPIIsForAdministrators(t *testing.T) {
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	RegisterArchiveAdminAPI(r.Group("/api/v1.0/origin_ui"), f.svc, web_ui.AuthHandler, web_ui.AdminAuthHandler)
+	RegisterArchiveAdminAPI(r.Group("/api/v1.0/origin_ui"), func() *origin_archive.Service { return f.svc }, web_ui.AuthHandler, web_ui.AdminAuthHandler)
 	srv := httptest.NewServer(r)
 	defer srv.Close()
 

@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -45,6 +46,7 @@ import (
 	"github.com/pelicanplatform/pelican/local_cache"
 	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/origin"
+	"github.com/pelicanplatform/pelican/origin_archive"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
@@ -62,6 +64,9 @@ var (
 )
 
 func LaunchModules(ctx context.Context, modules server_structs.ServerType) (servers []server_structs.XRootDServer, shutdownCancel context.CancelFunc, err error) {
+	// The origin's archive service, made late in its start and needed by
+	// routes it mounts early.
+	var archiveSvc atomic.Pointer[origin_archive.Service]
 	egrp, ok := ctx.Value(config.EgrpKey).(*errgroup.Group)
 	if !ok {
 		egrp = &errgroup.Group{}
@@ -184,7 +189,7 @@ func LaunchModules(ctx context.Context, modules server_structs.ServerType) (serv
 	if modules.IsEnabled(server_structs.OriginType) {
 
 		var server server_structs.XRootDServer
-		server, err = OriginServe(ctx, engine, egrp, modules)
+		server, err = OriginServe(ctx, engine, egrp, modules, &archiveSvc)
 		if err != nil {
 			return
 		}
@@ -346,7 +351,7 @@ func LaunchModules(ctx context.Context, modules server_structs.ServerType) (serv
 
 	if modules.IsEnabled(server_structs.OriginType) {
 		log.Debug("Finishing origin server configuration")
-		if err = OriginServeFinish(ctx, egrp, engine, modules); err != nil {
+		if err = OriginServeFinish(ctx, egrp, engine, modules, &archiveSvc); err != nil {
 			return
 		}
 	}

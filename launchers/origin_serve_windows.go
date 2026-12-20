@@ -22,18 +22,20 @@ package launchers
 
 import (
 	"context"
+	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/pelicanplatform/pelican/origin_archive"
 	"github.com/pelicanplatform/pelican/server_structs"
 )
 
-func OriginServe(ctx context.Context, engine *gin.Engine, egrp *errgroup.Group, modules server_structs.ServerType) (server_structs.XRootDServer, error) {
+func OriginServe(ctx context.Context, engine *gin.Engine, egrp *errgroup.Group, modules server_structs.ServerType, _ *atomic.Pointer[origin_archive.Service]) (server_structs.XRootDServer, error) {
 	return nil, errors.New("Origin module is not supported on Windows")
 }
 
-func OriginServeFinish(ctx context.Context, egrp *errgroup.Group, engine *gin.Engine, modules server_structs.ServerType) error {
+func OriginServeFinish(ctx context.Context, egrp *errgroup.Group, engine *gin.Engine, modules server_structs.ServerType, _ *atomic.Pointer[origin_archive.Service]) error {
 	return errors.New("Origin module is not supported on Windows")
 }

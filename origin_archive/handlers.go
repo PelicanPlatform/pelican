@@ -198,27 +198,60 @@ const AdminPath = "/archive"
 // routes' middleware has found to be an administrator.
 const adminKey = "origin_archive.admin"
 
-// RegisterAdminRoutes adds the administrative API: every user's usage,
-// everyone's requests, and the management of any request.  auth must
+// RegisterAdminRoutes adds the administrative API for s: every user's
+// usage, everyone's requests, and the management of any request.  auth must
 // establish that the caller is an administrator, aborting otherwise; with no
 // auth, nothing is registered.
 func (s *Service) RegisterAdminRoutes(r gin.IRouter, auth ...gin.HandlerFunc) {
+	RegisterAdminRoutes(r, func() *Service { return s }, auth...)
+}
+
+// RegisterAdminRoutes adds the administrative API for whatever service
+// current returns when a request arrives, so it can be mounted on the origin
+// web UI's API before the service exists.  While current returns nil, every
+// route answers 404, before auth runs.  auth is as for
+// Service.RegisterAdminRoutes.
+func RegisterAdminRoutes(r gin.IRouter, current func() *Service, auth ...gin.HandlerFunc) {
 	if len(auth) == 0 {
 		log.Error("Archive service: not registering the administrative API, which was given no authorization")
 		return
 	}
-	handlers := append(append([]gin.HandlerFunc(nil), auth...), func(c *gin.Context) {
+	absent := func(c *gin.Context) {
+		problem(c, http.StatusNotFound, "Not found", "This origin has no exports with archival storage")
+		c.Abort()
+	}
+	handlers := []gin.HandlerFunc{func(c *gin.Context) {
+		if current() == nil {
+			absent(c)
+			return
+		}
+		c.Next()
+	}}
+	handlers = append(handlers, auth...)
+	handlers = append(handlers, func(c *gin.Context) {
 		c.Set(adminKey, true)
 		c.Next()
 	})
+	// with runs a handler on the service of the moment; one that has gone
+	// since the first check answers as if it had never been.
+	with := func(h func(*Service, *gin.Context)) gin.HandlerFunc {
+		return func(c *gin.Context) {
+			s := current()
+			if s == nil {
+				absent(c)
+				return
+			}
+			h(s, c)
+		}
+	}
 	g := r.Group(AdminPath, handlers...)
-	g.GET("/usage", s.adminUsage)
-	g.GET("/requests", s.adminListRequests)
-	g.GET("/requests/:id", s.stageStatus)
-	g.GET("/requests/:id/events", s.stageEvents)
-	g.POST("/requests/:id/cancel", s.stageCancel)
-	g.POST("/requests/:id/release", s.release)
-	g.DELETE("/requests/:id", s.stageDelete)
+	g.GET("/usage", with((*Service).adminUsage))
+	g.GET("/requests", with((*Service).adminListRequests))
+	g.GET("/requests/:id", with((*Service).stageStatus))
+	g.GET("/requests/:id/events", with((*Service).stageEvents))
+	g.POST("/requests/:id/cancel", with((*Service).stageCancel))
+	g.POST("/requests/:id/release", with((*Service).release))
+	g.DELETE("/requests/:id", with((*Service).stageDelete))
 }
 
 // requestURL is the URL of a stage request.
