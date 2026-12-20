@@ -6,6 +6,7 @@ Some buckets hold objects that cannot be read until they are brought back from a
 An Origin can serve such a bucket and let clients ask for objects to be brought online, or *staged*, before they read them.
 An Origin can also act as the archive's online tier itself, in front of storage that is slow, distant or costly to read; see [Buffering a remote source](#buffering-a-remote-source).
 An Origin in front of a tape system with its own staging API, such as dCache, can pass staging through to it; see [Staging at an upstream tape system](#staging-at-an-upstream-tape-system).
+An Origin can also serve an archive through a [storage plugin](/federating-your-data/plugin-backend), including the script archive plugin that ships with Pelican; see [Archiving with a storage plugin](#archiving-with-a-storage-plugin).
 
 An Origin with the `s3v2` storage type refuses a read of an object whose data is in archival storage with `409 Conflict`, rather than failing in a way the client cannot interpret, whether or not the export has an `Archive` block.
 To do more, add an `Archive` block to the export.
@@ -16,7 +17,7 @@ The Origin then:
 
 ## Requirements
 
-- The Origin must use the `s3v2` storage type, against S3 or an S3-compatible service; buffer a remote source with the `httpsv2` or `globusv2` storage type, as described in [Buffering a remote source](#buffering-a-remote-source); or front a tape system with the `httpsv2` storage type, as described in [Staging at an upstream tape system](#staging-at-an-upstream-tape-system).
+- The Origin must use the `s3v2` storage type, against S3 or an S3-compatible service; buffer a remote source with the `httpsv2` or `globusv2` storage type, as described in [Buffering a remote source](#buffering-a-remote-source); front a tape system with the `httpsv2` storage type, as described in [Staging at an upstream tape system](#staging-at-an-upstream-tape-system); or use the `plugin` storage type with a plugin that fronts an archive, as described in [Archiving with a storage plugin](#archiving-with-a-storage-plugin).
   An `Archive` block on any other storage type, or with an `Origin.ObjectProviderURL` that is not an `s3://` URL, is refused at startup.
   So is an `Origin.ObjectProviderURL` with a `prefix` or `key` parameter; use the export's `StoragePrefix` instead.
 - Staging uses the Origin's server database, which every Origin has.
@@ -377,6 +378,12 @@ To let users choose an S3 restore tier, set `S3.RestoreTier` and `S3.AllowedRest
 The names of hints in the `Hints` setting reach the archive in lower case, except for those Pelican defines.
 The S3 backend acts only on `pelican.restoreTier` and passes no other hint to S3, so on an S3 export other hints, such as the `project` hint in the example above, have no effect.
 An export in front of a [tape system](#staging-at-an-upstream-tape-system) refuses Pelican's hints, and passes every other hint to the tape system under the site name it publishes.
+An export served by an [archive plugin](#archiving-with-a-storage-plugin) does the same for staging, and also passes the export's `Hints`, overridden by a client's, to the plugin with every upload.
+A client gives hints for an upload in the `X-Pelican-Archive-Hints` header, as a list of `name=value` pairs:
+
+```bash
+curl -T run1.tar -H 'X-Pelican-Archive-Hints: family="raw", copies=2' https://origin.example.org/lab/archive/run1.tar
+```
 
 ## Administration
 
@@ -516,6 +523,94 @@ Then:
 - The Origin's storage cache is not used for the export: the tape system's disk is the online tier.
 - If the tape system cannot say where an object is, a read of it fails with `503 Service Unavailable` rather than risk staging it.
 - Pins the Origin made at the tape system before it last restarted are not released early; they end with their lifetime.
+
+## Archiving with a storage plugin
+
+A [storage plugin](/federating-your-data/plugin-backend) can front an archive of its own.
+Add an `Archive` block to an export of an Origin whose `Origin.StorageType` is `plugin`, as for any other archive:
+
+```yaml filename="pelican.yaml" copy
+Origin:
+  StorageType: plugin
+  StoragePluginCommand: ["/usr/bin/pelican-server", "storage-plugin", "script-archive", "--config", "/etc/pelican/script-archive.yaml"]
+  Exports:
+    - FederationPrefix: /lab/archive
+      StoragePrefix: /
+      Capabilities: ["Reads", "Writes", "Listings"]
+      Archive:
+        MaxPinnedBytesPerUser: 1TB
+        Hints:
+          family: raw
+```
+
+When it starts, the Origin asks the plugin whether it fronts an archive.
+It refuses to start if the plugin says it does not, or if the plugin needs the Origin to hold its online copies, which the Origin does not support yet.
+The Origin logs what the plugin says it can do, such as whether it can cancel a recall or free space when a staged object is released.
+
+Then:
+
+- `HEAD`, `PROPFIND` and `archiveinfo` report where the plugin says each object is, and a read of a nearline object is refused with `409 Conflict` without reaching the plugin.
+- Staging an object asks the plugin to recall it; cancelling and releasing are passed on to the plugin.
+- If the plugin evicts an object while a client is reading it, the client gets a truncated response.
+- Staging uses no credential: only the Origin can reach the plugin's socket.
+
+### The script archive plugin
+
+Pelican ships an archive plugin that runs site scripts to copy objects to and from an archive.
+It suits tests and demonstrations, where a script that copies files is a fake tape, and small sites whose archive is reachable with a command, such as `rclone` to a cloud archive tier, `hsi` to HPSS, or `cp` to an LTFS mount.
+
+The plugin keeps an online directory of its own: objects are written there, archived from there, and recalled into it.
+When the directory passes its high water mark, the plugin removes the online copies of archived objects that nothing is reading and that no stage request holds, least recently used first.
+
+Run it with `pelican-server storage-plugin script-archive --config <file>`, as `Origin.StoragePluginCommand` above does.
+Its configuration file is its own, not a Pelican configuration file:
+
+```yaml filename="/etc/pelican/script-archive.yaml" copy
+OnlineDirectory: /srv/archive-online
+OnlineHighWater: 90%
+OnlineLowWater: 80%
+Scripts:
+  Archive: /etc/pelican/archive.sh
+  Recall: /etc/pelican/recall.sh
+  Remove: /etc/pelican/remove.sh
+RecallMode: per-file
+MaxConcurrent: 4
+```
+
+| Setting           | Default                     | Meaning                                                                                                                        |
+| ----------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `OnlineDirectory` | required                    | The plugin's online directory. The plugin owns it: nothing else may write there.                                               |
+| `OnlineHighWater` | none                        | When eviction starts: a percentage of the file system holding `OnlineDirectory`, such as `90%`, or a size of online objects, such as `500GB`. Without it nothing is evicted. |
+| `OnlineLowWater`  | 5 points below, or 95% of, `OnlineHighWater` | Where eviction stops, in the same terms as `OnlineHighWater`.                                                  |
+| `Scripts.Archive` | required                    | The script that archives an object.                                                                                            |
+| `Scripts.Recall`  | required                    | The script that recalls objects.                                                                                               |
+| `Scripts.Remove`  | none                        | The script that removes an archive copy that is no longer needed. Without it, such copies stay in the archive.                 |
+| `RecallMode`      | `per-file`                  | `per-file` runs `Recall` once per object; `batch` runs it once per group of objects staged together.                           |
+| `MaxConcurrent`   | `4`                         | The most `Recall` processes at once, and separately the most `Archive` and the most `Remove` processes.                       |
+
+Percentages work on Linux and macOS only.
+The export's `StoragePrefix` should be `/`, or a directory created in the plugin first, since the plugin starts with nothing in it.
+
+The scripts run as the plugin's user, with the plugin's environment; see [The Plugin's Environment](/federating-your-data/plugin-backend#the-plugins-environment).
+Each is called as follows:
+
+- `archive.sh <path> <online-file>`, once an object is written, prints the object's archive ID, any text that identifies the archive copy, on the first line of its output.
+  Until it succeeds the object is reported as `online` and never evicted; a failed archive is tried again a minute later.
+  After it succeeds the object is `online, nearline`.
+- `recall.sh <path> <archive-id> <online-file>`, in `per-file` mode, writes the object to `<online-file>`.
+- In `batch` mode, `recall.sh` gets no arguments.
+  It reads one JSON object per line from its standard input, such as `{"path": "/run1.tar", "archiveId": "A7", "onlineFile": "/srv/archive-online/tmp/r1", "hints": {"family": "raw"}}`, and may sort them as it likes.
+  As each object is written, it prints `{"path": "/run1.tar"}` on a line of its own, or `{"path": "/run1.tar", "error": "tape A7 is unreadable"}` if it failed.
+  An object it never reports fails.
+- `remove.sh <path> <archive-id>` runs when an archived object is deleted or replaced.
+
+A script succeeds when it exits with status 0.
+When one fails, the end of what it printed to its standard error becomes the error reported for the object.
+Cancelling a stage request stops the `Recall` process of an object in `per-file` mode; in `batch` mode the process stops once every object in it is cancelled.
+Hints reach `archive.sh` and `recall.sh` as environment variables named `ARCHIVE_HINT_` followed by the hint's name in capitals, with characters other than letters and digits replaced by `_`: the hint `family` becomes `ARCHIVE_HINT_FAMILY`.
+In `batch` mode, `recall.sh` gets each object's hints in its JSON line instead.
+
+The plugin remembers which objects are archived and online across restarts, but not which are staged: after a restart, it may evict an object that a stage request still holds, and a read of it is then refused until it is staged again.
 
 ## S3 specifics
 
