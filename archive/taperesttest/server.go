@@ -374,6 +374,10 @@ func (s *Server) stage(w http.ResponseWriter, r *http.Request) {
 		case o == nil:
 			now := time.Now().Unix()
 			fl.state, fl.err, fl.finished = archive.StateFailed, "no such file", &now
+		case !o.locality.Nearline:
+			// As dCache does: there is no archive copy to stage from.
+			now := time.Now().Unix()
+			fl.state, fl.err, fl.finished = archive.StateFailed, "Cannot stage DISK only files", &now
 		case o.locality.Online:
 			s.complete(fl)
 		}

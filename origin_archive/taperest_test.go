@@ -511,6 +511,27 @@ func TestTapeRESTBackendUnderTheEngine(t *testing.T) {
 	assert.Len(t, asked, 1, "both objects went in one batch: %v", asked)
 }
 
+// An object only on the upstream's disk, with no archive copy, cannot be
+// staged there (dCache: "Cannot stage DISK only files"), and needs no
+// staging: it is online for good.
+func TestTapeRESTBackendDiskOnly(t *testing.T) {
+	tf := newTapeFixture(t, nil)
+	tf.put("/disk", 10, archive.LocalityOnline)
+	info, err := tf.backend.Stat(context.Background(), "/disk")
+	require.NoError(t, err)
+	assert.True(t, info.OnlineUntil.IsZero(), "online for good")
+
+	f := newEngineFixture(t, nil)
+	f.clock = tf.clock
+	f.cfg.Now = tf.clock.Now
+	f.export = &Export{FederationPrefix: "/tape", Backend: tf.backend, Settings: f.export.Settings}
+	f.engine = NewEngine(f.db, []*Export{f.export}, f.cfg)
+	s := f.submit(t, f.user(t, "alice"), "/tape/disk")
+	f.settle(t)
+	assert.Equal(t, archive.StateCompleted, f.states(t, s.ID)["/tape/disk"])
+	assert.Empty(t, tf.fake.Requests(), "nothing was staged upstream")
+}
+
 // Pelican's own hints mean nothing to a tape system; others pass through.
 func TestTapeRESTBackendHints(t *testing.T) {
 	f := newTapeFixture(t, nil)
