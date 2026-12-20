@@ -20,6 +20,9 @@ package origin_serve
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +35,10 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/lestrrat-go/jwx/v2/jwa"
+	"github.com/lestrrat-go/jwx/v2/jwt"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/webdav"
@@ -46,8 +53,11 @@ import (
 )
 
 const (
-	// tapeCredential is the origin's own credential for the tape site.
-	tapeCredential = "origin-secret"
+	// tapeCredential is the origin's own credential for the tape site, for
+	// reads and staging alike unless the export has a staging credential
+	// of its own, stagingCredential.
+	tapeCredential    = "origin-secret"
+	stagingCredential = "origin-staging-secret"
 	// tapeNamespace is where the tape site keeps the export's objects, in
 	// its Tape REST API; its WebDAV door serves them under /data.
 	tapeNamespace = "/pnfs/example.org/data"
@@ -66,26 +76,31 @@ type fakeTapeSite struct {
 	dataGets     int
 	nearlineGets int
 	// foreignTokens counts requests that carried any credential but the
-	// origin's own.
+	// origin's own for what they asked: readToken for the WebDAV door, and
+	// stageToken for the Tape REST API.
 	foreignTokens int
 }
 
-func newFakeTapeSite(t *testing.T) *fakeTapeSite {
+func newFakeTapeSite(t *testing.T, readToken, stageToken string) *fakeTapeSite {
 	s := &fakeTapeSite{tape: taperesttest.New(), objects: map[string]string{}}
-	s.tape.Token = tapeCredential
+	s.tape.Token = stageToken
 	api := s.tape.Handler()
 	s.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if auth := r.Header.Get("Authorization"); auth != "" && auth != "Bearer "+tapeCredential {
+		name, isData := strings.CutPrefix(r.URL.Path, "/data")
+		want := "Bearer " + stageToken
+		if isData {
+			want = "Bearer " + readToken
+		}
+		if auth := r.Header.Get("Authorization"); auth != "" && auth != want {
 			s.mu.Lock()
 			s.foreignTokens++
 			s.mu.Unlock()
 		}
-		name, isData := strings.CutPrefix(r.URL.Path, "/data")
 		if !isData {
 			api.ServeHTTP(w, r)
 			return
 		}
-		if r.Header.Get("Authorization") != "Bearer "+tapeCredential {
+		if r.Header.Get("Authorization") != want {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -145,13 +160,23 @@ type tapeOriginFixture struct {
 	engine *gin.Engine
 }
 
-func newTapeOriginFixture(t *testing.T) *tapeOriginFixture {
+// newTapeOriginFixture builds the origin; with separateStaging, the export
+// stages with a credential of its own, stagingCredential.
+func newTapeOriginFixture(t *testing.T, separateStaging bool) *tapeOriginFixture {
 	t.Helper()
 	verifyNoLeaks(t)
 	gin.SetMode(gin.TestMode)
-	site := newFakeTapeSite(t)
 	tokenFile := filepath.Join(t.TempDir(), "token")
 	require.NoError(t, os.WriteFile(tokenFile, []byte(tapeCredential+"\n"), 0600))
+	tape := &server_utils.OriginExportArchiveTapeREST{PathPrefix: tapeNamespace}
+	stageToken := tapeCredential
+	if separateStaging {
+		stageToken = stagingCredential
+		tape.TokenFile = filepath.Join(t.TempDir(), "staging-token")
+		require.NoError(t, os.WriteFile(tape.TokenFile, []byte(stagingCredential+"\n"), 0600))
+	}
+	site := newFakeTapeSite(t, tapeCredential, stageToken)
+	tape.DiscoveryUrl = site.srv.URL + archive.TapeRESTDiscoveryPath
 	hb := newHTTPSBackend(HTTPSBackendOptions{
 		ServiceURL:      site.srv.URL + "/data",
 		StoragePrefix:   "/",
@@ -177,10 +202,7 @@ func newTapeOriginFixture(t *testing.T) *tapeOriginFixture {
 	export, backend, err := newTapeRESTArchiveExport(ctx, egrp, server_utils.OriginExport{
 		FederationPrefix: "/archive",
 		StoragePrefix:    "/",
-		Archive: &server_utils.OriginExportArchive{TapeREST: &server_utils.OriginExportArchiveTapeREST{
-			DiscoveryUrl: site.srv.URL + archive.TapeRESTDiscoveryPath,
-			PathPrefix:   tapeNamespace,
-		}},
+		Archive:          &server_utils.OriginExportArchive{TapeREST: tape},
 	}, hb)
 	require.NoError(t, err)
 	svc := origin_archive.NewService(db, []*origin_archive.Export{export}, origin_archive.ServiceOptions{
@@ -226,7 +248,7 @@ func (f *tapeOriginFixture) finishOnceAsked(t *testing.T, name string) {
 // site: a nearline object is refused with 409 and never read from the site,
 // HEAD and PROPFIND report where objects are, and an online object is served.
 func TestTapeRESTExportReads(t *testing.T) {
-	f := newTapeOriginFixture(t)
+	f := newTapeOriginFixture(t, false)
 	f.site.put("/cold", "cold data", archive.LocalityNearline)
 	f.site.put("/warm", "warm data", archive.LocalityOnlineNearline)
 	f.site.put("/unknown", "unknown data", archive.LocalityOnlineNearline)
@@ -263,7 +285,7 @@ func TestTapeRESTExportReads(t *testing.T) {
 // of an object online there whose name gives no content type, which
 // http.ServeContent would otherwise read to guess one.
 func TestTapeRESTMetadataNeverReads(t *testing.T) {
-	f := newTapeOriginFixture(t)
+	f := newTapeOriginFixture(t, false)
 	f.site.put("/run42", "warm data", archive.LocalityOnlineNearline)
 	f.site.put("/run43.root", "warm data", archive.LocalityOnlineNearline)
 	for _, name := range []string{"/archive/run42", "/archive/run43.root"} {
@@ -285,8 +307,20 @@ func TestTapeRESTMetadataNeverReads(t *testing.T) {
 // TestTapeRESTExportStages stages objects through the origin, which stages
 // them at the tape site with its own credential: by reading with
 // X-Pelican-Recall, and through the origin's Tape REST API.
+//
+// With a staging credential of its own, the export reads with its read
+// credential and stages with the other, and neither reaches the other's
+// API.
 func TestTapeRESTExportStages(t *testing.T) {
-	f := newTapeOriginFixture(t)
+	for _, separate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("separate staging credential=%v", separate), func(t *testing.T) {
+			testTapeRESTExportStages(t, separate)
+		})
+	}
+}
+
+func testTapeRESTExportStages(t *testing.T, separateStaging bool) {
+	f := newTapeOriginFixture(t, separateStaging)
 	f.site.put("/cold", "cold data", archive.LocalityNearline)
 	f.site.put("/frozen", "frozen data", archive.LocalityNearline)
 
@@ -398,4 +432,62 @@ func TestTapeRESTListing(t *testing.T) {
 	assert.ElementsMatch(t, []string{"/dir/a", "/dir/b"}, locs.prefetch[0])
 	assert.Zero(t, locs.forReads, "a listing reads nothing")
 	assert.Positive(t, locs.forStatus)
+}
+
+func signedToken(t *testing.T, scope string) string {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tok := jwt.New()
+	require.NoError(t, tok.Set("scope", scope))
+	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.ES256, key))
+	require.NoError(t, err)
+	return string(signed)
+}
+
+func TestTokenCanStage(t *testing.T) {
+	assert.True(t, tokenCanStage(signedToken(t, "storage.read:/ storage.stage:/data")))
+	assert.True(t, tokenCanStage(signedToken(t, "storage.stage")))
+	assert.False(t, tokenCanStage(signedToken(t, "storage.read:/ storage.stagefoo:/")))
+	assert.False(t, tokenCanStage("not-a-jwt"))
+	assert.False(t, tokenCanStage(""))
+}
+
+// An export with a staging credential of its own warns at startup when its
+// read credential could stage too, since reads would then still risk it.
+func TestTapeRESTWarnsOfStagingReadCredential(t *testing.T) {
+	for _, tc := range []struct {
+		scope string
+		warns bool
+	}{
+		{"storage.read:/ storage.stage:/", true},
+		{"storage.read:/", false},
+	} {
+		t.Run(tc.scope, func(t *testing.T) {
+			dir := t.TempDir()
+			readFile, stageFile := filepath.Join(dir, "read"), filepath.Join(dir, "stage")
+			require.NoError(t, os.WriteFile(readFile, []byte(signedToken(t, tc.scope)), 0600))
+			require.NoError(t, os.WriteFile(stageFile, []byte("stage"), 0600))
+			hb := newHTTPSBackend(HTTPSBackendOptions{
+				ServiceURL: "https://tape.example.org/data", StoragePrefix: "/",
+				TokenMode: HTTPSTokenStatic, StaticTokenFile: readFile,
+			})
+			hook := logtest.NewGlobal()
+			t.Cleanup(hook.Reset)
+			be, _, err := newTapeRESTArchive(server_utils.OriginExport{
+				FederationPrefix: "/archive",
+				StoragePrefix:    "/",
+				Archive: &server_utils.OriginExportArchive{TapeREST: &server_utils.OriginExportArchiveTapeREST{
+					DiscoveryUrl: "https://tape.example.org/.well-known/wlcg-tape-rest-api",
+					TokenFile:    stageFile,
+				}},
+			}, hb)
+			require.NoError(t, err)
+			t.Cleanup(be.Close)
+			warned := false
+			for _, e := range hook.AllEntries() {
+				warned = warned || (e.Level == log.WarnLevel && strings.Contains(e.Message, "storage.stage"))
+			}
+			assert.Equal(t, tc.warns, warned)
+		})
+	}
 }

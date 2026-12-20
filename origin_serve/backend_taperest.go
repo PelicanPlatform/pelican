@@ -27,9 +27,14 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"strings"
 	"time"
 
+	"github.com/lestrrat-go/jwx/v2/jwt"
+	log "github.com/sirupsen/logrus"
 	"golang.org/x/net/webdav"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/clientcredentials"
 
 	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/config"
@@ -189,11 +194,12 @@ func (b *tapeRESTBackend) Checksummer() server_utils.OriginChecksummer { return 
 const tapeRESTReplyTimeout = 2 * time.Minute
 
 // newTapeRESTArchive builds the archive of an httpsv2 export with an
-// Archive.TapeREST block, over the upstream that hb reaches, with hb's own
-// credential, and guards the export's filesystem.  Close the backend when
-// the origin stops.
+// Archive.TapeREST block, over the upstream that hb reaches, and guards the
+// export's filesystem.  It stages with the block's own credential if it has
+// one, and with hb's otherwise.  Close the backend when the origin stops.
 func newTapeRESTArchive(export server_utils.OriginExport, hb *httpsBackend) (*origin_archive.TapeRESTBackend, server_utils.OriginBackend, error) {
-	discovery, err := server_utils.TapeRESTDiscoveryURL(export.Archive.TapeREST)
+	tape := export.Archive.TapeREST
+	discovery, err := server_utils.TapeRESTDiscoveryURL(tape)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -206,17 +212,29 @@ func newTapeRESTArchive(export server_utils.OriginExport, hb *httpsBackend) (*or
 		transport = t
 	}
 	hc := &http.Client{Transport: transport}
-	cred := func(ctx context.Context) (string, error) {
-		// Never a client's token: the export's validation refuses
-		// passthrough, and this context carries none.
-		if httpsFS.tokenMode == HTTPSTokenPassthrough {
-			return "", errors.New("the origin has no credential of its own for the upstream")
+	var cred archive.TapeRESTCredential
+	if tape.HasStagingCredential() {
+		if cred, err = tapeRESTStagingCredential(tape, hc); err != nil {
+			return nil, nil, fmt.Errorf("the staging credential of export %s: %w", export.FederationPrefix, err)
 		}
-		token := httpsFS.getToken(context.WithoutCancel(ctx))
-		if token == "" {
-			return "", errors.New("the origin's credential for the upstream is unavailable")
+		if httpsFS.tokenMode == HTTPSTokenStatic && tokenCanStage(httpsFS.readStaticToken()) {
+			log.Warnf("Export %s has a staging credential of its own, but its read credential, %s, carries the storage.stage scope: "+
+				"a read of an object that left the tape system's disk could still stage it.  Give reads a token without storage.stage.",
+				export.FederationPrefix, httpsFS.staticTokenFile)
 		}
-		return token, nil
+	} else {
+		cred = func(ctx context.Context) (string, error) {
+			// Never a client's token: the export's validation refuses
+			// passthrough, and this context carries none.
+			if httpsFS.tokenMode == HTTPSTokenPassthrough {
+				return "", errors.New("the origin has no credential of its own for the upstream")
+			}
+			token := httpsFS.getToken(context.WithoutCancel(ctx))
+			if token == "" {
+				return "", errors.New("the origin's credential for the upstream is unavailable")
+			}
+			return token, nil
+		}
 	}
 	be := origin_archive.NewTapeRESTBackend(origin_archive.TapeRESTBackendOptions{
 		Connect:    origin_archive.DiscoverTapeRESTEndpoint(hc, discovery, cred, archive.TapeRESTOptions{UserAgent: "pelican-origin/" + config.GetVersion()}),
@@ -228,4 +246,74 @@ func newTapeRESTArchive(export server_utils.OriginExport, hb *httpsBackend) (*or
 	})
 	guarded := &tapeRESTBackend{inner: hb, fs: &tapeRESTFileSystem{FileSystem: hb.FileSystem(), archive: be}}
 	return be, guarded, nil
+}
+
+// tapeRESTStagingCredential returns the staging credential of an
+// Archive.TapeREST block that has one: a token read afresh from its file at
+// each call, so that it can be renewed in place, or one from its OAuth2
+// issuer with the client credentials grant, renewed as it expires.  hc
+// reaches the issuer.
+func tapeRESTStagingCredential(tape *server_utils.OriginExportArchiveTapeREST, hc *http.Client) (archive.TapeRESTCredential, error) {
+	if tape.TokenFile != "" {
+		file := tape.TokenFile
+		return func(context.Context) (string, error) {
+			data, err := os.ReadFile(file)
+			if err != nil {
+				return "", err
+			}
+			token := strings.TrimSpace(string(data))
+			if token == "" {
+				return "", fmt.Errorf("%s is empty", file)
+			}
+			return token, nil
+		}, nil
+	}
+	secret, err := os.ReadFile(tape.OAuth2ClientSecretFile)
+	if err != nil {
+		return nil, err
+	}
+	meta, err := config.GetIssuerMetadata(tape.OAuth2Issuer)
+	if err != nil {
+		return nil, fmt.Errorf("discovering the OAuth2 issuer %s: %w", tape.OAuth2Issuer, err)
+	}
+	if meta.TokenURL == "" {
+		return nil, fmt.Errorf("the OAuth2 issuer %s advertises no token endpoint", tape.OAuth2Issuer)
+	}
+	cc := clientcredentials.Config{
+		ClientID:     tape.OAuth2ClientID,
+		ClientSecret: strings.TrimSpace(string(secret)),
+		TokenURL:     meta.TokenURL,
+	}
+	source := cc.TokenSource(context.WithValue(context.Background(), oauth2.HTTPClient, hc))
+	return func(context.Context) (string, error) {
+		tok, err := source.Token()
+		if err != nil {
+			return "", err
+		}
+		return tok.AccessToken, nil
+	}, nil
+}
+
+// tokenCanStage reports whether a token is a JWT whose scopes include
+// storage.stage, on any path.  It decodes the token without verifying it,
+// and reports false of anything it cannot decode.
+func tokenCanStage(token string) bool {
+	if token == "" {
+		return false
+	}
+	tok, err := jwt.ParseInsecure([]byte(token))
+	if err != nil {
+		return false
+	}
+	raw, ok := tok.Get("scope")
+	if !ok {
+		return false
+	}
+	scopes, _ := raw.(string)
+	for _, scope := range strings.Fields(scopes) {
+		if scope == "storage.stage" || strings.HasPrefix(scope, "storage.stage:") {
+			return true
+		}
+	}
+	return false
 }
