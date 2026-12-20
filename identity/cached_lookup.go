@@ -173,7 +173,24 @@ func (c *CachedLookup) UidForUser(username string) (uint32, error) {
 	return uid, nil
 }
 
-// GidForGroup implements Lookup by delegating to the cached strategy's LookupGroup.
+// PrimaryGidForUser implements Lookup by looking up the user and returning
+// the primary GID from the account entry.  The GID is subject to the same
+// minimum threshold as UidForUser.
+func (c *CachedLookup) PrimaryGidForUser(username string) (uint32, error) {
+	item := c.userCache.Get(username)
+	result := item.Value()
+	if result.err != nil {
+		return 0, result.err
+	}
+	gid := result.info.GID
+	if gid < c.minID {
+		return 0, &ErrBelowMinID{Name: username, ID: gid, MinID: c.minID}
+	}
+	return gid, nil
+}
+
+// GidForGroup returns the GID for a local group name, delegating to the
+// cached strategy's LookupGroup and applying the minimum threshold.
 // The cache loader handles both positive and negative (error) entries,
 // so Get always returns a non-nil item.
 func (c *CachedLookup) GidForGroup(groupname string) (uint32, error) {

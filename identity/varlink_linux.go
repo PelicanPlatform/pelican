@@ -25,6 +25,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"time"
@@ -181,16 +182,22 @@ func (s *SystemdUserDBLookupStrategy) LookupUser(ctx context.Context, username s
 		return nil, fmt.Errorf("invalid user record in response")
 	}
 
-	uid, _ := record["uid"].(float64)
-	gid, _ := record["gid"].(float64)
+	uid, err := varlinkRecordID(record, "uid")
+	if err != nil {
+		return nil, fmt.Errorf("user record for %q: %w", username, err)
+	}
+	gid, err := varlinkRecordID(record, "gid")
+	if err != nil {
+		return nil, fmt.Errorf("user record for %q: %w", username, err)
+	}
 	homeDir, _ := record["homeDirectory"].(string)
 	shell, _ := record["shell"].(string)
 
-	groupname := fmt.Sprintf("%d", uint32(gid))
+	groupname := fmt.Sprintf("%d", gid)
 
 	return &UserInfo{
-		UID:       uint32(uid),
-		GID:       uint32(gid),
+		UID:       uid,
+		GID:       gid,
 		Username:  username,
 		Groupname: groupname,
 		HomeDir:   homeDir,
@@ -324,8 +331,29 @@ func (s *SystemdUserDBLookupStrategy) LookupGroup(ctx context.Context, groupname
 		return 0, fmt.Errorf("invalid group record in response")
 	}
 
-	gid, _ := record["gid"].(float64)
-	return uint32(gid), nil
+	gid, err := varlinkRecordID(record, "gid")
+	if err != nil {
+		return 0, fmt.Errorf("group record for %q: %w", groupname, err)
+	}
+	return gid, nil
+}
+
+// varlinkRecordID extracts a numeric UID or GID field from a decoded
+// user or group record.  A missing or malformed field is an error: the
+// caller must never treat it as 0, which would mean root.
+func varlinkRecordID(record map[string]interface{}, field string) (uint32, error) {
+	raw, ok := record[field]
+	if !ok {
+		return 0, fmt.Errorf("record has no %q field", field)
+	}
+	val, ok := raw.(float64)
+	if !ok {
+		return 0, fmt.Errorf("record field %q is not a number (got %T)", field, raw)
+	}
+	if val < 0 || val > math.MaxUint32 || val != math.Trunc(val) {
+		return 0, fmt.Errorf("record field %q is not a valid ID: %v", field, val)
+	}
+	return uint32(val), nil
 }
 
 // Name implements LookupStrategy.

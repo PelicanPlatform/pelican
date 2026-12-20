@@ -53,7 +53,6 @@ var multiuserLogger = log.WithField("component", multiuserComponent)
 // resolvedID holds the identity information resolved for a single operation.
 type resolvedID struct {
 	Username      string
-	Groupname     string
 	UID           uint32
 	GID           uint32
 	SecondaryGIDs []uint32
@@ -224,7 +223,8 @@ func (m *multiuserFileSystem) logSummary() {
 }
 
 // resolveIdentity extracts userInfo from the context and resolves
-// the UID/GID via the identity.Lookup.
+// the UID, primary GID and secondary GIDs of the mapped local user via
+// the identity.Lookup.
 //
 // It returns an error when the user is missing from the context or cannot
 // be resolved.  Callers must not proceed with UID/GID 0 on failure.
@@ -243,19 +243,20 @@ func (m *multiuserFileSystem) resolveIdentity(ctx context.Context) (resolvedID, 
 		return resolvedID{Username: ui.User}, fmt.Errorf("failed to resolve UID for user %q: %w", ui.User, err)
 	}
 
-	var groupname string
-	var resolvedGid uint32
-	if len(ui.Groups) > 0 {
-		groupname = ui.Groups[0]
-		resolvedGid, err = m.lookup.GidForGroup(groupname)
-		if err != nil {
-			multiuserLogger.WithFields(log.Fields{
-				"user":  ui.User,
-				"group": groupname,
-				"error": err,
-			}).Warn("Failed to resolve GID; denying operation")
-			return resolvedID{Username: ui.User}, fmt.Errorf("failed to resolve GID for group %q: %w", groupname, err)
-		}
+	// The filesystem GID is always the user's own primary group from the
+	// account database, as in the XRootD multiuser plugin.  Groups named
+	// in the token are deliberately ignored: they are the issuer's
+	// groups, not local ones, so the issuer must not be able to choose a
+	// local GID.  The lookup applies Origin.MultiuserMinID.  There is no
+	// default: an unresolvable GID denies the operation rather than
+	// running it with the zero value (GID 0, the root group).
+	resolvedGid, err := m.lookup.PrimaryGidForUser(ui.User)
+	if err != nil {
+		multiuserLogger.WithFields(log.Fields{
+			"user":  ui.User,
+			"error": err,
+		}).Warn("Failed to resolve primary GID; denying operation")
+		return resolvedID{Username: ui.User}, fmt.Errorf("failed to resolve primary GID for user %q: %w", ui.User, err)
 	}
 
 	// Resolve secondary GIDs (already filtered by min-ID in the lookup layer).
@@ -269,7 +270,6 @@ func (m *multiuserFileSystem) resolveIdentity(ctx context.Context) (resolvedID, 
 
 	return resolvedID{
 		Username:      ui.User,
-		Groupname:     groupname,
 		UID:           resolvedUid,
 		GID:           resolvedGid,
 		SecondaryGIDs: secondaryGIDs,
@@ -285,9 +285,6 @@ func (m *multiuserFileSystem) logOp(op, path string, id resolvedID, err error) {
 		"uid":  id.UID,
 		"gid":  id.GID,
 	})
-	if id.Groupname != "" {
-		entry = entry.WithField("group", id.Groupname)
-	}
 	if len(id.SecondaryGIDs) > 0 {
 		entry = entry.WithField("secondaryGIDs", id.SecondaryGIDs)
 	}

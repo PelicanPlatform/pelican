@@ -34,6 +34,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -43,12 +44,10 @@ import (
 	"github.com/pelicanplatform/pelican/test_utils"
 )
 
-// ctxForUser builds a context with userInfo for the given user/group.
-func ctxForUser(username, groupname string) context.Context {
-	return setUserInfo(context.Background(), &userInfo{
-		User:   username,
-		Groups: []string{groupname},
-	})
+// ctxForUser builds a context with userInfo for the given user.  Token
+// groups are not set: they do not affect the filesystem identity.
+func ctxForUser(username string) context.Context {
+	return setUserInfo(context.Background(), &userInfo{User: username})
 }
 
 // TestPrivileged_UserSwitching exercises real setfsuid/setfsgid-based user
@@ -89,7 +88,7 @@ func TestPrivileged_UserSwitching(t *testing.T) {
 				userInfo, err := user.Lookup(tc.user)
 				require.NoError(t, err)
 
-				ctx := ctxForUser(tc.user, tc.user)
+				ctx := ctxForUser(tc.user)
 				switch tc.op {
 				case "mkdir":
 					require.NoError(t, mfs.Mkdir(ctx, tc.path, tc.perm))
@@ -108,9 +107,38 @@ func TestPrivileged_UserSwitching(t *testing.T) {
 		}
 	})
 
+	t.Run("PrimaryGIDRegardlessOfTokenGroups", func(t *testing.T) {
+		// Files must be owned by the user's primary group whether the
+		// token has no groups claim (previously the root group), names a
+		// local group such as root, or names a group that does not exist
+		// locally (previously denied).
+		for name, groups := range map[string][]string{
+			"none":        nil,
+			"root":        {"root"},
+			"nonexistent": {"/no-such-local-group"},
+		} {
+			ctx := setUserInfo(context.Background(), &userInfo{User: "alice", Groups: groups})
+			file := "alice-groups-" + name + ".txt"
+			f, err := mfs.OpenFile(ctx, "/"+file, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+			require.NoError(t, err, "groups claim %q", name)
+			_, err = f.Write([]byte("groups claim " + name))
+			require.NoError(t, err)
+			require.NoError(t, f.Close())
+			dir := "alice-groups-" + name + "-dir"
+			require.NoError(t, mfs.Mkdir(ctx, "/"+dir, 0755))
+
+			for _, p := range []string{file, dir} {
+				uid, gid := test_utils.FileOwner(t, filepath.Join(tmpDir, p))
+				assert.Equal(t, aliceInfo.Uid, uidStr(uid), "%s should be owned by alice", p)
+				assert.Equal(t, aliceInfo.Gid, uidStr(gid), "%s should have alice's primary group", p)
+				assert.NotEqual(t, uint32(0), gid, "%s must not be owned by the root group", p)
+			}
+		}
+	})
+
 	t.Run("ReadBackFile", func(t *testing.T) {
 		// Alice writes, then reads her own file
-		ctxAlice := ctxForUser("alice", "alice")
+		ctxAlice := ctxForUser("alice")
 
 		f, err := mfs.OpenFile(ctxAlice, "/alice-read.txt", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 		require.NoError(t, err)
@@ -127,7 +155,7 @@ func TestPrivileged_UserSwitching(t *testing.T) {
 	})
 
 	t.Run("StatReturnsCorrectInfo", func(t *testing.T) {
-		ctxBob := ctxForUser("bob", "bob")
+		ctxBob := ctxForUser("bob")
 
 		require.NoError(t, mfs.Mkdir(ctxBob, "/bob-stat-dir", 0750))
 
@@ -138,7 +166,7 @@ func TestPrivileged_UserSwitching(t *testing.T) {
 	})
 
 	t.Run("ListDirectory", func(t *testing.T) {
-		ctxAlice := ctxForUser("alice", "alice")
+		ctxAlice := ctxForUser("alice")
 
 		require.NoError(t, mfs.Mkdir(ctxAlice, "/alice-list-dir", 0755))
 
@@ -172,7 +200,7 @@ func TestPrivileged_UserSwitching(t *testing.T) {
 	})
 
 	t.Run("RenamePreservesOwnership", func(t *testing.T) {
-		ctxAlice := ctxForUser("alice", "alice")
+		ctxAlice := ctxForUser("alice")
 
 		f, err := mfs.OpenFile(ctxAlice, "/alice-rename-src.txt", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 		require.NoError(t, err)
@@ -187,7 +215,7 @@ func TestPrivileged_UserSwitching(t *testing.T) {
 	})
 
 	t.Run("RemoveAll", func(t *testing.T) {
-		ctxBob := ctxForUser("bob", "bob")
+		ctxBob := ctxForUser("bob")
 
 		require.NoError(t, mfs.Mkdir(ctxBob, "/bob-rm-dir", 0755))
 		f, err := mfs.OpenFile(ctxBob, "/bob-rm-dir/child.txt", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
@@ -203,8 +231,8 @@ func TestPrivileged_UserSwitching(t *testing.T) {
 	t.Run("CrossUserIsolation", func(t *testing.T) {
 		// Alice creates a private file; bob should not be able to
 		// read it when permissions are restrictive.
-		ctxAlice := ctxForUser("alice", "alice")
-		ctxBob := ctxForUser("bob", "bob")
+		ctxAlice := ctxForUser("alice")
+		ctxBob := ctxForUser("bob")
 
 		require.NoError(t, mfs.Mkdir(ctxAlice, "/alice-private", 0700))
 		f, err := mfs.OpenFile(ctxAlice, "/alice-private/secret.txt", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
@@ -255,19 +283,21 @@ func TestPrivileged_SecondaryGroups(t *testing.T) {
 	mfs := buildMultiuserFS(t, tmpDir, identity.NewLookup(), 0)
 
 	t.Run("SecondaryGroupWrite", func(t *testing.T) {
-		// Bob creates a directory owned by bob:pelican_shared with group-write.
-		// Alice should be able to write to it because she's in pelican_shared
-		// as a secondary group.
-		ctxBob := ctxForUser("bob", "pelican_shared")
-		require.NoError(t, mfs.Mkdir(ctxBob, "/shared-dir", 0770))
-
-		bobUID, grpGID := test_utils.FileOwner(t, filepath.Join(tmpDir, "shared-dir"))
-		assert.Equal(t, bobInfo.Uid, uidStr(bobUID), "shared-dir should be owned by bob")
-		assert.Equal(t, uidStr(sharedGroup.GID), uidStr(grpGID), "shared-dir should have pelican_shared group")
+		// A directory owned by bob:pelican_shared with group-write.  Alice
+		// should be able to write to it because she's in pelican_shared as
+		// a secondary group.  The directory is set up as root: bob is not
+		// in pelican_shared, and a token's groups claim cannot select the
+		// filesystem group (see TokenGroupsIgnored below).
+		bobUID, err := strconv.ParseUint(bobInfo.Uid, 10, 32)
+		require.NoError(t, err)
+		sharedDir := filepath.Join(tmpDir, "shared-dir")
+		require.NoError(t, os.Mkdir(sharedDir, 0770))
+		require.NoError(t, os.Chmod(sharedDir, 0770))
+		require.NoError(t, os.Chown(sharedDir, int(bobUID), int(sharedGroup.GID)))
 
 		// Alice writes into the shared directory.  This requires her
 		// supplementary groups to include pelican_shared's GID.
-		ctxAlice := ctxForUser("alice", "alice")
+		ctxAlice := ctxForUser("alice")
 		f, err := mfs.OpenFile(ctxAlice, "/shared-dir/alice-via-secondary.txt",
 			os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0664)
 		require.NoError(t, err, "alice should be able to write via secondary group")
@@ -277,6 +307,17 @@ func TestPrivileged_SecondaryGroups(t *testing.T) {
 
 		uid, _ := test_utils.FileOwner(t, filepath.Join(tmpDir, "shared-dir", "alice-via-secondary.txt"))
 		assert.Equal(t, aliceInfo.Uid, uidStr(uid), "file should be owned by alice")
+	})
+
+	t.Run("TokenGroupsIgnored", func(t *testing.T) {
+		// Bob's token claims pelican_shared, a local group he is not in.
+		// The claim names the issuer's groups, not local ones, so it must
+		// not change bob's filesystem GID.
+		ctxBob := setUserInfo(context.Background(), &userInfo{User: "bob", Groups: []string{"pelican_shared", "root"}})
+		require.NoError(t, mfs.Mkdir(ctxBob, "/bob-token-groups", 0770))
+		uid, gid := test_utils.FileOwner(t, filepath.Join(tmpDir, "bob-token-groups"))
+		assert.Equal(t, bobInfo.Uid, uidStr(uid))
+		assert.Equal(t, bobInfo.Gid, uidStr(gid), "token groups must not select the filesystem group")
 	})
 
 	t.Run("SecondaryGroupClearedForOtherUser", func(t *testing.T) {
@@ -291,14 +332,14 @@ func TestPrivileged_SecondaryGroups(t *testing.T) {
 		require.NoError(t, os.Chmod(dirPath, 0770))
 		require.NoError(t, os.Chown(dirPath, 0, int(sharedGroup.GID)))
 
-		ctxBob := ctxForUser("bob", "bob")
+		ctxBob := ctxForUser("bob")
 		_, err := mfs.OpenFile(ctxBob, "/shared-only/bob-attempt.txt",
 			os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 		assert.True(t, os.IsPermission(err),
 			"bob should NOT be able to write to pelican_shared-only dir, got: %v", err)
 
 		// Alice CAN write (she's in pelican_shared).
-		ctxAlice := ctxForUser("alice", "alice")
+		ctxAlice := ctxForUser("alice")
 		f, err := mfs.OpenFile(ctxAlice, "/shared-only/alice-ok.txt",
 			os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 		require.NoError(t, err, "alice should be able to write via secondary group")
@@ -309,7 +350,7 @@ func TestPrivileged_SecondaryGroups(t *testing.T) {
 		// Verify that secondary groups are properly restored after
 		// an operation (the server process shouldn't retain the
 		// user's supplementary groups).
-		ctxAlice := ctxForUser("alice", "alice")
+		ctxAlice := ctxForUser("alice")
 
 		f, err := mfs.OpenFile(ctxAlice, "/restore-test.txt",
 			os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
@@ -369,7 +410,7 @@ func TestPrivileged_Umask(t *testing.T) {
 			require.NoError(t, os.Chmod(tmpDir, 0777))
 
 			mfs := buildMultiuserFS(t, tmpDir, identity.NewLookup(), tc.umask)
-			ctxAlice := ctxForUser("alice", "alice")
+			ctxAlice := ctxForUser("alice")
 
 			require.NoError(t, mfs.Mkdir(ctxAlice, "/test-dir", tc.dirPerm))
 			info, err := os.Stat(filepath.Join(tmpDir, "test-dir"))
