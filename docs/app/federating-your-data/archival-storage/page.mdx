@@ -116,6 +116,8 @@ pelican archive release run1.json
 
 The file holds each request's [capability](#request-capabilities), so `status`, `cancel` and `release` work with it and no token; it is created readable only by its owner.
 `status`, `cancel` and `release` also accept a request's URL, and `cancel` and `release` can be limited to some of the request's objects by naming them after it.
+Given only the URL, they need a token of the user who made the request: the one `--token` names, the user's login to a namespace the Origin serves, or one found as for downloads.
+The URL must be `https`, so that the token is never sent in the clear.
 
 `pelican object get --stage` stages whatever it is asked to download that is nearline and not already online, waits for it, downloads, and then releases what it staged.
 Staging only saves the download a wait, so an object that cannot be staged, for example because the user's token lacks `storage.stage`, is reported as a warning and left for the download.

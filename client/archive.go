@@ -28,6 +28,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pkg/errors"
@@ -36,6 +37,7 @@ import (
 	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/error_codes"
+	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/pelican_url"
 	"github.com/pelicanplatform/pelican/server_structs"
 )
@@ -62,9 +64,14 @@ type ArchiveClient struct {
 	te      *TransferEngine
 	options []TransferOption
 	http    *http.Client
+	// mu guards what follows, which following requests at once may share.
+	mu sync.Mutex
 	// endpoints holds what each origin has published, by scheme and host.
 	// A nil entry is an origin without archival storage.
 	endpoints map[string]*archiveEndpoint
+	// requestTokens holds, by endpoint, where to get tokens for requests
+	// named without a capability.
+	requestTokens map[string]*tokenGenerator
 	// reconnectDelay is the first wait before reconnecting an event stream,
 	// and idleTimeout is how long a stream may be silent before it is taken
 	// to be dead.  pollInterval is how often to ask an origin that does not
@@ -113,6 +120,7 @@ func (te *TransferEngine) NewArchiveClient(options ...TransferOption) *ArchiveCl
 		options:        options,
 		http:           &http.Client{Transport: transport},
 		endpoints:      map[string]*archiveEndpoint{},
+		requestTokens:  map[string]*tokenGenerator{},
 		reconnectDelay: time.Second,
 		idleTimeout:    time.Minute,
 		pollInterval:   30 * time.Second,
@@ -194,6 +202,13 @@ func (ac *ArchiveClient) place(ctx context.Context, name string, byKey map[strin
 
 // discover returns an origin's Tape REST endpoint, or nil if it has none.
 func (ac *ArchiveClient) discover(ctx context.Context, origin url.URL) (*archiveEndpoint, error) {
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	return ac.discoverLocked(ctx, origin)
+}
+
+// discoverLocked is discover, for a caller holding ac.mu.
+func (ac *ArchiveClient) discoverLocked(ctx context.Context, origin url.URL) (*archiveEndpoint, error) {
 	if ep, ok := ac.endpoints[origin.String()]; ok {
 		return ep, nil
 	}
@@ -380,22 +395,35 @@ func (ac *ArchiveClient) infoOf(ctx context.Context, groups []*archiveGroup) (ma
 	return out, nil
 }
 
-// credential is what authorizes managing a request: its own capability, or
-// failing that a token the options name or the environment holds.
-func (ac *ArchiveClient) credential(req ArchiveRequest) (string, error) {
+// credential is what authorizes managing a request: its own capability or,
+// failing that, a token of the user who made it.  That is the token the
+// options name if they name one, then one from the user's OAuth credentials
+// for a namespace that the request's origin serves, then one the environment
+// holds.
+func (ac *ArchiveClient) credential(ctx context.Context, req ArchiveRequest) (string, error) {
 	if req.Capability != "" {
 		return req.Capability, nil
 	}
-	location := ""
-	for _, opt := range ac.options {
-		switch opt.Ident() {
-		case identTransferOptionToken{}:
-			return opt.Value().(string), nil
-		case identTransferOptionTokenLocation{}:
-			location = opt.Value().(string)
+	if !strings.HasPrefix(req.URL, "https://") {
+		return "", errors.Errorf("%s is not an https URL, so no token will be sent to it", req.URL)
+	}
+
+	// The options are read as for a download, as in ac.token.
+	named := newTokenGenerator(nil, nil, config.TokenRead, true)
+	applyTokenOptions(named, nil, false, ac.options)
+	if info := named.Token.Load(); info != nil && info.Contents != "" {
+		return info.Contents, nil
+	}
+	if named.TokenLocation == "" && named.EnableAcquire {
+		if tg := ac.requestTokenGenerator(ctx, req.URL); tg != nil {
+			token, err := tg.Get()
+			if err == nil && token != "" {
+				return token, nil
+			}
+			log.Debugf("Archival storage: no token from the user's credentials for %s: %v", req.URL, err)
 		}
 	}
-	for it := newTokenContentIterator(location, ""); ; {
+	for it := newTokenContentIterator(named.TokenLocation, ""); ; {
 		token, ok := it.next()
 		if !ok {
 			return "", errors.New("managing a stage request needs its capability or the token of the user who made it")
@@ -406,6 +434,75 @@ func (ac *ArchiveClient) credential(req ArchiveRequest) (string, error) {
 	}
 }
 
+// requestTokenGenerator returns a generator of tokens for a namespace that the
+// origin of a request serves, chosen from those the user has OAuth credentials
+// for, or nil if there is none.
+func (ac *ArchiveClient) requestTokenGenerator(ctx context.Context, reqURL string) *tokenGenerator {
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	for uri, tg := range ac.requestTokens {
+		if strings.HasPrefix(reqURL, uri+"/") {
+			return tg
+		}
+	}
+	for _, ns := range walletNamespaces() {
+		pUrl, err := ParseRemoteAsPUrl(ctx, ns)
+		if err != nil {
+			log.Debugf("Archival storage: cannot look up %s: %v", ns, err)
+			continue
+		}
+		dirResp, err := ac.te.directorInfo(ctx, pUrl, "PROPFIND", "", true)
+		if err != nil {
+			log.Debugf("Archival storage: cannot look up %s: %v", ns, err)
+			continue
+		}
+		if dirResp.XPelNsHdr.Namespace != pUrl.Path {
+			// The credentials are for a namespace no longer in the
+			// federation.
+			continue
+		}
+		for _, server := range dirResp.ObjectServers {
+			endpoint, err := ac.discoverLocked(ctx, url.URL{Scheme: server.Scheme, Host: server.Host})
+			if err != nil || endpoint == nil || !strings.HasPrefix(reqURL, endpoint.uri+"/") {
+				continue
+			}
+			tg := newTokenGenerator(pUrl, &dirResp, config.TokenRead, true)
+			applyTokenOptions(tg, nil, false, ac.options)
+			ac.requestTokens[endpoint.uri] = tg
+			return tg
+		}
+	}
+	return nil
+}
+
+// walletNamespaces returns a pelican URL for each namespace for which the
+// user's credential file holds an OAuth client.
+func walletNamespaces() []string {
+	wallet, err := config.GetCredentialConfigContents()
+	if err != nil {
+		log.Debugln("Archival storage: cannot read the credential file:", err)
+		return nil
+	}
+	var out []string
+	add := func(discovery string, fc *config.FederationCredentials) {
+		fed, err := url.Parse(discovery)
+		if err != nil || fed.Host == "" || fc == nil {
+			return
+		}
+		for _, entry := range fc.OauthClient {
+			// Some entries are for issuers, named by URL.
+			if strings.HasPrefix(entry.Prefix, "/") {
+				out = append(out, (&url.URL{Scheme: pelican_url.PelicanScheme, Host: fed.Host, Path: entry.Prefix}).String())
+			}
+		}
+	}
+	add(param.Federation_DiscoveryUrl.GetString(), &wallet.OSDF)
+	for discovery, fc := range wallet.Federation {
+		add(discovery, fc)
+	}
+	return out
+}
+
 // Status reads a stage request.
 func (ac *ArchiveClient) Status(ctx context.Context, req ArchiveRequest) (*archive.StageStatus, error) {
 	st, _, err := ac.status(ctx, req)
@@ -414,7 +511,7 @@ func (ac *ArchiveClient) Status(ctx context.Context, req ArchiveRequest) (*archi
 
 // status is Status, also returning whether trying again might succeed.
 func (ac *ArchiveClient) status(ctx context.Context, req ArchiveRequest) (st *archive.StageStatus, transient bool, err error) {
-	cred, err := ac.credential(req)
+	cred, err := ac.credential(ctx, req)
 	if err != nil {
 		return nil, false, err
 	}
@@ -459,7 +556,7 @@ func (ac *ArchiveClient) Release(ctx context.Context, req ArchiveRequest, paths 
 }
 
 func (ac *ArchiveClient) endFiles(ctx context.Context, req ArchiveRequest, where string, paths []string, verb string) error {
-	cred, err := ac.credential(req)
+	cred, err := ac.credential(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -479,7 +576,7 @@ func (ac *ArchiveClient) endFiles(ctx context.Context, req ArchiveRequest, where
 // Delete ends a request: what it has not staged is cancelled, what it has is
 // released, and the origin forgets it.
 func (ac *ArchiveClient) Delete(ctx context.Context, req ArchiveRequest) error {
-	cred, err := ac.credential(req)
+	cred, err := ac.credential(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -519,6 +616,9 @@ func (ac *ArchiveClient) send(ctx context.Context, method, where, credential str
 	req, err := http.NewRequestWithContext(ctx, method, where, body)
 	if err != nil {
 		return nil, err
+	}
+	if credential != "" && req.URL.Scheme != "https" {
+		return nil, errors.Errorf("%s is not an https URL, so no credential will be sent to it", where)
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")

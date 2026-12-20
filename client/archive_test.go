@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -668,6 +669,98 @@ func TestStageForDownload(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, reqs, 1)
 	assert.True(t, f.backend.asked("/run/frozen"))
+}
+
+// A request named only by its URL, as "pelican archive stage" prints it, is
+// managed with the user's OAuth token for a namespace its origin serves, as
+// other commands would use, and never in the clear.
+func TestArchiveRequestByURLUsesTheWallet(t *testing.T) {
+	f := newArchiveFed(t)
+	ctx := testContext(t)
+	f.backend.put("/a", 10, archive.LocalityNearline)
+	reqs, err := f.client(t, stageAndRead).Stage(ctx, []string{f.url("/protected/a")}, StageOptions{})
+	require.NoError(t, err)
+	byURL := ArchiveRequest{URL: reqs[0].URL}
+
+	// Nothing in the environment is to be found instead.
+	for _, env := range []string{"BEARER_TOKEN", "BEARER_TOKEN_FILE", "XDG_RUNTIME_DIR", "_CONDOR_CREDS"} {
+		t.Setenv(env, "")
+	}
+	tmpDir := t.TempDir()
+	credFile := filepath.Join(tmpDir, "credentials.pem")
+	require.NoError(t, param.Client_CredentialFile.Set(credFile))
+	tok, err := jwt.NewBuilder().Issuer(hintedIssuer).Subject("alice").Expiration(time.Now().Add(time.Hour)).
+		Claim("scope", "storage.read:/").Claim("wlcg.ver", "1.0").Build()
+	require.NoError(t, err)
+	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.HS256, []byte("nobody checks")))
+	require.NoError(t, err)
+	require.NoError(t, config.SaveConfigContentsToFile(&config.CredentialConfig{Federation: map[string]*config.FederationCredentials{
+		f.server.URL: {OauthClient: []config.PrefixEntry{
+			{Prefix: "/elsewhere"},
+			{
+				Prefix:             "/protected",
+				ClientRegistration: config.ClientRegistration{ClientID: "id", ClientSecret: "secret"},
+				Tokens:             []config.TokenEntry{{AccessToken: string(signed), Expiration: time.Now().Add(time.Hour).Unix()}},
+			},
+		}},
+	}}, credFile, false))
+
+	ac := f.te.NewArchiveClient()
+	ac.reconnectDelay = time.Millisecond
+	t.Cleanup(ac.Close)
+	st, err := ac.Status(ctx, byURL)
+	require.NoError(t, err)
+	assert.Len(t, st.Files, 1)
+
+	// Following reads the credential again each time it connects.
+	f.backend.finish("/a")
+	st, err = ac.Follow(ctx, byURL, nil)
+	require.NoError(t, err)
+	assert.Equal(t, archive.StateCompleted, st.Files[0].State)
+
+	plain := ArchiveRequest{URL: "http" + strings.TrimPrefix(byURL.URL, "https")}
+	_, err = ac.Status(ctx, plain)
+	require.ErrorContains(t, err, "not an https URL")
+	plain.Capability = reqs[0].Capability
+	_, err = ac.Status(ctx, plain)
+	require.ErrorContains(t, err, "not an https URL")
+}
+
+// A token may expire during a wait of hours, so each connection reads it again.
+func TestFollowRereadsTheToken(t *testing.T) {
+	f := newArchiveFed(t)
+	mint := func(subject string) string {
+		tok, err := jwt.NewBuilder().Issuer(hintedIssuer).Subject(subject).Expiration(time.Now().Add(time.Hour)).
+			Claim("scope", "storage.read:/").Claim("wlcg.ver", "1.0").Build()
+		require.NoError(t, err)
+		signed, err := jwt.Sign(tok, jwt.WithKey(jwa.HS256, []byte("nobody checks")))
+		require.NoError(t, err)
+		return string(signed)
+	}
+	first, second := mint("first"), mint("second")
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte(first), 0600))
+
+	var seen []string
+	svr := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		w.Header().Set("Content-Type", "text/event-stream")
+		if r.Header.Get("Last-Event-ID") == "" {
+			_, _ = fmt.Fprint(w, `id: 1`+"\nevent: snapshot\n"+`data: {"id":"1","createdAt":1,"files":[{"path":"/protected/a","state":"STARTED"}]}`+"\n\n")
+			// The token is renewed before the stream breaks off.
+			assert.NoError(t, os.WriteFile(tokenFile, []byte(second), 0600))
+			return
+		}
+		_, _ = fmt.Fprint(w, "event: file\ndata: {\"path\":\"/protected/a\",\"state\":\"COMPLETED\"}\n\nevent: complete\ndata: {\"completedAt\":5}\n\n")
+	}))
+	t.Cleanup(svr.Close)
+
+	ac := f.te.NewArchiveClient(WithTokenLocation(tokenFile))
+	ac.reconnectDelay = time.Millisecond
+	t.Cleanup(ac.Close)
+	_, err := ac.Follow(testContext(t), ArchiveRequest{URL: svr.URL + "/stage/1"}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{first, second}, seen)
 }
 
 // Giving up the wait, as on Ctrl-C, must not leave behind requests that hold

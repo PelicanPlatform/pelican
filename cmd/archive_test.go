@@ -36,6 +36,10 @@ func TestLoadArchiveRequests(t *testing.T) {
 	reqs, err := loadArchiveRequests("https://origin.example.org/api/v1.0/archive/stage/abc/")
 	require.NoError(t, err)
 	assert.Equal(t, []client.ArchiveRequest{{URL: "https://origin.example.org/api/v1.0/archive/stage/abc"}}, reqs)
+	// A request named by URL is managed with the user's token, which must
+	// not travel in the clear.
+	_, err = loadArchiveRequests("http://origin.example.org/api/v1.0/archive/stage/abc")
+	assert.ErrorContains(t, err, "not an https URL")
 
 	dir := t.TempDir()
 	good := filepath.Join(dir, "good.json")

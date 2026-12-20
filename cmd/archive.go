@@ -173,8 +173,12 @@ type archiveRequestFile struct {
 
 // loadArchiveRequests reads the requests an argument names.
 func loadArchiveRequests(arg string) ([]client.ArchiveRequest, error) {
-	if strings.HasPrefix(arg, "https://") || strings.HasPrefix(arg, "http://") {
+	if strings.HasPrefix(arg, "https://") {
 		return []client.ArchiveRequest{{URL: strings.TrimSuffix(arg, "/")}}, nil
+	}
+	if strings.HasPrefix(arg, "http://") {
+		// The request would be managed with the user's token, in the clear.
+		return nil, errors.Errorf("%s is not an https URL", arg)
 	}
 	contents, err := os.ReadFile(arg)
 	if err != nil {

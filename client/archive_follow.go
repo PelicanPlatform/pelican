@@ -22,6 +22,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -84,11 +85,7 @@ func (ac *ArchiveClient) Follow(ctx context.Context, req ArchiveRequest, changed
 	if changed == nil {
 		changed = func(*archive.StageStatus) {}
 	}
-	cred, err := ac.credential(req)
-	if err != nil {
-		return nil, err
-	}
-	s := &eventStream{ac: ac, url: req.URL + "/events", credential: cred, changed: changed}
+	s := &eventStream{ac: ac, req: req, changed: changed}
 	delay := ac.reconnectDelay
 	lastHeard := time.Now()
 	for {
@@ -100,7 +97,7 @@ func (ac *ArchiveClient) Follow(ctx context.Context, req ArchiveRequest, changed
 			return s.status, ctx.Err()
 		}
 		switch {
-		case errors.Is(err, errBadEvents):
+		case errors.Is(err, errBadEvents), errors.Is(err, errCannotFollow):
 			// Connecting again would only bring the same.
 			return s.status, err
 		case heard:
@@ -182,10 +179,9 @@ func sleep(ctx context.Context, d time.Duration) error {
 // eventStream reads a stage request's events, over as many connections as it
 // takes, and keeps the request's state up to date with them.
 type eventStream struct {
-	ac         *ArchiveClient
-	url        string
-	credential string
-	changed    func(*archive.StageStatus)
+	ac      *ArchiveClient
+	req     ArchiveRequest
+	changed func(*archive.StageStatus)
 
 	status   *archive.StageStatus
 	index    map[string]int // of each path in status.Files
@@ -193,8 +189,12 @@ type eventStream struct {
 	complete bool
 }
 
-// errBadEvents reports a stream that makes no sense.
-var errBadEvents = errors.New("the origin sent events this client cannot use")
+var (
+	// errBadEvents reports a stream that makes no sense.
+	errBadEvents = errors.New("the origin sent events this client cannot use")
+	// errCannotFollow reports that there is no credential to follow with.
+	errCannotFollow = errors.New("cannot follow the stage request")
+)
 
 // read connects and reads events until the stream ends.  heard is true if any
 // of the stream arrived, and otherwise status is the origin's answer, if any.
@@ -205,7 +205,12 @@ func (s *eventStream) read(ctx context.Context) (heard bool, status int, err err
 	if s.lastID != "" {
 		header["Last-Event-ID"] = s.lastID
 	}
-	resp, err := s.ac.send(ctx, http.MethodGet, s.url, s.credential, nil, header)
+	// A token, unlike a capability, may have expired since the last time.
+	credential, err := s.ac.credential(ctx, s.req)
+	if err != nil {
+		return false, 0, fmt.Errorf("%w: %w", errCannotFollow, err)
+	}
+	resp, err := s.ac.send(ctx, http.MethodGet, s.req.URL+"/events", credential, nil, header)
 	if err != nil {
 		return false, 0, err
 	}
