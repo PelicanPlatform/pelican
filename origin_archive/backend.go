@@ -132,8 +132,8 @@ type Backend interface {
 	// is called only when Capabilities().Cancel is true.
 	CancelRecalls(ctx context.Context, ref string, paths []string) error
 	// Release tells the backend no pin holds these objects online any
-	// more.  It is called only when Capabilities().ReleaseFreesSpace is
-	// true.
+	// more, because the pins were released or expired.  It is called only
+	// when Capabilities().ReleaseFreesSpace is true.
 	Release(ctx context.Context, paths []string) error
 }
 

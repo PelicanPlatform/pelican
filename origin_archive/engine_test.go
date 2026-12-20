@@ -779,6 +779,33 @@ func TestReleaseOfLastPinTellsTheBackend(t *testing.T) {
 	assert.Equal(t, []string{"/warm"}, f.backend.released)
 }
 
+func TestExpiredPinTellsTheBackend(t *testing.T) {
+	f := newEngineFixture(t, nil)
+	f.backend.caps.ReleaseFreesSpace = true
+	f.backend.put("/warm", 10, archive.LocalityOnline)
+	alice, bob := f.user(t, "alice"), f.user(t, "bob")
+	released := func() []string {
+		f.backend.mu.Lock()
+		defer f.backend.mu.Unlock()
+		return append([]string(nil), f.backend.released...)
+	}
+
+	f.submitFor(t, alice, "/tape/warm", time.Hour)
+	a := f.submitFor(t, bob, "/tape/warm", 3*time.Hour)
+	f.step(t)
+
+	f.clock.advance(time.Hour + time.Minute)
+	f.step(t)
+	assert.Empty(t, released(), "bob's pin still holds")
+
+	f.clock.advance(2 * time.Hour)
+	f.step(t)
+	assert.Equal(t, []string{"/warm"}, released(), "the last pin has expired")
+	f.step(t)
+	assert.Equal(t, []string{"/warm"}, released(), "the backend is told once")
+	assert.Equal(t, archive.StateCompleted, f.states(t, a.ID)["/tape/warm"], "an expired pin leaves the file as it was")
+}
+
 func TestDeleteForgetsTheRequest(t *testing.T) {
 	f := newEngineFixture(t, nil)
 	f.backend.caps.Cancel = true

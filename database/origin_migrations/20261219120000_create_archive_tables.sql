@@ -51,6 +51,8 @@ CREATE TABLE archive_stage_files (
 );
 CREATE INDEX idx_archive_files_object ON archive_stage_files(export, path);
 CREATE INDEX idx_archive_files_state ON archive_stage_files(state);
+-- Finds the pins that have just expired.
+CREATE INDEX idx_archive_files_pin_expiry ON archive_stage_files(pin_expires_at) WHERE released_at IS NULL;
 
 -- Recalls in flight: one per object, shared by every request waiting on it.
 -- A row exists from the moment an admitted file needs its object recalled
@@ -72,6 +74,7 @@ CREATE TABLE archive_recalls (
 -- +goose Down
 -- +goose StatementBegin
 DROP TABLE IF EXISTS archive_recalls;
+DROP INDEX IF EXISTS idx_archive_files_pin_expiry;
 DROP INDEX IF EXISTS idx_archive_files_state;
 DROP INDEX IF EXISTS idx_archive_files_object;
 DROP TABLE IF EXISTS archive_stage_files;

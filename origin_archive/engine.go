@@ -628,8 +628,8 @@ func (c pinCharge) plus(o pinCharge) pinCharge {
 }
 
 // step does one round of work: admits what quotas allow, submits batches
-// whose window has closed, checks recalls in flight, and forgets old
-// requests.
+// whose window has closed, checks recalls in flight, ends expired pins, and
+// forgets old requests.
 func (e *Engine) step(ctx context.Context) error {
 	var errs []error
 	if !e.reconciled {
@@ -667,6 +667,9 @@ func (e *Engine) step(ctx context.Context) error {
 			}
 		}
 	}
+	if err := e.expirePins(ctx, e.now()); err != nil {
+		errs = append(errs, fmt.Errorf("ending expired pins: %w", err))
+	}
 	e.mu.Lock()
 	err := e.forgetOld(e.now())
 	e.mu.Unlock()
@@ -674,6 +677,38 @@ func (e *Engine) step(ctx context.Context) error {
 		errs = append(errs, fmt.Errorf("removing old requests: %w", err))
 	}
 	return errors.Join(errs...)
+}
+
+// expirePins ends the pins whose lifetimes have run out, as a release would,
+// and tells the backends of objects no pin holds any more.  A pin that ends
+// by itself is marked released as of when it expired, so it is seen once.
+func (e *Engine) expirePins(ctx context.Context, now time.Time) error {
+	var unwanted orphans
+	err := e.update(now, func(tx *gorm.DB, _ map[string]bool) error {
+		expired := func() *gorm.DB {
+			return tx.Model(&stageFile{}).Where("state = ? AND released_at IS NULL AND pin_expires_at <= ?",
+				archive.StateCompleted, now)
+		}
+		var objects []stageFile
+		if err := expired().Distinct("export", "path").Find(&objects).Error; err != nil || len(objects) == 0 {
+			return err
+		}
+		if err := expired().Update("released_at", gorm.Expr("pin_expires_at")).Error; err != nil {
+			return err
+		}
+		affected := make(map[objectRef]bool, len(objects))
+		for _, o := range objects {
+			affected[objectRef{o.Export, o.Path}] = true
+		}
+		var err error
+		unwanted, err = dropUnwanted(tx, affected, now)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	e.notifyBackends(ctx, unwanted)
+	return nil
 }
 
 // backOff puts off the next try of a task that ended with err, for longer each
