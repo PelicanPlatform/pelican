@@ -861,7 +861,8 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 	var storageCacheMgr *storageCache
 	if loc := param.Origin_StorageCacheLocation.GetString(); loc != "" {
 		switch storageType {
-		case server_structs.OriginStorageS3v2, server_structs.OriginStorageHTTPSv2, server_structs.OriginStorageGlobusv2:
+		case server_structs.OriginStorageS3v2, server_structs.OriginStorageHTTPSv2, server_structs.OriginStorageGlobusv2,
+			server_structs.OriginStoragePlugin:
 			// With token passthrough the upstream, not Pelican, decides what
 			// each client may read, and it decides per credential.  A shared
 			// cache has no credential dimension: one user's copy would be
@@ -1236,9 +1237,7 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 		// repointing an export at other storage cannot serve entries cached
 		// from the previous one.
 		if storageCacheMgr != nil {
-			backendID := fmt.Sprintf("%s\x00%s\x00%s\x00%s", storageType, export.StoragePrefix,
-				param.Origin_S3ServiceUrl.GetString()+param.Origin_HttpServiceUrl.GetString(),
-				export.S3Bucket+export.GlobusCollectionID)
+			backendID := storageCacheBackendID(storageType, export)
 			layer, err := storageCacheMgr.newLayer(export.FederationPrefix, backendID, backend.FileSystem())
 			if err != nil {
 				return err
@@ -2390,4 +2389,25 @@ func formatSize(size int64) string {
 	default:
 		return fmt.Sprintf("%d B", size)
 	}
+}
+
+// storageCacheBackendID names the storage an export reads, for the storage
+// cache's scope (see storageCache.newLayer).  It must change whenever the
+// bytes a given object path resolves to may change, and must not change
+// otherwise: a new identity orphans every copy made under the old one.
+func storageCacheBackendID(storageType server_structs.OriginStorageType, export server_utils.OriginExport) string {
+	if storageType == server_structs.OriginStoragePlugin {
+		// The plugin decides what a path means, so it is identified by how
+		// it is reached.  An origin-run plugin's socket is in a new
+		// temporary directory each time the origin starts, so it is
+		// identified by its command line instead.
+		how := "socket\x00" + param.Origin_StoragePluginSocket.GetString()
+		if argv := param.Origin_StoragePluginCommand.GetStringSlice(); len(argv) > 0 {
+			how = "command\x00" + strings.Join(argv, "\x00")
+		}
+		return fmt.Sprintf("%s\x00%s\x00%s", storageType, export.StoragePrefix, how)
+	}
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%s", storageType, export.StoragePrefix,
+		param.Origin_S3ServiceUrl.GetString()+param.Origin_HttpServiceUrl.GetString(),
+		export.S3Bucket+export.GlobusCollectionID)
 }

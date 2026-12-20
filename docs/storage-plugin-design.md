@@ -182,6 +182,14 @@ Rules both sides follow:
 
 In Go, implementing `storage_plugin.FDReader` is enough; `ReadFD` is called with the object's name and the read's starting offset.
 
+### 4.7 Behind the origin's storage cache
+
+An origin with `Origin.StorageCacheLocation` set keeps local copies of what it reads from a plugin, as it does for remote backends. The cache stores an object only if the plugin's `PROPFIND` reports a strong `getetag` for it, and pins every copy to that tag, so a plugin that wants its objects cached must give tags that change whenever an object's bytes do. A Go plugin does this by implementing `webdav.ETager` on its file information; without that, `x/net/webdav` derives a tag from size and modification time, which is only as good as the modification times the plugin reports.
+
+The cache fills a copy with ranged `GET`s carrying `If-Match`, and without `X-Pelican-Delegate-Accept`, so the plugin streams those bytes itself (§9). It must answer `206` for the range asked, or `412` if the object has changed. `x/net/webdav` does both, given a file that seeks.
+
+A copy is fresh for `Origin.StorageCacheDefaultMaxAge`, after which the cache revalidates it with one `PROPFIND`.
+
 ## 5. Process lifecycle
 
 ### 5.1 The socket belongs to the origin
@@ -307,6 +315,8 @@ Supporting only regular files was also considered. It would be simpler, since a 
 - **Client identity.** Forwarding the authenticated user, for plugins that map users to storage accounts.
 - **Capacity.** Letting a plugin report free space, so the origin can refuse a `PUT` that will not fit before streaming it.
 - **Health.** A plugin-defined health check, beyond "the process is running and answers `OPTIONS`".
+- **Delegated cache fills.** The origin's storage cache fills its copies with ranged `GET`s pinned by `If-Match`, which a plugin must serve itself: delegation is not offered for them, since nothing yet ties a delegation to the entity tag the cache asked for. A plugin could answer such a request with a delegation that names the version it covers.
+- **Freshness.** Letting a plugin report an object's `Cache-Control`, for example as a `PROPFIND` property, so the storage cache can keep copies of objects that never change for longer than the origin's default.
 
 ## 10. Changes outside the plugin backend
 
