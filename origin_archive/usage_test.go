@@ -422,6 +422,40 @@ func TestMetricsCountRejections(t *testing.T) {
 	assert.Equal(t, open, counter(gauge))
 }
 
+// The gauges are refreshed while a step waits on an archive that does not
+// answer, which is when operators most need them.
+func TestMetricsRefreshWhileTheArchiveHangs(t *testing.T) {
+	f := newEngineFixture(t, func(_ *Settings, c *Config) { c.metricsInterval = 10 * time.Millisecond })
+	f.backend.put("/cold", 10, archive.LocalityNearline)
+	alice := f.user(t, "alice")
+	s := f.submit(t, alice, "/tape/cold")
+	// The step's first look at the object now waits until Run ends.
+	f.backend.set(func() { f.backend.hangStat = true })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.engine.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	gauge := func(state archive.FileState) float64 {
+		return testutil.ToFloat64(metrics.OriginArchiveFiles.WithLabelValues("/tape", string(state)))
+	}
+	require.Eventually(t, func() bool { return gauge(archive.StateSubmitted) == 1 }, 5*time.Second, 5*time.Millisecond)
+
+	// And again, for a change made while the step is still waiting.
+	require.NoError(t, f.db.Model(&stageFile{}).Where("request_id = ?", s.ID).
+		Update("state", archive.StateCancelled).Error)
+	require.Eventually(t, func() bool {
+		return gauge(archive.StateSubmitted) == 0 && gauge(archive.StateCancelled) == 1
+	}, 5*time.Second, 5*time.Millisecond)
+}
+
 func TestMetricsGauges(t *testing.T) {
 	f := quotaFixture(t)
 	alice := f.user(t, "alice")

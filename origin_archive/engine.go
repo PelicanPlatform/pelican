@@ -147,6 +147,8 @@ type Config struct {
 	BackendTimeout time.Duration
 	// Now replaces the clock, for tests.
 	Now func() time.Time
+	// metricsInterval replaces metricsInterval, for tests.
+	metricsInterval time.Duration
 }
 
 const (
@@ -227,9 +229,6 @@ type Engine struct {
 	// reconciled is set once requests left from an earlier configuration
 	// have been dealt with.
 	reconciled bool
-	// metricsAt is when the gauges were last republished.
-	metricsAt time.Time
-
 	// infoSlots bounds the lookups all archive info requests make at once,
 	// since anyone who may read can make them.
 	infoSlots chan struct{}
@@ -269,6 +268,9 @@ func NewEngine(db *gorm.DB, exports []*Export, cfg Config) *Engine {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.metricsInterval <= 0 {
+		cfg.metricsInterval = metricsInterval
+	}
 	sorted := append([]*Export(nil), exports...)
 	sort.Slice(sorted, func(i, j int) bool {
 		return len(sorted[i].FederationPrefix) > len(sorted[j].FederationPrefix)
@@ -296,17 +298,19 @@ func (e *Engine) Run(ctx context.Context) {
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	defer e.withdrawMetrics()
+
+	// The gauges keep a schedule of their own, so that a step held up by an
+	// archive that does not answer does not hold them up too.
+	var published sync.WaitGroup
+	published.Go(func() { e.publishMetricsUntil(ctx) })
+	defer func() {
+		published.Wait()
+		e.withdrawMetrics()
+	}()
+
 	for {
 		if err := e.step(ctx); err != nil && ctx.Err() == nil {
 			log.Warnf("Archive service: %v", err)
-		}
-		if now := e.now(); now.Sub(e.metricsAt) >= metricsInterval {
-			if err := e.publishMetrics(now); err != nil {
-				log.Warnf("Archive service: updating metrics: %v", err)
-			} else {
-				e.metricsAt = now
-			}
 		}
 		select {
 		case <-ctx.Done():
