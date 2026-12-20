@@ -26,6 +26,7 @@ import (
 	"io/fs"
 	"net/http"
 	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -239,8 +240,16 @@ func (b *TapeRESTBackend) UpstreamPath(p string) string {
 func (b *TapeRESTBackend) Capabilities() Capabilities { return b.opts.Capabilities }
 
 // ValidateHints implements Backend.  Hints are opaque, and go to the
-// upstream as the targetedMetadata of each file.
-func (b *TapeRESTBackend) ValidateHints(map[string]string) error { return nil }
+// upstream as the targetedMetadata of each file, except Pelican's own,
+// none of which means anything to a tape system.
+func (b *TapeRESTBackend) ValidateHints(hints map[string]string) error {
+	for k := range hints {
+		if strings.HasPrefix(k, reservedHintPrefix) {
+			return fmt.Errorf("%w: %s does not apply to an upstream tape system", ErrInvalidHint, k)
+		}
+	}
+	return nil
+}
 
 // Stat implements Backend.  An object that is online but that no upstream
 // pin of the origin's holds may go at any moment, so it is reported as
