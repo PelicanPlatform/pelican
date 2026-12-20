@@ -851,11 +851,11 @@ func lotman_update_lot_usage(updateJSON *C.char, deltaMode C._Bool, errMsg **C.c
 	}
 	u := core.UsageUpdate{LotName: in.LotName, SelfObjects: in.SelfObjects, SelfObjectsBeingWritten: in.SelfObjectsBeingWritten}
 	if in.SelfGB != nil {
-		b := lotjson.GbToBytes(*in.SelfGB)
+		b := lotjson.UsageGbToBytes(*in.SelfGB)
 		u.SelfBytes = &b
 	}
 	if in.SelfGBBeingWritten != nil {
-		b := lotjson.GbToBytes(*in.SelfGBBeingWritten)
+		b := lotjson.UsageGbToBytes(*in.SelfGBBeingWritten)
 		u.SelfBytesBeingWritten = &b
 	}
 	if err := m.UpdateLotUsage(u, bool(deltaMode), caller()); err != nil {
@@ -883,7 +883,7 @@ func parseDirUsage(updateJSON string) ([]core.DirUsage, error) {
 	walk = func(n dirUsageNode) {
 		e := core.DirUsage{Path: n.Path}
 		if n.SizeGB != nil {
-			e.SizeBytes = lotjson.GbToBytes(*n.SizeGB)
+			e.SizeBytes = lotjson.UsageGbToBytes(*n.SizeGB)
 		}
 		if n.NumObj != nil {
 			e.NumObjects = *n.NumObj

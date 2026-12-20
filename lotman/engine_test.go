@@ -158,3 +158,46 @@ func TestManagerHolder(t *testing.T) {
 	}
 	setManager(nil)
 }
+
+// A delta-mode usage update of exactly -1 GB, by lot or by directory, must
+// subtract a gigabyte rather than be read as the unbounded quota sentinel.
+func TestUsageDeltaOfMinusOneGB(t *testing.T) {
+	m, err := core.New(newAdapterTestDB(t), core.Options{StrictHierarchy: true, Logger: coreLogger{}})
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	if err := m.Migrate(); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	setManager(m)
+	t.Cleanup(func() { setManager(nil) })
+	if err := m.AddLot(core.LotSpec{LotName: "root", Owner: "https://fed", Parents: []string{"root"},
+		Paths: []core.PathSpec{{Path: "/", Recursive: true}},
+		MPA:   core.MPA{DedicatedBytes: 100e9, OpportunisticBytes: -1, MaxNumObjects: -1}}, ""); err != nil {
+		t.Fatalf("add root: %v", err)
+	}
+	selfBytes := func() int64 {
+		t.Helper()
+		u, err := m.GetLotUsage("root")
+		if err != nil {
+			t.Fatalf("get usage: %v", err)
+		}
+		return u.SelfBytes
+	}
+
+	if err := UpdateLotUsage(`{"lot_name":"root","self_GB":3}`, false, ""); err != nil {
+		t.Fatalf("set usage: %v", err)
+	}
+	if err := UpdateLotUsage(`{"lot_name":"root","self_GB":-1}`, true, ""); err != nil {
+		t.Fatalf("delta by lot: %v", err)
+	}
+	if got := selfBytes(); got != 2e9 {
+		t.Fatalf("after a -1 GB delta by lot, self usage = %d, want 2e9", got)
+	}
+	if err := UpdateLotUsageByDir(`[{"path":"/","size_GB":-1}]`, true, 0, ""); err != nil {
+		t.Fatalf("delta by dir: %v", err)
+	}
+	if got := selfBytes(); got != 1e9 {
+		t.Fatalf("after a -1 GB delta by dir, self usage = %d, want 1e9", got)
+	}
+}

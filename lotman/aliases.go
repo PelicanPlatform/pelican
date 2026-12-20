@@ -53,6 +53,7 @@ type (
 
 var (
 	gbToBytes             = lotjson.GbToBytes
+	usageGbToBytes        = lotjson.UsageGbToBytes
 	bytesToGB             = lotjson.BytesToGB
 	gbPtrToBytes          = lotjson.GbPtrToBytes
 	bytesToGBPtr          = lotjson.BytesToGBPtr

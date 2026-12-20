@@ -1828,11 +1828,11 @@ func UpdateLotUsage(updateJSON string, deltaMode bool, caller string) error {
 	}
 	u := core.UsageUpdate{LotName: in.LotName, SelfObjects: in.SelfObjects, SelfObjectsBeingWritten: in.SelfObjectsBeingWritten}
 	if in.SelfGB != nil {
-		b := gbToBytes(*in.SelfGB)
+		b := usageGbToBytes(*in.SelfGB)
 		u.SelfBytes = &b
 	}
 	if in.SelfGBBeingWritten != nil {
-		b := gbToBytes(*in.SelfGBBeingWritten)
+		b := usageGbToBytes(*in.SelfGBBeingWritten)
 		u.SelfBytesBeingWritten = &b
 	}
 	return m.UpdateLotUsage(u, deltaMode, caller)
@@ -1866,7 +1866,7 @@ func UpdateLotUsageByDir(updateJSON string, deltaMode bool, queryTimeMs int64, c
 	walk = func(n dirUsageNode) {
 		e := core.DirUsage{Path: n.Path}
 		if n.SizeGB != nil {
-			e.SizeBytes = gbToBytes(*n.SizeGB)
+			e.SizeBytes = usageGbToBytes(*n.SizeGB)
 		}
 		if n.NumObj != nil {
 			e.NumObjects = *n.NumObj

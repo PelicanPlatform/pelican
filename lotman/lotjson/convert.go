@@ -42,6 +42,14 @@ func GbToBytes(gb float64) int64 {
 	return int64(math.Round(gb * BytesInGigabyte))
 }
 
+// UsageGbToBytes converts a usage quantity (or a change to one) from GB to
+// int64 bytes. Usage has no unbounded sentinel: -1 GB is one gigabyte less,
+// which is what a delta-mode usage update of -1 GB must subtract, as it did in
+// the C++ library. Use GbToBytes only for quotas.
+func UsageGbToBytes(gb float64) int64 {
+	return int64(math.Round(gb * BytesInGigabyte))
+}
+
 // BytesToGB converts int64 bytes to a GB value, preserving the unbounded
 // sentinel (-1 bytes -> -1 GB).
 func BytesToGB(b int64) float64 {

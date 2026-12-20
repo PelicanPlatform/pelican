@@ -42,6 +42,17 @@ func TestGBBytesConversion(t *testing.T) {
 	}
 }
 
+// Usage has no unbounded sentinel: a delta of -1 GB is one gigabyte less, as
+// it was in the C++ library.
+func TestUsageGBToBytesHasNoSentinel(t *testing.T) {
+	cases := map[float64]int64{-1: -1_000_000_000, -0.5: -500_000_000, 0: 0, 2: 2_000_000_000}
+	for gb, want := range cases {
+		if got := usageGbToBytes(gb); got != want {
+			t.Errorf("usageGbToBytes(%v) = %d, want %d", gb, got, want)
+		}
+	}
+}
+
 func TestGBBytesPointers(t *testing.T) {
 	if got := gbPtrToBytes(nil); got != 0 {
 		t.Errorf("gbPtrToBytes(nil) = %d, want 0", got)
