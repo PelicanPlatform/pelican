@@ -47,6 +47,11 @@ var (
 	ErrChildrenDoNotFit = errors.New("lotman/core: the lot's children do not fit within it")
 )
 
+// errAttributionsMissing marks, together with ErrInvalidLot, a child that has
+// no attribution rows for one of its parents: damage to the record, which no
+// change to the parent's quota explains or cures.
+var errAttributionsMissing = errors.New("attribution rows missing")
+
 // childrenDoNotFit marks an axiom violation found while checking a lot's
 // children as ErrChildrenDoNotFit, keeping ErrInvalidLot in the chain.
 func childrenDoNotFit(err error) error {

@@ -510,3 +510,57 @@ func TestMPAUpdatePreservesExplicitAttributions(t *testing.T) {
 		t.Errorf("rootY dedicated attribution = %d, want %d", got, ten)
 	}
 }
+
+// TestChildrenDoNotFitOnlyForTheUpdatedLot pins what ErrChildrenDoNotFit means:
+// a child no longer fits within the lot being changed, which removing the child
+// cures. A child's damaged attribution rows, or a violation against one of its
+// other parents, are not caused by the change and are not cured by removing
+// children, so neither may be reported that way -- the caller deletes every
+// descendant of the root when it sees ErrChildrenDoNotFit.
+func TestChildrenDoNotFitOnlyForTheUpdatedLot(t *testing.T) {
+	bounded := func(ded int64) MPA { return MPA{DedicatedBytes: ded, OpportunisticBytes: -1, MaxNumObjects: -1} }
+	setup := func(t *testing.T) *Manager {
+		t.Helper()
+		m := newTestManager(t)
+		for _, s := range []LotSpec{
+			{LotName: "root", Owner: "fed", Parents: []string{"root"}, MPA: bounded(100)},
+			{LotName: "other", Owner: "fed", Parents: []string{"other"}, MPA: bounded(100)},
+			{LotName: "c", Owner: "fed", Parents: []string{"root", "other"}, MPA: bounded(40)},
+		} {
+			if err := m.AddLot(s, ""); err != nil {
+				t.Fatalf("add %s: %v", s.LotName, err)
+			}
+		}
+		return m
+	}
+
+	t.Run("violation against another parent", func(t *testing.T) {
+		m := setup(t)
+		// Leave "other" too small for c, as an earlier forced change might.
+		if err := m.db.Model(&Lot{}).Where("lot_name = ?", "other").Update("dedicated_bytes", 1).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := m.UpdateLot(LotUpdate{LotName: "root", MPA: &MPA{DedicatedBytes: 90, OpportunisticBytes: -1, MaxNumObjects: -1}}, ""); errors.Is(err, ErrChildrenDoNotFit) {
+			t.Fatalf("a violation against c's other parent was reported as c not fitting root: %v", err)
+		}
+	})
+
+	t.Run("damaged attribution rows", func(t *testing.T) {
+		m := setup(t)
+		if err := m.db.Where("child_lot_name = ? AND parent_lot_name = ?", "c", "root").Delete(&LotParentAttribution{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		err := m.UpdateLot(LotUpdate{LotName: "root", MPA: &MPA{DedicatedBytes: 90, OpportunisticBytes: -1, MaxNumObjects: -1}}, "")
+		if err == nil || errors.Is(err, ErrChildrenDoNotFit) {
+			t.Fatalf("missing attribution rows must fail the update without ErrChildrenDoNotFit, got %v", err)
+		}
+	})
+
+	t.Run("contraction below the children", func(t *testing.T) {
+		m := setup(t)
+		err := m.UpdateLot(LotUpdate{LotName: "root", MPA: &MPA{DedicatedBytes: 10, OpportunisticBytes: -1, MaxNumObjects: -1}}, "")
+		if !errors.Is(err, ErrChildrenDoNotFit) {
+			t.Fatalf("a contraction below c must be ErrChildrenDoNotFit, got %v", err)
+		}
+	})
+}

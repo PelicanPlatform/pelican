@@ -19,6 +19,8 @@
 package core
 
 import (
+	"errors"
+	"fmt"
 	"math"
 	"sort"
 
@@ -297,13 +299,13 @@ func (m *Manager) validateAxioms(tx *gorm.DB, lotName string, checkChildren bool
 		return nil
 	}
 	now := m.nowMs()
-	if err := m.validateAxiom1(tx, lotName); err != nil {
+	if err := m.validateAxiom1(tx, lotName, ""); err != nil {
 		return err
 	}
-	if err := m.validateAxiom2(tx, lotName, now); err != nil {
+	if err := m.validateAxiom2(tx, lotName, "", now); err != nil {
 		return err
 	}
-	if err := m.validateAxiom3(tx, lotName); err != nil {
+	if err := m.validateAxiom3(tx, lotName, ""); err != nil {
 		return err
 	}
 	if checkChildren {
@@ -311,24 +313,46 @@ func (m *Manager) validateAxioms(tx *gorm.DB, lotName string, checkChildren bool
 		if err != nil {
 			return err
 		}
+		// Only the children's fit within this lot can have changed; their
+		// other parents are as they were. A child that no longer fits is
+		// reported as ErrChildrenDoNotFit, which removing the child cures;
+		// damaged attribution rows are not, so they are reported as they are.
 		for _, c := range children {
-			if err := m.validateAxiom1(tx, c); err != nil {
-				return childrenDoNotFit(err)
-			}
-			if err := m.validateAxiom2(tx, c, now); err != nil {
-				return childrenDoNotFit(err)
-			}
-			if err := m.validateAxiom3(tx, c); err != nil {
-				return childrenDoNotFit(err)
+			for _, check := range []func() error{
+				func() error { return m.validateAxiom1(tx, c, lotName) },
+				func() error { return m.validateAxiom2(tx, c, lotName, now) },
+				func() error { return m.validateAxiom3(tx, c, lotName) },
+			} {
+				if err := check(); err != nil {
+					if errors.Is(err, errAttributionsMissing) {
+						return err
+					}
+					return childrenDoNotFit(err)
+				}
 			}
 		}
 	}
 	return nil
 }
 
+// checkedParents returns the parents of childName an axiom check covers: every
+// non-self parent, or only `only` when it is set (and is one of them).
+func checkedParents(tx *gorm.DB, childName, only string) ([]string, error) {
+	parents, err := nonSelfParentNames(tx, childName)
+	if err != nil || only == "" {
+		return parents, err
+	}
+	for _, p := range parents {
+		if p == only {
+			return []string{only}, nil
+		}
+	}
+	return nil, nil
+}
+
 // validateAxiom1: each parent's attributed share of the child must not exceed
 // the parent's own MPA, per axis.
-func (m *Manager) validateAxiom1(tx *gorm.DB, childName string) error {
+func (m *Manager) validateAxiom1(tx *gorm.DB, childName, only string) error {
 	child, err := m.loadLot(tx, childName)
 	if err != nil {
 		return err
@@ -340,7 +364,7 @@ func (m *Manager) validateAxiom1(tx *gorm.DB, childName string) error {
 	childUnbOpp := IsUnboundedBytes(child.OpportunisticBytes)
 	childUnbObj := IsUnboundedObjects(child.MaxNumObjects)
 
-	parents, err := nonSelfParentNames(tx, childName)
+	parents, err := checkedParents(tx, childName, only)
 	if err != nil {
 		return err
 	}
@@ -351,7 +375,7 @@ func (m *Manager) validateAxiom1(tx *gorm.DB, childName string) error {
 	for _, pn := range parents {
 		pv, ok := vals[pn]
 		if !ok {
-			return wrapf(ErrInvalidLot, "missing attribution rows for child %q under parent %q", childName, pn)
+			return wrapf(fmt.Errorf("%w: %w", errAttributionsMissing, ErrInvalidLot), "missing attribution rows for child %q under parent %q", childName, pn)
 		}
 		parent, err := m.loadLot(tx, pn)
 		if err != nil {
@@ -390,8 +414,8 @@ func (m *Manager) validateAxiom1(tx *gorm.DB, childName string) error {
 // validateAxiom2: for each parent, the peak concurrent attributed usage across
 // its children (sweep-line over their active windows) must not exceed the
 // parent's MPA, per axis.
-func (m *Manager) validateAxiom2(tx *gorm.DB, childName string, nowMs int64) error {
-	parents, err := nonSelfParentNames(tx, childName)
+func (m *Manager) validateAxiom2(tx *gorm.DB, childName, only string, nowMs int64) error {
+	parents, err := checkedParents(tx, childName, only)
 	if err != nil {
 		return err
 	}
@@ -428,7 +452,7 @@ func (m *Manager) validateAxiom2(tx *gorm.DB, childName string, nowMs int64) err
 }
 
 // validateAxiom3: a child's lifecycle window must fit within every parent's.
-func (m *Manager) validateAxiom3(tx *gorm.DB, childName string) error {
+func (m *Manager) validateAxiom3(tx *gorm.DB, childName, only string) error {
 	child, err := m.loadLot(tx, childName)
 	if err != nil {
 		return err
@@ -438,7 +462,7 @@ func (m *Manager) validateAxiom3(tx *gorm.DB, childName string) error {
 	if childPartialZero {
 		return nil // defer
 	}
-	parents, err := nonSelfParentNames(tx, childName)
+	parents, err := checkedParents(tx, childName, only)
 	if err != nil {
 		return err
 	}
