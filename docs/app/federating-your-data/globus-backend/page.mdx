@@ -111,9 +111,10 @@ Origin:
 Every export must use the same `GlobusCollectionID`; the Origin does not start otherwise.
 You activate the collection once, for all of its exports.
 
-On bare metal installations, more than one export requires a version of `xrootd-s3-http` later than `v0.6.10`.
-Older versions start normally but serve only the last export.
-Check the installed version with `rpm -q xrootd-s3-http`.
+More than one export requires a version of `xrootd-s3-http` later than `v0.6.10`.
+On bare metal installations, check the installed version with `rpm -q xrootd-s3-http`.
+Do not configure more than one export with an older version.
+The Origin starts, but reads and writes fail for every export except the last, and listings of the other exports can show the names of objects in the last one.
 
 ## 3. Start the Origin and Activate the Collection
 

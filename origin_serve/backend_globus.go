@@ -20,7 +20,6 @@ package origin_serve
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -208,6 +207,23 @@ func (b *globusBackend) RefreshTokens() error {
 	return nil
 }
 
+// shareTokensFrom copies the tokens and activation state of src, another
+// export of the same collection.
+func (b *globusBackend) shareTokensFrom(src *globusBackend) {
+	src.mu.RLock()
+	collectionToken, transferToken, activated := src.collectionToken, src.transferToken, src.activated
+	src.mu.RUnlock()
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.collectionToken != collectionToken {
+		b.collectionToken = collectionToken
+		b.inner.SetOAuth2Token(collectionToken)
+	}
+	b.transferToken = transferToken
+	b.activated = activated
+}
+
 // globusBackendGroup is the backends serving the exports of one collection.
 // A collection is activated once, for all of its exports.
 type globusBackendGroup []*globusBackend
@@ -218,12 +234,18 @@ func (g globusBackendGroup) Activate(collectionToken, transferToken *oauth2.Toke
 	}
 }
 
+// RefreshTokens refreshes the collection's tokens once and gives the result
+// to every export.  Refreshing per export would redeem the same refresh token
+// several times, which fails if the server rotates refresh tokens.
 func (g globusBackendGroup) RefreshTokens() error {
-	var errs []error
-	for _, b := range g {
-		errs = append(errs, b.RefreshTokens())
+	if len(g) == 0 {
+		return nil
 	}
-	return errors.Join(errs...)
+	err := g[0].RefreshTokens()
+	for _, b := range g[1:] {
+		b.shareTokensFrom(g[0])
+	}
+	return err
 }
 
 // IsActivated returns whether every export of the collection has been activated.

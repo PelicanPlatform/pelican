@@ -19,8 +19,11 @@
 package origin_serve
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -232,4 +235,57 @@ func TestGlobusBackendGroup_ActivatesEveryExport(t *testing.T) {
 	assert.NoError(t, first.CheckAvailability())
 	assert.NoError(t, second.CheckAvailability())
 	assert.NoError(t, group.RefreshTokens())
+}
+
+// The exports of a collection share its tokens, so a refresh must redeem each
+// refresh token once.  A token server that rotates refresh tokens rejects a
+// second use, which would otherwise deactivate every export but the first.
+func TestGlobusBackendGroup_RefreshesOncePerCollection(t *testing.T) {
+	var mu sync.Mutex
+	valid := map[string]bool{"col-refresh-0": true, "xfer-refresh-0": true}
+	requests := 0
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, r.ParseForm())
+		mu.Lock()
+		defer mu.Unlock()
+		requests++
+		old := r.PostForm.Get("refresh_token")
+		if !valid[old] {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+			return
+		}
+		delete(valid, old)
+		rotated := fmt.Sprintf("%s-%d", strings.TrimSuffix(old, "-0"), requests)
+		valid[rotated] = true
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":"access-%d","refresh_token":%q,"token_type":"Bearer","expires_in":3600}`, requests, rotated)
+	}))
+	defer tokenSrv.Close()
+
+	cfg := &oauth2.Config{Endpoint: oauth2.Endpoint{TokenURL: tokenSrv.URL, AuthStyle: oauth2.AuthStyleInParams}}
+	expiring := time.Now().Add(time.Minute)
+	newExport := func(prefix string) *globusBackend {
+		return NewGlobusBackend(GlobusBackendConfig{
+			CollectionID:    "c1",
+			StoragePrefix:   prefix,
+			OAuth2Config:    cfg,
+			CollectionToken: &oauth2.Token{AccessToken: "old", RefreshToken: "col-refresh-0", Expiry: expiring},
+			TransferToken:   &oauth2.Token{AccessToken: "old", RefreshToken: "xfer-refresh-0", Expiry: expiring},
+		})
+	}
+	group := globusBackendGroup{newExport("/a"), newExport("/b"), newExport("/c")}
+
+	require.NoError(t, group.RefreshTokens())
+	assert.Equal(t, 2, requests, "one refresh each for the collection and transfer tokens")
+	assert.True(t, group.IsActivated())
+	for _, b := range group {
+		b.mu.RLock()
+		assert.Equal(t, group[0].collectionToken, b.collectionToken)
+		assert.Equal(t, group[0].transferToken, b.transferToken)
+		b.mu.RUnlock()
+	}
+	assert.Equal(t, "col-refresh-1", group[1].collectionToken.RefreshToken)
+	assert.Equal(t, "xfer-refresh-2", group[2].transferToken.RefreshToken)
 }
