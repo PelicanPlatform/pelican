@@ -32,6 +32,7 @@ import (
 	"golang.org/x/net/webdav"
 
 	"github.com/pelicanplatform/pelican/archive"
+	"github.com/pelicanplatform/pelican/origin_archive"
 )
 
 // upstreamStatusError reports that the storage behind an export refused or
@@ -289,6 +290,20 @@ func tryWebDAVStreaming(w http.ResponseWriter, handler *webdav.Handler, req *htt
 		clear(w.Header())
 		maps.Copy(w.Header(), before)
 		return true
+	}
+	if errors.Is(captured, origin_archive.ErrUnavailable) {
+		// The archive could not say whether the object is online, so it
+		// is not read: the webdav handler's 404 would be a lie.
+		log.Warningf("Refusing %s of %s: %v", req.Method, req.URL.Path, captured)
+		ew.held, ew.passed, ew.body = 0, true, nil
+		clear(w.Header())
+		maps.Copy(w.Header(), before)
+		archive.WriteProblem(w, archive.Problem{
+			Title:  "Archive unavailable",
+			Status: http.StatusServiceUnavailable,
+			Detail: "The archive cannot say whether the object can be read now; try again later.",
+		})
+		return false
 	}
 	ew.finish(statusForBackendError(captured, false), retryAfterForBackendError(captured))
 	return false
