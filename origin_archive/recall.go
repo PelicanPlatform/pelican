@@ -99,7 +99,9 @@ func (r *ReadRecall) Status() archive.RecallStatus {
 //
 // The reader's reads of an object are counted from before any of them looks
 // for a stage request until after the last ends, so that one ending cannot
-// release a pin that another has just found.
+// release a pin that another has just found.  A read that begins while the
+// release set off by the last ones is under way waits for it to finish, so
+// that the release cannot undo what this read finds.
 func (s *Service) BeginRead(reader *Reader) *ReadRecall {
 	key := readKey{issuer: reader.issuer, subject: reader.subject, path: reader.fedPath}
 	s.readers.enter(key)
@@ -287,6 +289,7 @@ func (r *ReadRecall) Done(finished bool) {
 	// After the response, which this would otherwise hold up: on HTTP/2,
 	// the client sees the end of the body only when the handler returns.
 	r.svc.background(func() {
+		defer r.svc.readers.released(r.key)
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		if err := r.svc.releaseReadRecalls(ctx, r.key); err != nil {
@@ -340,8 +343,14 @@ type readState struct {
 	count int
 	// partial is set if any of the reads did not read the whole object.
 	partial bool
+	// releasing is set while the release that the last read's end set off
+	// runs, and closed when it is done.
+	releasing chan struct{}
 }
 
+// enter begins a read, first waiting for any release of the object's pins
+// that is under way: it decided that no read needed them, and must not take
+// them from this one.
 func (rs *readers) enter(key readKey) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
@@ -349,6 +358,13 @@ func (rs *readers) enter(key readKey) {
 		rs.active = map[readKey]*readState{}
 	}
 	st := rs.active[key]
+	for st != nil && st.releasing != nil {
+		done := st.releasing
+		rs.mu.Unlock()
+		<-done
+		rs.mu.Lock()
+		st = rs.active[key]
+	}
 	if st == nil {
 		st = &readState{}
 		rs.active[key] = st
@@ -357,7 +373,8 @@ func (rs *readers) enter(key readKey) {
 }
 
 // leave ends a read, and reports whether it was the last and every read was
-// of the whole object.
+// of the whole object.  If so, the caller must release the pins and then call
+// released; reads that begin meanwhile wait.
 func (rs *readers) leave(key readKey, finished bool) (release bool) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
@@ -366,6 +383,18 @@ func (rs *readers) leave(key readKey, finished bool) (release bool) {
 	if st.count--; st.count > 0 {
 		return false
 	}
+	if st.partial {
+		delete(rs.active, key)
+		return false
+	}
+	st.releasing = make(chan struct{})
+	return true
+}
+
+// released ends the release that leave asked for.
+func (rs *readers) released(key readKey) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	close(rs.active[key].releasing)
 	delete(rs.active, key)
-	return !st.partial
 }

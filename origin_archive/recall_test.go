@@ -288,6 +288,18 @@ func TestReadThatJoinsIsCountedBeforeItLooks(t *testing.T) {
 	assert.True(t, f.released(t, id))
 }
 
+func TestReadThatBeginsDuringAReleaseWaitsForIt(t *testing.T) {
+	f := newAPIFixture(t)
+	id := f.recalled(t, "/tape/cold", "/cold")
+	f.beginRead(t, "/tape/cold").Done(true) // releases in the background
+	later := f.beginRead(t, "/tape/cold")
+	// Had the later read begun first, the release would have taken the pin
+	// it may be about to use.
+	assert.True(t, f.released(t, id), "the read began before the release was done")
+	f.done(later, true)
+	assert.Empty(t, f.service.readers.active)
+}
+
 func TestPartialReadKeepsThePinWhicheverEndsFirst(t *testing.T) {
 	for _, partialFirst := range []bool{true, false} {
 		f := newAPIFixture(t)
