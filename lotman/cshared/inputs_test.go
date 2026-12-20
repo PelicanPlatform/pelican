@@ -25,8 +25,12 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
 )
 
 // These pin inputs the published header documents, which the library once
@@ -261,4 +265,40 @@ func TestMigrationsDoNotLog(t *testing.T) {
 	if buf.Len() != 0 {
 		t.Errorf("opening the lot database logged:\n%s", buf.String())
 	}
+}
+
+// Changing a path's flags in place is one change to the lot: when the new row
+// cannot be stored, the lot keeps the old one rather than losing the path.
+func TestUpdateLotPathFlagsIsAtomic(t *testing.T) {
+	seedLots(t)
+	if err := addToLotGo(`{"lot_name":"a","paths":[{"path":"/a/x","recursive":true}]}`); err != nil {
+		t.Fatalf("add_to_lot: %v", err)
+	}
+
+	// Refuse any new row for /a/x, as a full disk or a crash between two
+	// writes would.
+	lotHome, _ := getContextStr(ctxKeyLotHome)
+	db, err := gorm.Open(sqlite.Open(lotDBDSN(filepath.Join(lotHome, "lots.sqlite"), defaultBusyTimeoutMs)), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeGormDB(db) })
+	if err := db.Exec(`CREATE TRIGGER refuse_ax BEFORE INSERT ON lot_paths WHEN NEW.path = '/a/x'
+		BEGIN SELECT RAISE(ABORT, 'refused'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := updateLotGo(`{"lot_name":"a","paths":[{"current":"/a/x","new":"/a/x","recursive":false,"exclude":true}]}`); err == nil {
+		t.Fatal("the update succeeded although its new row was refused")
+	}
+	dirs := dirsOf(t, "a")
+	for _, d := range dirs {
+		if d.Path == "/a/x" {
+			if !d.Recursive || (d.Exclude != nil && *d.Exclude) {
+				t.Errorf("/a/x after a refused update: %+v, want it unchanged", d)
+			}
+			return
+		}
+	}
+	t.Fatalf("a refused update dropped /a/x: %+v", dirs)
 }

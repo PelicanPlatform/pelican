@@ -96,6 +96,16 @@ type LotPathRemoval struct {
 	Paths   []string
 }
 
+// PathReplacement replaces one of a lot's paths in ReplacePaths. Current and
+// New may be the same path, to change only its flags. A nil Exclude keeps the
+// flag Current has.
+type PathReplacement struct {
+	Current   string
+	New       string
+	Recursive bool
+	Exclude   *bool
+}
+
 // RemoveOptions controls RemoveLot. When Recursive is true the lot and all its
 // descendants are deleted; otherwise direct children are reparented to the
 // removed lot's parents.

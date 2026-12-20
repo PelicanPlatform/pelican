@@ -389,6 +389,45 @@ func (m *Manager) RemovePaths(rm LotPathRemoval, caller string) error {
 	})
 }
 
+// ReplacePaths replaces paths of a lot -- renaming them, changing their
+// flags, or both -- in one transaction, so a refused or interrupted update
+// never leaves the lot without a path it had. Each replacement drops Current
+// (if the lot has it) and any row the lot already has for New, then stores
+// New with the given flags.
+func (m *Manager) ReplacePaths(lotName string, replacements []PathReplacement, caller string) error {
+	if len(replacements) == 0 {
+		return nil
+	}
+	return m.db.Transaction(func(tx *gorm.DB) error {
+		lot, err := m.loadLot(tx, lotName)
+		if err != nil {
+			return err
+		}
+		if err := m.authorizeModify(tx, *lot, caller); err != nil {
+			return err
+		}
+		for _, r := range replacements {
+			current, next := normalizePath(r.Current), normalizePath(r.New)
+			var existing []LotPath
+			if err := tx.Where("lot_name = ? AND path = ?", lotName, current).Limit(1).Find(&existing).Error; err != nil {
+				return wrap(err, "loading path")
+			}
+			exclude := len(existing) > 0 && existing[0].Exclude
+			if r.Exclude != nil {
+				exclude = *r.Exclude
+			}
+			if err := tx.Where("lot_name = ? AND path IN ?", lotName, []string{current, next}).Delete(&LotPath{}).Error; err != nil {
+				return wrap(err, "removing path")
+			}
+			row := LotPath{LotName: lotName, Path: next, Recursive: r.Recursive, Exclude: exclude}
+			if err := tx.Create(&row).Error; err != nil {
+				return wrap(err, "adding path")
+			}
+		}
+		return nil
+	})
+}
+
 // RemoveLot deletes a lot. With opts.Recursive, the lot and all descendants are
 // removed. Otherwise the lot's direct children are reparented to the lot's
 // parents before deletion; removing a childless lot always succeeds, but

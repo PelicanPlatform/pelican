@@ -29,7 +29,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path"
 	"unsafe"
 
 	"github.com/pelicanplatform/pelican/lotman/core"
@@ -240,54 +239,18 @@ func lotman_update_lot(lotmanJSON *C.char, errMsg **C.char) (rc C.int) {
 		}
 	}
 
-	// Path "renames": add-new then remove-old (the core update does not replace
-	// paths in place).
+	// Path "renames", and changes to a path's flags. An update that does not
+	// mention exclude keeps the flag the path already has, as the reference
+	// does: renaming an exclusion must not turn it into an inclusion.
 	if len(pathUpdates.Paths) > 0 {
-		v, err := m.GetLot(u.LotName)
-		if err != nil {
-			return fail(errMsg, err)
-		}
+		replacements := make([]core.PathReplacement, 0, len(pathUpdates.Paths))
 		for _, pu := range pathUpdates.Paths {
-			current := normalizeLotPath(pu.Current)
-			var existing *core.PathSpec
-			for i := range v.Paths {
-				if v.Paths[i].Path == current {
-					existing = &v.Paths[i]
-				}
-			}
-			// An update that does not mention exclude keeps the flag the path
-			// already has, as the reference does: renaming an exclusion must
-			// not turn it into an inclusion.
-			exclude := existing != nil && existing.Exclude
-			if pu.Exclude != nil {
-				exclude = *pu.Exclude
-			}
-			next := core.PathSpec{Path: pu.New, Recursive: pu.Recursive, Exclude: exclude}
-			add := core.LotAddition{LotName: u.LotName, Paths: []core.PathSpec{next}}
-			remove := core.LotPathRemoval{LotName: u.LotName, Paths: []string{pu.Current}}
-			if normalizeLotPath(pu.New) != current {
-				// A rename: add the new path before dropping the old one, so a
-				// refused addition leaves the lot as it was.
-				if err := m.AddToLot(add, caller()); err != nil {
-					return fail(errMsg, err)
-				}
-				if err := m.RemovePaths(remove, caller()); err != nil {
-					return fail(errMsg, err)
-				}
-				continue
-			}
-			// The same path with new flags. Adding first would be a no-op on
-			// the existing row and the removal would then drop the path, so
-			// replace it, restoring the old row if the new one is refused.
-			if err := m.RemovePaths(remove, caller()); err != nil {
-				return fail(errMsg, err)
-			}
-			if err := m.AddToLot(add, caller()); err != nil {
-				if existing != nil {
-					_ = m.AddToLot(core.LotAddition{LotName: u.LotName, Paths: []core.PathSpec{*existing}}, caller())
-				}
-				return fail(errMsg, err)
-			}
+			replacements = append(replacements, core.PathReplacement{
+				Current: pu.Current, New: pu.New, Recursive: pu.Recursive, Exclude: pu.Exclude,
+			})
+		}
+		if err := m.ReplacePaths(u.LotName, replacements, caller()); err != nil {
+			return fail(errMsg, err)
 		}
 	}
 
@@ -652,18 +615,6 @@ type lotDir struct {
 	Recursive bool   `json:"recursive"`
 	Exclude   bool   `json:"exclude"`
 	LotName   string `json:"lot_name"`
-}
-
-// normalizeLotPath is the form the core stores paths in (absolute, cleaned,
-// no trailing slash), so a caller's spelling can be matched against them.
-func normalizeLotPath(p string) string {
-	if p == "" {
-		return "/"
-	}
-	if p[0] != '/' {
-		p = "/" + p
-	}
-	return path.Clean(p)
 }
 
 // --- JSON-document queries (single-string output) -----------------------------
