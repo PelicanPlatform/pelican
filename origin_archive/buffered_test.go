@@ -41,6 +41,8 @@ type fakeTier struct {
 type fakeTierObject struct {
 	size   int64
 	online bool
+	// fillErr, when set, is the error of every copy.
+	fillErr error
 	// gate, while open, holds a copy of the object back; closing it lets
 	// the copy finish.
 	gate chan struct{}
@@ -105,6 +107,9 @@ func (t *fakeTier) Fill(ctx context.Context, p string) (func(), error) {
 	t.mu.Unlock()
 	if !ok {
 		return nil, fmt.Errorf("fill %s: %w", p, fs.ErrNotExist)
+	}
+	if o.fillErr != nil {
+		return nil, o.fillErr
 	}
 	select {
 	case <-o.gate:
@@ -248,6 +253,27 @@ func TestBufferedSourceLosesTheObject(t *testing.T) {
 	require.Len(t, st.Files, 1)
 	assert.Equal(t, archive.StateFailed, st.Files[0].State)
 	assert.Contains(t, st.Files[0].Error, "no longer exists")
+}
+
+// TestBufferedCopyThatCannotBeMade checks that a copy no retry can make
+// fails its recall at once, saying why, rather than being tried again.
+func TestBufferedCopyThatCannotBeMade(t *testing.T) {
+	f, tier, _ := newBufferedFixture(t)
+	obj := tier.put("/weak", 10, false)
+	obj.fillErr = fmt.Errorf("%w: no strong entity tag", ErrCannotCopy)
+	alice := f.user(t, "alice")
+
+	s := f.submit(t, alice, "/tape/weak")
+	require.Eventually(t, func() bool {
+		f.settle(t)
+		return f.states(t, s.ID)["/tape/weak"] == archive.StateFailed
+	}, 10*time.Second, 10*time.Millisecond)
+	st, err := f.engine.Status(s.ID)
+	require.NoError(t, err)
+	require.Len(t, st.Files, 1)
+	assert.Contains(t, st.Files[0].Error, "no strong entity tag")
+	o, _ := tier.object("/weak")
+	assert.Equal(t, 1, o.fills, "the copy is not tried again")
 }
 
 // TestBufferedBackendForgetsOnRestart checks that a backend reports a recall

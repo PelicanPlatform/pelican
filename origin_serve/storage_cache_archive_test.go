@@ -164,6 +164,10 @@ func TestOnlineTierServesWhatWasFilled(t *testing.T) {
 
 	_, err = tier.Fill(t.Context(), "/missing")
 	assert.True(t, errors.Is(err, fs.ErrNotExist), "a missing object is reported as such: %v", err)
+
+	upstream.put("/weak", "weak data", `W/"v1"`)
+	_, err = tier.Fill(t.Context(), "/weak")
+	assert.ErrorIs(t, err, origin_archive.ErrCannotCopy, "without a strong entity tag, no copy can be made")
 }
 
 // TestOnlineTierStatHoldsAnOnlineCopy checks that a Stat that finds an

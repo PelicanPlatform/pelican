@@ -195,7 +195,7 @@ func (t *cacheOnlineTier) Fill(ctx context.Context, name string) (release func()
 	if !ok {
 		etag, strong := sourceETag(info)
 		if !strong {
-			return nil, fmt.Errorf("the source gives %s no strong entity tag, so it cannot be copied", p)
+			return nil, fmt.Errorf("%w: its source gives %s no strong entity tag", origin_archive.ErrCannotCopy, p)
 		}
 		if !l.cache.mayPublish(l.scope, p, statSent) {
 			return nil, fmt.Errorf("%s is being changed", p)

@@ -446,6 +446,8 @@ Origin:
 - `Origin.StorageCacheLocation`, `Origin.StorageCacheSize` and the export's `MaxPinnedBytes` are required.
   The `MaxPinnedBytes` of all such exports together may not exceed 80% of `Origin.StorageCacheSize`, the level the cache is brought down to when it fills, so that pinned objects always fit.
   The closer they come to that, the less room is left for objects that are no longer pinned.
+- The source must give each object a strong entity tag (`ETag`), which is how the Origin tells one version of an object from the next.
+  Staging an object without one fails.
 - When an object changes at the source, the old copy is no longer served, and the object is nearline until it is staged again.
   How soon the Origin notices depends on [`Origin.StorageCacheDefaultMaxAge`](/parameters#Origin-StorageCacheDefaultMaxAge), as for any cached object.
 - Writes go straight to the source, and a newly written object is nearline until it is staged.

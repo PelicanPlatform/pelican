@@ -52,12 +52,18 @@ type OnlineTier interface {
 	// Fill copies the current version of the object into the tier and
 	// returns once the copy is complete.  The copy cannot be evicted until
 	// release is called, which gives the service time to record its pins.
-	// The error is fs.ErrNotExist when the source no longer has the object.
+	// The error is fs.ErrNotExist when the source no longer has the object,
+	// and wraps ErrCannotCopy when the copy could never be made.
 	//
 	// The tier must have room for every pinned object, which the export's
 	// MaxPinnedBytes ensures, since a recall is admitted only within it.
 	Fill(ctx context.Context, path string) (release func(), err error)
 }
+
+// ErrCannotCopy is the error of a copy into the online tier that no retry
+// can make, such as of an object that its source gives no strong entity tag.
+// Its recall fails.
+var ErrCannotCopy = errors.New("the object cannot be copied into the online tier")
 
 // bufferedHold is how long a copy stays held against eviction after the
 // service has been told it is online, by a recall or a Stat, which is ample
@@ -283,6 +289,10 @@ func (b *BufferedBackend) RecallStatus(_ context.Context, ref string, paths []st
 		case errors.Is(f.err, fs.ErrNotExist):
 			st.Progress = RecallFailed
 			st.Error = "the object no longer exists at its source"
+			delete(b.fills, p)
+		case errors.Is(f.err, ErrCannotCopy):
+			st.Progress = RecallFailed
+			st.Error = f.err.Error()
 			delete(b.fills, p)
 		default:
 			// Cancelled, or the source failed: worth trying again, which
