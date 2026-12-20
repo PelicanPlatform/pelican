@@ -22,9 +22,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -486,4 +488,64 @@ func TestSourcedCacheEvictionSparesRetainedObjects(t *testing.T) {
 	_, meta, err := c.Lookup("test://scope/kept")
 	require.NoError(t, err)
 	assert.Nil(t, meta, "an object no longer retained is evicted")
+}
+
+// TestSourcedCacheRetainedObjectsDoNotStallEviction checks that objects a
+// retainer keeps, however many of them sit at the head of the LRU order, do
+// not stop eviction from reaching the objects behind them, and that a pass
+// asks about each of them at most once.
+func TestSourcedCacheRetainedObjectsDoNotStallEviction(t *testing.T) {
+	c := openTestSourcedCache(t, t.TempDir())
+	c.db.skipBudget = 3 // fewer than the retained objects in front
+	var free []string
+	for i := range 8 {
+		key := fmt.Sprintf("test://scope/kept%d", i)
+		if i >= 6 {
+			key = fmt.Sprintf("test://scope/free%d", i)
+			free = append(free, key)
+		}
+		data := testData(100_000)
+		ih := publishTestObject(t, c, key, `"v1"`, len(data))
+		assert.Equal(t, data, readAllFrom(t, c, ih, newFakeBlockSource(`"v1"`, data)))
+		// Each object is used after the one before it.
+		start := time.Now()
+		require.Eventually(t, func() bool { return time.Since(start) > 2*time.Millisecond }, time.Second, time.Millisecond)
+	}
+	waitForFills(c)
+	var mu sync.Mutex
+	asked := map[string]int{}
+	c.SetRetainer(func(key string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		asked[key]++
+		return strings.Contains(key, "/kept")
+	})
+
+	_, n, err := c.eviction.ForcePurgeToBytes(0)
+	require.NoError(t, err)
+	assert.EqualValues(t, len(free), n, "the objects behind the retained ones are evicted")
+	for i := range 8 {
+		key := fmt.Sprintf("test://scope/kept%d", i)
+		want := i < 6
+		if !want {
+			key = fmt.Sprintf("test://scope/free%d", i)
+		}
+		_, meta, err := c.Lookup(key)
+		require.NoError(t, err)
+		assert.Equal(t, want, meta != nil, "is %s still there?", key)
+	}
+	for key, n := range asked {
+		assert.Equal(t, 1, n, "a pass asks once about %s", key)
+	}
+
+	// A namespace of nothing but retained objects ends the pass rather than
+	// moving them round and round.
+	clear(asked)
+	_, n, err = c.eviction.ForcePurgeToBytes(0)
+	require.NoError(t, err)
+	assert.Zero(t, n)
+	assert.Len(t, asked, 6)
+	for key, n := range asked {
+		assert.Equal(t, 1, n, "a pass asks once about %s", key)
+	}
 }

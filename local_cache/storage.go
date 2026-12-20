@@ -2620,15 +2620,17 @@ func (sm *StorageManager) deleteChunkFiles(instanceHash InstanceHash, contentLen
 // All DB mutations happen atomically; filesystem deletes follow afterward.
 // Returns the evicted objects, total bytes freed, and how many were spared.
 func (sm *StorageManager) EvictByLRU(storageID StorageID, namespaceID NamespaceID, maxObjects int, maxBytes int64) ([]evictedObject, uint64, int, error) {
-	res, freed, err := sm.evictByLRU(storageID, namespaceID, maxObjects, maxBytes, nil)
-	return res.Evicted, freed, res.Skipped, err
+	res, freed, err := sm.evictByLRU(storageID, namespaceID, maxObjects, maxBytes, nil, time.Now())
+	return res.Evicted, freed, res.Skipped + res.Retained, err
 }
 
 // evictByLRU is EvictByLRU with a demotion hook (see EvictOptions.Demote),
 // which the eviction manager supplies when local storage drains to a cold
-// target.  It returns the whole EvictResult.
+// target, and the time objects the retainer keeps are moved to (see
+// SetRetainer and EvictOptions.RetainedAt), which is the start of the
+// caller's pass.  It returns the whole EvictResult.
 func (sm *StorageManager) evictByLRU(storageID StorageID, namespaceID NamespaceID, maxObjects int, maxBytes int64,
-	demote func(InstanceHash, *CacheMetadata) demoteVerdict) (EvictResult, uint64, error) {
+	demote func(InstanceHash, *CacheMetadata) demoteVerdict, passStart time.Time) (EvictResult, uint64, error) {
 	// isPinned is called from inside the eviction transaction.  That is safe
 	// because pins.mu is a leaf: pinning never opens a Badger transaction, so
 	// the two locks cannot be acquired in opposing orders.
@@ -2646,7 +2648,10 @@ func (sm *StorageManager) evictByLRU(storageID StorageID, namespaceID NamespaceI
 			releases[hash] = sm.fences.exclude(hash)
 		}
 	}
-	opts := &EvictOptions{Skip: sm.keepOnEviction(), Demote: demote, Claim: claim}
+	opts := &EvictOptions{Skip: sm.pins.isPinned, Demote: demote, Claim: claim}
+	if keep := sm.retain.Load(); keep != nil {
+		opts.Retain, opts.RetainedAt = *keep, passStart
+	}
 	if sm.coldTiering() {
 		// Only then can an object have a kept cold copy to be demoted to;
 		// leaving it unset otherwise spares the LRU walk a metadata read
@@ -2738,13 +2743,15 @@ func (sm *StorageManager) GetObjectSize(instanceHash InstanceHash) (int64, error
 // NOTE: ListObjects was removed - use db.ScanMetadata or db.ScanMetadataFrom directly
 // to iterate over objects without loading all into memory.
 
-// GetMetadata retrieves metadata for an object
 // SetRetainer makes LRU eviction leave alone every object version for which
 // keep returns true, as it does those under a live reader.  It is for objects
 // that something outside the store has promised to keep, such as an archive's
-// pinned copies.  keep is called inside the eviction transaction, once per
-// candidate, so it must not block for long and must not start a write
-// transaction on the store; a read of the store is fine.  nil removes it.
+// pinned copies.  Since those may be kept for days, eviction moves each one
+// it finds behind the objects it can evict (see EvictOptions.Retain) rather
+// than letting them pile up at the head of the LRU order.  keep is called
+// inside the eviction transaction, once per candidate, so it must not block
+// for long and must not start a write transaction on the store; a read of
+// the store is fine.  nil removes it.
 func (sm *StorageManager) SetRetainer(keep func(InstanceHash) bool) {
 	if keep == nil {
 		sm.retain.Store(nil)
@@ -2753,17 +2760,7 @@ func (sm *StorageManager) SetRetainer(keep func(InstanceHash) bool) {
 	sm.retain.Store(&keep)
 }
 
-// keepOnEviction returns the predicate that spares an eviction candidate.
-func (sm *StorageManager) keepOnEviction() func(InstanceHash) bool {
-	keep := sm.retain.Load()
-	if keep == nil {
-		return sm.pins.isPinned
-	}
-	return func(h InstanceHash) bool {
-		return sm.pins.isPinned(h) || (*keep)(h)
-	}
-}
-
+// GetMetadata retrieves metadata for an object.
 func (sm *StorageManager) GetMetadata(instanceHash InstanceHash) (*CacheMetadata, error) {
 	return sm.db.GetMetadata(instanceHash)
 }

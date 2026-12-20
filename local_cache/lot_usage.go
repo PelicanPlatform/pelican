@@ -489,7 +489,7 @@ func (pc *PersistentCache) trimObjectCaps() error {
 			}
 			// A cap limits how many objects the lot keeps, so the trim
 			// deletes rather than demoting to a cold target.
-			_, count, _, _, err := pc.eviction.evictFromNamespace(rl, pl.sid, pl.bucket, int(want), 0, false)
+			_, count, _, _, _, err := pc.eviction.evictFromNamespace(rl, pl.sid, pl.bucket, int(want), 0, false, time.Now())
 			if err != nil {
 				rl.Warnf("object-cap trim: evicting lot %q dir %d: %v", name, pl.sid, err)
 				continue
