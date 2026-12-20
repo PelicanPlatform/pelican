@@ -115,7 +115,8 @@ func (ac *ArchiveClient) Follow(ctx context.Context, req ArchiveRequest, changed
 			// The request has as many watchers as it may, or has no
 			// more events to send; either way, its status says the rest.
 			return ac.poll(ctx, req, changed)
-		case status >= 400 && status < 500 && status != http.StatusRequestTimeout:
+		case status != http.StatusOK && !transientFailure(status, err):
+			// A stream that was answered with http.StatusOK broke off.
 			return s.status, errors.Wrap(err, "failed to follow the stage request")
 		case time.Since(lastHeard) > followGiveUp:
 			return s.status, errors.Wrap(err, "gave up following the stage request")
@@ -128,30 +129,41 @@ func (ac *ArchiveClient) Follow(ctx context.Context, req ArchiveRequest, changed
 	}
 }
 
-// poll is Follow for an origin that does not offer events.
+// poll is Follow for an origin that does not offer events.  Like Follow, it
+// rides out lost connections and restarts of the origin, trying again sooner
+// than it would poll, until it has heard nothing for followGiveUp.
 func (ac *ArchiveClient) poll(ctx context.Context, req ArchiveRequest, changed func(*archive.StageStatus)) (*archive.StageStatus, error) {
-	var last StageProgress
+	var last *StageProgress
 	lastHeard := time.Now()
-	for first := true; ; first = false {
-		st, err := ac.Status(ctx, req)
+	delay := ac.reconnectDelay
+	for {
+		st, transient, err := ac.status(ctx, req)
+		wait := ac.pollInterval
 		switch {
 		case err == nil:
 			lastHeard = time.Now()
+			delay = ac.reconnectDelay
 			var p StageProgress
 			p.Add(st)
-			if first || p != last {
+			if last == nil || p != *last {
 				changed(st)
-				last = p
+				last = &p
 			}
 			if p.Waiting() == 0 {
 				return st, nil
 			}
 		case ctx.Err() != nil:
 			return nil, ctx.Err()
-		case first || !IsRetryable(err) || time.Since(lastHeard) > followGiveUp:
+		case !transient:
 			return nil, err
+		case time.Since(lastHeard) > followGiveUp:
+			return nil, errors.Wrap(err, "gave up following the stage request")
+		default:
+			log.Debugf("Archival storage: asking again about %s in %s: %v", req.URL, delay, err)
+			wait = min(delay, wait)
+			delay = min(2*delay, maxReconnectDelay)
 		}
-		if err := sleep(ctx, ac.pollInterval); err != nil {
+		if err := sleep(ctx, wait); err != nil {
 			return nil, err
 		}
 	}

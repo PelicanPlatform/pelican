@@ -178,6 +178,13 @@ type archiveFed struct {
 	// whose archive service does not stream events, and busyEvents one with
 	// too many streams open already.
 	noArchive, noEvents, busyEvents atomic.Bool
+	// holdEvents makes the archive service refuse event streams for now.
+	holdEvents atomic.Bool
+	// down makes the archive service drop every connection but those for
+	// events, as while the origin restarts, and dropped counts the
+	// connections dropped.
+	down    atomic.Bool
+	dropped atomic.Int32
 	// posts counts the stage requests received.
 	posts atomic.Int32
 	// streams counts the event streams opened.
@@ -272,12 +279,22 @@ func (f *archiveFed) serve(w http.ResponseWriter, r *http.Request, origin http.H
 			http.NotFound(w, r)
 			return
 		}
+		if f.holdEvents.Load() {
+			archive.WriteProblem(w, archive.Problem{Title: "Restarting", Status: http.StatusServiceUnavailable})
+			return
+		}
 		if f.busyEvents.Load() {
 			archive.WriteProblem(w, archive.Problem{Title: "Too many watchers", Status: http.StatusTooManyRequests})
 			return
 		}
 		f.streams.Add(1)
 		origin.ServeHTTP(w, r)
+	case f.down.Load():
+		f.dropped.Add(1)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
 	default:
 		if strings.HasSuffix(r.URL.Path, "/stage") {
 			f.posts.Add(1)
@@ -409,14 +426,27 @@ func TestFollowRidesOutLostConnections(t *testing.T) {
 		assert.NoError(t, err)
 		result <- st
 	}()
-	<-started
-	before := f.streams.Load()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("the request was never seen to start")
+	}
+	// The object comes online while the client is cut off.
+	f.holdEvents.Store(true)
 	f.server.CloseClientConnections()
-	require.Eventually(t, func() bool { return f.streams.Load() > before }, 10*time.Second, time.Millisecond)
 	f.backend.finish("/a")
-	st := <-result
-	require.NotNil(t, st)
-	assert.Equal(t, archive.StateCompleted, st.Files[0].State)
+	require.Eventually(t, func() bool {
+		st, err := ac.Status(ctx, reqs[0])
+		return err == nil && st.Files[0].State == archive.StateCompleted
+	}, 10*time.Second, time.Millisecond)
+	f.holdEvents.Store(false)
+	select {
+	case st := <-result:
+		require.NotNil(t, st)
+		assert.Equal(t, archive.StateCompleted, st.Files[0].State)
+	case <-ctx.Done():
+		t.Fatal("the wait did not end")
+	}
 }
 
 func TestFollowPollsWithoutEvents(t *testing.T) {
@@ -435,6 +465,43 @@ func TestFollowPollsWithoutEvents(t *testing.T) {
 	// A request that does not exist is an error, not something to wait for.
 	_, err = ac.Follow(ctx, ArchiveRequest{URL: reqs[0].URL + "x", Capability: reqs[0].Capability}, nil)
 	require.ErrorContains(t, err, "No such stage request")
+}
+
+// Polling, too, must ride out an origin that drops its connections for a
+// while, from the first time it asks.
+func TestFollowPollsThroughAnOutage(t *testing.T) {
+	f := newArchiveFed(t)
+	f.noEvents.Store(true)
+	ctx := testContext(t)
+	ac := f.client(t, stageAndRead)
+	f.backend.put("/a", 10, archive.LocalityNearline)
+	reqs, err := ac.Stage(ctx, []string{f.url("/protected/a")}, StageOptions{})
+	require.NoError(t, err)
+
+	f.down.Store(true)
+	result := make(chan error, 1)
+	go func() {
+		st, err := ac.Follow(ctx, reqs[0], nil)
+		if err == nil && st.Files[0].State != archive.StateCompleted {
+			err = fmt.Errorf("the request ended %s", st.Files[0].State)
+		}
+		result <- err
+	}()
+	require.Eventually(t, func() bool { return f.dropped.Load() >= 3 }, 10*time.Second, time.Millisecond)
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+		t.Fatal("the wait ended while the origin was down")
+	default:
+	}
+	f.backend.finish("/a")
+	f.down.Store(false)
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("the wait did not end once the origin was back")
+	}
 }
 
 func TestFollowPollsWhenStreamsAreBusy(t *testing.T) {

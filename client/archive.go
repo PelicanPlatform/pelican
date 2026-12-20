@@ -393,15 +393,38 @@ func (ac *ArchiveClient) credential(req ArchiveRequest) (string, error) {
 
 // Status reads a stage request.
 func (ac *ArchiveClient) Status(ctx context.Context, req ArchiveRequest) (*archive.StageStatus, error) {
+	st, _, err := ac.status(ctx, req)
+	return st, err
+}
+
+// status is Status, also returning whether trying again might succeed.
+func (ac *ArchiveClient) status(ctx context.Context, req ArchiveRequest) (st *archive.StageStatus, transient bool, err error) {
 	cred, err := ac.credential(req)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var st archive.StageStatus
-	if _, err := ac.call(ctx, http.MethodGet, req.URL, cred, nil, &st); err != nil {
-		return nil, errors.Wrap(err, "failed to read the stage request")
+	st = &archive.StageStatus{}
+	code, err := ac.call(ctx, http.MethodGet, req.URL, cred, nil, st)
+	if err != nil {
+		return nil, transientFailure(code, err), errors.Wrap(err, "failed to read the stage request")
 	}
-	return &st, nil
+	return st, false, nil
+}
+
+// transientFailure reports whether a call that failed, with the given status
+// if it was answered, might succeed later: the origin could not be reached,
+// broke off, or said to try again, as it does while restarting.
+func transientFailure(status int, err error) bool {
+	switch {
+	case status == 0:
+		// No answer.  A request that could not even be made will never
+		// be.
+		var urlErr *url.Error
+		return errors.As(err, &urlErr) && urlErr.Op != "parse"
+	case status == http.StatusRequestTimeout, status == http.StatusTooManyRequests, status >= 500:
+		return true
+	}
+	return false
 }
 
 // Cancel stops staging the files of a request with the given federation paths,
