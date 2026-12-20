@@ -514,7 +514,7 @@ func describeUsage(u *archive.UsageResponse) string {
 			fmt.Fprintf(&b, "  everyone together: %s of %s\n", humanize.IBytes(e.ExportPinnedBytes), humanize.IBytes(e.Limits.MaxPinnedBytes))
 		}
 	}
-	fmt.Fprintf(&b, "Objects not yet staged, on every export: %d of at most %d\n", u.FilesWaiting, u.MaxFilesWaiting)
+	fmt.Fprintf(&b, "Files not yet staged, on every export: %d of at most %d\n", u.FilesWaiting, u.MaxFilesWaiting)
 	return b.String()
 }
 

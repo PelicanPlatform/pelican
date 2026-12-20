@@ -136,7 +136,7 @@ func TestDescribeUsage(t *testing.T) {
   everyone together: 40 GiB of 100 GiB
 /lab/cold:
   staged or staging: 0 B in 0 objects
-Objects not yet staged, on every export: 3 of at most 100000
+Files not yet staged, on every export: 3 of at most 100000
 `, describeUsage(u))
 }
 
