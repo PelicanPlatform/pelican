@@ -22,6 +22,7 @@ import (
 	"context"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -647,4 +648,69 @@ func TestGetCachedDowntimesDedup(t *testing.T) {
 	require.Len(t, downtimes, 2)
 
 	assert.ElementsMatch(t, []string{"dup-id", "registry-id"}, []string{downtimes[0].UUID, downtimes[1].UUID})
+}
+
+// TestLaunchTTLCacheShutdownWaitsForEvictions verifies that stopping the
+// director's caches waits for the eviction handlers that emptying serverAds
+// starts. ttlcache runs each handler on its own goroutine; without the wait, a
+// handler kept cleaning up (and logging) after the director, and the test that
+// ran it, had finished, which panics in a test ("Log in goroutine after Test...
+// has completed").
+func TestLaunchTTLCacheShutdownWaitsForEvictions(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+
+	ad := server_structs.ServerAd{Type: server_structs.OriginType.String(), URL: url.URL{Scheme: "https", Host: "slow-cleanup.example.org"}}
+	ad.Initialize("slow-cleanup-origin")
+
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+	defer shutdownCancel()
+	egrp, ctx := errgroup.WithContext(shutdownCtx)
+	LaunchTTLCache(ctx, egrp)
+
+	serverAds.DeleteAll()
+	resetHealthTests()
+	t.Cleanup(resetHealthTests)
+
+	// A health test that, once cancelled, does not exit until released, so
+	// the eviction handler that waits for it stays busy.
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHealthTest := func() { releaseOnce.Do(func() { close(release) }) }
+	// Registered after resetHealthTests, so it runs first: if the test fails
+	// early, the health test must still be let go before anything waits on it.
+	t.Cleanup(releaseHealthTest)
+	var healthTestExited atomic.Bool
+	testGrp, testCtx := errgroup.WithContext(context.Background())
+	testCtx, testCancel := context.WithCancel(testCtx)
+	testGrp.Go(func() error {
+		<-testCtx.Done()
+		<-release
+		healthTestExited.Store(true)
+		return nil
+	})
+	healthTestUtilsMutex.Lock()
+	healthTestUtils[ad.URL.String()] = &healthTestUtil{Cancel: testCancel, ErrGrp: testGrp, ErrGrpContext: testCtx}
+	healthTestUtilsMutex.Unlock()
+	serverAds.Set(ad.URL.String(), &server_structs.Advertisement{ServerAd: ad}, ttlcache.DefaultTTL)
+
+	shutdownCancel()
+	stopped := make(chan struct{})
+	go func() {
+		assert.NoError(t, egrp.Wait())
+		close(stopped)
+	}()
+	isStopped := func() bool {
+		select {
+		case <-stopped:
+			return true
+		default:
+			return false
+		}
+	}
+
+	require.Never(t, isStopped, 500*time.Millisecond, 10*time.Millisecond,
+		"shutdown finished while a server ad's eviction handler was still running")
+	releaseHealthTest()
+	require.Eventually(t, isStopped, 10*time.Second, 10*time.Millisecond)
+	assert.True(t, healthTestExited.Load())
 }
