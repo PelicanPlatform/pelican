@@ -424,7 +424,8 @@ func TestTapeRESTStageAndRelease(t *testing.T) {
 		}
 	}
 	assert.True(t, s.fake.pinned("/online"))
-	assert.False(t, s.fake.pinned("/cold"))
+	assert.True(t, s.fake.pinned("/cold"), "an object being recalled is about to be pinned")
+	assert.False(t, s.fake.pinned("/missing"))
 
 	s.fake.setLocality("/cold", archive.LocalityOnlineNearline)
 	call.done("/cold", nil)
