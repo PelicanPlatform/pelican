@@ -222,28 +222,12 @@ func archiveStageMain(ctx context.Context, ac *client.ArchiveClient, cmd *cobra.
 		if file, err = os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600); err != nil {
 			return errors.Wrap(err, "failed to create the request file")
 		}
-		defer file.Close()
 	}
 
 	// Some requests may have been made even if there was an error.
 	reqs, stageErr := ac.Stage(ctx, args, client.StageOptions{Lifetime: lifetime, Hints: hints})
-	if file != nil {
-		if len(reqs) == 0 {
-			_ = os.Remove(file.Name())
-		} else if err := printJSON(file, archiveRequestFile{Requests: reqs}); err != nil {
-			return errors.Wrap(err, "failed to write the request file")
-		}
-	}
-	if len(reqs) > 0 {
-		if outputJSON {
-			if err := printJSON(os.Stdout, archiveRequestFile{Requests: reqs}); err != nil {
-				return err
-			}
-		} else {
-			for _, r := range reqs {
-				fmt.Println(r.URL)
-			}
-		}
+	if err := reportArchiveRequests(os.Stdout, file, reqs, outputJSON); err != nil {
+		return err
 	}
 	if stageErr != nil {
 		return stageErr
@@ -256,6 +240,41 @@ func archiveStageMain(ctx context.Context, ac *client.ArchiveClient, cmd *cobra.
 		return err
 	}
 	return checkStaged(statuses)
+}
+
+// reportArchiveRequests prints the requests made, then writes them to the
+// request file, if there is one, and closes it, or removes it if there are
+// none.  The requests are printed first so that they are not lost if the file
+// cannot be written.
+func reportArchiveRequests(out io.Writer, file *os.File, reqs []client.ArchiveRequest, asJSON bool) error {
+	if len(reqs) > 0 {
+		if asJSON {
+			if err := printJSON(out, archiveRequestFile{Requests: reqs}); err != nil {
+				return err
+			}
+		} else {
+			for _, r := range reqs {
+				fmt.Fprintln(out, r.URL)
+			}
+		}
+	}
+	if file == nil {
+		return nil
+	}
+	var writeErr error
+	if len(reqs) > 0 {
+		writeErr = printJSON(file, archiveRequestFile{Requests: reqs})
+	}
+	// Windows cannot remove a file that is open.
+	closeErr := file.Close()
+	if len(reqs) == 0 {
+		_ = os.Remove(file.Name())
+		return nil
+	}
+	if writeErr == nil {
+		writeErr = closeErr
+	}
+	return errors.Wrap(writeErr, "failed to write the request file")
 }
 
 // reportStaging tells the user how staging is going.

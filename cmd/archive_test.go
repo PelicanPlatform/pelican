@@ -21,6 +21,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -80,4 +81,37 @@ func TestDescribeStageFile(t *testing.T) {
 	assert.Equal(t, "staging", describeStageFile(archive.StageFileStatus{State: archive.StateStarted}))
 	assert.Equal(t, "failed: no such object",
 		describeStageFile(archive.StageFileStatus{State: archive.StateFailed, Error: "no such object"}))
+}
+
+func TestReportArchiveRequests(t *testing.T) {
+	dir := t.TempDir()
+	reqs := []client.ArchiveRequest{{URL: "https://origin.example.org/api/v1.0/archive/stage/1", Capability: "secret"}}
+
+	// With nothing made, the file is closed before it is removed, which
+	// Windows requires, so that trying again with the same name works.
+	name := filepath.Join(dir, "none.json")
+	file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	require.NoError(t, err)
+	var out bytes.Buffer
+	require.NoError(t, reportArchiveRequests(&out, file, nil, false))
+	assert.ErrorIs(t, file.Close(), os.ErrClosed)
+	assert.NoFileExists(t, name)
+	assert.Empty(t, out.String())
+
+	name = filepath.Join(dir, "made.json")
+	file, err = os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	require.NoError(t, err)
+	require.NoError(t, reportArchiveRequests(&out, file, reqs, false))
+	assert.ErrorIs(t, file.Close(), os.ErrClosed)
+	assert.Equal(t, reqs[0].URL+"\n", out.String(), "text output keeps the capability secret")
+	loaded, err := loadArchiveRequests(name)
+	require.NoError(t, err)
+	assert.Equal(t, reqs, loaded)
+
+	// A file that cannot be written does not hide the requests made.
+	out.Reset()
+	file, err = os.Open(name)
+	require.NoError(t, err)
+	require.Error(t, reportArchiveRequests(&out, file, reqs, true))
+	assert.Contains(t, out.String(), reqs[0].Capability)
 }

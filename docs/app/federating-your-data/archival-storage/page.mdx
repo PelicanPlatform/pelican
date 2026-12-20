@@ -114,7 +114,8 @@ pelican object get pelican://federation.example.org/lab/archive/run1.tar .
 pelican archive release run1.json
 ```
 
-The file holds each request's [capability](#request-capabilities), so `status`, `cancel` and `release` work with it and no token; it is created readable only by its owner.
+The file holds each request's [capability](#request-capabilities), so `status`, `cancel` and `release` work with it and no token.
+Treat it like a token: on Linux and macOS it is created readable only by its owner, but on Windows it takes the permissions of its folder.
 `status`, `cancel` and `release` also accept a request's URL, and `cancel` and `release` can be limited to some of the request's objects by naming them after it.
 Given only the URL, they need a token of the user who made the request: the one `--token` names, the user's login to a namespace the Origin serves, or one found as for downloads.
 The URL must be `https`, so that the token is never sent in the clear.
