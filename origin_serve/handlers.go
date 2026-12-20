@@ -1064,6 +1064,11 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 				if err != nil {
 					return err
 				}
+				ae, err := newPluginArchiveExport(ctx, egrp, export, pb, caps)
+				if err != nil {
+					return err
+				}
+				archiveExports = append(archiveExports, ae)
 				log.Infof("The storage plugin behind %s fronts archival storage (%s)", export.FederationPrefix, caps)
 			}
 			log.Infof("Initialized storage plugin backend for %s (socket: %s)", export.FederationPrefix, socketPath)

@@ -32,8 +32,10 @@ import (
 	"time"
 
 	"golang.org/x/net/webdav"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/archive"
+	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/origin_archive"
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/storage_plugin"
@@ -141,6 +143,45 @@ func (b *pluginBackend) enableArchive(ctx context.Context, federationPrefix stri
 	}
 	b.fs.archiveExport = &pluginArchiveExport{hints: hints}
 	return caps, nil
+}
+
+// newPluginArchiveExport builds the archive of an export whose storage plugin
+// fronts archival storage, once enableArchive has accepted the plugin.  The
+// origin's archive service stages objects through the Tape REST API the
+// plugin serves on its own socket, with no credential: the socket is the
+// origin's alone.  The archive stops following the plugin when ctx ends.
+func newPluginArchiveExport(ctx context.Context, egrp *errgroup.Group, export server_utils.OriginExport, pb *pluginBackend, caps storage_plugin.ArchiveCapabilities) (*origin_archive.Export, error) {
+	transport := pb.fs.httpClient.Transport
+	if t, ok := transport.(*http.Transport); ok {
+		// Its own connections, so that event streams do not take the
+		// ones the export's reads and writes use.
+		t = t.Clone()
+		t.ResponseHeaderTimeout = tapeRESTReplyTimeout
+		transport = t
+	}
+	hc := &http.Client{Transport: transport}
+	fsys := pb.fs
+	be := origin_archive.NewTapeRESTBackend(origin_archive.TapeRESTBackendOptions{
+		Connect: origin_archive.DiscoverTapeRESTEndpoint(hc, pluginServiceURL+archive.TapeRESTDiscoveryPath, nil,
+			archive.TapeRESTOptions{UserAgent: "pelican-origin/" + config.GetVersion()}),
+		PathPrefix: export.StoragePrefix,
+		Stat: func(ctx context.Context, p string) (os.FileInfo, error) {
+			return fsys.Stat(ctx, p)
+		},
+		Capabilities: origin_archive.Capabilities{Cancel: caps.Cancel, ReleaseFreesSpace: caps.ReleaseFreesSpace},
+		Sitename:     storage_plugin.TapeRESTSitename,
+	})
+	ae, err := origin_archive.NewExport(export.FederationPrefix, be, export.Archive)
+	if err != nil {
+		be.Close()
+		return nil, fmt.Errorf("archive settings of export %s: %w", export.FederationPrefix, err)
+	}
+	egrp.Go(func() error {
+		<-ctx.Done()
+		be.Close()
+		return nil
+	})
+	return ae, nil
 }
 
 // archiveHints merges a PUT's archive hints with the export's defaults and
