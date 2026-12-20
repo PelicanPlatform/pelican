@@ -427,8 +427,9 @@ func (fs *httpsFileSystem) ensureParentDirs(ctx context.Context, name string) er
 
 // OpenFile implements webdav.FileSystem.
 func (fs *httpsFileSystem) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
-	// For write operations, return a writer that PUTs on Close.  O_RDWR
-	// alone is not a write: see utils.OpenReplacesObject.
+	// A write streams its data to the upstream in a PUT that the first
+	// Write starts and Close finishes (see httpsWriteFile).  O_RDWR alone
+	// is not a write: see utils.OpenReplacesObject.
 	if utils.OpenReplacesObject(flag) {
 		f := newHTTPSWriteFile(ctx, fs, name)
 		// webdav's handlePut closes the file even when the request body
