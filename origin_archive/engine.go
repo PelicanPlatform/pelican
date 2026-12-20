@@ -459,6 +459,8 @@ func (e *Engine) submit(ctx context.Context, owner func() (string, error), files
 
 	now := e.now()
 	rows := make([]stageFile, len(files))
+	// failures holds, for each row failed at once, why, for metrics.
+	failures := make([]string, len(files))
 	eg, egCtx := errgroup.WithContext(ctx)
 	eg.SetLimit(statConcurrency)
 	for i, f := range files {
@@ -496,10 +498,11 @@ func (e *Engine) submit(ctx context.Context, owner func() (string, error), files
 			if errors.Is(err, ErrUnavailable) || egCtx.Err() != nil {
 				return errors.Join(err, egCtx.Err())
 			}
-			msg := cannotStage(info, err)
+			reason, msg := cannotStage(info, err)
 			switch {
 			case msg != "":
 				e.failRow(row, msg, now)
+				failures[i] = reason
 			case info.Locality.Condition == archive.ConditionUnavailable:
 				// The archive answers, but cannot reach the object's data
 				// just now.  As checkOnline does for a file already
@@ -574,14 +577,22 @@ func (e *Engine) submit(ctx context.Context, owner func() (string, error), files
 			source = metrics.ArchiveSourceRead
 		}
 		perExport := map[string]float64{}
+		type failure struct{ export, reason string }
+		failed := map[failure]float64{}
 		for i := range rows {
 			if rows[i].Export != "" {
 				perExport[rows[i].Export]++
+				if failures[i] != "" {
+					failed[failure{rows[i].Export, failures[i]}]++
+				}
 			}
 		}
 		e.onCommit(func() {
 			for export, n := range perExport {
 				metrics.OriginArchiveFilesSubmitted.WithLabelValues(export, source).Add(n)
+			}
+			for f, n := range failed {
+				metrics.OriginArchiveRecallFailures.WithLabelValues(f.export, f.reason).Add(n)
 			}
 		})
 		return nil
@@ -619,29 +630,28 @@ func (e *Engine) checkWaiting(tx *gorm.DB, userID string, n int) error {
 	return nil
 }
 
-// cannotStage says why an object, as Stat described it, can never be staged.
-// It returns "" if it can be, or might be later.
-func cannotStage(info ObjectInfo, err error) string {
+// cannotStage says why an object, as Stat described it, can never be staged:
+// the reason, for metrics, and a message.  It returns "" for both if it can
+// be, or might be later.
+func cannotStage(info ObjectInfo, err error) (reason, msg string) {
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return "no such object"
+		return metrics.ArchiveFailureNotStageable, "no such object"
 	case errors.Is(err, ErrUnavailable):
-		return ""
+		return "", ""
 	case err != nil:
-		return err.Error()
+		return metrics.ArchiveFailureError, err.Error()
 	case info.IsDir:
-		return "the path is a directory"
+		return metrics.ArchiveFailureNotStageable, "the path is a directory"
 	case info.Locality.Condition == archive.ConditionLost:
-		return msgLost
+		return metrics.ArchiveFailureLost, "no recoverable copy of the object exists"
 	case info.Locality.Condition == archive.ConditionUnavailable:
-		return ""
+		return "", ""
 	case info.Size == 0 || info.Locality.Condition == archive.ConditionEmpty:
-		return "the object is empty"
+		return metrics.ArchiveFailureNotStageable, "the object is empty"
 	}
-	return ""
+	return "", ""
 }
-
-const msgLost = "no recoverable copy of the object exists"
 
 // onlineFor reports whether the object is online and will stay so for a time.
 func (o ObjectInfo) onlineFor(now time.Time, lifetime time.Duration) bool {
@@ -1028,10 +1038,10 @@ func (e *Engine) checkOnline(ctx context.Context, ex *Export) error {
 				continue
 			}
 			var err error
-			msg := cannotStage(info, statErrs[i])
+			reason, msg := cannotStage(info, statErrs[i])
 			switch {
 			case msg != "":
-				err = e.failObject(tx, rc, failureReason(msg), msg, now, touched)
+				err = e.failObject(tx, rc, reason, msg, now, touched)
 			case statErrs[i] != nil || info.Locality.Condition == archive.ConditionUnavailable:
 				unavailable++
 				if now.Sub(rc.QueuedAt) > e.cfg.GiveUpAfter {

@@ -42,12 +42,16 @@ const (
 	ArchiveFailureFailed = "failed"
 	// The archive stopped recalling the object too often.
 	ArchiveFailureStopped = "stopped"
-	// The archive did not answer for too long.
+	// The archive did not answer, or said the object was temporarily
+	// unavailable, for too long.
 	ArchiveFailureUnavailable = "unavailable"
 	// No recoverable copy of the object exists.
 	ArchiveFailureLost = "lost"
 	// The object cannot be staged: it is missing, empty or a directory.
 	ArchiveFailureNotStageable = "not_stageable"
+	// Looking the object up failed, with an error the archive did not
+	// call temporary.
+	ArchiveFailureError = "error"
 )
 
 // Label values for the `reason` label of OriginArchiveRejections.
@@ -122,7 +126,7 @@ var (
 
 	OriginArchiveRecallFailures = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "pelican_origin_archive_recall_failures_total",
-		Help: "Objects that could not be brought online, by export and reason: refused, failed, stopped, unavailable, lost or not_stageable.",
+		Help: "Objects that could not be brought online, by export and reason: refused, failed, stopped, unavailable, lost, not_stageable or error. One found unstageable when it is submitted counts once for each request that asks for it.",
 	}, []string{"export", "reason"})
 
 	OriginArchiveRejections = promauto.NewCounterVec(prometheus.CounterOpts{
