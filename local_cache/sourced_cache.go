@@ -363,6 +363,11 @@ func (c *SourcedCache) Pin(instanceHash InstanceHash) func() {
 	return c.storage.PinObject(instanceHash)
 }
 
+// Held reports whether a reader or a Pin holds a version.
+func (c *SourcedCache) Held(instanceHash InstanceHash) bool {
+	return c.storage.pins.isPinned(instanceHash)
+}
+
 // Complete reports whether every block of a version is cached.
 func (c *SourcedCache) Complete(instanceHash InstanceHash) (bool, error) {
 	return c.storage.IsComplete(instanceHash)

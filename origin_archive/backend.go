@@ -142,6 +142,23 @@ type Backend interface {
 	Release(ctx context.Context, paths []string) error
 }
 
+// StageStatter is a Backend that keeps an object it finds online until
+// the service has recorded the pins on it.  The service looks objects up with
+// StatToStage when it stages them, and with Stat for everything else, such as
+// reporting their locality.
+type StageStatter interface {
+	// StatToStage is Stat, for an object being staged.
+	StatToStage(ctx context.Context, path string) (ObjectInfo, error)
+}
+
+// statToStage looks up an object being staged.
+func statToStage(ctx context.Context, b Backend, path string) (ObjectInfo, error) {
+	if ss, ok := b.(StageStatter); ok {
+		return ss.StatToStage(ctx, path)
+	}
+	return b.Stat(ctx, path)
+}
+
 // ErrUnavailable reports that a backend could not be asked just now.
 var ErrUnavailable = errors.New("archival storage is unavailable")
 

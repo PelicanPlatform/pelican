@@ -112,7 +112,7 @@ func TestOnlineTierReadsNeverFill(t *testing.T) {
 
 	assert.Equal(t, "nearline", propfindLocality(t, engine, "/archive/cold"))
 
-	info, err := tier.Stat(t.Context(), "/cold")
+	info, _, err := tier.Stat(t.Context(), "/cold")
 	require.NoError(t, err)
 	assert.Equal(t, archive.LocalityNearline, info.Locality)
 	assert.EqualValues(t, 9, info.Size)
@@ -136,9 +136,11 @@ func TestOnlineTierServesWhatWasFilled(t *testing.T) {
 	reads, _ := upstream.ranged("/cold")
 	require.NotZero(t, reads)
 
-	info, err := tier.Stat(t.Context(), "/cold")
+	info, held, err := tier.Stat(t.Context(), "/cold")
 	require.NoError(t, err)
 	assert.Equal(t, archive.LocalityOnlineNearline, info.Locality)
+	require.NotNil(t, held)
+	held()
 
 	for range 2 {
 		rec := serveArchiveRequest(engine, http.MethodGet, "/archive/cold", nil, nil)
@@ -162,6 +164,37 @@ func TestOnlineTierServesWhatWasFilled(t *testing.T) {
 
 	_, err = tier.Fill(t.Context(), "/missing")
 	assert.True(t, errors.Is(err, fs.ErrNotExist), "a missing object is reported as such: %v", err)
+}
+
+// TestOnlineTierStatHoldsAnOnlineCopy checks that a Stat that finds an
+// object online holds its copy against removal until it is released, so that
+// the service can pin an object it found online without recalling it.
+func TestOnlineTierStatHoldsAnOnlineCopy(t *testing.T) {
+	upstream := newFakeUpstream()
+	upstream.put("/cold", "cold data", `"v1"`)
+	upstream.put("/other", "other data", `"v1"`)
+	cache, layer, tier := newTestTierLayer(t, upstream, time.Hour, "/archive")
+
+	info, held, err := tier.Stat(t.Context(), "/other")
+	require.NoError(t, err)
+	assert.Equal(t, archive.LocalityNearline, info.Locality)
+	assert.Nil(t, held, "there is no copy to hold")
+
+	fillRelease, err := tier.Fill(t.Context(), "/cold")
+	require.NoError(t, err)
+	fillRelease()
+	ih, _, err := cache.store.Lookup(layer.key("/cold"))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return !cache.store.Held(ih) }, 10*time.Second, 10*time.Millisecond,
+		"the copy's fill lets go of it")
+
+	info, held, err = tier.Stat(t.Context(), "/cold")
+	require.NoError(t, err)
+	require.Equal(t, archive.LocalityOnlineNearline, info.Locality)
+	require.NotNil(t, held)
+	assert.True(t, cache.store.Held(ih), "the copy found online is held")
+	held()
+	assert.False(t, cache.store.Held(ih), "until it is released")
 }
 
 // TestOnlineTierCopyOfAChangedObject checks that once the source changes an
@@ -242,7 +275,7 @@ func TestOnlineTierIsPrivateToItsExport(t *testing.T) {
 	assert.Equal(t, "cold data", readAllViaLayer(t, plain, "/cold"))
 	require.True(t, isCached(t, plain, "/cold"))
 	for _, tr := range []*cacheOnlineTier{tier, tier2} {
-		info, err := tr.Stat(t.Context(), "/cold")
+		info, _, err := tr.Stat(t.Context(), "/cold")
 		require.NoError(t, err)
 		assert.Equal(t, archive.LocalityNearline, info.Locality, "a plain read must not make %s's object online", tr.prefix)
 	}
@@ -250,7 +283,7 @@ func TestOnlineTierIsPrivateToItsExport(t *testing.T) {
 	release, err := tier.Fill(t.Context(), "/cold")
 	require.NoError(t, err)
 	defer release()
-	info, err := tier2.Stat(t.Context(), "/cold")
+	info, _, err := tier2.Stat(t.Context(), "/cold")
 	require.NoError(t, err)
 	assert.Equal(t, archive.LocalityNearline, info.Locality, "another archive's recall is not this one's")
 

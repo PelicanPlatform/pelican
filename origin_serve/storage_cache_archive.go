@@ -151,22 +151,30 @@ func (l *storageCacheFS) currentCopy(p string, info os.FileInfo) (local_cache.In
 	return ih, meta, true
 }
 
-// Stat describes an object at its source, with its locality in the tier.
-func (t *cacheOnlineTier) Stat(ctx context.Context, name string) (origin_archive.ObjectInfo, error) {
+// Stat describes an object at its source, with its locality in the tier,
+// and holds the copy of an object that is online until release is called.
+func (t *cacheOnlineTier) Stat(ctx context.Context, name string) (oi origin_archive.ObjectInfo, release func(), err error) {
 	l := t.layer
 	info, err := l.upstream.Stat(ctx, name)
 	if err != nil {
-		return origin_archive.ObjectInfo{}, err
+		return origin_archive.ObjectInfo{}, nil, err
 	}
-	oi := origin_archive.ObjectInfo{Size: info.Size(), IsDir: info.IsDir()}
+	oi = origin_archive.ObjectInfo{Size: info.Size(), IsDir: info.IsDir()}
 	if info.IsDir() {
-		return oi, nil
+		return oi, nil, nil
 	}
 	oi.Locality = archive.LocalityNearline
-	if _, _, ok := l.currentCopy(cleanObjectPath(name), info); ok {
-		oi.Locality = archive.LocalityOnlineNearline
+	if ih, _, ok := l.currentCopy(cleanObjectPath(name), info); ok {
+		// Held first, then checked again: eviction may have taken the
+		// copy since it was found.
+		release = l.cache.store.Pin(ih)
+		if complete, err := l.cache.store.Complete(ih); err == nil && complete {
+			oi.Locality = archive.LocalityOnlineNearline
+			return oi, release, nil
+		}
+		release()
 	}
-	return oi, nil
+	return oi, nil, nil
 }
 
 // Fill copies the current version of an object into the tier, and holds

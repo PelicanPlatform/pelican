@@ -69,18 +69,31 @@ func (t *fakeTier) object(p string) (fakeTierObject, bool) {
 	return *o, true
 }
 
-func (t *fakeTier) Stat(_ context.Context, p string) (ObjectInfo, error) {
+func (t *fakeTier) Stat(_ context.Context, p string) (ObjectInfo, func(), error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	o, ok := t.objects[p]
 	if !ok {
-		return ObjectInfo{}, fs.ErrNotExist
+		return ObjectInfo{}, nil, fs.ErrNotExist
 	}
-	loc := archive.LocalityNearline
-	if o.online {
-		loc = archive.LocalityOnlineNearline
+	if !o.online {
+		return ObjectInfo{Size: o.size, Locality: archive.LocalityNearline}, nil, nil
 	}
-	return ObjectInfo{Size: o.size, Locality: loc}, nil
+	return ObjectInfo{Size: o.size, Locality: archive.LocalityOnlineNearline}, t.holdLocked(o), nil
+}
+
+// holdLocked holds o, until the returned function is called.  The caller
+// holds t.mu.
+func (t *fakeTier) holdLocked(o *fakeTierObject) func() {
+	o.held++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			o.held--
+		})
+	}
 }
 
 func (t *fakeTier) Fill(ctx context.Context, p string) (func(), error) {
@@ -104,15 +117,7 @@ func (t *fakeTier) Fill(ctx context.Context, p string) (func(), error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	o.online = true
-	o.held++
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			t.mu.Lock()
-			defer t.mu.Unlock()
-			o.held--
-		})
-	}, nil
+	return t.holdLocked(o), nil
 }
 
 // newBufferedFixture is an engine whose one export, /tape, is
@@ -139,7 +144,8 @@ func pinned(t *testing.T, f *engineFixture, fedPath string) bool {
 // export: the object is copied into the tier, held until the service has
 // recorded its pin, and pinned until the request releases it.
 func TestBufferedRecall(t *testing.T) {
-	f, tier, _ := newBufferedFixture(t)
+	f, tier, b := newBufferedFixture(t)
+	b.hold = time.Hour // ended by Close, below
 	obj := tier.put("/cold", 10, false)
 	alice := f.user(t, "alice")
 
@@ -158,19 +164,24 @@ func TestBufferedRecall(t *testing.T) {
 	assert.Equal(t, archive.StateCompleted, f.states(t, s.ID)["/tape/cold"])
 	assert.True(t, pinned(t, f, "/tape/cold"), "a completed file pins its object")
 	assert.False(t, pinned(t, f, "/tape/other"))
-	require.Eventually(t, func() bool { o, _ := tier.object("/cold"); return o.held == 0 },
-		10*time.Second, 10*time.Millisecond, "the copy's own hold ends once the pin is recorded")
+	o, _ := tier.object("/cold")
+	assert.NotZero(t, o.held, "the copy is still held once its pin is recorded")
+	b.Close()
+	o, _ = tier.object("/cold")
+	assert.Zero(t, o.held, "Close ends every hold")
 
 	require.NoError(t, f.engine.Release(context.Background(), s.ID, []string{"/tape/cold"}))
 	assert.False(t, pinned(t, f, "/tape/cold"), "a released file pins nothing")
-	o, _ := tier.object("/cold")
+	o, _ = tier.object("/cold")
 	assert.Equal(t, 1, o.fills, "an object is copied once")
 }
 
 // TestBufferedOnlineObjectIsNotCopied checks that staging an object the tier
-// already holds pins it without copying it again.
+// already holds pins it without copying it again, and that the copy is held
+// from when it is found until its pin is recorded.
 func TestBufferedOnlineObjectIsNotCopied(t *testing.T) {
-	f, tier, _ := newBufferedFixture(t)
+	f, tier, b := newBufferedFixture(t)
+	b.hold = time.Hour // ended by Close, below
 	tier.put("/warm", 10, true)
 	alice := f.user(t, "alice")
 
@@ -181,6 +192,10 @@ func TestBufferedOnlineObjectIsNotCopied(t *testing.T) {
 	f.settle(t)
 	o, _ := tier.object("/warm")
 	assert.Zero(t, o.fills)
+	assert.NotZero(t, o.held, "the copy found online is held until it is pinned")
+	b.Close()
+	o, _ = tier.object("/warm")
+	assert.Zero(t, o.held, "Close ends every hold")
 }
 
 // TestBufferedPinExpires checks that a pin lasts only its lifetime.
@@ -243,7 +258,7 @@ func TestBufferedBackendForgetsOnRestart(t *testing.T) {
 	obj := tier.put("/a", 1, false)
 	tier.put("/b", 1, false)
 	b := NewBufferedBackend(tier, 4)
-	b.hold = 0
+	b.hold = time.Hour // ended by Close, below
 
 	st, err := b.RecallStatus(context.Background(), "unknown-ref", []string{"/a"})
 	require.NoError(t, err)
@@ -260,9 +275,72 @@ func TestBufferedBackendForgetsOnRestart(t *testing.T) {
 	assert.Equal(t, RecallOnline, st[0].Progress)
 	assert.Equal(t, RecallInProgress, st[1].Progress)
 
+	o, _ := tier.object("/a")
+	assert.Equal(t, 1, o.held, "a finished copy stays held once reported")
+
 	b.Close()
-	o, _ := tier.object("/b")
+	o, _ = tier.object("/a")
+	assert.Zero(t, o.held, "Close ends the hold of a finished copy")
+	o, _ = tier.object("/b")
 	assert.Equal(t, 1, o.cancelled, "Close stops a copy in progress")
 	_, _, err = b.SubmitRecalls(context.Background(), []RecallSpec{{Path: "/a"}})
 	assert.ErrorIs(t, err, ErrUnavailable)
+}
+
+// TestBufferedHoldsOnlyToStage checks that only a lookup made to stage an
+// object holds its copy: reporting an object's locality holds nothing.
+func TestBufferedHoldsOnlyToStage(t *testing.T) {
+	f, tier, b := newBufferedFixture(t)
+	b.hold = time.Hour // ended by Close, below
+	tier.put("/warm", 10, true)
+
+	entries := f.engine.ArchiveInfo(context.Background(), []string{"/tape/warm"})
+	require.Len(t, entries, 1)
+	assert.Equal(t, archive.LocalityOnlineNearline.TapeREST(), entries[0].Locality)
+	info, err := b.Stat(context.Background(), "/warm")
+	require.NoError(t, err)
+	assert.Equal(t, archive.LocalityOnlineNearline, info.Locality)
+	o, _ := tier.object("/warm")
+	assert.Zero(t, o.held, "a locality lookup holds nothing")
+	assert.Empty(t, b.holds)
+
+	_, err = b.StatToStage(context.Background(), "/warm")
+	require.NoError(t, err)
+	o, _ = tier.object("/warm")
+	assert.Equal(t, 1, o.held, "a lookup to stage holds the copy")
+	b.Close()
+	o, _ = tier.object("/warm")
+	assert.Zero(t, o.held)
+}
+
+// TestBufferedHoldsACopyOnce checks that looking an object up to stage it
+// again extends the one hold on its copy rather than adding another.
+func TestBufferedHoldsACopyOnce(t *testing.T) {
+	_, tier, b := newBufferedFixture(t)
+	b.hold = time.Hour // ended by Close, below
+	tier.put("/warm", 10, true)
+
+	_, err := b.StatToStage(context.Background(), "/warm")
+	require.NoError(t, err)
+	b.mu.Lock()
+	first := b.holds["/warm"]
+	require.NotNil(t, first)
+	until := first.until
+	b.mu.Unlock()
+
+	for range 3 {
+		_, err = b.StatToStage(context.Background(), "/warm")
+		require.NoError(t, err)
+	}
+	o, _ := tier.object("/warm")
+	assert.Equal(t, 1, o.held, "the copy is held once")
+	b.mu.Lock()
+	assert.Len(t, b.holds, 1)
+	assert.Same(t, first, b.holds["/warm"], "the one hold is kept")
+	assert.False(t, b.holds["/warm"].until.Before(until), "and extended")
+	b.mu.Unlock()
+
+	b.Close()
+	o, _ = tier.object("/warm")
+	assert.Zero(t, o.held, "Close ends the hold")
 }

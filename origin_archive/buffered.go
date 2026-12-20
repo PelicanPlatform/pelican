@@ -43,7 +43,12 @@ type OnlineTier interface {
 	// nearline when the tier holds a complete copy of the object's current
 	// version, and nearline otherwise.  The error is fs.ErrNotExist when
 	// there is no such object.
-	Stat(ctx context.Context, path string) (ObjectInfo, error)
+	//
+	// The copy of an object reported online cannot be evicted until
+	// release is called; release is nil for any other object.  That keeps
+	// the copy for the service to pin, when it finds the object online
+	// already and so makes no recall.
+	Stat(ctx context.Context, path string) (info ObjectInfo, release func(), err error)
 	// Fill copies the current version of the object into the tier and
 	// returns once the copy is complete.  The copy cannot be evicted until
 	// release is called, which gives the service time to record its pins.
@@ -54,9 +59,9 @@ type OnlineTier interface {
 	Fill(ctx context.Context, path string) (release func(), err error)
 }
 
-// bufferedHold is how long a finished copy stays held against eviction
-// after the service has been told it is online, which is ample for the
-// service to record the pins that keep it from then on.
+// bufferedHold is how long a copy stays held against eviction after the
+// service has been told it is online, by a recall or a Stat, which is ample
+// for the service to record the pins that keep it from then on.
 const bufferedHold = 5 * time.Minute
 
 // BufferedBackend recalls objects into an origin's online tier.  It holds
@@ -75,6 +80,17 @@ type BufferedBackend struct {
 
 	mu    sync.Mutex
 	fills map[string]*bufferedFill // by path
+	// holds are the holds handed over to a timer (see holdLocked), one for
+	// each path, ended by their timers or, early, at Close.
+	holds map[string]*bufferedHoldTimer
+}
+
+// bufferedHoldTimer is the hold on a copy, ended by a timer or Close.
+type bufferedHoldTimer struct {
+	timer   *time.Timer
+	release func()
+	// until is when the timer ends the hold.
+	until time.Time
 }
 
 type bufferedFill struct {
@@ -100,7 +116,36 @@ func NewBufferedBackend(tier OnlineTier, concurrency int) *BufferedBackend {
 		ctx:    ctx,
 		cancel: cancel,
 		fills:  map[string]*bufferedFill{},
+		holds:  map[string]*bufferedHoldTimer{},
 	}
+}
+
+// holdLocked keeps a hold on the copy at path for b.hold, or until Close.
+// A copy already held keeps its one hold, for b.hold from now, and release,
+// the new hold, is let go.  The caller holds b.mu.
+func (b *BufferedBackend) holdLocked(path string, release func()) {
+	if b.ctx.Err() != nil {
+		release()
+		return
+	}
+	if h := b.holds[path]; h != nil && h.timer.Stop() {
+		release()
+		h.until = time.Now().Add(b.hold)
+		h.timer.Reset(b.hold)
+		return
+	}
+	// A hold whose timer has fired already is ended by the timer's
+	// function, which waits for b.mu; this one takes its place.
+	h := &bufferedHoldTimer{release: release, until: time.Now().Add(b.hold)}
+	b.holds[path] = h
+	h.timer = time.AfterFunc(b.hold, func() {
+		b.mu.Lock()
+		if b.holds[path] == h {
+			delete(b.holds, path)
+		}
+		b.mu.Unlock()
+		h.release()
+	})
 }
 
 // Close stops every recall in progress, ends every hold, and waits for the
@@ -116,6 +161,13 @@ func (b *BufferedBackend) Close() {
 		}
 		delete(b.fills, p)
 	}
+	for p, h := range b.holds {
+		// A timer that has fired ends its hold itself.
+		if h.timer.Stop() {
+			h.release()
+		}
+		delete(b.holds, p)
+	}
 }
 
 // Capabilities reports that a recall can be stopped, and that a release
@@ -124,9 +176,28 @@ func (b *BufferedBackend) Capabilities() Capabilities {
 	return Capabilities{Cancel: true, ReleaseFreesSpace: true}
 }
 
-// Stat asks the tier.
+// Stat asks the tier, and holds nothing.
 func (b *BufferedBackend) Stat(ctx context.Context, path string) (ObjectInfo, error) {
-	return b.tier.Stat(ctx, path)
+	info, release, err := b.tier.Stat(ctx, path)
+	if release != nil {
+		release()
+	}
+	return info, err
+}
+
+// StatToStage asks the tier, and keeps an object it reports online so for
+// bufferedHold, so that the service can pin it: an object found online when
+// it is staged is never recalled, and nothing else would keep its copy from
+// eviction until its pins are recorded.  Asking again about an object
+// already held extends its one hold.
+func (b *BufferedBackend) StatToStage(ctx context.Context, path string) (ObjectInfo, error) {
+	info, release, err := b.tier.Stat(ctx, path)
+	if release != nil {
+		b.mu.Lock()
+		b.holdLocked(path, release)
+		b.mu.Unlock()
+	}
+	return info, err
 }
 
 // ValidateHints accepts any hints: the tier has no use for them, and they
@@ -206,7 +277,7 @@ func (b *BufferedBackend) RecallStatus(_ context.Context, ref string, paths []st
 			st.Progress = RecallOnline
 			if release := f.release; release != nil {
 				f.release = nil
-				time.AfterFunc(b.hold, release)
+				b.holdLocked(p, release)
 			}
 			delete(b.fills, p)
 		case errors.Is(f.err, fs.ErrNotExist):
