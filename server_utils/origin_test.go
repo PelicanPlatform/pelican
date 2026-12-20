@@ -1201,11 +1201,16 @@ Origin:
 		{"accepted on httpsv2 with the storage cache", withCache, "        MaxPinnedBytes: 100MB\n", false},
 		{"refused on httpsv2 without the storage cache", "", "        MaxPinnedBytes: 100MB\n", true},
 		{"refused on httpsv2 without a cache size", "  StorageCacheLocation: /tmp/pelican-test-cache\n", "        MaxPinnedBytes: 100MB\n", true},
+		{"refused on httpsv2 with a zero cache size", "  StorageCacheLocation: /tmp/pelican-test-cache\n  StorageCacheSize: 0\n", "        MaxPinnedBytes: 100MB\n", true},
+		{"refused on httpsv2 with an unparsable cache size", "  StorageCacheLocation: /tmp/pelican-test-cache\n  StorageCacheSize: lots\n", "        MaxPinnedBytes: 100MB\n", true},
 		{"refused on httpsv2 without MaxPinnedBytes", withCache, "        DefaultPinLifetime: 1h\n", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ResetTestState()
 			defer ResetTestState()
+			// With the defaults a running origin has, in which an unset
+			// Origin.StorageCacheSize reads as 0.
+			config.SetParameterDefaults(viper.GetViper(), false, false)
 			exports := setup(t, fmt.Sprintf(bufferedTemplate, tc.cache, tc.archive), tc.fail)
 			if !tc.fail {
 				require.Len(t, exports, 1)

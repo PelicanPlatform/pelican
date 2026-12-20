@@ -968,9 +968,12 @@ func validateArchive(e *OriginExport, storageType server_structs.OriginStorageTy
 	if ArchiveIsOriginBuffered(storageType) {
 		// The storage cache is the online tier, and it must have room for
 		// everything pinned.
-		if param.Origin_StorageCacheLocation.GetString() == "" || param.Origin_StorageCacheSize.GetString() == "" {
+		// The size's default, 0, sizes the cache to its filesystem, which
+		// cannot be checked against the pins.
+		size, err := utils.ParseBytes(param.Origin_StorageCacheSize.GetString())
+		if param.Origin_StorageCacheLocation.GetString() == "" || err != nil || size == 0 {
 			return errors.Wrapf(ErrInvalidOriginConfig,
-				"export %s has an Archive block, so its storage type %q needs the origin storage cache as its online tier; set Origin.StorageCacheLocation and Origin.StorageCacheSize",
+				"export %s has an Archive block, so its storage type %q needs the origin storage cache as its online tier; set Origin.StorageCacheLocation and a non-zero Origin.StorageCacheSize",
 				e.FederationPrefix, storageType)
 		}
 		if e.Archive.MaxPinnedBytes == 0 {

@@ -38,7 +38,10 @@ import (
 	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/database"
 	dbutils "github.com/pelicanplatform/pelican/database/utils"
+	"github.com/pelicanplatform/pelican/local_cache"
 	"github.com/pelicanplatform/pelican/origin_archive"
+	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
 )
 
@@ -388,4 +391,57 @@ func TestOnlineTierNeverDigestsTheSource(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, digests)
 	assert.Equal(t, 1, inner.asked, "an online tier never asks its source")
+}
+
+// TestBufferedExportRefusals checks what InitializeHandlers refuses of
+// origin-buffered exports, whatever the configuration check let through.
+func TestBufferedExportRefusals(t *testing.T) {
+	archiveExport := func(prefix string, maxPinned server_utils.ByteSize) server_utils.OriginExport {
+		return server_utils.OriginExport{
+			FederationPrefix: prefix,
+			StoragePrefix:    prefix,
+			Capabilities:     server_structs.Capabilities{PublicReads: true, Reads: true},
+			Archive:          &server_utils.OriginExportArchive{MaxPinnedBytes: maxPinned},
+		}
+	}
+	for _, tc := range []struct {
+		name, cacheSize string
+		noCache         bool
+		exports         []server_utils.OriginExport
+		want            string
+	}{
+		{name: "no storage cache", noCache: true, exports: []server_utils.OriginExport{archiveExport("/archive", 1<<20)},
+			want: "needs the origin storage cache"},
+		{name: "unsized storage cache", cacheSize: "0", exports: []server_utils.OriginExport{archiveExport("/archive", 1<<20)},
+			want: "needs a size"},
+		{name: "pins beyond the cache", cacheSize: "4MB", exports: []server_utils.OriginExport{
+			archiveExport("/archive", 3<<20), archiveExport("/archive2", 3<<20)},
+			want: "may pin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server_utils.ResetTestState()
+			ResetHandlers()
+			t.Cleanup(func() {
+				ResetHandlers()
+				server_utils.ResetTestState()
+			})
+			require.NoError(t, param.Origin_StorageType.Set(string(server_structs.OriginStorageHTTPSv2)))
+			require.NoError(t, param.Origin_HttpServiceUrl.Set("https://source.example"))
+			if !tc.noCache {
+				local_cache.InitIssuerKeyForTests(t)
+				require.NoError(t, param.Origin_StorageCacheLocation.Set(t.TempDir()))
+				require.NoError(t, param.Origin_StorageCacheSize.Set(tc.cacheSize))
+				require.NoError(t, param.Origin_StorageCacheMaxConcurrentFetches.Set(4))
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			egrp, _ := errgroup.WithContext(ctx)
+			t.Cleanup(func() {
+				cancel()
+				_ = egrp.Wait()
+			})
+			_, err := InitializeHandlers(ctx, egrp, tc.exports)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+		})
+	}
 }

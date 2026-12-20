@@ -1266,7 +1266,10 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 	// Pins in an online tier cannot be evicted, so the storage cache must be
 	// able to hold everything the exports may pin, with room to spare for
 	// the reads of everything else.
-	if storageCacheMgr != nil && storageCacheMgr.maxSize > 0 && bufferedPinnedBytes > storageCacheMgr.maxSize {
+	if len(onlineTiers) > 0 && storageCacheMgr.maxSize == 0 {
+		return fmt.Errorf("the archive exports keep their pinned copies in the storage cache, which needs a size (Origin.StorageCacheSize)")
+	}
+	if len(onlineTiers) > 0 && bufferedPinnedBytes > storageCacheMgr.maxSize {
 		return fmt.Errorf("the archive exports may pin %d bytes in all (Archive.MaxPinnedBytes), more than the %d bytes of Origin.StorageCacheSize that holds them",
 			bufferedPinnedBytes, storageCacheMgr.maxSize)
 	}
