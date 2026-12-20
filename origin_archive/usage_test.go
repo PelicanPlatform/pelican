@@ -398,6 +398,48 @@ func TestMetricsCountRecalls(t *testing.T) {
 	assert.Equal(t, 1.0, counter(notStageable)-before[notStageable])
 }
 
+// Objects that fail at once, when they are submitted, are counted as well as
+// those that fail later, each by why.
+func TestMetricsCountFailuresAtSubmission(t *testing.T) {
+	f := newEngineFixture(t, nil)
+	f.backend.put("/lost", 10, archive.Locality{Condition: archive.ConditionLost})
+	f.backend.put("/empty", 0, archive.LocalityEmpty)
+	f.backend.put("/broken", 10, archive.LocalityNearline)
+	f.backend.put("/later", 10, archive.LocalityOnline)
+	f.backend.set(func() {
+		f.backend.objects["/dir"] = ObjectInfo{IsDir: true}
+		f.backend.statErr["/broken"] = errors.New("checksum database corrupt")
+	})
+	alice := f.user(t, "alice")
+
+	// An object the archive says is temporarily unavailable is not failed at
+	// submission: it waits, and is counted only if it gives up.
+	reasons := []string{metrics.ArchiveFailureLost, metrics.ArchiveFailureNotStageable, metrics.ArchiveFailureError}
+	before := map[string]float64{}
+	for _, r := range reasons {
+		before[r] = counter(metrics.OriginArchiveRecallFailures.WithLabelValues("/tape", r))
+	}
+	delta := func(reason string) float64 {
+		return counter(metrics.OriginArchiveRecallFailures.WithLabelValues("/tape", reason)) - before[reason]
+	}
+
+	f.submit(t, alice, "/tape/lost", "/tape/empty", "/tape/dir", "/tape/missing",
+		"/tape/broken", "/elsewhere/x")
+	assert.Equal(t, 1.0, delta(metrics.ArchiveFailureLost))
+	assert.Equal(t, 3.0, delta(metrics.ArchiveFailureNotStageable), "empty, a directory and missing")
+	assert.Equal(t, 1.0, delta(metrics.ArchiveFailureError), "an error that is not about the object")
+
+	// An object that is checked again before it is staged, and whose lookup
+	// then fails so, is counted as an error too, not as one that cannot be
+	// staged.
+	s := f.submit(t, alice, "/tape/later")
+	f.backend.set(func() { f.backend.statErr["/later"] = errors.New("checksum database corrupt") })
+	f.settle(t)
+	assert.Equal(t, archive.StateFailed, f.states(t, s.ID)["/tape/later"])
+	assert.Equal(t, 2.0, delta(metrics.ArchiveFailureError))
+	assert.Equal(t, 3.0, delta(metrics.ArchiveFailureNotStageable))
+}
+
 func TestMetricsCountOnlyWhatIsCommitted(t *testing.T) {
 	f := newEngineFixture(t, nil)
 	ran := false

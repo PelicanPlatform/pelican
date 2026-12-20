@@ -514,12 +514,3 @@ func (e *Engine) withdrawMetrics() {
 		metrics.OriginArchivePinnedBytesLimit.DeleteLabelValues(p)
 	}
 }
-
-// failureReason classifies why an object could not be staged, for metrics,
-// from what cannotStage said.
-func failureReason(msg string) string {
-	if msg == msgLost {
-		return metrics.ArchiveFailureLost
-	}
-	return metrics.ArchiveFailureNotStageable
-}
