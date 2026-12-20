@@ -253,3 +253,23 @@ func TestLotsAPIUnderFederationPrefix(t *testing.T) {
 		assert.Equal(t, deletion, resv.DeletionTimeMs)
 	})
 }
+
+// A namespace's issuer may create lots in its namespace and read them by path:
+// the lot engine lets the owner of a new lot's parent create it, so the REST
+// API must accept the namespace lot's own owner, not only the owners above it.
+func TestNamespaceOwnerMayCreateAndReadUnderItsLot(t *testing.T) {
+	newPrefixedTestManager(t)
+
+	creators, err := creatorsOfChildren([]string{"ns-lot"})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"https://ns-issuer", "https://fed"}, creators)
+
+	readers, err := authorizedCallersForPath("/atlas/sub")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"https://ns-issuer", "https://fed"}, readers)
+
+	// Modifying the namespace lot itself still takes an owner of its parent.
+	modifiers, err := GetAuthorizedCallers("ns-lot")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"https://fed"}, *modifiers)
+}

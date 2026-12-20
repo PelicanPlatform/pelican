@@ -187,31 +187,63 @@ func resolveOwnerForPath(path string) (string, error) {
 }
 
 // authorizedCallersForPath returns the set of issuer URLs whose tokens may
-// authorize an operation against any lot that covers `path`. This is the
-// union of the path-derived parent lots' authorized callers, deduplicated.
+// authorize an operation against any lot that covers `path`: the owners of the
+// lots the path resolves to, and of their ancestors (see creatorsOfChildren).
 func authorizedCallersForPath(path string) ([]string, error) {
 	parents, err := resolveParentsForPath(path, core.TierLocal)
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[string]struct{})
-	out := make([]string, 0, len(parents))
-	for _, parent := range parents {
-		callers, err := GetAuthorizedCallers(parent)
-		if err != nil {
-			log.Debugf("authorizedCallersForPath: GetAuthorizedCallers(%s) failed: %v", parent, err)
-			continue
-		}
-		for _, c := range *callers {
-			if _, ok := seen[c]; ok {
-				continue
-			}
-			seen[c] = struct{}{}
-			out = append(out, c)
-		}
+	out, err := creatorsOfChildren(parents)
+	if err != nil {
+		return nil, errors.Wrapf(err, "error fetching authorized callers for path %s", path)
 	}
 	if len(out) == 0 {
 		return nil, errors.Errorf("no authorized callers found for path %s", path)
+	}
+	return out, nil
+}
+
+// creatorsOfChildren returns the issuers that may create a lot below parents:
+// each parent's own owner and the owners of its ancestors, which is the rule
+// the lot engine applies when the lot is created. (Modifying or deleting an
+// existing lot needs more -- an owner of one of *its* parents, see
+// GetAuthorizedCallers -- because a lot's own owner owns the data in it, not
+// the lot.) A namespace's issuer therefore creates lots in its namespace, and
+// below the tier's root, where every Pelican-made lot hangs, the federation's
+// issuer does.
+func creatorsOfChildren(parents []string) ([]string, error) {
+	m, err := requireManager()
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(issuer string) {
+		if _, ok := seen[issuer]; ok || issuer == "" {
+			return
+		}
+		seen[issuer] = struct{}{}
+		out = append(out, issuer)
+	}
+	for _, parent := range parents {
+		if parent == core.RootLotName || parent == core.TieredRootLotName {
+			// The root is owned by the federation's issuer; ask for the
+			// current one, so a renamed federation is not locked out until
+			// the root's record catches up.
+			issuer, err := getFederationIssuer()
+			if err != nil {
+				return nil, err
+			}
+			add(issuer)
+		}
+		owners, err := m.GetOwners(parent, true)
+		if err != nil {
+			return nil, errors.Wrapf(err, "error fetching the owners of parent lot %s", parent)
+		}
+		for _, o := range owners {
+			add(o)
+		}
 	}
 	return out, nil
 }
@@ -221,9 +253,9 @@ func authorizedCallersForPath(path string) ([]string, error) {
 // path-derived parent lookup and the namespace-issuer-URL lookup so that
 // CreateLot has a fully-formed record.
 //
-// Returns true iff the token is signed by an authorized caller of one of
-// the lot's parents (or, when the parent is "root", the federation issuer)
-// and contains the lot.create scope.
+// Returns true iff the token is signed by an owner of one of the lot's
+// parents or of their ancestors (see creatorsOfChildren) and contains the
+// lot.create scope.
 func VerifyNewLotToken(lot *Lot, strToken string) (bool, error) {
 	if lot == nil || len(lot.Paths) == 0 {
 		return false, errors.New("lot must include at least one path")
@@ -241,30 +273,9 @@ func VerifyNewLotToken(lot *Lot, strToken string) (bool, error) {
 	}
 	lot.Parents = parents
 
-	// Build the set of authorized callers. When the parent is the synthetic
-	// root, only the federation issuer signs; otherwise we union the
-	// authorized callers of each parent lot.
-	var authorizedCallers []string
-	if len(parents) == 1 && parents[0] == core.RootLotFor(tier) {
-		issuerUrl, err := getFederationIssuer()
-		if err != nil {
-			return false, err
-		}
-		authorizedCallers = []string{issuerUrl}
-	} else {
-		seen := make(map[string]struct{})
-		for _, parent := range parents {
-			callers, err := GetAuthorizedCallers(parent)
-			if err != nil {
-				return false, errors.Wrapf(err, "error fetching authorized callers for parent lot %s", parent)
-			}
-			for _, c := range *callers {
-				if _, ok := seen[c]; !ok {
-					seen[c] = struct{}{}
-					authorizedCallers = append(authorizedCallers, c)
-				}
-			}
-		}
+	authorizedCallers, err := creatorsOfChildren(parents)
+	if err != nil {
+		return false, err
 	}
 
 	signed, tok, err := verifyTokenSignedByAnyIssuer(strToken, authorizedCallers)

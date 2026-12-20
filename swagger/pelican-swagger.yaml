@@ -9296,6 +9296,10 @@ paths:
       tags: ["lots"]
       summary: Create a new lot reservation
       description: |
+        `Authentication Required`: an admin login, or a bearer token with the
+        `lot.create` scope from the owner of the lot the path currently falls in,
+        or of any lot above it. A namespace's issuer can therefore create lots in
+        its namespace.
         Creates a lot under the parent determined by its first path. Owner is
         derived from the auth context (namespace issuer for bearer tokens,
         federation issuer for admin cookies); Parents are derived from the path.
@@ -9321,6 +9325,10 @@ paths:
     get:
       tags: ["lots"]
       summary: List lot reservations covering a filesystem path
+      description: |
+        `Authentication Required`: an admin login, or a bearer token with the
+        `lot.read` scope from the owner of the lot the path falls in, or of any
+        lot above it.
       produces: [application/json]
       parameters:
         - in: query
