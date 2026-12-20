@@ -1,0 +1,45 @@
+---
+title: pelican server origin archive
+---
+
+## pelican-server origin archive
+
+Administer the origin's archival storage
+
+### Synopsis
+
+See every user's use of the origin's archival storage, and manage anyone's
+requests to stage objects.
+
+These commands need an administrator's token for the origin; pass one with
+--token, or run them on the origin's host, where one is made from its signing
+key.
+
+### Options
+
+```
+  -h, --help            help for archive
+  -s, --server string   Web URL of the Pelican origin (e.g. https://my-origin.com:8447)
+  -t, --token string    Path to the admin token file
+```
+
+### Options inherited from parent commands
+
+```
+      --config string       config file (default is $HOME/.config/pelican/pelican.yaml)
+  -d, --debug               Enable debug log messages
+  -f, --federation string   Pelican federation to utilize
+      --json                output results in JSON format
+  -L, --log string          Specified log output file
+      --version             Print the version and exit
+```
+
+### SEE ALSO
+
+* [pelican-server origin](/commands-reference/pelican-server/origin/)	 - Operate a Pelican origin service
+* [pelican-server origin archive cancel](/commands-reference/pelican-server/origin/archive/cancel/)	 - Stop staging a request's objects: those named, or all of them
+* [pelican-server origin archive delete](/commands-reference/pelican-server/origin/archive/delete/)	 - Cancel a request, release its objects and forget it
+* [pelican-server origin archive release](/commands-reference/pelican-server/origin/archive/release/)	 - Unpin a request's objects, those named or all of them, cancelling those not yet staged
+* [pelican-server origin archive requests](/commands-reference/pelican-server/origin/archive/requests/)	 - List requests to stage objects, newest first
+* [pelican-server origin archive status](/commands-reference/pelican-server/origin/archive/status/)	 - Show a request to stage objects
+* [pelican-server origin archive usage](/commands-reference/pelican-server/origin/archive/usage/)	 - Show every user's use of each export with archival storage

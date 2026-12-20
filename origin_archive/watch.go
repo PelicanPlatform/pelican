@@ -29,6 +29,7 @@ import (
 
 	"github.com/pelicanplatform/pelican/archive"
 	dbutils "github.com/pelicanplatform/pelican/database/utils"
+	"github.com/pelicanplatform/pelican/metrics"
 )
 
 // update changes the database in one transaction, with the engine's lock held.
@@ -41,17 +42,29 @@ import (
 func (e *Engine) update(now time.Time, fn func(tx *gorm.DB, touched map[string]bool) error) error {
 	touched := map[string]bool{}
 	e.mu.Lock()
+	e.afterCommit = nil
 	err := dbutils.WriteTx(e.db, func(tx *gorm.DB) error {
 		if err := fn(tx, touched); err != nil {
 			return err
 		}
 		return completeRequests(tx, keys(touched), now)
 	})
+	committed := e.afterCommit
+	e.afterCommit = nil
 	e.mu.Unlock()
 	if err == nil {
+		for _, f := range committed {
+			f()
+		}
 		e.watchers.notify(touched)
 	}
 	return err
+}
+
+// onCommit has update do f once the change it is making is committed, and
+// not at all if it is not.  It is called only from within update.
+func (e *Engine) onCommit(f func()) {
+	e.afterCommit = append(e.afterCommit, f)
 }
 
 // Bounds on the event streams open at once, each of which
@@ -145,8 +158,9 @@ func (w *watchers) progressKey(id string, since int64) (string, bool) {
 //
 // If the request, its owner or the origin already has as many watchers as it
 // may, Watch returns a *RequestError, of 429 or for the origin 503, and
-// nothing to end.
-func (e *Engine) Watch(id, owner string) (changed <-chan struct{}, stop func(), err error) {
+// nothing to end.  kind says what is watching, for metrics: an event stream
+// or a waiting read.
+func (e *Engine) Watch(id, owner, kind string) (changed <-chan struct{}, stop func(), err error) {
 	w := &e.watchers
 	ch := make(chan struct{}, 1)
 	w.mu.Lock()
@@ -156,14 +170,18 @@ func (e *Engine) Watch(id, owner string) (changed <-chan struct{}, stop func(), 
 		w.byUser = map[string]int{}
 	}
 	rw := w.byReq[id]
+	reject := func() { metrics.OriginArchiveRejections.WithLabelValues(metrics.ArchiveRejectWatchers).Inc() }
 	switch {
 	case w.total >= w.limits.total:
+		reject()
 		return nil, nil, &RequestError{Status: http.StatusServiceUnavailable, Title: "Too many watchers",
 			Detail: "The origin has as many event streams open as it may; poll the request's status instead."}
 	case owner != "" && w.byUser[owner] >= w.limits.perUser:
+		reject()
 		return nil, nil, &RequestError{Status: http.StatusTooManyRequests, Title: "Too many watchers",
 			Detail: "The requests of this request's owner have as many event streams open as they may; poll the request's status instead."}
 	case rw != nil && len(rw.chans) >= w.limits.perRequest:
+		reject()
 		return nil, nil, &RequestError{Status: http.StatusTooManyRequests, Title: "Too many watchers",
 			Detail: "This request has as many event streams as it may; poll its status instead."}
 	}
@@ -178,20 +196,26 @@ func (e *Engine) Watch(id, owner string) (changed <-chan struct{}, stop func(), 
 		w.byReq[id] = rw
 	}
 	rw.chans[ch] = struct{}{}
+	gauge := metrics.OriginArchiveWatchers.WithLabelValues(kind)
+	gauge.Inc()
+	var once sync.Once
 	return ch, func() {
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		delete(rw.chans, ch)
-		if len(rw.chans) == 0 {
-			delete(w.byReq, id)
-		}
-		w.total--
-		if owner == "" {
-			return
-		}
-		if w.byUser[owner]--; w.byUser[owner] == 0 {
-			delete(w.byUser, owner)
-		}
+		once.Do(func() {
+			gauge.Dec()
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			delete(rw.chans, ch)
+			if len(rw.chans) == 0 {
+				delete(w.byReq, id)
+			}
+			w.total--
+			if owner == "" {
+				return
+			}
+			if w.byUser[owner]--; w.byUser[owner] == 0 {
+				delete(w.byUser, owner)
+			}
+		})
 	}, nil
 }
 

@@ -71,6 +71,7 @@ type recallFixture struct {
 	fake *fakeGlacier
 	srv  *httptest.Server
 	db   *gorm.DB
+	svc  *origin_archive.Service
 }
 
 // newRecallFixture runs an origin with one archive export, /archive, whose
@@ -103,7 +104,7 @@ func newRecallFixture(t *testing.T, http2 bool, cfg server_utils.OriginExportArc
 	engine := gin.New()
 	handler := &webdav.Handler{FileSystem: be.FileSystem(), LockSystem: webdav.NewMemLS(), Prefix: "/archive"}
 	engine.Group("/archive", httpMetricsMiddleware(), withArchiveService(svc)).Any("/*path", exportRequestHandler(be, handler, "/archive", "/archive"))
-	f := &recallFixture{fake: fake, db: db, srv: httptest.NewUnstartedServer(engine)}
+	f := &recallFixture{fake: fake, db: db, svc: svc, srv: httptest.NewUnstartedServer(engine)}
 	f.srv.EnableHTTP2 = http2
 	f.srv.StartTLS()
 	t.Cleanup(f.srv.Close)

@@ -3868,15 +3868,9 @@ func GetMemberGroups(db *gorm.DB, userId string) ([]Group, error) {
 	return groups, nil
 }
 
-// UserCard is a small, non-sensitive summary of a user — just enough to
-// render "Display Name (username)" without leaking the full User record.
-// Used when the requester needs to see who owns / created / administers a
-// group without being granted general user-listing privileges.
-type UserCard struct {
-	ID          string `json:"id"`
-	Username    string `json:"username"`
-	DisplayName string `json:"displayName"`
-}
+// UserCard is server_structs.UserCard, which lives there so that packages the
+// client links, which must not depend on this one, can name users too.
+type UserCard = server_structs.UserCard
 
 // GroupCard is the analogous summary for a group (e.g. when a group itself
 // is the administrator of another group).

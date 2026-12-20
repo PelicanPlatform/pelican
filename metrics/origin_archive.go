@@ -19,7 +19,13 @@
 // Metrics for an origin's archival storage; see docs/archival-storage-design.md
 // §9.4.
 //
-// No metric is labelled by user or path: an origin may serve many of either.
+// The gauges that describe stored state (files, recalls, pins) are republished
+// from the database by the archive engine's own loop, so they are right soon
+// after a restart and a scrape never runs a query.  Counters are added to once
+// the change they count is committed.
+//
+// No metric is labelled by user or path: an origin may serve many of either,
+// and per-user usage is in the administrative API instead.
 
 package metrics
 
@@ -28,9 +34,104 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
+// Label values for the `reason` label of OriginArchiveRecallFailures.
+const (
+	// The archive refused the recall.
+	ArchiveFailureRefused = "refused"
+	// The archive tried and reported failure.
+	ArchiveFailureFailed = "failed"
+	// The archive stopped recalling the object too often.
+	ArchiveFailureStopped = "stopped"
+	// The archive did not answer for too long.
+	ArchiveFailureUnavailable = "unavailable"
+	// No recoverable copy of the object exists.
+	ArchiveFailureLost = "lost"
+	// The object cannot be staged: it is missing, empty or a directory.
+	ArchiveFailureNotStageable = "not_stageable"
+)
+
+// Label values for the `reason` label of OriginArchiveRejections.
+const (
+	// A request can never fit a pin quota (507), or a file of one no longer
+	// fits a lowered quota.
+	ArchiveRejectQuota = "quota"
+	// A user has too many files waiting (429).
+	ArchiveRejectWaiting = "waiting"
+	// A request has as many event streams and waiting reads as it may.
+	ArchiveRejectWatchers = "watchers"
+)
+
+// Label values for the `source` label of OriginArchiveFilesSubmitted and the
+// `kind` label of OriginArchiveWatchers.
+const (
+	ArchiveSourceAPI  = "api"
+	ArchiveSourceRead = "read"
+
+	ArchiveWatcherEvents = "events"
+	ArchiveWatcherReads  = "reads"
+)
+
 var (
 	OriginArchiveNearlineRefusals = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "pelican_origin_archive_nearline_refusals_total",
 		Help: "GETs the origin answered 409 because the object's data is nearline, by export, including those that asked for a recall and were told to come back.",
 	}, []string{"export"})
+
+	OriginArchiveFiles = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "pelican_origin_archive_files",
+		Help: "Files of stage requests, by export and state (SUBMITTED, STARTED, COMPLETED, CANCELLED, FAILED). Deleted requests are not counted.",
+	}, []string{"export", "state"})
+
+	OriginArchiveRecalls = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "pelican_origin_archive_recalls",
+		Help: "Objects the origin is bringing online, by export and state: checking (looking up whether it is already online), queued (waiting for its batch), submitting, or submitted (the archive has it).",
+	}, []string{"export", "state"})
+
+	OriginArchivePinnedBytes = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "pelican_origin_archive_pinned_bytes",
+		Help: "Bytes counted against the export's pin quota: objects pinned or being recalled, counted once for each user that asked for them.",
+	}, []string{"export"})
+
+	OriginArchivePinnedObjects = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "pelican_origin_archive_pinned_objects",
+		Help: "Objects counted against the export's pin quotas, counted once for each user that asked for them.",
+	}, []string{"export"})
+
+	OriginArchivePinnedBytesLimit = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "pelican_origin_archive_pinned_bytes_limit",
+		Help: "The export's MaxPinnedBytes; absent when the export has no such limit.",
+	}, []string{"export"})
+
+	OriginArchiveFilesSubmitted = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "pelican_origin_archive_files_submitted_total",
+		Help: "Files submitted for staging, by export and source: api (a Tape REST stage request) or read (a read with X-Pelican-Recall).",
+	}, []string{"export", "source"})
+
+	OriginArchiveRecallsCompleted = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "pelican_origin_archive_recalls_completed_total",
+		Help: "Recalls the archive finished, bringing an object online.",
+	}, []string{"export"})
+
+	OriginArchiveRecallSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "pelican_origin_archive_recall_duration_seconds",
+		Help: "Time from the archive accepting a recall to the object being online.",
+		// One minute to four days: the span of disk caches, tape and the
+		// slowest cloud archive tiers.
+		Buckets: []float64{60, 300, 900, 1800, 3600, 2 * 3600, 4 * 3600, 8 * 3600, 12 * 3600, 24 * 3600, 48 * 3600, 96 * 3600},
+	}, []string{"export"})
+
+	OriginArchiveRecallFailures = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "pelican_origin_archive_recall_failures_total",
+		Help: "Objects that could not be brought online, by export and reason: refused, failed, stopped, unavailable, lost or not_stageable.",
+	}, []string{"export", "reason"})
+
+	OriginArchiveRejections = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "pelican_origin_archive_rejections_total",
+		Help: "Requests and files refused by a limit: quota (a pin quota), waiting (too many files waiting for one user), or watchers (too many event streams and waiting reads on one request).",
+	}, []string{"reason"})
+
+	OriginArchiveWatchers = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "pelican_origin_archive_watchers",
+		Help: "Open event streams (events) and reads waiting for a recall (reads).",
+	}, []string{"kind"})
 )
