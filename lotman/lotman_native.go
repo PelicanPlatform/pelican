@@ -850,8 +850,12 @@ func initLots(nsAds []server_structs.NamespaceAd) ([]Lot, error) {
 	}
 
 	// policyLotMap will hold the lots defined in the configuration file (if any) provided by the cache admin
+	// Operators write the bare namespace paths; store them in the same space
+	// as every other lot path (federation-qualified on V2), or they never
+	// match an object.
+	policyLots := qualifyLotsPaths(policy.Lots)
 	policyLotMap := make(map[string]Lot)
-	for _, lot := range policy.Lots {
+	for _, lot := range policyLots {
 		policyLotMap[lot.LotName] = lot
 	}
 
@@ -924,7 +928,7 @@ func initLots(nsAds []server_structs.NamespaceAd) ([]Lot, error) {
 		// A namespace that a configured tiered lot already covers is left to
 		// that lot: the operator has said how the targets are shared there.
 		if targetSizes, ok := tieredTierSizes(); ok {
-			tieredAds := filterAdsAlreadyScheduled(adsNotCoveredBy(nsAds, policy.Lots, core.TierTiered), core.TierTiered)
+			tieredAds := filterAdsAlreadyScheduled(adsNotCoveredBy(nsAds, policyLots, core.TierTiered), core.TierTiered)
 			for name, lot := range configLotsFromFedPrefixesNested(tieredAds, federationIssuer, tieredRootDedicatedGB(targetSizes), core.TierTiered) {
 				lotMap[name] = lot
 			}
@@ -2015,13 +2019,14 @@ func RemoveLot(lotName string, assignLTBRParentsToOrphans, assignLTBRParentsToNo
 // *bare* namespace path ("/atlas").
 //
 // qualifyLotPath and unqualifyLotPath are that boundary. Apply qualifyLotPath to
-// anything on its way into the lot store, and unqualifyLotPath to any path on
-// its way back out to a caller. Both are no-ops when no prefix is configured,
-// which is the V1 (XRootD) case.
+// anything on its way into the lot store or into a lookup against it, and
+// unqualifyLotPath to any path on its way back out to a caller. Both are no-ops
+// when no prefix is configured, which is the V1 (XRootD) case.
 //
-// Ordering matters where authorization is involved: authorization resolves the
-// path against the Director, which knows only bare paths, so it must run before
-// qualification.
+// The one consumer of the bare path is the Director lookup that finds a new
+// lot's owner (resolveOwnerForPath): the Director knows only bare paths.
+// Resolving the path against stored lots (resolveParentsForPath, and so
+// authorization) needs the qualified one.
 
 // qualifyLotPath maps an operator-facing namespace path into the stored space.
 func qualifyLotPath(p string) string {
@@ -2036,6 +2041,25 @@ func qualifyLotPath(p string) string {
 		p = "/" + p
 	}
 	return normaliseLotPath(prefix + p)
+}
+
+// qualifyLotsPaths returns copies of lots with every path qualified.
+func qualifyLotsPaths(lots []Lot) []Lot {
+	out := make([]Lot, len(lots))
+	for i, lot := range lots {
+		if lot.Paths == nil {
+			out[i] = lot
+			continue
+		}
+		paths := make([]LotPath, len(lot.Paths))
+		for j, p := range lot.Paths {
+			p.Path = qualifyLotPath(p.Path)
+			paths[j] = p
+		}
+		lot.Paths = paths
+		out[i] = lot
+	}
+	return out
 }
 
 // unqualifyLotPath maps a stored path back to the operator-facing space.

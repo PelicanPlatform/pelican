@@ -246,10 +246,10 @@ func TestLotCLI_V2_CRUDAndAccounting(t *testing.T) {
 		return so
 	}
 
-	// --- CRUD on a caller-created lot. Use an opportunistic-only quota: the
-	// root lot's opportunistic axis is unbounded, so creating/updating an
-	// opportunistic child is always within the hierarchy (the dedicated axis can
-	// already be fully subscribed by the namespace lot). ---
+	// --- CRUD on a caller-created lot, which lands under the /test namespace
+	// lot. Use an opportunistic-only quota: the namespace lot's opportunistic
+	// axis is unbounded, so creating/updating an opportunistic child is always
+	// within the hierarchy, whatever its dedicated axis holds. ---
 	const crudLot = "cli-crud-lot"
 	runLotOK("lot create", "create", "--name", crudLot, "--path", "/test/cli-crud", "--recursive",
 		"--dedicated-gb", "0", "--opportunistic-gb", "1", "--max-objects", "-1")

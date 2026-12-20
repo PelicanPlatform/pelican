@@ -318,6 +318,11 @@ func createLot(ctx *gin.Context) {
 		abortWithErr(ctx, http.StatusBadRequest, "lot creation with more than one path is not yet supported", nil)
 		return
 	}
+	var expirationDefaulted, deletionDefaulted bool
+	if mpa := req.ManagementPolicyAttrs; mpa != nil {
+		expirationDefaulted = mpa.ExpirationTimeMs == nil || *mpa.ExpirationTimeMs == 0
+		deletionDefaulted = mpa.DeletionTimeMs == nil || *mpa.DeletionTimeMs == 0
+	}
 	if err := applyCreateLotDefaults(&req, time.Now()); err != nil {
 		abortWithErr(ctx, http.StatusBadRequest, "invalid managementPolicyAttrs", err)
 		return
@@ -341,10 +346,15 @@ func createLot(ctx *gin.Context) {
 		MPA:                mpaInputToInternal(req.ManagementPolicyAttrs),
 		ParentAttributions: parentAttributionsInputToInternal(req.ParentAttributions),
 	}
-	// Authorization resolves the path against the Director, which knows only
-	// bare namespace paths, so it must see the request as submitted.
+	// Authorization looks the lot's owner up at the Director, which knows only
+	// bare namespace paths, so it must see the request as submitted; it
+	// qualifies the path itself where it resolves it against stored lots.
 	res, ok := requireAuthForCreate(ctx, &lot)
 	if !ok {
+		return
+	}
+	if err := fitDefaultedWindowToParents(&lot, expirationDefaulted, deletionDefaulted); err != nil {
+		abortWithErr(ctx, http.StatusInternalServerError, "failed to resolve the parent lots' lifetimes", err)
 		return
 	}
 	// Now move the path into the stored (federation-qualified) space, so the
@@ -808,7 +818,7 @@ func getAvailableCapacity(ctx *gin.Context) {
 	}
 	from, to := normalizeWindow(q.FromMs, q.ToMs)
 	// Resolve path -> owning lot, then ask for its children's headroom.
-	lots, err := GetLotsForPath(q.Path, false, from, to, false)
+	lots, err := GetLotsForPath(qualifyLotPath(q.Path), false, from, to, false)
 	if err != nil {
 		abortWithErr(ctx, http.StatusInternalServerError, "failed to resolve path to owning lot", err)
 		return

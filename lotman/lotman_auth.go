@@ -122,8 +122,11 @@ func verifyTokenSignedByAnyIssuer(strToken string, candidateIssuers []string) (b
 // budgets. The returned slice always has at least one entry. (Note:
 // capacity endpoints query "default" directly when appropriate, rather
 // than going through this resolver — see getAvailableCapacity.)
+//
+// path is the operator-facing (bare) path; it is qualified here, because the
+// lots it is resolved against are stored qualified.
 func resolveParentsForPath(path string, tier core.Tier) ([]string, error) {
-	goLots, err := getLotsFromDirInTier(path, tier, false, time.Now().UnixMilli())
+	goLots, err := getLotsFromDirInTier(qualifyLotPath(path), tier, false, time.Now().UnixMilli())
 	if err != nil {
 		return nil, errors.Wrapf(err, "error resolving parent lots for path %s", path)
 	}

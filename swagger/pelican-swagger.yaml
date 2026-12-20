@@ -2716,11 +2716,17 @@ definitions:
       expirationTimeMs:
         type: integer
         format: int64
-        description: Expiration time in milliseconds since the Unix epoch.
+        description: |
+          Expiration time in milliseconds since the Unix epoch.
+          When omitted on creation, it is Lotman.DefaultLotExpirationLifetime from now,
+          or the parent lot's expiration time if that is sooner.
       deletionTimeMs:
         type: integer
         format: int64
-        description: Deletion time in milliseconds since the Unix epoch.
+        description: |
+          Deletion time in milliseconds since the Unix epoch.
+          When omitted on creation, it is Lotman.DefaultLotDeletionLifetime from now,
+          or the parent lot's deletion time if that is sooner.
   ParentAttributionInput:
     type: object
     description: How much of a parent lot's MPA budget this lot consumes.

@@ -19,10 +19,18 @@
 package lotman
 
 import (
+	"encoding/json"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/pelicanplatform/pelican/lotman/core"
+	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/server_utils"
+	"github.com/pelicanplatform/pelican/test_utils"
 )
 
 // withFederationPrefix installs a federation prefix for the duration of a test,
@@ -113,4 +121,135 @@ func TestNormaliseLotPathCleans(t *testing.T) {
 			t.Errorf("normaliseLotPath(%q) = %q, want %q", in, got, want)
 		}
 	}
+}
+
+// newPrefixedTestManager installs a strict-hierarchy manager holding root,
+// default and a namespace lot "ns-lot" on the qualified /atlas, under the
+// federation prefix /fed.example:8443.
+func newPrefixedTestManager(t *testing.T) {
+	t.Helper()
+	withFederationPrefix(t, "/fed.example:8443")
+	m, err := core.New(newAdapterTestDB(t), core.Options{StrictHierarchy: true, Logger: coreLogger{}})
+	require.NoError(t, err)
+	require.NoError(t, m.Migrate())
+	setManager(m)
+	t.Cleanup(func() { setManager(nil) })
+
+	big := int64(1e12)
+	require.NoError(t, m.AddLot(core.LotSpec{LotName: "root", Owner: "https://fed", Parents: []string{"root"},
+		Paths: []core.PathSpec{{Path: "/"}}, MPA: core.MPA{DedicatedBytes: big, OpportunisticBytes: -1, MaxNumObjects: -1}}, ""))
+	require.NoError(t, m.AddLot(core.LotSpec{LotName: "default", Owner: "https://fed", Parents: []string{"default"},
+		MPA: core.MPA{MaxNumObjects: -1}}, ""))
+	require.NoError(t, m.AddLot(core.LotSpec{LotName: "ns-lot", Owner: "https://ns-issuer", Parents: []string{"root"},
+		Paths: []core.PathSpec{{Path: qualifyLotPath("/atlas"), Recursive: true}},
+		MPA:   core.MPA{DedicatedBytes: big / 2, MaxNumObjects: -1}}, ""))
+}
+
+// The REST API hands resolveParentsForPath the bare request path; it must
+// resolve it against the qualified store, or every new lot on a V2 cache is
+// parented (and authorized) as if no namespace lot existed.
+func TestResolveParentsForBarePathUnderPrefix(t *testing.T) {
+	newPrefixedTestManager(t)
+
+	parents, err := resolveParentsForPath("/atlas/sub", core.TierLocal)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ns-lot"}, parents)
+}
+
+// Lots from Lotman.PolicyDefinitions are written with bare paths; on V2 they
+// must land in the qualified space so they own their namespace's objects.
+func TestPolicyLotsQualifiedUnderPrefix(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	disc := getMockDiscoveryHost()
+	defer disc.Close()
+	require.NoError(t, param.Federation_DiscoveryUrl.Set(disc.URL))
+	withFederationPrefix(t, "/fed.example:8443")
+
+	success, cleanup := setupLotmanFromConf(t, true, "PolicyLotsQualified", disc.URL, nil)
+	defer cleanup()
+	require.True(t, success)
+
+	owners, err := GetLotsFromDir(qualifyLotPath("/test-1"), false, 5000)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"test-1"}, owners, "the configured lot must own its namespace")
+	owners, err = GetLotsFromDir(qualifyLotPath("/test-1/test-2/obj"), false, 5000)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"test-2"}, owners)
+
+	lot, err := GetLot("test-1", false)
+	require.NoError(t, err)
+	require.Len(t, lot.Paths, 1)
+	assert.Equal(t, "/fed.example:8443/test-1", lot.Paths[0].Path)
+}
+
+// The lots REST API speaks bare paths while a V2 cache stores qualified ones:
+// path lookups through the API must still find the namespace's lot.
+func TestLotsAPIUnderFederationPrefix(t *testing.T) {
+	withFederationPrefix(t, "/fed.example:8443")
+	eng, cookie, teardown := setupLotsAPI(t)
+	defer teardown()
+
+	// One window for every lot, so a child never outlives its parent.
+	creation := time.Now().UnixMilli()
+	expiration := creation + time.Hour.Milliseconds()
+	deletion := expiration + time.Hour.Milliseconds()
+	create := func(name, path string, dedGB float64) Reservation {
+		rec := doRequest(t, eng, http.MethodPost, "/api/v1.0/lots", cookie, CreateLotRequest{
+			LotName: name,
+			Paths:   []LotPathInput{{Path: path, Recursive: true}},
+			ManagementPolicyAttrs: &MPAInput{
+				DedicatedGB:      &dedGB,
+				CreationTimeMs:   &creation,
+				ExpirationTimeMs: &expiration,
+				DeletionTimeMs:   &deletion,
+			},
+		})
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+		var resv Reservation
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resv))
+		return resv
+	}
+	ns := create("ns-lot", "/atlas", 10)
+	require.Len(t, ns.Paths, 1)
+	assert.Equal(t, "/atlas", ns.Paths[0].Path, "the API must return the path as submitted")
+	owners, err := GetLotsFromDir(qualifyLotPath("/atlas/obj"), false, 0)
+	require.NoError(t, err)
+	require.Equal(t, []string{"ns-lot"}, owners)
+
+	t.Run("capacity", func(t *testing.T) {
+		now := time.Now().UnixMilli()
+		c, err := GetAvailableCapacity("ns-lot", now, now+1)
+		require.NoError(t, err)
+		want := projectAvailableCapacity(c)
+		require.NotZero(t, want.AvailableDedicatedGB)
+
+		rec := doRequest(t, eng, http.MethodGet, "/api/v1.0/lots/by-path/capacity?path=/atlas/f", nil, nil)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var got AvailableCapacityResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&got))
+		assert.Equal(t, want.AvailableDedicatedGB, got.AvailableDedicatedGB, "capacity must answer for the namespace lot")
+	})
+
+	t.Run("create-parented-under-namespace-lot", func(t *testing.T) {
+		sub := create("ns-sub", "/atlas/sub", 1)
+		assert.Equal(t, []string{"ns-lot"}, sub.Parents)
+	})
+
+	// With the lifetime left to the defaults, the new lot is cut to fit the
+	// namespace lot it lands under, which was created earlier.
+	t.Run("default-lifetime-fits-parent", func(t *testing.T) {
+		ded := 1.0
+		rec := doRequest(t, eng, http.MethodPost, "/api/v1.0/lots", cookie, CreateLotRequest{
+			LotName:               "ns-defaults",
+			Paths:                 []LotPathInput{{Path: "/atlas/defaults", Recursive: true}},
+			ManagementPolicyAttrs: &MPAInput{DedicatedGB: &ded},
+		})
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+		var resv Reservation
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resv))
+		assert.Equal(t, []string{"ns-lot"}, resv.Parents)
+		assert.Equal(t, expiration, resv.ExpirationTimeMs)
+		assert.Equal(t, deletion, resv.DeletionTimeMs)
+	})
 }
