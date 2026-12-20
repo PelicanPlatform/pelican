@@ -2651,6 +2651,9 @@ func (cdb *CacheDB) RelocateObject(instanceHash InstanceHash, newStorageID Stora
 // write conflicts (they read before writing, so they can race an LRU update).
 const tierPromoteRetries = 5
 
+// deleteObjectRetries bounds DeleteObject's retries on write conflicts.
+const deleteObjectRetries = 5
+
 // updateWithRetry runs fn in a read-write transaction, retrying a bounded
 // number of times on write conflicts.
 func (cdb *CacheDB) updateWithRetry(retries int, fn func(txn *badger.Txn) error) error {
@@ -3099,12 +3102,17 @@ func deleteObjectWithMetaInTxn(txn *badger.Txn, salt []byte, instanceHash Instan
 // Also cleans up ETag table, purge-first marker, and adjusts usage
 // counters.  Usage is decremented via AddUsage after the transaction
 // commits so that the write cannot conflict.
+//
+// The transaction reads the object's record before deleting it, so it
+// conflicts with a concurrent write to the record -- a read stamping the
+// object's access time, for one -- and is retried: the retry deletes
+// whatever the record says then.
 func (cdb *CacheDB) DeleteObject(instanceHash InstanceHash) error {
 	if err := cdb.checkWritable(); err != nil {
 		return err
 	}
 	var meta *CacheMetadata
-	err := cdb.db.Update(func(txn *badger.Txn) error {
+	err := cdb.updateWithRetry(deleteObjectRetries, func(txn *badger.Txn) error {
 		var txnErr error
 		meta, txnErr = deleteObjectInTxn(txn, cdb.Salt(), instanceHash)
 		return txnErr
