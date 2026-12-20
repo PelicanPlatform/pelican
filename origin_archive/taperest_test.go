@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -510,4 +511,33 @@ func TestTapeRESTBackendHints(t *testing.T) {
 	f := newTapeFixture(t, nil)
 	require.NoError(t, f.backend.ValidateHints(map[string]string{"family": "raw"}))
 	assert.ErrorIs(t, f.backend.ValidateHints(map[string]string{HintRestoreTier: "Bulk"}), ErrInvalidHint)
+}
+
+// An upstream that writes paths in a form of its own in a request's status,
+// and lists its files in an order of its own, is understood, for polling and
+// for events alike.
+func TestTapeRESTBackendRewrittenStatusPaths(t *testing.T) {
+	for _, events := range []bool{false, true} {
+		t.Run(fmt.Sprintf("events=%v", events), func(t *testing.T) {
+			f := newTapeFixture(t, nil)
+			f.fake.Events = events
+			f.fake.PathForm = func(p string) string { return "/root" + p }
+			ctx := context.Background()
+			f.put("/a", 10, archive.LocalityNearline)
+			f.put("/b", 10, archive.LocalityNearline)
+			ref, _, err := f.backend.SubmitRecalls(ctx, []RecallSpec{{Path: "/a", PinLifetimeSeconds: 60}, {Path: "/b", PinLifetimeSeconds: 60}})
+			require.NoError(t, err)
+			f.fake.Finish(upstreamPrefix + "/b")
+			var st []RecallStatus
+			require.Eventually(t, func() bool {
+				st, err = f.backend.RecallStatus(ctx, ref, []string{"/a", "/b"})
+				return err == nil && (st[1].Progress == RecallOnline || st[0].Progress != RecallInProgress)
+			}, 10*time.Second, 5*time.Millisecond)
+			assert.Equal(t, RecallInProgress, st[0].Progress, "a waiting recall is not stopped")
+			assert.Equal(t, RecallOnline, st[1].Progress)
+
+			require.NoError(t, f.backend.CancelRecalls(ctx, ref, []string{"/a"}))
+			assert.Equal(t, archive.StateCancelled, f.fake.Requests()[0].Files[0].State)
+		})
+	}
 }
