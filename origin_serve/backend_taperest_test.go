@@ -61,7 +61,9 @@ type fakeTapeSite struct {
 	srv     *httptest.Server
 	mu      sync.Mutex
 	objects map[string]string // by path below /data
-	// nearlineGets counts reads of objects that were not online.
+	// dataGets counts reads of objects' data; nearlineGets, those of
+	// objects that were not online.
+	dataGets     int
 	nearlineGets int
 	// foreignTokens counts requests that carried any credential but the
 	// origin's own.
@@ -100,6 +102,9 @@ func newFakeTapeSite(t *testing.T) *fakeTapeSite {
 		if r.Method == http.MethodHead {
 			return
 		}
+		s.mu.Lock()
+		s.dataGets++
+		s.mu.Unlock()
 		if !s.tape.Locality(tapeNamespace + name).Online {
 			s.mu.Lock()
 			s.nearlineGets++
@@ -118,6 +123,12 @@ func (s *fakeTapeSite) put(name, body string, loc archive.Locality) {
 	s.objects[name] = body
 	s.mu.Unlock()
 	s.tape.Put(tapeNamespace+name, loc)
+}
+
+func (s *fakeTapeSite) gets() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dataGets
 }
 
 func (s *fakeTapeSite) counts() (nearlineGets, foreignTokens int) {
@@ -251,6 +262,29 @@ func TestTapeRESTExportReads(t *testing.T) {
 	nearlineGets, foreign := f.site.counts()
 	assert.Zero(t, nearlineGets, "the origin read a nearline object from the tape site")
 	assert.Zero(t, foreign, "a client's token reached the tape site")
+}
+
+// Neither HEAD nor PROPFIND reads an object's data from the tape site, even
+// of an object online there whose name gives no content type, which
+// http.ServeContent would otherwise read to guess one.
+func TestTapeRESTMetadataNeverReads(t *testing.T) {
+	f := newTapeOriginFixture(t)
+	f.site.put("/run42", "warm data", archive.LocalityOnlineNearline)
+	f.site.put("/run43.root", "warm data", archive.LocalityOnlineNearline)
+	for _, name := range []string{"/archive/run42", "/archive/run43.root"} {
+		head := serveArchiveRequest(f.engine, http.MethodHead, name, nil, nil)
+		require.Equal(t, http.StatusOK, head.Code, name)
+		assert.Equal(t, "online, nearline", head.Header().Get(archive.LocalityHeader), name)
+		assert.Equal(t, "9", head.Header().Get("Content-Length"), name)
+		assert.NotEmpty(t, head.Header().Get("Content-Type"), name)
+		assert.Equal(t, "online, nearline", propfindLocality(t, f.engine, name), name)
+	}
+	assert.Zero(t, f.site.gets(), "a HEAD or PROPFIND read an object from the tape site")
+
+	// A GET still reads it.
+	res := f.get(t, "run42", "reader", nil)
+	require.Equal(t, http.StatusOK, res.StatusCode, res.body)
+	assert.Equal(t, "warm data", res.body)
 }
 
 // TestTapeRESTExportStages stages objects through the origin, which stages
