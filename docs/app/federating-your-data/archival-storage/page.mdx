@@ -466,7 +466,7 @@ Add a `TapeREST` block to the export's `Archive` block:
 Origin:
   StorageType: httpsv2
   HttpServiceUrl: https://dcache.example.org:2880/pnfs/example.org/data
-  HttpAuthTokenFile: /etc/pelican/tape-site.token
+  HttpAuthTokenFile: /etc/pelican/tape-site-read.token
   Exports:
     - FederationPrefix: /lab/tape
       StoragePrefix: /
@@ -476,28 +476,39 @@ Origin:
         TapeREST:
           DiscoveryUrl: https://dcache.example.org:3880/.well-known/wlcg-tape-rest-api
           PathPrefix: /pnfs/example.org/data
+          TokenFile: /etc/pelican/tape-site-stage.token
 ```
 
-| Setting                 | Default                                                       | Meaning                                                                              |
-| ----------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `TapeREST.DiscoveryUrl` | `/.well-known/wlcg-tape-rest-api` on `Origin.HttpServiceUrl`'s host | Where the tape system publishes its Tape REST API.                           |
-| `TapeREST.PathPrefix`   | The path of `Origin.HttpServiceUrl` followed by `StoragePrefix` | Where the export's objects are in the namespace of the tape system's Tape REST API. |
+| Setting                           | Default                                                             | Meaning                                                                              |
+| --------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `TapeREST.DiscoveryUrl`           | `/.well-known/wlcg-tape-rest-api` on `Origin.HttpServiceUrl`'s host | Where the tape system publishes its Tape REST API.                                   |
+| `TapeREST.PathPrefix`             | The path of `Origin.HttpServiceUrl` followed by `StoragePrefix`     | Where the export's objects are in the namespace of the tape system's Tape REST API. |
+| `TapeREST.TokenFile`              | none                                                                | A file holding the Origin's token for staging at the tape system.                    |
+| `TapeREST.OAuth2ClientID`         | none                                                                | Instead of `TokenFile`, an OAuth2 client that gets the staging token.                |
+| `TapeREST.OAuth2ClientSecretFile` | none                                                                | The file holding that client's secret.                                               |
+| `TapeREST.OAuth2Issuer`           | none                                                                | The issuer that client gets tokens from.                                             |
 
-`TapeREST: {}` uses both defaults.
+`TapeREST: {}` uses the defaults.
 Set `PathPrefix` when the tape system's Tape REST API names objects differently from their HTTPS URLs, as dCache does when its WebDAV door has a root path of its own.
 
-The Origin stages objects with its own credential for the tape system, never with a client's token:
+The Origin talks to the tape system with credentials of its own, never with a client's token, and `Origin.HttpAuthTokenPassthrough` is refused at startup.
+It reads objects with the export's read credential, `Origin.HttpAuthTokenFile` or `Origin.HttpAuthOAuth2ClientID`, and stages them with the `TapeREST` block's staging credential:
 
-- Set `Origin.HttpAuthTokenFile` or an OAuth2 client for the tape system; `Origin.HttpAuthTokenPassthrough` is refused at startup.
-- The tape system must grant that credential the `storage.stage` scope, as well as read access, on the export's objects.
-  Clients still need `storage.stage` from the Origin's federation to stage, as described in [Authorization](#authorization).
-- If the tape system can be set not to stage an object merely because it is read, set it so for the Origin's credential.
-  The Origin never reads an object that the tape system does not report as online, but an object can leave the tape system's disk between that report and the read.
+- Give the staging credential the `storage.stage` scope on the export's objects.
+- Give the read credential read access only, without `storage.stage`.
+  The Origin never reads an object that the tape system does not report as online, but an object can leave the tape system's disk between that report and the read; a read credential that cannot stage makes such a read fail rather than start a stage.
+  The Origin warns at startup if its read token file holds a token with `storage.stage`.
+- Without a staging credential, the Origin stages with its read credential, which then needs `storage.stage`.
+  A tape system such as dCache then starts staging an object that a read reaches while it is nearline, and that read waits for the stage or fails.
+  Use one credential only where that risk is acceptable.
+
+Clients still need `storage.stage` from the Origin's federation to stage, as described in [Authorization](#authorization).
 
 Then:
 
 - An object is online when the tape system has a copy on disk, whoever staged it.
-  `HEAD`, `PROPFIND` and `archiveinfo` report what the tape system reports, a few seconds old at most, and a read of a nearline object is refused with `409 Conflict` without reaching the tape system.
+  `HEAD`, `PROPFIND`, `archiveinfo` and reads go by what the tape system reports, a few seconds old at most; a read of a nearline object is refused with `409 Conflict` without reaching the tape system, and `HEAD` and `PROPFIND` never read objects from it.
+- An object on the tape system's disk with no copy on tape is always online, and staging it completes at once.
 - Staging an object stages it at the tape system, pinned for the requested lifetime and up to an hour more.
   When no request at the Origin still pins the object, the Origin releases it at the tape system.
 - Cancelling a request cancels its staging at the tape system.
