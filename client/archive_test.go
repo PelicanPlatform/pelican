@@ -601,3 +601,126 @@ func TestStageTokens(t *testing.T) {
 	entry.ClientSecret = ""
 	assert.False(t, registrationSuffices(entry, config.TokenRead))
 }
+
+// TestStageReregistrationKeepsRefreshWorking covers what registering a client
+// again, to stage, does to the tokens the old client obtained.  Their refresh
+// tokens are bound to the old client, so the issuer refuses them from the new
+// one; kept, the first of them was chosen for every later refresh on the
+// prefix, which then always failed and sent the user back to the device flow.
+func TestStageReregistrationKeepsRefreshWorking(t *testing.T) {
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
+
+	key := createTestJWK(t)
+	var issuer string
+	mint := func(scope string, exp time.Time) string {
+		tok, err := jwt.NewBuilder().Issuer(issuer).Subject("user").Audience([]string{"https://wlcg.cern.ch/jwt/v1/any"}).
+			Claim("wlcg.ver", "1.0").Claim("scope", scope).IssuedAt(time.Now()).Expiration(exp).Build()
+		require.NoError(t, err)
+		signed, err := jwt.Sign(tok, jwt.WithKey(jwa.ES256, key))
+		require.NoError(t, err)
+		return string(signed)
+	}
+	// The client each refresh token was issued to, as an issuer remembers.
+	refreshOwner := map[string]string{"old-read-refresh": "old-client", "old-write-refresh": "old-client", "new-read-refresh": "new-client"}
+	var refreshed sync.Map
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":                        issuer,
+				"token_endpoint":                issuer + "/token",
+				"authorization_endpoint":        issuer + "/auth",
+				"registration_endpoint":         issuer + "/register",
+				"device_authorization_endpoint": issuer + "/device",
+			})
+		case "/register":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]string{"client_id": "new-client", "client_secret": "new-secret"})
+		case "/token":
+			require.NoError(t, r.ParseForm())
+			client, _, ok := r.BasicAuth()
+			if !ok {
+				client = r.PostForm.Get("client_id")
+			}
+			rt := r.PostForm.Get("refresh_token")
+			refreshed.Store(rt, client)
+			if refreshOwner[rt] != client {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  mint("storage.read:/", time.Now().Add(time.Hour)),
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+				"refresh_token": rt,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	issuer = srv.URL
+
+	tmpDir := t.TempDir()
+	credFile := filepath.Join(tmpDir, "credentials.pem")
+	require.NoError(t, param.Client_CredentialFile.Set(credFile))
+	require.NoError(t, param.ConfigBase.Set(tmpDir))
+	stillGood := mint("storage.create:/", time.Now().Add(time.Hour))
+	require.NoError(t, config.SaveConfigContentsToFile(&config.CredentialConfig{OSDF: config.FederationCredentials{
+		OauthClient: []config.PrefixEntry{{
+			Prefix: "/foo",
+			ClientRegistration: config.ClientRegistration{
+				ClientID: "old-client", ClientSecret: "old-secret",
+				ClientScopes: []string{"offline_access", "wlcg", "storage.read:/", "storage.modify:/", "storage.create:/"},
+			},
+			Tokens: []config.TokenEntry{
+				{AccessToken: mint("storage.read:/", time.Now().Add(-time.Hour)), RefreshToken: "old-read-refresh", Expiration: time.Now().Add(-time.Hour).Unix()},
+				{AccessToken: stillGood, RefreshToken: "old-write-refresh", Expiration: time.Now().Add(time.Hour).Unix()},
+			},
+		}},
+	}}, credFile, false))
+
+	issuerURL, err := url.Parse(issuer)
+	require.NoError(t, err)
+	dirResp := server_structs.DirectorResponse{
+		XPelNsHdr: server_structs.XPelNs{Namespace: "/foo"},
+		XPelTokGenHdr: server_structs.XPelTokGen{
+			Strategy: server_structs.OAuthStrategy, Issuers: []*url.URL{issuerURL}, BasePaths: []string{"/foo"},
+		},
+	}
+	dest := &url.URL{Path: "/foo/bar"}
+
+	// Staging registers the client again; there is no terminal for the rest.
+	_, err = AcquireToken(dest, dirResp, config.TokenGenerationOpts{Operation: config.TokenStage, NonInteractive: true})
+	require.Error(t, err)
+	wallet, err := config.GetCredentialConfigContents()
+	require.NoError(t, err)
+	require.Len(t, wallet.OSDF.OauthClient, 1)
+	entry := wallet.OSDF.OauthClient[0]
+	assert.Equal(t, "new-client", entry.ClientID)
+	assert.Contains(t, entry.ClientScopes, stageClientScope)
+	require.Len(t, entry.Tokens, 1, "the expired token of the old client cannot be refreshed, so is dropped")
+	assert.Equal(t, stillGood, entry.Tokens[0].AccessToken, "an unexpired token stays until it expires")
+	assert.Empty(t, entry.Tokens[0].RefreshToken, "the old client's refresh token is no use to the new client")
+
+	// Later the user reads through the device flow, obtaining a token from the
+	// new client, which has since expired.
+	entry.Tokens = append(entry.Tokens, config.TokenEntry{
+		AccessToken: mint("storage.read:/", time.Now().Add(-time.Minute)), RefreshToken: "new-read-refresh",
+		Expiration: time.Now().Add(-time.Minute).Unix(),
+	})
+	require.NoError(t, config.UpsertPrefixEntry("", &entry))
+
+	// Reading again refreshes that token, without asking the user.
+	tok, err := AcquireToken(dest, dirResp, config.TokenGenerationOpts{Operation: config.TokenRead, NonInteractive: true})
+	require.NoError(t, err)
+	assert.True(t, tokenIsAcceptable(tok, dest.Path, dirResp, config.TokenGenerationOpts{Operation: config.TokenRead}))
+	client, ok := refreshed.Load("new-read-refresh")
+	require.True(t, ok)
+	assert.Equal(t, "new-client", client)
+	_, ok = refreshed.Load("old-read-refresh")
+	assert.False(t, ok, "nothing presents the old client's refresh tokens")
+}

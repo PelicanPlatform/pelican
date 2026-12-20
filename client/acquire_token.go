@@ -1088,6 +1088,41 @@ func usableToken(entry *config.PrefixEntry, objectPath string, dirResp server_st
 	return ""
 }
 
+// carryOverTokens returns what a new client registration keeps of the tokens
+// the registration it replaces obtained: those not yet expired, without their
+// refresh tokens.  An issuer refuses a refresh token from any client but the
+// one it was issued to, so kept with the new registration's credentials they
+// would fail to refresh, and, ahead of the tokens the new registration
+// obtains, stop those being refreshed.
+func carryOverTokens(tokens []config.TokenEntry) []config.TokenEntry {
+	kept := make([]config.TokenEntry, 0, len(tokens))
+	for _, token := range tokens {
+		if tokenEntryExpired(token) {
+			continue
+		}
+		token.RefreshToken = ""
+		kept = append(kept, token)
+	}
+	return kept
+}
+
+// pruneDeadTokens drops the tokens that have expired and cannot be refreshed.
+func pruneDeadTokens(tokens []config.TokenEntry) []config.TokenEntry {
+	return slices.DeleteFunc(tokens, func(token config.TokenEntry) bool {
+		return token.RefreshToken == "" && tokenEntryExpired(token)
+	})
+}
+
+// tokenEntryExpired reports whether a stored token has expired, going by the
+// token itself where it can be read and by the expiry stored beside it
+// otherwise.
+func tokenEntryExpired(token config.TokenEntry) bool {
+	if expired, _, err := tokenIsExpired(token.AccessToken); err == nil {
+		return expired
+	}
+	return token.Expiration <= time.Now().Unix()
+}
+
 // Given a URL and a director Response, attempt to acquire a valid
 // token for that URL.
 // RefreshTokenEntry refreshes a single stored token in place using the OAuth2
@@ -1204,15 +1239,17 @@ func AcquireToken(destination *url.URL, dirResp server_structs.DirectorResponse,
 			}
 			tryTokenGen = true
 
-			log.Infof("Prefix configuration for %s missing OAuth2 client information", nsPrefix)
+			if prefixEntry.ClientID == "" || prefixEntry.ClientSecret == "" {
+				log.Infof("Prefix configuration for %s missing OAuth2 client information", nsPrefix)
+			} else {
+				log.Infof("OAuth2 client for %s cannot obtain tokens to stage; registering a new one", nsPrefix)
+			}
 			tokens := prefixEntry.Tokens
 			prefixEntry, err = registerClient(dirResp, opts.Operation)
 			if err != nil {
 				return "", err
 			}
-			// The tokens the old registration obtained are good until they
-			// expire.
-			prefixEntry.Tokens = tokens
+			prefixEntry.Tokens = carryOverTokens(tokens)
 			fc.OauthClient[prefixIdx] = *prefixEntry
 			newEntry = true
 		}
@@ -1231,6 +1268,9 @@ func AcquireToken(destination *url.URL, dirResp server_structs.DirectorResponse,
 	// If no acceptable and unexpired token is found, search for an acceptable token to refresh.
 	var tokenToRefresh *config.TokenEntry = nil
 	for idx, token := range prefixEntry.Tokens {
+		if token.RefreshToken == "" {
+			continue
+		}
 		if tokenIsAcceptable(token.AccessToken, destination.Path, dirResp, opts) {
 			tokenToRefresh = &prefixEntry.Tokens[idx]
 			break
@@ -1307,8 +1347,7 @@ func AcquireToken(destination *url.URL, dirResp server_structs.DirectorResponse,
 		return "", error_codes.NewAuthorizationError(fmt.Errorf("acquired token not valid for %s (missing scope or namespace/base-path mismatch)", destination.Path))
 	}
 
-	Tokens := &prefixEntry.Tokens
-	*Tokens = append(*Tokens, *token)
+	prefixEntry.Tokens = append(pruneDeadTokens(prefixEntry.Tokens), *token)
 
 	if err = config.UpsertPrefixEntry(opts.DiscoveryURL, prefixEntry); err != nil {
 		log.Warningln("Failed to save new token to configuration file:", err)
