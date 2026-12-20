@@ -963,11 +963,13 @@ func TestArchiveUsageAndList(t *testing.T) {
 	require.NoError(t, err)
 
 	location := f.url("/protected")
-	require.Eventually(t, func() bool {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		u, err := ac.Usage(ctx, location)
-		require.NoError(t, err)
-		require.Len(t, u.Exports, 1)
-		return u.Exports[0].PinnedBytes == 30 && u.Exports[0].PinnedObjects == 2
+		if !assert.NoError(c, err) || !assert.Len(c, u.Exports, 1) {
+			return
+		}
+		assert.Equal(c, uint64(30), u.Exports[0].PinnedBytes)
+		assert.Equal(c, int64(2), u.Exports[0].PinnedObjects)
 	}, 10*time.Second, 10*time.Millisecond, "both objects are charged once admitted")
 
 	list, err := ac.ListRequests(ctx, location, ListOptions{})
