@@ -35,6 +35,7 @@ func TestPluginOriginExports(t *testing.T) {
 	for name, tc := range map[string]struct {
 		command []string
 		socket  string
+		env     []string
 		wantErr string
 	}{
 		"command":         {command: []string{"/usr/libexec/my-plugin", "--verbose"}},
@@ -43,6 +44,12 @@ func TestPluginOriginExports(t *testing.T) {
 		"both":            {command: []string{"/usr/libexec/my-plugin"}, socket: socket, wantErr: "mutually exclusive"},
 		"empty program":   {command: []string{""}, wantErr: "names no program"},
 		"relative socket": {socket: "plugin.sock", wantErr: "absolute path"},
+		"env":             {command: []string{"/usr/libexec/my-plugin"}, env: []string{"STORAGE_TOKEN", "MODE=fast", "EMPTY="}},
+		"env for socket":  {socket: socket, env: []string{"MODE=fast"}, wantErr: "applies only when"},
+		"env pelican":     {command: []string{"/usr/libexec/my-plugin"}, env: []string{"PELICAN_ORIGIN_X"}, wantErr: "hold the origin's configuration"},
+		"env pelican set": {command: []string{"/usr/libexec/my-plugin"}, env: []string{"pelican_x=1"}, wantErr: "hold the origin's configuration"},
+		"env listen fd":   {command: []string{"/usr/libexec/my-plugin"}, env: []string{"STORAGE_PLUGIN_LISTEN_FD=4"}, wantErr: "sets itself"},
+		"env no name":     {command: []string{"/usr/libexec/my-plugin"}, env: []string{"=x"}, wantErr: "names no variable"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ResetTestState()
@@ -54,6 +61,9 @@ func TestPluginOriginExports(t *testing.T) {
 			}
 			if tc.socket != "" {
 				require.NoError(t, param.Origin_StoragePluginSocket.Set(tc.socket))
+			}
+			if tc.env != nil {
+				require.NoError(t, param.Origin_StoragePluginEnv.Set(tc.env))
 			}
 
 			exports, err := GetOriginExports()
@@ -77,4 +87,14 @@ func TestPluginStorageTypeIsNative(t *testing.T) {
 	assert.False(t, st.UsesXRootD())
 	assert.False(t, st.IsPosixLike(), "the storage prefix is a path in the plugin, not on this host")
 	assert.False(t, st.SupportsSelfTest())
+}
+
+func TestParseStoragePluginEnv(t *testing.T) {
+	vars, err := ParseStoragePluginEnv([]string{"STORAGE_TOKEN", "MODE=a=b", "EMPTY="})
+	require.NoError(t, err)
+	assert.Equal(t, []StoragePluginEnvVar{
+		{Name: "STORAGE_TOKEN"},
+		{Name: "MODE", Value: "a=b", Set: true},
+		{Name: "EMPTY", Value: "", Set: true},
+	}, vars)
 }

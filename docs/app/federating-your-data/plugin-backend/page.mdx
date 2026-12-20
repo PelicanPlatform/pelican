@@ -49,6 +49,23 @@ Make sure that user can read any configuration or credential files the plugin ne
 
 Anything the plugin prints goes into the origin's log, tagged `storage_plugin=stdout` or `storage_plugin=stderr`.
 
+#### The Plugin's Environment
+
+The plugin does not inherit the origin's environment, which can hold the origin's own secrets.
+It gets only `PATH`, `TZ`, `TMPDIR`, `LANG`, the `LC_*` locale variables, `SSL_CERT_FILE` and `SSL_CERT_DIR`, plus `HOME`, `USER` and `LOGNAME` for the user it runs as.
+If the plugin needs other variables, list them in [Origin.StoragePluginEnv](/parameters#Origin-StoragePluginEnv).
+A bare name passes that variable through from the origin's environment, and `NAME=VALUE` sets it:
+
+```yaml filename="pelican.yaml" copy
+Origin:
+  StoragePluginEnv:
+    - HTTPS_PROXY
+    - MY_STORAGE_REGION=us-west
+```
+
+Variables whose names start with `PELICAN_` hold the origin's configuration and cannot be passed.
+For secrets, such as keys for the storage service, prefer a file that only the plugin's user can read, if the plugin supports one.
+
 ### Connecting to a Plugin You Run Yourself
 
 If something else starts the plugin, such as systemd or a container sidecar, set [Origin.StoragePluginSocket](/parameters#Origin-StoragePluginSocket) to the Unix socket the plugin listens on:

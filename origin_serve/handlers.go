@@ -1041,7 +1041,12 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 					if userErr != nil {
 						return fmt.Errorf("failed to start the storage plugin for %s: %w", export.FederationPrefix, userErr)
 					}
-					sup, supErr := startPluginSupervisor(ctx, argv, runAs)
+					envVars, envErr := server_utils.ParseStoragePluginEnv(param.Origin_StoragePluginEnv.GetStringSlice())
+					if envErr != nil {
+						return fmt.Errorf("failed to start the storage plugin for %s: %w", export.FederationPrefix, envErr)
+					}
+					env := pluginEnvironment(os.Environ(), envVars, runAs)
+					sup, supErr := startPluginSupervisor(ctx, argv, env, runAs)
 					if supErr != nil {
 						return fmt.Errorf("failed to start the storage plugin for %s: %w", export.FederationPrefix, supErr)
 					}

@@ -493,6 +493,7 @@ var runtimeConfigurableMap = map[string]bool{
 	"Origin.StorageCacheRevalidationJitter": false,
 	"Origin.StorageCacheSize": false,
 	"Origin.StoragePluginCommand": false,
+	"Origin.StoragePluginEnv": false,
 	"Origin.StoragePluginSocket": false,
 	"Origin.StoragePrefix": false,
 	"Origin.StorageType": false,
@@ -933,6 +934,7 @@ var stringSliceAccessors = map[string]func(*Config) []string{
 	"Origin.SSH.RemotePelicanBinaryOverrides": func(c *Config) []string { return c.Origin.SSH.RemotePelicanBinaryOverrides },
 	"Origin.ScitokensRestrictedPaths": func(c *Config) []string { return c.Origin.ScitokensRestrictedPaths },
 	"Origin.StoragePluginCommand": func(c *Config) []string { return c.Origin.StoragePluginCommand },
+	"Origin.StoragePluginEnv": func(c *Config) []string { return c.Origin.StoragePluginEnv },
 	"Origin.SupportedChecksumTypes": func(c *Config) []string { return c.Origin.SupportedChecksumTypes },
 	"Registry.AdminUsers": func(c *Config) []string { return c.Registry.AdminUsers },
 	"Server.AdminGroups": func(c *Config) []string { return c.Server.AdminGroups },
@@ -1846,6 +1848,7 @@ var allParameterNames = []string{
 	"Origin.StorageCacheRevalidationJitter",
 	"Origin.StorageCacheSize",
 	"Origin.StoragePluginCommand",
+	"Origin.StoragePluginEnv",
 	"Origin.StoragePluginSocket",
 	"Origin.StoragePrefix",
 	"Origin.StorageType",
@@ -2231,6 +2234,7 @@ var (
 	Origin_SSH_RemotePelicanBinaryOverrides = StringSliceParam{"Origin.SSH.RemotePelicanBinaryOverrides"}
 	Origin_ScitokensRestrictedPaths = StringSliceParam{"Origin.ScitokensRestrictedPaths"}
 	Origin_StoragePluginCommand = StringSliceParam{"Origin.StoragePluginCommand"}
+	Origin_StoragePluginEnv = StringSliceParam{"Origin.StoragePluginEnv"}
 	Origin_SupportedChecksumTypes = StringSliceParam{"Origin.SupportedChecksumTypes"}
 	Registry_AdminUsers = StringSliceParam{"Registry.AdminUsers"}
 	Server_AdminGroups = StringSliceParam{"Server.AdminGroups"}
@@ -2804,6 +2808,7 @@ func init() {
 		"Origin.SSH.RemotePelicanBinaryOverrides": Origin_SSH_RemotePelicanBinaryOverrides,
 		"Origin.ScitokensRestrictedPaths": Origin_ScitokensRestrictedPaths,
 		"Origin.StoragePluginCommand": Origin_StoragePluginCommand,
+		"Origin.StoragePluginEnv": Origin_StoragePluginEnv,
 		"Origin.SupportedChecksumTypes": Origin_SupportedChecksumTypes,
 		"Registry.AdminUsers": Registry_AdminUsers,
 		"Server.AdminGroups": Server_AdminGroups,

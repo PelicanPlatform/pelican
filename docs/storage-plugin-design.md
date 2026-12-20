@@ -43,6 +43,8 @@ Origin:
   StorageType: plugin
   # Either have the origin run the plugin...
   StoragePluginCommand: ["/usr/libexec/pelican/my-storage-plugin", "--config", "/etc/my-storage.yaml"]
+  # Variables the origin-run plugin gets beyond the defaults (§5.1):
+  # StoragePluginEnv: ["HTTPS_PROXY", "MY_STORAGE_REGION=us-west"]
   # ...or connect to one run by something else (systemd, a container sidecar):
   # StoragePluginSocket: /run/my-storage-plugin/plugin.sock
   Exports:
@@ -193,6 +195,8 @@ Because the origin's copy of the socket stays open across plugin restarts:
 - the plugin cannot get the socket's location or permissions wrong.
 
 An origin started as root with `Server.DropPrivileges` starts its plugin before it gives up root. So that the first plugin and every restart run alike, and the origin can still reach the socket once it is unprivileged, the plugin always runs as `Server.UnprivilegedUser`, and that user owns the socket and its directory.
+
+An origin-run plugin does not inherit the origin's environment. The origin's environment can carry its configuration, including secrets in `PELICAN_*` variables, and on an origin started as root it is root's. The plugin gets a fixed set of harmless variables (`PATH`, `TZ`, `TMPDIR`, `LANG`, `LC_*`, `SSL_CERT_FILE`, `SSL_CERT_DIR`), `HOME`, `USER` and `LOGNAME` describing the user it runs as, whatever `Origin.StoragePluginEnv` lists, and `STORAGE_PLUGIN_LISTEN_FD`. An `Origin.StoragePluginEnv` entry is a bare name, passed through from the origin's environment, or `NAME=VALUE`. Configuration validation refuses `PELICAN_*` names and `STORAGE_PLUGIN_LISTEN_FD`. A plugin should read secrets from files rather than its environment where it can.
 
 ### 5.2 Restarts
 

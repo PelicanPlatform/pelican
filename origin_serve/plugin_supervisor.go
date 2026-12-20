@@ -26,8 +26,10 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -62,6 +64,7 @@ const (
 // races a stale socket file.
 type pluginSupervisor struct {
 	argv       []string
+	env        []string // the plugin's environment, less the listening socket
 	runAs      *pluginUser
 	dir        string
 	socketPath string
@@ -79,17 +82,20 @@ type pluginSupervisor struct {
 // and will drop its privileges.
 type pluginUser struct {
 	uid, gid int
+	username string // for USER and LOGNAME; empty when unknown
+	home     string // for HOME; empty when unknown
 }
 
-// startPluginSupervisor creates the plugin's socket and starts the plugin.
-// The plugin runs until ctx ends or Stop is called.
+// startPluginSupervisor creates the plugin's socket and starts the plugin
+// with the environment env, which pluginEnvironment builds.  The plugin runs
+// until ctx ends or Stop is called.
 //
 // When runAs is set, every plugin process runs as that user, and the socket
 // and its directory belong to it.  The origin starts plugins while it is
 // still root, before it drops privileges; without this the first plugin
 // would run as root, and the origin, once unprivileged, could no longer
 // reach a socket in a directory only root may enter.
-func startPluginSupervisor(ctx context.Context, argv []string, runAs *pluginUser) (*pluginSupervisor, error) {
+func startPluginSupervisor(ctx context.Context, argv []string, env []string, runAs *pluginUser) (*pluginSupervisor, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return nil, errors.New("no storage plugin command given")
 	}
@@ -126,6 +132,7 @@ func startPluginSupervisor(ctx context.Context, argv []string, runAs *pluginUser
 	ctx, cancel := context.WithCancel(ctx)
 	s := &pluginSupervisor{
 		argv:       append([]string(nil), argv...),
+		env:        append([]string(nil), env...),
 		runAs:      runAs,
 		dir:        dir,
 		socketPath: socketPath,
@@ -151,7 +158,14 @@ func pluginRunAs() (*pluginUser, error) {
 	if u.Uid <= 0 || u.Gid <= 0 {
 		return nil, fmt.Errorf("refusing to run the storage plugin as user %q (uid %d, gid %d)", u.Username, u.Uid, u.Gid)
 	}
-	return &pluginUser{uid: u.Uid, gid: u.Gid}, nil
+	runAs := &pluginUser{uid: u.Uid, gid: u.Gid, username: u.Username}
+	if acct, err := user.LookupId(strconv.Itoa(u.Uid)); err == nil {
+		runAs.home = acct.HomeDir
+		if runAs.username == "" {
+			runAs.username = acct.Username
+		}
+	}
+	return runAs, nil
 }
 
 // StoragePluginStopper returns a function that stops the storage plugin the
@@ -245,7 +259,7 @@ func (s *pluginSupervisor) runOnce(ctx context.Context) error {
 
 	cmd := exec.CommandContext(ctx, s.argv[0], s.argv[1:]...)
 	cmd.ExtraFiles = []*os.File{sock} // becomes file descriptor 3
-	cmd.Env = append(os.Environ(), storage_plugin.ListenFDEnv+"=3")
+	cmd.Env = append(append([]string(nil), s.env...), storage_plugin.ListenFDEnv+"=3")
 	cmd.Stdout = &pluginLogWriter{stream: "stdout"}
 	cmd.Stderr = &pluginLogWriter{stream: "stderr"}
 	cmd.SysProcAttr = pluginSysProcAttr(s.runAs)

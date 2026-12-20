@@ -34,17 +34,34 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/pelicanplatform/pelican/server_utils"
 )
+
+// These must match testStoragePluginDirEnv and testStoragePluginEnvFileEnv
+// in main_test.go.
+const (
+	testPluginDirEnv     = "ORIGIN_SERVE_TEST_STORAGE_PLUGIN_DIR"
+	testPluginEnvFileEnv = "ORIGIN_SERVE_TEST_STORAGE_PLUGIN_ENV_FILE"
+)
+
+// testPluginEnv builds the environment of a test plugin, which passes the
+// variables that make this test binary a plugin through from the test's own
+// environment, as an origin configured with them in Origin.StoragePluginEnv
+// would.
+func testPluginEnv(runAs *pluginUser) []string {
+	return pluginEnvironment(os.Environ(), []server_utils.StoragePluginEnvVar{
+		{Name: testPluginDirEnv},
+		{Name: testPluginEnvFileEnv},
+	}, runAs)
+}
 
 // startTestPluginBinary has the supervisor run this test binary as a plugin
 // serving dir; see TestMain in main_test.go.
 func startTestPluginBinary(t *testing.T, dir string) *pluginSupervisor {
 	t.Helper()
-	// Must match testStoragePluginDirEnv in main_test.go.  The child
-	// inherits the test's environment, as a real plugin inherits the
-	// origin's.
-	t.Setenv("ORIGIN_SERVE_TEST_STORAGE_PLUGIN_DIR", dir)
-	sup, err := startPluginSupervisor(context.Background(), []string{os.Args[0], "-test.run=^$"}, nil)
+	t.Setenv(testPluginDirEnv, dir)
+	sup, err := startPluginSupervisor(context.Background(), []string{os.Args[0], "-test.run=^$"}, testPluginEnv(nil), nil)
 	require.NoError(t, err)
 	t.Cleanup(sup.Stop)
 	return sup
@@ -85,9 +102,9 @@ func TestPluginSupervisorRunsAndRestartsPlugin(t *testing.T) {
 // credentials, which a root origin that drops privileges relies on.
 func TestPluginSupervisorRunsAsUser(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("ORIGIN_SERVE_TEST_STORAGE_PLUGIN_DIR", dir)
+	t.Setenv(testPluginDirEnv, dir)
 	me := &pluginUser{uid: os.Getuid(), gid: os.Getgid()}
-	sup, err := startPluginSupervisor(context.Background(), []string{os.Args[0], "-test.run=^$"}, me)
+	sup, err := startPluginSupervisor(context.Background(), []string{os.Args[0], "-test.run=^$"}, testPluginEnv(me), me)
 	require.NoError(t, err)
 	t.Cleanup(sup.Stop)
 
@@ -128,7 +145,7 @@ func TestPluginSupervisorStopCleansUp(t *testing.T) {
 }
 
 func TestPluginSupervisorReportsFailedStart(t *testing.T) {
-	sup, err := startPluginSupervisor(context.Background(), []string{filepath.Join(t.TempDir(), "no-such-plugin")}, nil)
+	sup, err := startPluginSupervisor(context.Background(), []string{filepath.Join(t.TempDir(), "no-such-plugin")}, nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(sup.Stop)
 

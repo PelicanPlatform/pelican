@@ -2170,6 +2170,21 @@ type: stringSlice
 default: none
 components: ["origin"]
 ---
+name: Origin.StoragePluginEnv
+description: |+
+  Environment variables to give the storage plugin that the origin runs, when Origin.StoragePluginCommand is set.
+  Each entry is either a name, which passes that variable through from the origin's own environment, or `NAME=VALUE`,
+  which sets it.
+
+  Otherwise the plugin gets only a few variables from the origin's environment: `PATH`, `TZ`, `TMPDIR`, `LANG`,
+  `LC_*`, `SSL_CERT_FILE` and `SSL_CERT_DIR`, and `HOME`, `USER` and `LOGNAME` for the user it runs as.
+  Variables whose names start with `PELICAN_` hold the origin's configuration and cannot be passed.
+  Prefer giving a plugin its secrets in files that only its user can read; a value set here is visible in the
+  origin's configuration.
+type: stringSlice
+default: none
+components: ["origin"]
+---
 name: Origin.StoragePluginSocket
 description: |+
   The Unix socket of an already-running storage plugin, for a "plugin" origin whose plugin is started and restarted by

@@ -24,6 +24,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"golang.org/x/net/webdav"
@@ -38,9 +39,19 @@ import (
 // PELICAN_, which Pelican reads as configuration.
 const testStoragePluginDirEnv = "ORIGIN_SERVE_TEST_STORAGE_PLUGIN_DIR"
 
+// testStoragePluginEnvFileEnv, when set as well, names a file that the test
+// plugin writes its environment to before serving.
+const testStoragePluginEnvFileEnv = "ORIGIN_SERVE_TEST_STORAGE_PLUGIN_ENV_FILE"
+
 // TestMain handles test setup and cleanup for the origin_serve_test package.
 func TestMain(m *testing.M) {
 	if dir := os.Getenv(testStoragePluginDirEnv); dir != "" {
+		if f := os.Getenv(testStoragePluginEnvFileEnv); f != "" {
+			if err := os.WriteFile(f, []byte(strings.Join(os.Environ(), "\n")), 0o600); err != nil {
+				fmt.Fprintln(os.Stderr, "test storage plugin:", err)
+				os.Exit(1)
+			}
+		}
 		if err := storage_plugin.Serve(context.Background(), webdav.Dir(dir)); err != nil {
 			fmt.Fprintln(os.Stderr, "test storage plugin:", err)
 			os.Exit(1)

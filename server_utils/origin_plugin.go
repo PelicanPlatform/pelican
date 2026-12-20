@@ -20,11 +20,13 @@ package server_utils
 
 import (
 	"path/filepath"
+	"strings"
 
 	"github.com/pkg/errors"
 
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
+	"github.com/pelicanplatform/pelican/storage_plugin"
 )
 
 // PluginOrigin serves its exports from an out-of-process storage plugin.  See
@@ -77,5 +79,45 @@ func (o *PluginOrigin) validateExtra(_ *OriginExport, _ int) error {
 	case socket != "" && !filepath.IsAbs(socket):
 		return errors.Errorf("%s must be an absolute path, got %q", param.Origin_StoragePluginSocket.GetName(), socket)
 	}
-	return nil
+	env := param.Origin_StoragePluginEnv.GetStringSlice()
+	if len(env) > 0 && len(command) == 0 {
+		return errors.Errorf("%s applies only when %s is set; a plugin run by something else gets its environment from that",
+			param.Origin_StoragePluginEnv.GetName(), param.Origin_StoragePluginCommand.GetName())
+	}
+	_, err := ParseStoragePluginEnv(env)
+	return err
+}
+
+// StoragePluginEnvVar is one entry of Origin.StoragePluginEnv.
+type StoragePluginEnvVar struct {
+	Name  string
+	Value string
+	// Set is true for a NAME=VALUE entry.  A bare NAME passes the origin's
+	// own value through, if it has one.
+	Set bool
+}
+
+// ParseStoragePluginEnv checks the entries of Origin.StoragePluginEnv.  It
+// refuses the variables that carry the origin's own configuration, which
+// can hold secrets the plugin has no business seeing, and the one the
+// origin sets itself.
+func ParseStoragePluginEnv(entries []string) ([]StoragePluginEnvVar, error) {
+	name := param.Origin_StoragePluginEnv.GetName()
+	vars := make([]StoragePluginEnvVar, 0, len(entries))
+	for _, entry := range entries {
+		key, value, set := strings.Cut(entry, "=")
+		switch {
+		case key == "":
+			return nil, errors.Errorf("%s entry %q names no variable", name, entry)
+		case strings.ContainsRune(entry, 0):
+			return nil, errors.Errorf("%s entry for %s contains a NUL byte", name, key)
+		case strings.HasPrefix(strings.ToUpper(key), "PELICAN_"):
+			return nil, errors.Errorf("%s cannot pass %s: variables starting with PELICAN_ hold the origin's configuration",
+				name, key)
+		case key == storage_plugin.ListenFDEnv:
+			return nil, errors.Errorf("%s cannot set %s, which the origin sets itself", name, key)
+		}
+		vars = append(vars, StoragePluginEnvVar{Name: key, Value: value, Set: set})
+	}
+	return vars, nil
 }

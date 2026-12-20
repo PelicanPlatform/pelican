@@ -152,6 +152,7 @@ Director:
 Origin:
   StorageType: plugin
   StoragePluginCommand: [%q, "-test.run=^$"]
+  StoragePluginEnv: [%q]
   Exports:
     - FederationPrefix: /test
       StoragePrefix: /data
@@ -159,7 +160,7 @@ Origin:
 Director:
   MinStatResponse: 1
   MaxStatResponse: 1
-`, os.Args[0])
+`, os.Args[0], testStoragePluginDirEnv)
 				},
 				afterFed: func(t *testing.T, ft *fed_test_utils.FedTest) {
 					require.Greater(t, len(ft.Exports), 0)
