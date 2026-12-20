@@ -472,3 +472,10 @@ func TestTapeRESTBackendUnderTheEngine(t *testing.T) {
 	}
 	assert.Len(t, asked, 1, "both objects went in one batch: %v", asked)
 }
+
+// Pelican's own hints mean nothing to a tape system; others pass through.
+func TestTapeRESTBackendHints(t *testing.T) {
+	f := newTapeFixture(t, nil)
+	require.NoError(t, f.backend.ValidateHints(map[string]string{"family": "raw"}))
+	assert.ErrorIs(t, f.backend.ValidateHints(map[string]string{HintRestoreTier: "Bulk"}), ErrInvalidHint)
+}
