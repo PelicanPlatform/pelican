@@ -227,6 +227,13 @@ func (s *Service) stage(c *gin.Context) {
 				fail(c, badRequest("%v", err))
 				return
 			}
+			if d <= 0 {
+				// A pin of no time would complete a file whose object
+				// may be gone before anyone reads it.  Rather than guess
+				// what the client meant, refuse it.
+				fail(c, badRequest("the diskLifetime of %q is zero; leave it out to take the export's default", f.Path))
+				return
+			}
 			files[i].PinLifetime = d
 		}
 		hints, err := s.targetedHints(f.TargetedMetadata)

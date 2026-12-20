@@ -184,6 +184,7 @@ func TestAPIStageRefusesMalformedRequests(t *testing.T) {
 	for name, body := range map[string]any{
 		"not json":       "nonsense",
 		"bad lifetime":   archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape/cold", DiskLifetime: "P1M"}}},
+		"zero lifetime":  archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape/cold", DiskLifetime: "PT0S"}}},
 		"dotted path":    archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape/x/../cold"}}},
 		"no files":       archive.StageRequest{},
 		"metadata shape": map[string]any{"files": []any{map[string]any{"path": "/tape/cold", "targetedMetadata": map[string]any{"TEST_ORIGIN": "flat"}}}},

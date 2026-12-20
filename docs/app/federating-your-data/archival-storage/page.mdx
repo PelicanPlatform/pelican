@@ -109,6 +109,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/jso
 ```
 
 `diskLifetime` is how long the object should stay online once staged, as an ISO 8601 duration such as `PT12H` or `P2D`.
+Leave it out to take the export's `DefaultPinLifetime`; a zero duration is refused.
 The answer is `201 Created`:
 
 ```json

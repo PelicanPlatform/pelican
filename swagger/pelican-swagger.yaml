@@ -3317,7 +3317,10 @@ definitions:
               type: string
               description: >-
                 How long the object should stay online once staged, as an ISO 8601 duration
-                such as `PT12H` or `P2D`. Capped by the export's `MaxPinLifetime`.
+                such as `PT12H` or `P2D`, in weeks, days, hours, minutes and seconds only.
+                Capped by the export's `MaxPinLifetime`; when absent, the export's
+                `DefaultPinLifetime` applies. A zero duration, such as `PT0S`, is refused with
+                `400`.
             targetedMetadata:
               type: object
               description: >-

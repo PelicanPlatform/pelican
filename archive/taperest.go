@@ -141,33 +141,46 @@ const ProblemContentType = "application/problem+json"
 
 var iso8601Duration = regexp.MustCompile(`^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$`)
 
+// maxISO8601Duration bounds what ParseISO8601Duration accepts, about 146
+// years, well inside what a time.Duration can hold.
+const maxISO8601Duration = time.Duration(1 << 62)
+
 // ParseISO8601Duration parses the subset of ISO 8601 durations that names an
 // exact length of time: weeks, days, hours, minutes and seconds, such as
 // "P1D", "PT12H" or "P1DT30M".  Years and months are refused, since they have
-// no fixed length.
+// no fixed length, and so is a duration longer than about 146 years.
 func ParseISO8601Duration(s string) (time.Duration, error) {
+	invalid := fmt.Errorf("invalid ISO 8601 duration %q", s)
 	m := iso8601Duration.FindStringSubmatch(s)
 	if m == nil || s == "P" || s == "PT" || (len(s) > 0 && s[len(s)-1] == 'T') {
-		return 0, fmt.Errorf("invalid ISO 8601 duration %q", s)
+		return 0, invalid
 	}
+	// Each part, and the running sum, stays within maxISO8601Duration, so
+	// nothing overflows.
 	var d time.Duration
+	add := func(part time.Duration) bool {
+		if part > maxISO8601Duration-d {
+			return false
+		}
+		d += part
+		return true
+	}
 	units := []time.Duration{7 * 24 * time.Hour, 24 * time.Hour, time.Hour, time.Minute}
 	for i, unit := range units {
 		if m[i+1] == "" {
 			continue
 		}
 		n, err := strconv.ParseInt(m[i+1], 10, 64)
-		if err != nil || n > int64(1<<62)/int64(unit) {
-			return 0, fmt.Errorf("invalid ISO 8601 duration %q", s)
+		if err != nil || n > int64(maxISO8601Duration/unit) || !add(time.Duration(n)*unit) {
+			return 0, invalid
 		}
-		d += time.Duration(n) * unit
 	}
 	if m[5] != "" {
 		secs, err := strconv.ParseFloat(m[5], 64)
-		if err != nil || secs > float64(1<<62)/float64(time.Second) {
-			return 0, fmt.Errorf("invalid ISO 8601 duration %q", s)
+		if err != nil || secs > float64(maxISO8601Duration)/float64(time.Second) ||
+			!add(time.Duration(secs*float64(time.Second))) {
+			return 0, invalid
 		}
-		d += time.Duration(secs * float64(time.Second))
 	}
 	return d, nil
 }

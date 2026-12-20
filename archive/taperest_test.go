@@ -36,13 +36,16 @@ func TestParseISO8601Duration(t *testing.T) {
 		"PT90S":      90 * time.Second,
 		"PT0.5S":     500 * time.Millisecond,
 		"P1DT1H1M1S": 25*time.Hour + time.Minute + time.Second,
+		"PT0S":       0,
 	}
 	for s, want := range good {
 		got, err := ParseISO8601Duration(s)
 		require.NoError(t, err, s)
 		assert.Equal(t, want, got, s)
 	}
-	for _, s := range []string{"", "P", "PT", "P1DT", "1D", "P1Y", "P1M", "PT-1H", "P1H", "P99999999999999999999D"} {
+	for _, s := range []string{"", "P", "PT", "P1DT", "1D", "P1Y", "P1M", "PT-1H", "P1H", "P99999999999999999999D",
+		// Each part is in range, but not their sum.
+		"P7000W50000DT1000000H", "P7000W50000DT1000000000S"} {
 		_, err := ParseISO8601Duration(s)
 		assert.Error(t, err, "%q", s)
 	}
