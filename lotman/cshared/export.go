@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"unsafe"
 
 	"github.com/pelicanplatform/pelican/lotman/core"
@@ -163,11 +164,20 @@ func lotman_add_lot(lotmanJSON *C.char, errMsg **C.char) (rc C.int) {
 	if err != nil {
 		return fail(errMsg, err)
 	}
+	in := []byte(C.GoString(lotmanJSON))
 	var l lotjson.Lot
-	if err := json.Unmarshal([]byte(C.GoString(lotmanJSON)), &l); err != nil {
+	if err := json.Unmarshal(in, &l); err != nil {
 		return fail(errMsg, err)
 	}
 	spec := lotjson.LotToSpec(&l)
+	// lotjson.Lot is shared with the REST API and the config, and its paths
+	// carry no exclude flag; read the paths again in the C ABI's shape.
+	if spec.Paths, err = cPathSpecs(in); err != nil {
+		return fail(errMsg, err)
+	}
+	if l.Children != nil {
+		spec.Children = *l.Children
+	}
 	// The XRootD cache has one tier of storage. Its purge plugin knows nothing
 	// of tiers, so a tiered lot here would hold bytes it could never see.
 	if tier, err := core.ParseTier(string(spec.Tier)); err != nil {
@@ -189,8 +199,22 @@ func lotman_update_lot(lotmanJSON *C.char, errMsg **C.char) (rc C.int) {
 	if err != nil {
 		return fail(errMsg, err)
 	}
+	in := []byte(C.GoString(lotmanJSON))
 	var u lotjson.LotUpdate
-	if err := json.Unmarshal([]byte(C.GoString(lotmanJSON)), &u); err != nil {
+	if err := json.Unmarshal(in, &u); err != nil {
+		return fail(errMsg, err)
+	}
+	// lotjson.PathUpdate has no exclude flag; read the path updates again in
+	// the C ABI's shape, which does.
+	var pathUpdates struct {
+		Paths []struct {
+			Current   string `json:"current"`
+			New       string `json:"new"`
+			Recursive bool   `json:"recursive"`
+			Exclude   *bool  `json:"exclude"`
+		} `json:"paths"`
+	}
+	if err := json.Unmarshal(in, &pathUpdates); err != nil {
 		return fail(errMsg, err)
 	}
 
@@ -218,12 +242,50 @@ func lotman_update_lot(lotmanJSON *C.char, errMsg **C.char) (rc C.int) {
 
 	// Path "renames": add-new then remove-old (the core update does not replace
 	// paths in place).
-	if u.Paths != nil {
-		for _, pu := range *u.Paths {
-			if err := m.AddToLot(core.LotAddition{LotName: u.LotName, Paths: []core.PathSpec{{Path: pu.New, Recursive: pu.Recursive}}}, caller()); err != nil {
+	if len(pathUpdates.Paths) > 0 {
+		v, err := m.GetLot(u.LotName)
+		if err != nil {
+			return fail(errMsg, err)
+		}
+		for _, pu := range pathUpdates.Paths {
+			current := normalizeLotPath(pu.Current)
+			var existing *core.PathSpec
+			for i := range v.Paths {
+				if v.Paths[i].Path == current {
+					existing = &v.Paths[i]
+				}
+			}
+			// An update that does not mention exclude keeps the flag the path
+			// already has, as the reference does: renaming an exclusion must
+			// not turn it into an inclusion.
+			exclude := existing != nil && existing.Exclude
+			if pu.Exclude != nil {
+				exclude = *pu.Exclude
+			}
+			next := core.PathSpec{Path: pu.New, Recursive: pu.Recursive, Exclude: exclude}
+			add := core.LotAddition{LotName: u.LotName, Paths: []core.PathSpec{next}}
+			remove := core.LotPathRemoval{LotName: u.LotName, Paths: []string{pu.Current}}
+			if normalizeLotPath(pu.New) != current {
+				// A rename: add the new path before dropping the old one, so a
+				// refused addition leaves the lot as it was.
+				if err := m.AddToLot(add, caller()); err != nil {
+					return fail(errMsg, err)
+				}
+				if err := m.RemovePaths(remove, caller()); err != nil {
+					return fail(errMsg, err)
+				}
+				continue
+			}
+			// The same path with new flags. Adding first would be a no-op on
+			// the existing row and the removal would then drop the path, so
+			// replace it, restoring the old row if the new one is refused.
+			if err := m.RemovePaths(remove, caller()); err != nil {
 				return fail(errMsg, err)
 			}
-			if err := m.RemovePaths(core.LotPathRemoval{LotName: u.LotName, Paths: []string{pu.Current}}, caller()); err != nil {
+			if err := m.AddToLot(add, caller()); err != nil {
+				if existing != nil {
+					_ = m.AddToLot(core.LotAddition{LotName: u.LotName, Paths: []core.PathSpec{*existing}}, caller())
+				}
 				return fail(errMsg, err)
 			}
 		}
@@ -252,14 +314,19 @@ func lotman_add_to_lot(additionsJSON *C.char, errMsg **C.char) (rc C.int) {
 	if err != nil {
 		return fail(errMsg, err)
 	}
+	in := []byte(C.GoString(additionsJSON))
 	var a lotjson.LotAddition
-	if err := json.Unmarshal([]byte(C.GoString(additionsJSON)), &a); err != nil {
+	if err := json.Unmarshal(in, &a); err != nil {
+		return fail(errMsg, err)
+	}
+	paths, err := cPathSpecs(in)
+	if err != nil {
 		return fail(errMsg, err)
 	}
 	add := core.LotAddition{
 		LotName:            a.LotName,
 		Parents:            a.Parents,
-		Paths:              lotjson.PathSpecsFromLotPaths(a.Paths),
+		Paths:              paths,
 		ParentAttributions: lotjson.ParentAttrToCore(a.ParentAttributions),
 	}
 	if err := m.AddToLot(add, caller()); err != nil {
@@ -552,6 +619,53 @@ func lotman_get_lots_for_path(path *C.char, recursive C._Bool, timeLoMs, timeHiM
 // libXrdPurgeLotMan plugin it will be loaded by. The shared parsing/usage
 // helpers they call live below and in this file.
 
+// --- C ABI path objects --------------------------------------------------------
+
+// cPathInput is a path object as the C ABI documents it. lotjson.LotPath, which
+// the REST API and the config share, has no exclude flag, so the entry points
+// that take paths read them through this instead of dropping the flag.
+type cPathInput struct {
+	Path      string `json:"path"`
+	Recursive bool   `json:"recursive"`
+	Exclude   bool   `json:"exclude"`
+}
+
+// cPathSpecs reads the "paths" array of a lot or addition document.
+func cPathSpecs(doc []byte) ([]core.PathSpec, error) {
+	var in struct {
+		Paths []cPathInput `json:"paths"`
+	}
+	if err := json.Unmarshal(doc, &in); err != nil {
+		return nil, err
+	}
+	out := make([]core.PathSpec, 0, len(in.Paths))
+	for _, p := range in.Paths {
+		out = append(out, core.PathSpec{Path: p.Path, Recursive: p.Recursive, Exclude: p.Exclude})
+	}
+	return out, nil
+}
+
+// lotDir is one element of lotman_get_lot_dirs' output, in the reference's
+// shape (which always carries exclude).
+type lotDir struct {
+	Path      string `json:"path"`
+	Recursive bool   `json:"recursive"`
+	Exclude   bool   `json:"exclude"`
+	LotName   string `json:"lot_name"`
+}
+
+// normalizeLotPath is the form the core stores paths in (absolute, cleaned,
+// no trailing slash), so a caller's spelling can be matched against them.
+func normalizeLotPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	if p[0] != '/' {
+		p = "/" + p
+	}
+	return path.Clean(p)
+}
+
 // --- JSON-document queries (single-string output) -----------------------------
 
 // buildLotJSON mirrors the adapter's GetLot: a lot view plus its parents,
@@ -618,9 +732,9 @@ func lotman_get_lot_dirs(lotName *C.char, recursive C._Bool, output **C.char, er
 	if err != nil {
 		return fail(errMsg, err)
 	}
-	paths := []lotjson.LotPath{}
+	paths := []lotDir{}
 	for _, p := range v.Paths {
-		paths = append(paths, lotjson.LotPath{Path: p.Path, Recursive: p.Recursive, LotName: name})
+		paths = append(paths, lotDir{Path: p.Path, Recursive: p.Recursive, Exclude: p.Exclude, LotName: name})
 	}
 	if bool(recursive) {
 		children, err := m.GetChildren(name, true, false)
@@ -633,7 +747,7 @@ func lotman_get_lot_dirs(lotName *C.char, recursive C._Bool, output **C.char, er
 				return fail(errMsg, err)
 			}
 			for _, p := range cv.Paths {
-				paths = append(paths, lotjson.LotPath{Path: p.Path, Recursive: p.Recursive, LotName: c})
+				paths = append(paths, lotDir{Path: p.Path, Recursive: p.Recursive, Exclude: p.Exclude, LotName: c})
 			}
 		}
 	}

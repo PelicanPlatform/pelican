@@ -42,6 +42,15 @@
  *     lotman_set_context_int("db_timeout", <ms>, &err) instead.
  *   - It includes <memory> and so cannot be used from C. This one includes
  *     <stdbool.h> and <stdint.h>, which is all the declarations need.
+ *
+ * Where this implementation lacks a behaviour the descriptions below promise,
+ * the call fails with an error rather than succeeding without it:
+ *
+ *   - lotman_add_lot's "children" must each currently be a child of one of the
+ *     new lot's parents; the new lot is inserted between them. (The original
+ *     library silently ignored any other child.)
+ *   - lotman_remove_lot's flags must be true, true, false: children are always
+ *     reparented onto the removed lot's parents.
  */
 
 #ifndef LOTMAN_H

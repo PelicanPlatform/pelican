@@ -104,6 +104,9 @@ func (m *Manager) AddLot(spec LotSpec, caller string) error {
 		if err := m.validateAxioms(tx, spec.LotName, false); err != nil {
 			return err
 		}
+		if len(spec.Children) > 0 {
+			return m.adoptChildren(tx, spec, caller)
+		}
 		return nil
 	})
 }

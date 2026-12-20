@@ -68,6 +68,69 @@ func setContextStrGo(key, value string) {
 	_ = errFromMsg(rc, e)
 }
 
+func addToLotGo(jsonStr string) error {
+	var err error
+	withCStr(jsonStr, func(c *C.char) {
+		var e *C.char
+		err = errFromMsg(lotman_add_to_lot(c, &e), e)
+	})
+	return err
+}
+
+func updateLotGo(jsonStr string) error {
+	var err error
+	withCStr(jsonStr, func(c *C.char) {
+		var e *C.char
+		err = errFromMsg(lotman_update_lot(c, &e), e)
+	})
+	return err
+}
+
+func lotsFromDirGo(dir string) ([]string, error) {
+	var list **C.char
+	var err error
+	withCStr(dir, func(c *C.char) {
+		var e *C.char
+		err = errFromMsg(lotman_get_lots_from_dir(c, false, 0, &list, &e), e)
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := goStringSlice(list)
+	lotman_free_string_list(list)
+	return out, nil
+}
+
+func parentNamesGo(name string) ([]string, error) {
+	var list **C.char
+	var err error
+	withCStr(name, func(c *C.char) {
+		var e *C.char
+		err = errFromMsg(lotman_get_parent_names(c, false, false, &list, &e), e)
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := goStringSlice(list)
+	lotman_free_string_list(list)
+	return out, nil
+}
+
+func lotDirsGo(name string) (string, error) {
+	var out *C.char
+	var err error
+	withCStr(name, func(c *C.char) {
+		var e *C.char
+		err = errFromMsg(lotman_get_lot_dirs(c, false, &out, &e), e)
+	})
+	if err != nil {
+		return "", err
+	}
+	s := C.GoString(out)
+	C.free(unsafe.Pointer(out))
+	return s, nil
+}
+
 func addLotGo(jsonStr string) error {
 	var err error
 	withCStr(jsonStr, func(c *C.char) {
