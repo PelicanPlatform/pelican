@@ -383,3 +383,43 @@ func TestTapeRESTAnswerSizeBound(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, entries, len(paths))
 }
+
+// Answers are paired with the paths asked about by their own paths: dCache
+// answers archiveinfo in an order of its own.  A server that echoes paths in
+// a form of its own is paired by position instead.
+func TestTapeRESTArchiveInfoByPath(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		reorder bool
+		form    func(string) string
+	}{
+		{"in order", false, nil},
+		{"out of order", true, nil},
+		{"in a form of its own", false, func(p string) string { return "/root" + p }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := taperesttest.New()
+			fake.Reorder, fake.PathForm = tc.reorder, tc.form
+			fake.Put("/dir/a", archive.LocalityNearline)
+			fake.Put("/dir/b", archive.LocalityOnlineNearline)
+			fake.Put("/dir/c", archive.LocalityOnline)
+			tc, _ := fakeClient(t, fake, nil, archive.TapeRESTOptions{})
+			got, err := tc.ArchiveInfoByPath(testContext(t), []string{"/dir/a", "/dir/b", "/dir/c"})
+			require.NoError(t, err)
+			require.Len(t, got, 3)
+			assert.Equal(t, "TAPE", got["/dir/a"].Locality)
+			assert.Equal(t, "DISK_AND_TAPE", got["/dir/b"].Locality)
+			assert.Equal(t, "DISK", got["/dir/c"].Locality)
+		})
+	}
+}
+
+func TestMatchPaths(t *testing.T) {
+	asked := []string{"/a", "/b", "/c", "/a"}
+	assert.Equal(t, []int{2, 0, 1, 3}, archive.MatchPaths(asked, []string{"/c", "/a", "b", "//a"}))
+	// Answers in a form of their own answer, in order, for the paths no
+	// answer names.
+	assert.Equal(t, []int{0, 2, 1}, archive.MatchPaths(asked[:3], []string{"/x/a", "/c", "/x/b"}))
+	// One too many is left out.
+	assert.Equal(t, []int{1, 0, -1}, archive.MatchPaths(asked[:2], []string{"/b", "/x", "/y"}))
+}

@@ -57,6 +57,13 @@ type Server struct {
 	// OnDisk reports file progress with the specification's onDisk flag
 	// in place of a state.
 	OnDisk bool
+	// Reorder answers archiveinfo, and lists a request's files, in
+	// reverse order, as dCache, which keeps them in hash maps, answers in
+	// an order of its own.
+	Reorder bool
+	// PathForm, if set, rewrites the paths in answers, as a server that
+	// echoes paths in a form of its own does.
+	PathForm func(string) string
 
 	mu       sync.Mutex
 	objects  map[string]*object
@@ -385,6 +392,9 @@ func (s *Server) statusOf(rq *request) archive.StageStatus {
 		st.Files = append(st.Files, s.fileStatus(f))
 		done = done && f.state.Terminal()
 	}
+	if s.Reorder {
+		slices.Reverse(st.Files)
+	}
 	if done {
 		now := time.Now().Unix()
 		st.CompletedAt = &now
@@ -393,7 +403,7 @@ func (s *Server) statusOf(rq *request) archive.StageStatus {
 }
 
 func (s *Server) fileStatus(f *file) archive.StageFileStatus {
-	fs := archive.StageFileStatus{Path: f.path, State: f.state, Error: f.err, StartedAt: f.started, FinishedAt: f.finished}
+	fs := archive.StageFileStatus{Path: s.form(f.path), State: f.state, Error: f.err, StartedAt: f.started, FinishedAt: f.finished}
 	if s.OnDisk {
 		onDisk := f.state == archive.StateCompleted
 		fs.State, fs.OnDisk = "", &onDisk
@@ -495,7 +505,7 @@ func (s *Server) archiveInfo(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	out := []archive.ArchiveInfoEntry{}
 	for _, p := range req.Paths {
-		e := archive.ArchiveInfoEntry{Path: p}
+		e := archive.ArchiveInfoEntry{Path: s.form(p)}
 		if o := s.objects[p]; o == nil {
 			e.Error = "USER ERROR: file does not exist or is not accessible to you"
 		} else {
@@ -503,7 +513,18 @@ func (s *Server) archiveInfo(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, e)
 	}
+	if s.Reorder {
+		slices.Reverse(out)
+	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// form is how the fake writes a path in an answer.
+func (s *Server) form(p string) string {
+	if s.PathForm != nil {
+		return s.PathForm(p)
+	}
+	return p
 }
 
 // events streams a request's progress: a snapshot, a file event for each

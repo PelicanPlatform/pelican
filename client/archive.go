@@ -372,24 +372,26 @@ func (ac *ArchiveClient) infoOf(ctx context.Context, groups []*archiveGroup) (ma
 			for i, o := range batch {
 				req.Paths[i] = o.url.Path
 			}
-			// An origin may answer for fewer than it was asked about.
+			// An origin may answer for fewer than it was asked about, and
+			// in an order of its own.
 			tc := ac.tape(g.endpoint.uri, token)
-			var entries []archive.ArchiveInfoEntry
+			var entries map[string]archive.ArchiveInfoEntry
 			// A POST, but one that only reads.
 			err := ac.retry(ctx, "look up "+describeObjects(batch), IsRetryable, func() (err error) {
-				entries, err = tc.ArchiveInfo(ctx, req.Paths)
+				entries, err = tc.ArchiveInfoByPath(ctx, req.Paths)
 				return err
 			})
 			if err != nil {
 				return nil, errors.Wrapf(err, "failed to look up %s", describeObjects(batch))
 			}
-			for i, e := range entries {
-				// Answers come in the order of the questions, naming
-				// each path as it was asked about.
-				if e.Path != "" && e.Path != batch[i].url.Path {
-					return nil, errors.Errorf("the origin of %s answered about %s when asked about %s", batch[i].name, e.Path, batch[i].url.Path)
+			var again []archiveObject
+			for i, o := range batch {
+				e, ok := entries[req.Paths[i]]
+				if !ok {
+					again = append(again, o)
+					continue
 				}
-				info := ArchiveInfo{Object: batch[i].name}
+				info := ArchiveInfo{Object: o.name}
 				if e.Error != "" {
 					info.Err = errors.New(e.Error)
 				} else {
@@ -397,7 +399,10 @@ func (ac *ArchiveClient) infoOf(ctx context.Context, groups []*archiveGroup) (ma
 				}
 				out[info.Object] = info
 			}
-			rest = rest[len(entries):]
+			if len(again) == len(batch) {
+				return nil, errors.Errorf("the origin answered for none of %s", describeObjects(batch))
+			}
+			rest = append(again, rest[len(batch):]...)
 		}
 	}
 	return out, nil
