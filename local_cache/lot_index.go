@@ -76,10 +76,18 @@ type lotPathEntry struct {
 // shorter covering inclusion; the longest surviving inclusion across lots wins;
 // unmatched queries fall to the default lot.
 type lotIndex struct {
-	mu      sync.RWMutex
+	mu sync.RWMutex
+	// entries holds the paths of the lots that can still resolve one: lots
+	// that do not expire, or have not expired yet.  Retired generations are
+	// left out, so resolution costs what the live lots do, however many
+	// generations the store keeps.
 	entries []lotPathEntry
 	// tiers maps every lot, including those without paths, to its tier.
 	tiers map[string]core.Tier
+	// facts describes every lot the store knows, retired ones included; see
+	// lot_lineage.go.  keyFed maps each bucket key to its federation host.
+	facts  map[string]lotFacts
+	keyFed map[string]string
 }
 
 // newLotIndex returns an empty index.
@@ -91,20 +99,31 @@ func newLotIndex() *lotIndex {
 // entry's lot is recorded with the entry's tier; tiers names the tier of lots
 // that have no path entries (nil if there are none).
 func (li *lotIndex) setEntries(entries []lotPathEntry, tiers map[string]core.Tier) {
-	all := make(map[string]core.Tier, len(tiers)+len(entries))
-	for name, tier := range tiers {
-		all[name] = tier
-	}
 	for i := range entries {
 		if entries[i].tier == "" {
 			entries[i].tier = core.TierLocal
 		}
-		all[entries[i].lotName] = entries[i].tier
+	}
+	li.setAll(entries, factsFromEntries(entries, tiers))
+}
+
+// setAll replaces the index's resolvable path entries and its facts about
+// every lot.
+func (li *lotIndex) setAll(entries []lotPathEntry, facts map[string]lotFacts) {
+	tiers := make(map[string]core.Tier, len(facts))
+	keyFed := make(map[string]string, len(facts))
+	for name, f := range facts {
+		tiers[name] = f.tier
+		if f.fed != "" {
+			keyFed[f.bucketKey] = f.fed
+		}
 	}
 	li.mu.Lock()
 	defer li.mu.Unlock()
 	li.entries = entries
-	li.tiers = all
+	li.tiers = tiers
+	li.facts = facts
+	li.keyFed = keyFed
 }
 
 // Resolve returns the name of the local lot that owns objectPath, or
@@ -147,15 +166,11 @@ func (li *lotIndex) tierOf(lotName string) core.Tier {
 func (li *lotIndex) federationOf(lotName string) string {
 	li.mu.RLock()
 	defer li.mu.RUnlock()
-	for _, e := range li.entries {
-		if e.lotName != lotName {
-			continue
-		}
-		if host, _, _ := strings.Cut(strings.TrimPrefix(e.path, "/"), "/"); host != "" {
-			return host
-		}
+	if f, ok := li.facts[lotName]; ok {
+		return f.fed
 	}
-	return ""
+	// A lineage's bucket is named after the lineage, not a lot.
+	return li.keyFed[lotName]
 }
 
 // resolveNameAt returns the owning lot of the given tier for a normalized
@@ -163,6 +178,11 @@ func (li *lotIndex) federationOf(lotName string) string {
 func (li *lotIndex) resolveNameAt(q string, tier core.Tier, atMs int64) string {
 	li.mu.RLock()
 	defer li.mu.RUnlock()
+	return li.resolveNameAtLocked(q, tier, atMs)
+}
+
+// resolveNameAtLocked is resolveNameAt for a caller that holds li.mu.
+func (li *lotIndex) resolveNameAtLocked(q string, tier core.Tier, atMs int64) string {
 
 	// Per lot, track the longest covering inclusion and exclusion path lengths,
 	// plus the generation's creation time for tie-breaking.
@@ -276,49 +296,82 @@ func normalizeLotPath(p string) string {
 	return path.Clean(p)
 }
 
-// buildLotEntries snapshots every lot's paths from the manager into resolution
-// entries, along with every lot's tier. Called to (re)build the index when lots
-// change.
-func buildLotEntries(mgr *core.Manager) ([]lotPathEntry, map[string]core.Tier, error) {
+// buildLotIndex reads the lots from the manager: the facts of every lot, and
+// the path entries of those that can still resolve a path at nowMs.  A lot
+// that prev already describes as retired is not read again while the store
+// still lists it as expired and its refresh period has not run out (see
+// retiredLotRefresh and retiredRefreshDue); one that the store no longer
+// lists as expired -- extended, or removed and created again under the same
+// name -- is read again at once.
+func buildLotIndex(mgr *core.Manager, prev map[string]lotFacts, nowMs int64) ([]lotPathEntry, map[string]lotFacts, error) {
 	names, err := mgr.ListAllLots()
 	if err != nil {
 		return nil, nil, err
 	}
-	var entries []lotPathEntry
-	tiers := make(map[string]core.Tier, len(names))
-	for _, n := range names {
-		view, err := mgr.GetLot(n)
+	// The lots the store holds as expired, read in one query, so that the
+	// retired facts reused below are only those still true of the store.
+	var stillExpired map[string]struct{}
+	if len(prev) > 0 {
+		expired, err := mgr.LotsPastExp(nowMs, false, true)
 		if err != nil {
 			return nil, nil, err
 		}
-		tier := view.Tier
-		if tier == "" {
-			tier = core.TierLocal
-		}
-		tiers[n] = tier
-		for _, p := range view.Paths {
-			entries = append(entries, lotPathEntry{
-				lotName:      n,
-				path:         normalizeLotPath(p.Path),
-				recursive:    p.Recursive,
-				exclude:      p.Exclude,
-				tier:         tier,
-				creationMs:   view.CreationTime,
-				expirationMs: view.ExpirationTime,
-				deletionMs:   view.DeletionTime,
-			})
+		stillExpired = make(map[string]struct{}, len(expired))
+		for _, n := range expired {
+			stillExpired[n] = struct{}{}
 		}
 	}
-	return entries, tiers, nil
+	var entries []lotPathEntry
+	facts := make(map[string]lotFacts, len(names))
+	for _, n := range names {
+		f, ok := prev[n]
+		reuse := ok && f.retiredAt(nowMs) && !retiredRefreshDue(n, f.fetchedMs, nowMs)
+		if reuse {
+			_, reuse = stillExpired[n]
+		}
+		if !reuse {
+			view, err := mgr.GetLot(n)
+			if err != nil {
+				return nil, nil, err
+			}
+			tier := view.Tier
+			if tier == "" {
+				tier = core.TierLocal
+			}
+			paths := make([]lotPathEntry, 0, len(view.Paths))
+			for _, p := range view.Paths {
+				paths = append(paths, lotPathEntry{
+					lotName:      n,
+					path:         normalizeLotPath(p.Path),
+					recursive:    p.Recursive,
+					exclude:      p.Exclude,
+					tier:         tier,
+					creationMs:   view.CreationTime,
+					expirationMs: view.ExpirationTime,
+					deletionMs:   view.DeletionTime,
+				})
+			}
+			f = newLotFacts(n, tier, view.CreationTime, view.ExpirationTime, view.DeletionTime, paths)
+			f.fetchedMs = nowMs
+		}
+		facts[n] = f
+		if !f.retiredAt(nowMs) {
+			entries = append(entries, f.paths...)
+		}
+	}
+	return entries, facts, nil
 }
 
 // rebuildFromManager refreshes the index from the current set of lots.
 func (li *lotIndex) rebuildFromManager(mgr *core.Manager) error {
-	entries, tiers, err := buildLotEntries(mgr)
+	li.mu.RLock()
+	prev := li.facts
+	li.mu.RUnlock()
+	entries, facts, err := buildLotIndex(mgr, prev, time.Now().UnixMilli())
 	if err != nil {
 		return err
 	}
-	li.setEntries(entries, tiers)
+	li.setAll(entries, facts)
 	return nil
 }
 

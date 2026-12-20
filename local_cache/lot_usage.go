@@ -20,6 +20,8 @@ package local_cache
 
 import (
 	"context"
+	"sort"
+	"sync"
 	"time"
 
 	"github.com/pkg/errors"
@@ -34,9 +36,9 @@ import (
 const defaultLotUsageSyncInterval = time.Minute
 
 // aggregateUsageByLot folds per-(StorageID, bucket) byte usage into per-lot
-// totals, mapping each accounting bucket id back to its lot name. Buckets with
-// no known name (e.g. stale namespace-prefix buckets left over from before lot
-// tracking was enabled) are skipped.
+// totals, mapping each accounting bucket id to the lot that owns it (see
+// bucketOwners). Buckets with no owner (e.g. stale namespace-prefix buckets
+// left over from before lot tracking was enabled) are skipped.
 //
 // A lot counts only what is held on storage of its own tier (counts reports
 // whether a lot's usage on a storage ID is counted): bytes a local lot's bucket
@@ -67,12 +69,38 @@ func (pc *PersistentCache) lotCountsOn(lot string, sid StorageID) bool {
 // absolute self usage for every lot known to the core — lots with no cached
 // bytes are reset to 0. Object counts are synced alongside the bytes.
 //
-// It is safe to call on demand (e.g. before an eviction pass) as well as on the
-// periodic schedule. A no-op when lot tracking is disabled.
+// Syncs run one at a time: two at once could commit out of order -- the older
+// view last -- while lotPushed remembered the newer one, so a later sync would
+// skip the lot the older view wrote and never correct it. A call made while
+// another sync is running waits for it and then syncs, so a caller about to
+// act on the usage (an eviction pass) sees the usage as of its call. The
+// periodic sync uses trySyncLotUsage instead. A no-op when lot tracking is
+// disabled.
 func (pc *PersistentCache) syncLotUsage() error {
 	if pc.lotMgr == nil {
 		return nil
 	}
+	pc.lotPushed.running.Lock()
+	defer pc.lotPushed.running.Unlock()
+	return pc.syncLotUsageLocked()
+}
+
+// trySyncLotUsage is syncLotUsage for the periodic schedule: when another
+// sync is running -- one before an eviction pass -- it returns at once, as
+// that sync is publishing the same usage.
+func (pc *PersistentCache) trySyncLotUsage() error {
+	if pc.lotMgr == nil {
+		return nil
+	}
+	if !pc.lotPushed.running.TryLock() {
+		return nil
+	}
+	defer pc.lotPushed.running.Unlock()
+	return pc.syncLotUsageLocked()
+}
+
+// syncLotUsageLocked is the sync itself; the caller holds lotPushed.running.
+func (pc *PersistentCache) syncLotUsageLocked() error {
 
 	usage, err := pc.db.GetAllUsage()
 	if err != nil {
@@ -89,13 +117,10 @@ func (pc *PersistentCache) syncLotUsage() error {
 		}
 	}
 
-	// Reverse the persisted bucket mapping: bucket id -> lot name.
-	pc.namespaceMapMu.RLock()
-	idToName := make(map[NamespaceID]string, len(pc.namespaceMap))
-	for name, id := range pc.namespaceMap {
-		idToName[id] = name
-	}
-	pc.namespaceMapMu.RUnlock()
+	// Attribute each bucket to the lot that owns it: with renewal, every
+	// generation of a namespace's lot shares one bucket, which counts toward
+	// the generation live now (see lot_lineage.go).
+	idToName, owned := pc.bucketOwners()
 
 	perLotBytes := aggregateUsageByLot(usage, idToName, pc.lotCountsOn)
 	perLotObjects := aggregateUsageByLot(objCounts, idToName, pc.lotCountsOn)
@@ -108,9 +133,18 @@ func (pc *PersistentCache) syncLotUsage() error {
 		return errors.Wrap(err, "listing lots for usage sync")
 	}
 	updates := make([]core.UsageUpdate, 0, len(names))
+	published := make(map[string]lotUsageSnapshot, len(names))
 	for _, name := range names {
 		bytes := perLotBytes[name]
 		objects := perLotObjects[name]
+		snap := lotUsageSnapshot{bytes: bytes, objects: objects, withObjects: countsSettled}
+		// A lot that owns no bucket -- a retired generation, of which the
+		// store keeps two months' worth -- holds nothing; once this process
+		// has published that, it is not read again.
+		if _, owns := owned[name]; !owns && pc.lotPushed.matches(name, snap) {
+			published[name] = snap
+			continue
+		}
 		// Skip lots whose stored usage already matches. On a cache with many
 		// namespaces most lots are unchanged between ticks, and every update
 		// carries an ancestor-rollup recomputation, so this is the difference
@@ -118,24 +152,62 @@ func (pc *PersistentCache) syncLotUsage() error {
 		// size of the federation.
 		if view, err := pc.lotMgr.GetLot(name); err == nil &&
 			view.Usage.SelfBytes == bytes && (!countsSettled || view.Usage.SelfObjects == objects) {
+			published[name] = snap
 			continue
 		}
+		published[name] = snap
 		update := core.UsageUpdate{LotName: name, SelfBytes: &bytes}
 		if countsSettled {
 			update.SelfObjects = &objects
 		}
 		updates = append(updates, update)
 	}
-	if len(updates) == 0 {
-		return nil
+	if pc.lotPushed.beforeWrite != nil {
+		pc.lotPushed.beforeWrite()
 	}
-	// One transaction for the whole reconcile. In V2 the lot store *is* the
-	// shared Pelican server database, and under the project DSN each separate
-	// transaction is a BEGIN IMMEDIATE holding the server-wide write lock.
-	if err := pc.lotMgr.UpdateLotUsageBatch(updates, false, ""); err != nil {
-		return errors.Wrap(err, "syncing lot usage")
+	if len(updates) > 0 {
+		// One transaction for the whole reconcile. In V2 the lot store *is*
+		// the shared Pelican server database, and under the project DSN each
+		// separate transaction is a BEGIN IMMEDIATE holding the server-wide
+		// write lock.
+		if err := pc.lotMgr.UpdateLotUsageBatch(updates, false, ""); err != nil {
+			return errors.Wrap(err, "syncing lot usage")
+		}
 	}
+	pc.lotPushed.set(published)
 	return nil
+}
+
+// lotUsageSnapshot is the usage a sync published for one lot.
+type lotUsageSnapshot struct {
+	bytes, objects int64
+	withObjects    bool
+}
+
+// lotPushedUsage remembers what the last lot usage sync published, so the
+// next need not read back lots that cannot have changed.
+type lotPushedUsage struct {
+	// running is held by the sync in progress; see syncLotUsage.
+	running sync.Mutex
+	// beforeWrite, when set, runs after a sync has worked out its updates
+	// and before it writes them.  Set only by tests.
+	beforeWrite func()
+
+	mu   sync.Mutex
+	last map[string]lotUsageSnapshot
+}
+
+func (p *lotPushedUsage) matches(name string, snap lotUsageSnapshot) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	prev, ok := p.last[name]
+	return ok && prev == snap
+}
+
+func (p *lotPushedUsage) set(published map[string]lotUsageSnapshot) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.last = published
 }
 
 // priorityBuckets returns the accounting buckets to evict first within a storage
@@ -203,24 +275,31 @@ func (pc *PersistentCache) priorityBuckets(storageID StorageID) []lotEvictionTar
 		if pc.lotIndex == nil {
 			return false
 		}
-		view, err := pc.lotMgr.GetLot(name)
-		if err != nil {
+		facts, ok := pc.lotIndex.factsOf(name)
+		if !ok {
 			return false
 		}
-		tier := pc.lotTier(name)
-		for _, p := range view.Paths {
-			if owner := pc.lotIndex.ResolveInAt(p.Path, tier, now); owner != name && owner != core.DefaultLotFor(tier) {
+		tier := facts.tier
+		for _, p := range facts.paths {
+			if owner := pc.lotIndex.ResolveInAt(p.path, tier, now); owner != name && owner != core.DefaultLotFor(tier) {
 				return true
 			}
 		}
 		return false
 	}
+	// Each bucket counts toward the lot that owns it now (see
+	// lot_lineage.go); a lot that owns none -- a retired generation whose
+	// namespace a later generation holds -- has nothing to give up.
+	_, owned := pc.bucketOwners()
 	retired := func(names []string, err error) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
 		out := names[:0:0]
 		for _, n := range names {
+			if _, owns := owned[n]; !owns {
+				continue
+			}
 			if stillCovered(n) {
 				log.Debugf("lot eviction planning: %q is retired but its paths are covered by a live lot; not draining it wholesale", n)
 				continue
@@ -253,35 +332,38 @@ func (pc *PersistentCache) priorityBuckets(storageID StorageID) []lotEvictionTar
 	}
 
 	dirTier := pc.storageTier(storageID)
-	pc.namespaceMapMu.RLock()
-	defer pc.namespaceMapMu.RUnlock()
 	seen := make(map[NamespaceID]bool)
 	var out []lotEvictionTarget
 	for _, c := range candidates {
 		if pc.lotTier(c.name) != dirTier {
 			continue
 		}
-		id, ok := pc.namespaceMap[c.name]
-		if !ok || seen[id] {
-			continue
-		}
-		usage, present := dirUsage[id]
-		if !present {
-			continue
-		}
-		seen[id] = true
-		target := lotEvictionTarget{bucket: id, maxBytes: unbounded, lotOverage: c.overage}
-		if c.overage >= 0 {
-			// This directory can give back at most what it holds of the lot; if
-			// that is not enough, the other directories holding the lot take the
-			// rest, and a later tick revisits it if it is still over.
-			budget := c.overage
-			if budget > usage {
-				budget = usage
+		// A lot may own several buckets: its lineage's, and buckets that
+		// single generations had before lineages, which hold its oldest
+		// objects and come first.
+		for _, b := range owned[c.name] {
+			if seen[b.id] {
+				continue
 			}
-			target.maxBytes = budget
+			usage, present := dirUsage[b.id]
+			if !present {
+				continue
+			}
+			seen[b.id] = true
+			target := lotEvictionTarget{bucket: b.id, lot: c.name, maxBytes: unbounded, lotOverage: c.overage}
+			if c.overage >= 0 {
+				// This directory can give back at most what it holds of the
+				// lot; if that is not enough, the other directories holding
+				// the lot take the rest, and a later tick revisits it if it is
+				// still over.
+				budget := c.overage
+				if budget > usage {
+					budget = usage
+				}
+				target.maxBytes = budget
+			}
+			out = append(out, target)
 		}
-		out = append(out, target)
 	}
 	return out
 }
@@ -307,10 +389,15 @@ func (pc *PersistentCache) trimObjectCaps() error {
 	if pc.lotMgr == nil {
 		return nil
 	}
-	names, err := pc.lotMgr.ListAllLots()
-	if err != nil {
-		return errors.Wrap(err, "listing lots for object-cap trim")
+	// Only a lot that owns a bucket holds objects to trim; with renewal,
+	// that is one generation per namespace however many the store keeps.
+	_, owned := pc.bucketOwners()
+	names := make([]string, 0, len(owned))
+	for name := range owned {
+		names = append(names, name)
 	}
+	sort.Strings(names)
+	var err error
 	// The stored counts are a cheap first look at which lots are over their
 	// cap, but only once settled (see CacheDB.ObjectCountsSettled); before
 	// that, every capped lot is counted in the LRU index.
@@ -339,12 +426,7 @@ func (pc *PersistentCache) trimObjectCaps() error {
 		if objCap <= 0 {
 			continue
 		}
-		pc.namespaceMapMu.RLock()
-		bucket, ok := pc.namespaceMap[name]
-		pc.namespaceMapMu.RUnlock()
-		if !ok { // no objects ever ingested for this lot
-			continue
-		}
+		buckets := owned[name]
 		// A lot's cap covers only the objects stored in its own tier.
 		storageIDs := allStorageIDs[:0:0]
 		for _, sid := range allStorageIDs {
@@ -352,11 +434,17 @@ func (pc *PersistentCache) trimObjectCaps() error {
 				storageIDs = append(storageIDs, sid)
 			}
 		}
+		type place struct {
+			sid    StorageID
+			bucket NamespaceID
+		}
 
 		if countsSettled {
 			var total int64
-			for _, sid := range storageIDs {
-				total += counts[StorageUsageKey{StorageID: sid, NamespaceID: bucket}]
+			for _, b := range buckets {
+				for _, sid := range storageIDs {
+					total += counts[StorageUsageKey{StorageID: sid, NamespaceID: b.id}]
+				}
 			}
 			if total <= objCap {
 				continue
@@ -364,18 +452,24 @@ func (pc *PersistentCache) trimObjectCaps() error {
 		}
 
 		// Confirm against the LRU index before evicting anything.
-		evictable := make(map[StorageID]int64, len(storageIDs))
+		var places []place
+		evictable := make(map[place]int64)
 		var confirmed int64
 		recountFailed := false
-		for _, sid := range storageIDs {
-			n, err := pc.db.CountLRUEntries(sid, bucket)
-			if err != nil {
-				rl.Warnf("object-cap trim: counting lot %q dir %d: %v", name, sid, err)
-				recountFailed = true
-				break
+	count:
+		for _, b := range buckets {
+			for _, sid := range storageIDs {
+				n, err := pc.db.CountLRUEntries(sid, b.id)
+				if err != nil {
+					rl.Warnf("object-cap trim: counting lot %q dir %d: %v", name, sid, err)
+					recountFailed = true
+					break count
+				}
+				pl := place{sid: sid, bucket: b.id}
+				places = append(places, pl)
+				evictable[pl] = n
+				confirmed += n
 			}
-			evictable[sid] = n
-			confirmed += n
 		}
 		if recountFailed || confirmed <= objCap {
 			continue
@@ -383,19 +477,21 @@ func (pc *PersistentCache) trimObjectCaps() error {
 
 		excess := confirmed - objCap
 		rl.WithFields(log.Fields{"lot": name, "objects": confirmed, "cap": objCap, "evict": excess}).Debug("trimming object-capped lot")
-		for _, sid := range storageIDs {
+		// Buckets from before lineages hold the lot's oldest objects and
+		// come first (see bucketOwners).
+		for _, pl := range places {
 			if excess <= 0 {
 				break
 			}
-			want := min(excess, evictable[sid])
+			want := min(excess, evictable[pl])
 			if want <= 0 {
 				continue
 			}
 			// A cap limits how many objects the lot keeps, so the trim
 			// deletes rather than demoting to a cold target.
-			_, count, _, _, err := pc.eviction.evictFromNamespace(rl, sid, bucket, int(want), 0, false)
+			_, count, _, _, err := pc.eviction.evictFromNamespace(rl, pl.sid, pl.bucket, int(want), 0, false)
 			if err != nil {
-				rl.Warnf("object-cap trim: evicting lot %q dir %d: %v", name, sid, err)
+				rl.Warnf("object-cap trim: evicting lot %q dir %d: %v", name, pl.sid, err)
 				continue
 			}
 			excess -= int64(count)
@@ -454,7 +550,7 @@ func (pc *PersistentCache) startLotUsageSync(ctx context.Context, egrp *errgroup
 				if err := pc.RebuildLotIndex(); err != nil {
 					log.Warnf("periodic lot index rebuild failed: %v", err)
 				}
-				if err := pc.syncLotUsage(); err != nil {
+				if err := pc.trySyncLotUsage(); err != nil {
 					log.Warnf("periodic lot usage sync failed: %v", err)
 				}
 			}

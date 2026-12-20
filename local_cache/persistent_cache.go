@@ -208,6 +208,9 @@ type PersistentCache struct {
 	// longest-prefix resolver, rebuilt from lotMgr when lots change.
 	lotMgr   *core.Manager
 	lotIndex *lotIndex
+	// lotPushed is the usage the last lot usage sync published; see
+	// syncLotUsage.
+	lotPushed lotPushedUsage
 
 	// Active downloads tracking
 	activeDownloads   map[ObjectHash]*persistentDownload
@@ -3530,7 +3533,9 @@ func (pc *PersistentCache) getNamespaceID(ctx context.Context, objectPath string
 		if fedHost == "" {
 			fedHost = pc.defaultFed
 		}
-		bucketKey = pc.lotIndex.Resolve(federationQualifiedKey(objectPath, fedHost))
+		// The bucket is the lot's lineage, which its renewals share (see
+		// lot_lineage.go).
+		bucketKey = pc.lotIndex.bucketKeyOf(pc.lotIndex.Resolve(federationQualifiedKey(objectPath, fedHost)))
 	}
 	return pc.bucketIDFor(bucketKey)
 }
@@ -3571,7 +3576,7 @@ func (pc *PersistentCache) bucketInTier(meta *CacheMetadata, tier core.Tier) Nam
 	if host := pc.lotIndex.federationOf(ownLot); host != "" {
 		fedHost = host
 	}
-	return pc.bucketIDFor(pc.lotIndex.ResolveIn(federationQualifiedKey(objectPath, fedHost), tier))
+	return pc.bucketIDFor(pc.lotIndex.bucketKeyOf(pc.lotIndex.ResolveIn(federationQualifiedKey(objectPath, fedHost), tier)))
 }
 
 // storageTier reports which tier a storage ID belongs to: a tiering target's

@@ -66,7 +66,10 @@ type lotEvictionPlanner interface {
 // concurrently, so an eviction pass shares lotOverage among them (see
 // lotEvictionBudgets); otherwise each would take up to the whole overage.
 type lotEvictionTarget struct {
-	bucket     NamespaceID
+	bucket NamespaceID
+	// lot is the lot the bucket counts toward; a lot can own several
+	// buckets (see bucketOwners), which share its overage.
+	lot        string
 	maxBytes   int64
 	lotOverage int64
 }
@@ -75,33 +78,33 @@ type lotEvictionTarget struct {
 // that is over a quota, shared by the directories it drains at once.
 type lotEvictionBudgets struct {
 	mu        sync.Mutex
-	remaining map[NamespaceID]int64
+	remaining map[string]int64
 }
 
 func newLotEvictionBudgets() *lotEvictionBudgets {
-	return &lotEvictionBudgets{remaining: make(map[NamespaceID]int64)}
+	return &lotEvictionBudgets{remaining: make(map[string]int64)}
 }
 
 // take reserves up to want bytes of the lot's overage and returns how many it
 // got.  The first directory to ask sets the lot's budget for the pass.
-func (b *lotEvictionBudgets) take(bucket NamespaceID, lotOverage, want int64) int64 {
+func (b *lotEvictionBudgets) take(lot string, lotOverage, want int64) int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	left, ok := b.remaining[bucket]
+	left, ok := b.remaining[lot]
 	if !ok {
 		left = lotOverage
 	}
 	got := min(want, max(left, 0))
-	b.remaining[bucket] = left - got
+	b.remaining[lot] = left - got
 	return got
 }
 
 // settle returns what a directory reserved but did not free, or charges what
 // it freed beyond its reservation (eviction may overshoot by one object).
-func (b *lotEvictionBudgets) settle(bucket NamespaceID, reserved, freed int64) {
+func (b *lotEvictionBudgets) settle(lot string, reserved, freed int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.remaining[bucket] += reserved - freed
+	b.remaining[lot] += reserved - freed
 }
 
 // EvictionManager handles fairness-aware cache eviction.
@@ -607,14 +610,14 @@ func (em *EvictionManager) checkAndEvict() {
 						budget = target.maxBytes
 					}
 					if target.lotOverage >= 0 {
-						budget = lotBudgets.take(target.bucket, target.lotOverage, budget)
+						budget = lotBudgets.take(target.lot, target.lotOverage, budget)
 					}
 					if budget <= 0 {
 						continue
 					}
 					bytes, count, skipped, conflicts, err := em.evictFromNamespace(rl, sid, target.bucket, 0, budget, demote)
 					if target.lotOverage >= 0 {
-						lotBudgets.settle(target.bucket, budget, int64(bytes))
+						lotBudgets.settle(target.lot, budget, int64(bytes))
 					}
 					totalConflicts.Add(int64(conflicts))
 					if err != nil {
