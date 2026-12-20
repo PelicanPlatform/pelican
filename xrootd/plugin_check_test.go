@@ -594,6 +594,13 @@ func writeStandInPlugin(t *testing.T, dir, name, features string) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, name), content, 0600))
 }
 
+// versionedPluginName returns the file name that XRootD, and the plugin
+// checks, try first for plugin.  A stand-in written under it in the first
+// search directory is chosen over any copy installed on the machine.
+func versionedPluginName(plugin string) string {
+	return getPluginVariants(plugin)[0]
+}
+
 // searchPluginsFirstIn makes dir the first place the plugin checks look.
 func searchPluginsFirstIn(t *testing.T, dir string) {
 	t.Setenv("LD_LIBRARY_PATH", strings.TrimSuffix(dir+string(os.PathListSeparator)+os.Getenv("LD_LIBRARY_PATH"), string(os.PathListSeparator)))
@@ -642,8 +649,8 @@ func TestValidateRequiredPlugins_GlobusMultiExport(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			writeStandInPlugin(t, dir, "libXrdHttpPelican.so", "")
-			writeStandInPlugin(t, dir, "libXrdHTTPServer.so", tc.httpFeatures)
-			writeStandInPlugin(t, dir, "libXrdOssGlobus.so", tc.globusFeatures)
+			writeStandInPlugin(t, dir, versionedPluginName("libXrdHTTPServer.so"), tc.httpFeatures)
+			writeStandInPlugin(t, dir, versionedPluginName("libXrdOssGlobus.so"), tc.globusFeatures)
 			searchPluginsFirstIn(t, dir)
 
 			err := ValidateRequiredPlugins(true, &XrootdConfig{Origin: OriginConfig{
@@ -657,7 +664,7 @@ func TestValidateRequiredPlugins_GlobusMultiExport(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "do not support more than one export")
 			for _, plugin := range []string{"libXrdHTTPServer.so", "libXrdOssGlobus.so"} {
-				path := filepath.Join(dir, plugin)
+				path := filepath.Join(dir, versionedPluginName(plugin))
 				if slices.Contains(tc.lacking, plugin) {
 					assert.Contains(t, err.Error(), path)
 				} else {
