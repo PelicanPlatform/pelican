@@ -2911,6 +2911,13 @@ definitions:
         type: string
         description: The issuer URL of the token (for informational purposes)
         example: "https://cilogon.org"
+      expires_at:
+        type: string
+        format: date-time
+        description: >-
+          When the access token expires.
+          If omitted and the token is a JWT, the server uses its `exp` claim.
+          Once a stored token has expired, transfers that need it fail with an error saying so.
 
   TransferCredentialResponse:
     type: object

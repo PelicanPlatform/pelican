@@ -304,8 +304,7 @@ func generateStartCode() (string, error) {
 // matching scopes.
 func findOAuthClientForGrant(db *gorm.DB, issuerURL, requesterUserID, requiredGrant string, requestedScopes []string) (*TransferOAuthClient, error) {
 	var clients []TransferOAuthClient
-	if err := db.Where("issuer_url = ? AND (admin_configured = ? OR user_id = ?)",
-		issuerURL, true, requesterUserID).Find(&clients).Error; err != nil {
+	if err := usableOAuthClients(db, issuerURL, requesterUserID).Find(&clients).Error; err != nil {
 		return nil, err
 	}
 
@@ -396,8 +395,7 @@ func handleGetAuthMethods(db *gorm.DB) gin.HandlerFunc {
 		// discoverable by the CLI directly against the issuer and does not need a
 		// server-side fetch.
 		var clientCount int64
-		if err := db.Model(&TransferOAuthClient{}).
-			Where("issuer_url = ? AND (admin_configured = ? OR user_id = ?)", issuerURL, true, owner.UserID).
+		if err := usableOAuthClients(db, issuerURL, owner.UserID).
 			Count(&clientCount).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, ErrorResponse{
 				Code:  "INTERNAL",
@@ -551,7 +549,7 @@ func handleTokenExchangeBootstrap(db *gorm.DB) gin.HandlerFunc {
 			credScopes = oauthClient.Scopes
 		}
 
-		cred, err := createCredentialFromToken(db, owner, req.Name, req.IssuerURL,
+		cred, err := createCredentialFromToken(db, owner, req.Name, req.IssuerURL, oauthClient.ID,
 			exchangedToken.AccessToken, exchangedToken.RefreshToken, credScopes, exchangedToken.Expiry)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, ErrorResponse{
@@ -867,7 +865,7 @@ func processAuthCodeCallback(c *gin.Context, db *gorm.DB, state string) {
 		credScopes = oauthClient.Scopes
 	}
 
-	cred, err := createCredentialFromToken(db, sess.Owner, sess.Name, sess.IssuerURL,
+	cred, err := createCredentialFromToken(db, sess.Owner, sess.Name, sess.IssuerURL, oauthClient.ID,
 		token.AccessToken, token.RefreshToken, credScopes, token.Expiry)
 	if err != nil {
 		sess.setResult("error", "", "Failed to store credential")
@@ -992,7 +990,11 @@ func exchangeCodeForToken(ctx context.Context, tokenURL, clientID, clientSecret,
 // token information, encrypting the tokens before storage via the
 // encryptSecret helper (see transfer/encryption.go), which derives its key
 // from the server master key.
-func createCredentialFromToken(db *gorm.DB, owner ownerIdentity, name, issuerURL, accessToken, refreshToken, scopes string, expiry time.Time) (*TransferCredential, error) {
+//
+// oauthClientID names the registered client that obtained the token; a refresh
+// must use the same client, since a refresh token is bound to the client it was
+// issued to.
+func createCredentialFromToken(db *gorm.DB, owner ownerIdentity, name, issuerURL, oauthClientID, accessToken, refreshToken, scopes string, expiry time.Time) (*TransferCredential, error) {
 	encAccessToken, err := encryptSecret(accessToken, owner.UserID, fieldCredAccessToken)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to encrypt access token")
@@ -1033,6 +1035,7 @@ func createCredentialFromToken(db *gorm.DB, owner ownerIdentity, name, issuerURL
 		Scopes:                scopes,
 		TokenIssuer:           issuerURL,
 		TokenExpiry:           tokenExpiry,
+		OAuthClientID:         oauthClientID,
 		CreatedAt:             time.Now(),
 		UpdatedAt:             time.Now(),
 	}

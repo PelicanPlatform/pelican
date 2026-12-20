@@ -35,9 +35,13 @@ type TransferCredential struct {
 	Scopes                string     `gorm:"column:scopes;not null;default:''" json:"scopes,omitempty"`
 	TokenIssuer           string     `gorm:"column:token_issuer;not null;default:''" json:"token_issuer,omitempty"`
 	TokenExpiry           *time.Time `gorm:"column:token_expiry" json:"token_expiry,omitempty"`
-	LastUsedAt            *time.Time `gorm:"column:last_used_at" json:"last_used_at,omitempty"`
-	CreatedAt             time.Time  `gorm:"column:created_at" json:"created_at"`
-	UpdatedAt             time.Time  `gorm:"column:updated_at" json:"updated_at"`
+	// OAuthClientID is the TransferOAuthClient that obtained this credential,
+	// and so the client its refresh token is bound to. Empty for a credential
+	// stored directly through POST /credentials.
+	OAuthClientID string     `gorm:"column:oauth_client_id;not null;default:''" json:"-"`
+	LastUsedAt    *time.Time `gorm:"column:last_used_at" json:"last_used_at,omitempty"`
+	CreatedAt     time.Time  `gorm:"column:created_at" json:"created_at"`
+	UpdatedAt     time.Time  `gorm:"column:updated_at" json:"updated_at"`
 }
 
 // TableName overrides the default GORM table name.
@@ -97,6 +101,9 @@ type CredentialCreateRequest struct {
 	Name        string `json:"name" binding:"required"`
 	AccessToken string `json:"access_token" binding:"required"`
 	TokenIssuer string `json:"token_issuer,omitempty"`
+	// ExpiresAt is when the access token expires. When omitted and the token
+	// is a JWT, the server reads its exp claim instead.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
 // CredentialResponse is the public view of a credential (no secrets).
