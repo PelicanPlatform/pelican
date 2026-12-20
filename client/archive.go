@@ -485,7 +485,9 @@ func (ac *ArchiveClient) requestTokenGenerator(ctx context.Context, reqURL strin
 func walletNamespaces() []string {
 	wallet, err := config.GetCredentialConfigContents()
 	if err != nil {
-		log.Debugln("Archival storage: cannot read the credential file:", err)
+		// Reading the file may have asked for its password, so the
+		// error is not logged.
+		log.Debugln("Archival storage: cannot read the credential file")
 		return nil
 	}
 	var out []string
