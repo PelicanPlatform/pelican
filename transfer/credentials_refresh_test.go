@@ -23,8 +23,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lestrrat-go/jwx/v2/jwa"
+	"github.com/lestrrat-go/jwx/v2/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/pelicanplatform/pelican/database"
 )
 
 func strPtr(s string) *string { return &s }
@@ -141,4 +145,97 @@ func TestGetDecryptedAccessTokenReturnsValidToken(t *testing.T) {
 	tok, err := getDecryptedAccessToken(db, cred.ID, owner)
 	require.NoError(t, err)
 	assert.Equal(t, "valid-token", tok)
+}
+
+// TestRefreshClientFor verifies which registered OAuth client a refresh uses. A
+// refresh token is bound to the client that obtained it, so a credential that
+// records its client must refresh with that client, including an admin-shared
+// one registered by someone else; credentials that predate the record fall back
+// to any client the owner may use.
+func TestRefreshClientFor(t *testing.T) {
+	db, userID := newTransferTestDB(t)
+	owner := ownerIdentity{UserID: userID}
+	other, err := database.GetOrCreateUser(db, "other-user", "other-sub", "https://test.local", database.CreatorSelf())
+	require.NoError(t, err)
+
+	const issuerURL = "https://issuer.example"
+	addClient := func(name, ownerID string, admin bool) TransferOAuthClient {
+		client := TransferOAuthClient{
+			ID:              uuid.NewString(),
+			UserID:          ownerID,
+			Name:            name,
+			IssuerURL:       issuerURL,
+			AdminConfigured: admin,
+			CreatedAt:       time.Now(),
+			UpdatedAt:       time.Now(),
+		}
+		require.NoError(t, db.Create(&client).Error)
+		return client
+	}
+	shared := addClient("shared", other.ID, true)
+	private := addClient("someone-elses", other.ID, false)
+
+	t.Run("RecordedSharedClient", func(t *testing.T) {
+		cred := &TransferCredential{TokenIssuer: issuerURL, OAuthClientID: shared.ID}
+		got, err := refreshClientFor(db, cred, owner)
+		require.NoError(t, err)
+		assert.Equal(t, shared.ID, got.ID)
+	})
+
+	t.Run("RecordedClientNotUsable", func(t *testing.T) {
+		cred := &TransferCredential{TokenIssuer: issuerURL, OAuthClientID: private.ID}
+		_, err := refreshClientFor(db, cred, owner)
+		require.Error(t, err, "another user's private client must not be used")
+		assert.Contains(t, err.Error(), "no longer registered")
+	})
+
+	t.Run("UnrecordedFallsBackToSharedClient", func(t *testing.T) {
+		cred := &TransferCredential{TokenIssuer: issuerURL}
+		got, err := refreshClientFor(db, cred, owner)
+		require.NoError(t, err)
+		assert.Equal(t, shared.ID, got.ID)
+	})
+
+	t.Run("UnrecordedPrefersOwnClient", func(t *testing.T) {
+		own := addClient("mine", userID, false)
+		cred := &TransferCredential{TokenIssuer: issuerURL}
+		got, err := refreshClientFor(db, cred, owner)
+		require.NoError(t, err)
+		assert.Equal(t, own.ID, got.ID)
+	})
+}
+
+// TestStoredTokenExpiry verifies that a directly stored credential records when
+// its token expires: from the request when given, else from a JWT's exp claim.
+func TestStoredTokenExpiry(t *testing.T) {
+	exp := time.Now().Add(42 * time.Minute).Truncate(time.Second)
+	tok, err := jwt.NewBuilder().Subject("someone").Expiration(exp).Build()
+	require.NoError(t, err)
+	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.HS256, []byte("test-key-for-expiry-parsing")))
+	require.NoError(t, err)
+
+	t.Run("FromJWT", func(t *testing.T) {
+		got := storedTokenExpiry(CredentialCreateRequest{AccessToken: string(signed)})
+		require.NotNil(t, got)
+		assert.True(t, exp.Equal(*got), "want %v, got %v", exp, *got)
+	})
+
+	t.Run("RequestWins", func(t *testing.T) {
+		given := time.Now().Add(5 * time.Minute)
+		got := storedTokenExpiry(CredentialCreateRequest{AccessToken: string(signed), ExpiresAt: &given})
+		require.NotNil(t, got)
+		assert.True(t, given.Equal(*got))
+	})
+
+	t.Run("OpaqueTokenUnknown", func(t *testing.T) {
+		assert.Nil(t, storedTokenExpiry(CredentialCreateRequest{AccessToken: "not-a-jwt"}))
+	})
+
+	t.Run("JWTWithoutExpUnknown", func(t *testing.T) {
+		noExp, err := jwt.NewBuilder().Subject("someone").Build()
+		require.NoError(t, err)
+		signed, err := jwt.Sign(noExp, jwt.WithKey(jwa.HS256, []byte("test-key-for-expiry-parsing")))
+		require.NoError(t, err)
+		assert.Nil(t, storedTokenExpiry(CredentialCreateRequest{AccessToken: string(signed)}))
+	})
 }

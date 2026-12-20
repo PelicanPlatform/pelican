@@ -224,3 +224,13 @@ func oauthClientToResponse(client *TransferOAuthClient) *OAuthClientResponse {
 		UpdatedAt:  client.UpdatedAt,
 	}
 }
+
+// usableOAuthClients scopes a query to the OAuth clients registered for
+// issuerURL that userID may use: the ones they registered themselves and the
+// ones an administrator registered for shared use. Every lookup of a client to
+// act on a user's behalf goes through here, so bootstrap and refresh agree on
+// which clients a user can reach.
+func usableOAuthClients(db *gorm.DB, issuerURL, userID string) *gorm.DB {
+	return db.Model(&TransferOAuthClient{}).
+		Where("issuer_url = ? AND (admin_configured = ? OR user_id = ?)", issuerURL, true, userID)
+}

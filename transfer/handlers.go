@@ -33,6 +33,7 @@ import (
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/pelicanplatform/pelican/client"
 	"github.com/pelicanplatform/pelican/client_agent"
@@ -354,12 +355,39 @@ func handleListTransferJobs(db *gorm.DB, tm *client_agent.TransferManager) gin.H
 		}
 
 		query := db.Where("transfer_jobs.user_id = ?", owner.UserID)
+		inFlightFilter := false
+		switch status {
+		case "":
+		case client_agent.StatusCompleted, client_agent.StatusFailed, client_agent.StatusCancelled:
+			// A finished job's status is on its row (see persistTerminalJob), so
+			// the database can filter before it pages.
+			query = query.Where(terminalStatusClause(status))
+		case client_agent.StatusPending, client_agent.StatusRunning:
+			// Only the transfer manager knows whether an unfinished job has
+			// started, so these are filtered in memory below. Unfinished jobs
+			// are bounded by the manager's admission limit, so loading all of a
+			// user's is cheap.
+			query = query.Where("transfer_jobs.completed_at IS NULL")
+			inFlightFilter = true
+		default:
+			c.JSON(http.StatusBadRequest, ErrorResponse{
+				Code:  "INVALID_REQUEST",
+				Error: "Unknown status filter " + strconv.Quote(status),
+			})
+			return
+		}
 
 		var total int64
-		query.Model(&TransferJob{}).Count(&total)
-
 		var jobs []TransferJob
-		if err := query.Order("transfer_jobs.created_at DESC").Limit(limit).Offset(offset).Find(&jobs).Error; err != nil {
+		if inFlightFilter {
+			err = query.Order("transfer_jobs.created_at DESC").Find(&jobs).Error
+		} else {
+			err = query.Model(&TransferJob{}).Count(&total).Error
+			if err == nil {
+				err = query.Order("transfer_jobs.created_at DESC").Limit(limit).Offset(offset).Find(&jobs).Error
+			}
+		}
+		if err != nil {
 			log.Errorf("Failed to list transfer jobs: %v", err)
 			c.JSON(http.StatusInternalServerError, ErrorResponse{
 				Code:  "INTERNAL",
@@ -379,8 +407,7 @@ func handleListTransferJobs(db *gorm.DB, tm *client_agent.TransferManager) gin.H
 				progress = tm.GetJobProgress(liveJob)
 			}
 
-			// If the caller filtered by status, skip non-matching jobs.
-			if status != "" && jobStatus != status {
+			if inFlightFilter && jobStatus != status {
 				continue
 			}
 
@@ -394,6 +421,10 @@ func handleListTransferJobs(db *gorm.DB, tm *client_agent.TransferManager) gin.H
 				Progress:           progress,
 				Error:              job.Error,
 			})
+		}
+		if inFlightFilter {
+			total = int64(len(resp))
+			resp = resp[min(offset, len(resp)):min(offset+limit, len(resp))]
 		}
 
 		c.JSON(http.StatusOK, TransferJobListResponse{
@@ -562,6 +593,22 @@ func deriveJobStatus(job TransferJob) string {
 		return "completed"
 	}
 	return "unknown"
+}
+
+// terminalStatusClause returns a WHERE clause selecting the transfer_jobs rows
+// for which deriveJobStatus returns status, one of the terminal statuses. It
+// mirrors deriveJobStatus, including its fallback for rows written before the
+// status column was filled in, so filtering in the database agrees with the
+// status each row reports.
+func terminalStatusClause(status string) clause.Expr {
+	switch status {
+	case client_agent.StatusFailed:
+		return gorm.Expr("(transfer_jobs.status = ? OR (transfer_jobs.status = '' AND transfer_jobs.completed_at IS NOT NULL AND transfer_jobs.error != ''))", status)
+	case client_agent.StatusCompleted:
+		return gorm.Expr("(transfer_jobs.status = ? OR (transfer_jobs.status = '' AND transfer_jobs.completed_at IS NOT NULL AND transfer_jobs.error = ''))", status)
+	default:
+		return gorm.Expr("transfer_jobs.status = ?", status)
+	}
 }
 
 // Ensure uuid is used (it's imported for potential future use in job IDs)

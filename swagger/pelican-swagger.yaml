@@ -2911,6 +2911,13 @@ definitions:
         type: string
         description: The issuer URL of the token (for informational purposes)
         example: "https://cilogon.org"
+      expires_at:
+        type: string
+        format: date-time
+        description: >-
+          When the access token expires.
+          If omitted and the token is a JWT, the server uses its `exp` claim.
+          Once a stored token has expired, transfers that need it fail with an error saying so.
 
   TransferCredentialResponse:
     type: object
@@ -3103,7 +3110,9 @@ definitions:
         $ref: "#/definitions/TransferJobProgress"
       error:
         type: string
-        description: Error message if the job failed
+        description: >-
+          Why the job failed.
+          For failed transfers it gives how many failed, and the first one's source, destination and error.
 
   TransferJobProgress:
     type: object
@@ -9925,8 +9934,8 @@ paths:
         - transfer
       summary: List transfer jobs
       description: >-
-        Returns a paginated list of transfer jobs owned by the authenticated user.
-        Supports `limit` and `offset` query parameters for pagination.
+        Returns a paginated list of transfer jobs owned by the authenticated user, newest first.
+        Supports `limit` and `offset` query parameters for pagination, and a `status` filter that applies before pagination.
         Requires a valid JWT with `pelican.transfer` scope.
       security:
         - Bearer: []
@@ -9934,9 +9943,14 @@ paths:
         - application/json
       parameters:
         - in: query
+          name: status
+          type: string
+          enum: [pending, running, completed, failed, cancelled]
+          description: Only return jobs with this status; `total` then counts only those jobs
+        - in: query
           name: limit
           type: integer
-          description: Maximum number of jobs to return (default 50)
+          description: Maximum number of jobs to return (default 10, at most 100)
         - in: query
           name: offset
           type: integer
@@ -9946,6 +9960,10 @@ paths:
           description: Paginated list of transfer jobs
           schema:
             $ref: "#/definitions/TransferJobListResponse"
+        "400":
+          description: Unknown `status` value
+          schema:
+            $ref: "#/definitions/TransferErrorResponse"
         "403":
           description: Authentication required or insufficient permissions
           schema:

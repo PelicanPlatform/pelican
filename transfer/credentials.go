@@ -27,6 +27,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/lestrrat-go/jwx/v2/jwt"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	oauth2_upstream "golang.org/x/oauth2"
@@ -73,6 +74,7 @@ func handleCreateCredential(db *gorm.DB) gin.HandlerFunc {
 			CredentialType:       "bearer",
 			EncryptedAccessToken: encAccessToken,
 			TokenIssuer:          req.TokenIssuer,
+			TokenExpiry:          storedTokenExpiry(req),
 			CreatedAt:            time.Now(),
 			UpdatedAt:            time.Now(),
 		}
@@ -95,6 +97,29 @@ func handleCreateCredential(db *gorm.DB) gin.HandlerFunc {
 
 		c.JSON(http.StatusCreated, credentialToResponse(&cred))
 	}
+}
+
+// storedTokenExpiry returns when a directly stored access token expires: the
+// expiry the caller gave, else the token's own exp claim when it is a JWT, else
+// nil (unknown). Knowing the expiry lets a job that runs after it fail with a
+// clear error rather than send a token the storage will reject.
+//
+// The JWT is not verified here. The expiry only decides how early the server
+// gives up on the token; the storage that receives it still verifies it.
+func storedTokenExpiry(req CredentialCreateRequest) *time.Time {
+	if req.ExpiresAt != nil {
+		expiry := *req.ExpiresAt
+		return &expiry
+	}
+	tok, err := jwt.ParseInsecure([]byte(req.AccessToken))
+	if err != nil {
+		return nil
+	}
+	expiry := tok.Expiration()
+	if expiry.IsZero() {
+		return nil
+	}
+	return &expiry
 }
 
 // handleListCredentials handles GET /api/v1.0/transfer/credentials
@@ -334,13 +359,9 @@ func refreshCredentialToken(db *gorm.DB, cred *TransferCredential, owner ownerId
 		return errors.Wrap(err, "failed to decrypt refresh token")
 	}
 
-	// The OAuth client used for the refresh grant is not recorded on the
-	// credential, so resolve it by (owner, issuer), preferring the user's own
-	// client over an admin-configured shared one.
-	var oauthClient TransferOAuthClient
-	if err := db.Where("user_id = ? AND issuer_url = ?", owner.UserID, current.TokenIssuer).
-		Order("admin_configured ASC").First(&oauthClient).Error; err != nil {
-		return errors.Wrap(err, "no OAuth client registered for this credential's issuer to refresh with")
+	oauthClient, err := refreshClientFor(db, current, owner)
+	if err != nil {
+		return err
 	}
 	clientID, err := decryptSecret(oauthClient.EncryptedClientID, oauthClient.UserID, fieldClientID)
 	if err != nil {
@@ -413,6 +434,31 @@ func refreshCredentialToken(db *gorm.DB, cred *TransferCredential, owner ownerId
 	*cred = *current
 	log.Debugf("Refreshed transfer credential %s access token", cred.ID)
 	return nil
+}
+
+// refreshClientFor returns the OAuth client to use for a refresh grant on cred.
+// A refresh token is bound to the client it was issued to, so this is the
+// client recorded at bootstrap, provided the owner may still use it. Credentials
+// bootstrapped before the client was recorded fall back to any usable client
+// for the issuer, the owner's own before an admin-shared one.
+func refreshClientFor(db *gorm.DB, cred *TransferCredential, owner ownerIdentity) (*TransferOAuthClient, error) {
+	var oauthClient TransferOAuthClient
+	if cred.OAuthClientID != "" {
+		err := usableOAuthClients(db, cred.TokenIssuer, owner.UserID).
+			Where("id = ?", cred.OAuthClientID).First(&oauthClient).Error
+		if err == nil {
+			return &oauthClient, nil
+		}
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, errors.New("the OAuth client that obtained this credential is no longer registered; bootstrap the credential again")
+		}
+		return nil, errors.Wrap(err, "failed to look up the credential's OAuth client")
+	}
+	if err := usableOAuthClients(db, cred.TokenIssuer, owner.UserID).
+		Order("admin_configured ASC").First(&oauthClient).Error; err != nil {
+		return nil, errors.Wrap(err, "no OAuth client registered for this credential's issuer to refresh with")
+	}
+	return &oauthClient, nil
 }
 
 // credentialTokenProvider implements client.TokenProvider by dynamically

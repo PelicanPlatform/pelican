@@ -1376,7 +1376,7 @@ func TestTokenIsAcceptableIgnoresExpiredToken(t *testing.T) {
 }
 
 // TestRefreshTokenEntryInvalidGrant verifies the error propagated by
-// refreshTokenEntry when the issuer rejects a stale refresh token with
+// RefreshTokenEntry when the issuer rejects a stale refresh token with
 // invalid_grant -- this is the error AcquireToken logs at debug level (rather
 // than warning) via log.Debugln("Failed to renew an expired token:", err).
 func TestRefreshTokenEntryInvalidGrant(t *testing.T) {
@@ -1417,7 +1417,7 @@ func TestRefreshTokenEntryInvalidGrant(t *testing.T) {
 		Expiration:   time.Now().Add(-1 * time.Hour).Unix(),
 	}
 
-	err := refreshTokenEntry(prefixEntry, tokEntry, issuerSrv.URL)
+	err := RefreshTokenEntry(prefixEntry.ClientRegistration, tokEntry, issuerSrv.URL)
 	require.Error(t, err, "expected the stale refresh token to be rejected")
 	assert.Contains(t, err.Error(), "invalid_grant")
 	assert.Contains(t, err.Error(), "invalid refresh token")

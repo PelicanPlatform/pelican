@@ -105,9 +105,8 @@ type TransferManager struct {
 	// the life of the manager.  Guarded by its own lock rather than mu,
 	// which transfer bookkeeping holds far too often to also serialize
 	// engine construction behind.
-	engineMu  sync.Mutex
-	engine    *client.TransferEngine
-	engineErr error
+	engineMu sync.Mutex
+	engine   *client.TransferEngine
 }
 
 // transferEngine returns the manager's shared transfer engine, building it on
@@ -124,18 +123,23 @@ type TransferManager struct {
 func (tm *TransferManager) transferEngine() (*client.TransferEngine, error) {
 	tm.engineMu.Lock()
 	defer tm.engineMu.Unlock()
-	if tm.engine != nil || tm.engineErr != nil {
-		return tm.engine, tm.engineErr
+	if tm.engine != nil {
+		return tm.engine, nil
 	}
 	workers := param.Client_WorkerCount.GetInt()
 	if workers <= 0 {
 		workers = 1
 	}
-	tm.engine, tm.engineErr = client.NewTransferEngine(tm.ctx, client.WithWorkerCount(workers*tm.maxJobs))
-	if tm.engineErr != nil {
-		log.Errorf("Failed to create the transfer engine: %v", tm.engineErr)
+	// A failure is not kept: the next transfer tries again, so a manager whose
+	// first transfer ran before the client was ready does not fail every
+	// transfer until the process restarts.
+	te, err := client.NewTransferEngine(tm.ctx, client.WithWorkerCount(workers*tm.maxJobs))
+	if err != nil {
+		log.Errorf("Failed to create the transfer engine: %v", err)
+		return nil, err
 	}
-	return tm.engine, tm.engineErr
+	tm.engine = te
+	return te, nil
 }
 
 // shutdownEngine stops the shared engine if one was ever built.
@@ -663,8 +667,7 @@ func (tm *TransferManager) executeJob(job *TransferJob) {
 	log.Infof("Starting job %s with %d transfers", job.ID, len(job.Transfers))
 
 	// Execute transfers sequentially (could be parallelized in future)
-	allSucceeded := true
-	anyFailed := false
+	var failed []*Transfer
 
 	for _, transfer := range job.Transfers {
 		select {
@@ -676,8 +679,7 @@ func (tm *TransferManager) executeJob(job *TransferJob) {
 		default:
 			if err := tm.executeTransfer(job, transfer, job.Options); err != nil {
 				log.Errorf("Transfer %s failed: %v", transfer.ID, err)
-				allSucceeded = false
-				anyFailed = true
+				failed = append(failed, transfer)
 			}
 		}
 	}
@@ -686,10 +688,10 @@ func (tm *TransferManager) executeJob(job *TransferJob) {
 	completedAt := time.Now()
 	tm.mu.Lock()
 	job.CompletedAt = &completedAt
-	if anyFailed {
+	if len(failed) > 0 {
 		job.Status = StatusFailed
-		job.Error = errors.New("one or more transfers failed")
-	} else if allSucceeded {
+		job.Error = jobFailureError(failed, len(job.Transfers))
+	} else {
 		job.Status = StatusCompleted
 	}
 	tm.mu.Unlock()
@@ -710,6 +712,23 @@ func (tm *TransferManager) executeJob(job *TransferJob) {
 	}
 
 	log.Infof("Job %s completed with status %s", job.ID, job.Status)
+}
+
+// jobFailureError summarizes a job's failed transfers as the job's error. The
+// job error is the one thing every reader of a job sees -- the job APIs, the
+// event stream and the durable record that outlives the in-memory job -- so it
+// names the first failed transfer and why it failed, rather than only saying
+// that something did. The caller holds tm.mu.
+func jobFailureError(failed []*Transfer, total int) error {
+	first := failed[0]
+	where := first.Source
+	if first.Destination != "" {
+		where += " -> " + first.Destination
+	}
+	if len(failed) == 1 {
+		return errors.Errorf("%d of %d transfers failed: %s: %v", 1, total, where, first.Error)
+	}
+	return errors.Errorf("%d of %d transfers failed; first failure: %s: %v", len(failed), total, where, first.Error)
 }
 
 // executeTransfer executes a single transfer

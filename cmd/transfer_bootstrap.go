@@ -147,6 +147,27 @@ func authenticateWithTransferServer(ctx context.Context, serverURL string) (stri
 		}
 	}
 
+	// An expired token with a refresh token can be renewed without the user,
+	// which keeps a long unattended run (such as `object copy --wait`) from
+	// stopping at a device-code prompt nobody is there to answer.
+	for _, cached := range entry.Tokens {
+		if cached.RefreshToken == "" {
+			continue
+		}
+		refreshed := cached
+		if err := client.RefreshTokenEntry(entry.ClientRegistration, &refreshed, issuerURL); err != nil {
+			log.Debugln("Failed to refresh the transfer server token; logging in again:", err)
+			continue
+		}
+		entry.Tokens = []config.TokenEntry{refreshed}
+		if err := config.UpsertTransferServerEntry(disco, serverURL, func(e *config.TransferServerEntry) {
+			e.Tokens = []config.TokenEntry{refreshed}
+		}); err != nil {
+			log.Warningln("Failed to save credential file:", err)
+		}
+		return refreshed.AccessToken, entry, nil
+	}
+
 	// Now use device code flow to get a user token
 	oauthCfg := pelican_oauth2.Config{
 		ClientID:     entry.ClientID,
@@ -155,7 +176,9 @@ func authenticateWithTransferServer(ctx context.Context, serverURL string) (stri
 			DeviceAuthURL: issuerMeta.DeviceAuthURL,
 			TokenURL:      issuerMeta.TokenURL,
 		},
-		Scopes: []string{"pelican.transfer"},
+		// offline_access asks for a refresh token, so later runs can renew the
+		// login without the user.
+		Scopes: []string{"offline_access", "pelican.transfer"},
 	}
 
 	// Inject the Pelican transport (with TLS settings) into the context so
@@ -212,8 +235,9 @@ func authenticateWithTransferServer(ctx context.Context, serverURL string) (stri
 
 	// Cache the token for future reuse
 	newToken := config.TokenEntry{
-		AccessToken: token.AccessToken,
-		Expiration:  token.Expiry.Unix(),
+		AccessToken:  token.AccessToken,
+		Expiration:   token.Expiry.Unix(),
+		RefreshToken: token.RefreshToken,
 	}
 	entry.Tokens = []config.TokenEntry{newToken}
 

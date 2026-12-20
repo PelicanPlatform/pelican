@@ -33,6 +33,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/client_agent"
+	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/oauth2/issuer"
 	"github.com/pelicanplatform/pelican/param"
@@ -149,6 +150,15 @@ func RegisterTransferAPIForOrigin(ctx context.Context, engine *gin.Engine, egrp 
 
 // registerTransferRoutes sets up all the route handlers
 func registerTransferRoutes(ctx context.Context, engine *gin.Engine, egrp *errgroup.Group, db *gorm.DB, tm *client_agent.TransferManager) error {
+	// Jobs run on the Pelican client, which refuses to start a transfer engine
+	// until the client is initialized. A server process does not do that on its
+	// own, so without this every transfer fails with "client has not been
+	// initialized". (A cache in the same process initializes it for itself,
+	// which is why federation tests did not notice.)
+	if err := config.InitClient(); err != nil {
+		return errors.Wrap(err, "failed to initialize the client that runs transfer jobs")
+	}
+
 	// Crash recovery: the transfer manager starts empty, so any job left in
 	// flight when the server last stopped can never finish on its own. Fail
 	// those rows before serving so clients stop polling and can resubmit.

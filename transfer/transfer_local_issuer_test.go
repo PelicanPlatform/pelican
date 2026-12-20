@@ -167,3 +167,12 @@ func TestTransferOnlyServerLocalIssuer(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, w.Code)
 	})
 }
+
+// TestRegisterTransferAPIInitializesClient verifies that registering the
+// transfer API initializes the client its jobs run on. Without it every job on
+// an origin failed with "client has not been initialized"; federation tests
+// missed that because a cache in the same process initialized the client.
+func TestRegisterTransferAPIInitializesClient(t *testing.T) {
+	setupTestEnvironment(t)
+	assert.True(t, config.IsClientInitialized(), "the transfer API must initialize the client its jobs run on")
+}
