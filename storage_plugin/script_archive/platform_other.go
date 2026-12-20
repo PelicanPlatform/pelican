@@ -22,6 +22,8 @@ package script_archive
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"os/exec"
 )
 
@@ -34,3 +36,16 @@ func fileSystemUsage(string) (total, used uint64, err error) {
 // inOwnProcessGroup leaves cmd as it is: cancelling it kills the script
 // alone.
 func inOwnProcessGroup(*exec.Cmd) {}
+
+// checkScript makes sure a script exists.  Whether it can be run is up to
+// how Windows runs it.
+func checkScript(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	return nil
+}

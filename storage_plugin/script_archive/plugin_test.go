@@ -61,6 +61,7 @@ cp "$TAPE/$2" "$3"
 `
 	batchRecallScript = `#!/bin/sh
 echo batch >> "$TAPE/recalls"
+if [ -p "$GATES/batch" ]; then cat "$GATES/batch" > /dev/null; fi
 while IFS= read -r line; do
   path=$(printf '%s' "$line" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
   id=$(printf '%s' "$line" | sed -n 's/.*"archiveId":"\([^"]*\)".*/\1/p')
@@ -151,6 +152,7 @@ func (ft *fakeTape) stop() {
 	if ft.srv != nil {
 		ft.srv.Close()
 		ft.cancel()
+		ft.plugin.Stop()
 		ft.srv = nil
 	}
 }
@@ -302,14 +304,21 @@ func (ft *fakeTape) lines(file string) []string {
 }
 
 func TestConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the scripts are shell scripts")
+	}
 	dir := t.TempDir()
+	archiveSh := writeScript(t, dir, "a", "#!/bin/sh\n", "", "")
+	recallSh := writeScript(t, dir, "r", "#!/bin/sh\n", "", "")
+	notExecutable := filepath.Join(dir, "n")
+	require.NoError(t, os.WriteFile(notExecutable, []byte("#!/bin/sh\n"), 0o644))
 	file := filepath.Join(dir, "c.yaml")
 	require.NoError(t, os.WriteFile(file, []byte(`
 OnlineDirectory: /srv/online
 OnlineHighWater: 90%
 Scripts:
-  Archive: /a
-  Recall: /r
+  Archive: `+archiveSh+`
+  Recall: `+recallSh+`
 RecallMode: batch
 MaxConcurrent: 3
 `), 0o644))
@@ -330,7 +339,7 @@ MaxConcurrent: 3
 	_, err = LoadConfig(file)
 	assert.ErrorContains(t, err, "OnlineHighWatr", "a misspelt key is refused")
 
-	good := Config{OnlineDirectory: "/srv", Scripts: Scripts{Archive: "/a", Recall: "/r"}}
+	good := Config{OnlineDirectory: "/srv", Scripts: Scripts{Archive: archiveSh, Recall: recallSh}}
 	s, err = good.check()
 	require.NoError(t, err)
 	assert.Equal(t, RecallPerFile, s.mode)
@@ -354,6 +363,13 @@ MaxConcurrent: 3
 		"low without high":   func(c *Config) { c.OnlineLowWater = "1GB" },
 		"mixed marks":        func(c *Config) { c.OnlineHighWater, c.OnlineLowWater = "2GB", "50%" },
 		"low above high":     func(c *Config) { c.OnlineHighWater, c.OnlineLowWater = "1GB", "2GB" },
+		// A script the plugin cannot run is refused at startup, not
+		// once per object.
+		"relative script":       func(c *Config) { c.Scripts.Archive = "a" },
+		"missing script":        func(c *Config) { c.Scripts.Recall = filepath.Join(dir, "missing") },
+		"non-executable script": func(c *Config) { c.Scripts.Archive = notExecutable },
+		"directory as script":   func(c *Config) { c.Scripts.Archive = dir },
+		"missing remove script": func(c *Config) { c.Scripts.Remove = filepath.Join(dir, "missing") },
 	} {
 		c := good
 		mutate(&c)
@@ -363,8 +379,29 @@ MaxConcurrent: 3
 }
 
 func TestHintEnv(t *testing.T) {
-	assert.Equal(t, []string{"ARCHIVE_HINT_FAMILY=raw", "ARCHIVE_HINT_PELICAN_RESTORETIER=Bulk", "ARCHIVE_HINT_T0_EXPORT=yes"},
-		hintEnv(map[string]string{"family": "raw", "pelican.restoreTier": "Bulk", "t0-export": "yes"}))
+	env, err := hintEnv(map[string]string{"family": "raw", "pelican.restoreTier": "Bulk", "t0-export": "yes"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ARCHIVE_HINT_FAMILY=raw", "ARCHIVE_HINT_PELICAN_RESTORETIER=Bulk", "ARCHIVE_HINT_T0_EXPORT=yes"}, env)
+
+	// Hints that would become the same variable are refused, rather than
+	// one of them winning silently.
+	_, err = hintEnv(map[string]string{"a.b": "1", "a_b": "2", "A-B": "3"})
+	assert.ErrorContains(t, err, "ARCHIVE_HINT_A_B")
+}
+
+// The scripts get the plugin's environment, but not the variables of the
+// storage plugin protocol, nor hint variables that hints did not set.
+func TestScriptEnviron(t *testing.T) {
+	t.Setenv(storage_plugin.ListenFDEnv, "3")
+	t.Setenv("STORAGE_PLUGIN_OTHER", "x")
+	t.Setenv(HintEnvPrefix+"FAMILY", "forged")
+	t.Setenv("SCRIPT_ARCHIVE_TEST_KEPT", "kept")
+	env := scriptEnviron()
+	assert.Contains(t, env, "SCRIPT_ARCHIVE_TEST_KEPT=kept")
+	for _, kv := range env {
+		assert.False(t, strings.HasPrefix(kv, "STORAGE_PLUGIN_"), kv)
+		assert.False(t, strings.HasPrefix(kv, HintEnvPrefix), kv)
+	}
 }
 
 func TestScriptArchiveWriteArchiveEvictRecall(t *testing.T) {
@@ -469,7 +506,7 @@ func TestScriptArchiveRecallFailureAndCancel(t *testing.T) {
 	require.Eventually(t, func() bool {
 		ft.plugin.mu.Lock()
 		defer ft.plugin.mu.Unlock()
-		return !ft.plugin.entries["/y"].recalling
+		return ft.plugin.entries["/y"].recalling == nil
 	}, 20*time.Second, 10*time.Millisecond, "the recall never stopped")
 	assert.Equal(t, "nearline", ft.locality("/y"))
 	require.NoError(t, os.Remove(gate))
