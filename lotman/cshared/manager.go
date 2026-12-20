@@ -87,7 +87,7 @@ func getContextInt(key string) (int, bool) {
 
 // caller returns the configured caller identity (empty if unset).
 func caller() string {
-	v, _ := getContextStr("caller")
+	v, _ := getContextStr(ctxKeyCaller)
 	return v
 }
 
@@ -102,7 +102,7 @@ var (
 // manager returns the process-wide lot manager, opening (and migrating) the
 // database under the current "lot_home" context on first use.
 func manager() (*core.Manager, error) {
-	lotHome, ok := getContextStr("lot_home")
+	lotHome, ok := getContextStr(ctxKeyLotHome)
 	if !ok || lotHome == "" {
 		return nil, errors.New(`the "lot_home" context key must be set before calling LotMan`)
 	}
@@ -118,7 +118,7 @@ func manager() (*core.Manager, error) {
 	}
 
 	busy := defaultBusyTimeoutMs
-	if v, ok := getContextInt("db_timeout"); ok && v > 0 {
+	if v, ok := getContextInt(ctxKeyDBTimeout); ok && v > 0 {
 		busy = v
 	}
 	dbPath := filepath.Join(lotHome, "lots.sqlite")

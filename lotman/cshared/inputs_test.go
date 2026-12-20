@@ -27,8 +27,8 @@ import (
 )
 
 // These pin inputs the published header documents, which the library once
-// accepted and then silently dropped: a path's exclude flag and a new lot's
-// children.
+// accepted and then silently dropped: a path's exclude flag, a new lot's
+// children, and context keys it does not implement.
 
 const testOwner = "https://fed.example"
 
@@ -182,5 +182,61 @@ func TestAddLotHonoursChildren(t *testing.T) {
 	}
 	if rc, _ := lotExistsGo("ghost"); rc != 0 {
 		t.Error("a refused lot was created")
+	}
+}
+
+func TestContextKeys(t *testing.T) {
+	resetStateForTest()
+	t.Cleanup(resetStateForTest)
+
+	// Keys the library implements.
+	for _, kv := range [][2]string{
+		{"lot_home", t.TempDir()}, {"caller", testOwner},
+		{"strict_hierarchy", "true"}, {"strict_hierarchy", "1"},
+		{"admin_override", "false"}, {"contraction_policy", "none"},
+	} {
+		if err := setContextStrErrGo(kv[0], kv[1]); err != nil {
+			t.Errorf("set_context_str(%s=%s): %v", kv[0], kv[1], err)
+		}
+	}
+	if got, err := getContextStrGo("caller"); err != nil || got != testOwner {
+		t.Errorf("get_context_str(caller) = %q, %v", got, err)
+	}
+	for key, want := range map[string]string{"strict_hierarchy": "true", "admin_override": "false", "contraction_policy": "none"} {
+		if got, err := getContextStrGo(key); err != nil || got != want {
+			t.Errorf("get_context_str(%s) = %q, %v; want %q", key, got, err, want)
+		}
+	}
+
+	// Behaviour the library does not have, and keys it does not know, are
+	// errors rather than a success that does nothing.
+	for _, kv := range [][2]string{
+		{"strict_hierarchy", "false"}, {"strict_hierarchy", "maybe"},
+		{"admin_override", "true"},
+		{"contraction_policy", "always"}, {"contraction_policy", "alive"}, {"contraction_policy", "sometimes"},
+		{"lothome", "/typo"},
+	} {
+		if err := setContextStrErrGo(kv[0], kv[1]); err == nil {
+			t.Errorf("set_context_str(%s=%s) succeeded", kv[0], kv[1])
+		}
+	}
+	if _, err := getContextStrGo("lothome"); err == nil {
+		t.Error("get_context_str of an unknown key succeeded")
+	}
+
+	if got, err := getContextIntGo("db_timeout"); err != nil || got != defaultBusyTimeoutMs {
+		t.Errorf("get_context_int(db_timeout) before any set = %d, %v; want %d", got, err, defaultBusyTimeoutMs)
+	}
+	if err := setContextIntGo("db_timeout", 1234); err != nil {
+		t.Fatalf("set_context_int(db_timeout): %v", err)
+	}
+	if got, err := getContextIntGo("db_timeout"); err != nil || got != 1234 {
+		t.Errorf("get_context_int(db_timeout) = %d, %v; want 1234", got, err)
+	}
+	if err := setContextIntGo("timeout", 1); err == nil {
+		t.Error("set_context_int of an unknown key succeeded")
+	}
+	if _, err := getContextIntGo("timeout"); err == nil {
+		t.Error("get_context_int of an unknown key succeeded")
 	}
 }

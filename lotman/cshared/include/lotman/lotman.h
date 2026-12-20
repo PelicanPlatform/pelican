@@ -51,6 +51,10 @@
  *     library silently ignored any other child.)
  *   - lotman_remove_lot's flags must be true, true, false: children are always
  *     reparented onto the removed lot's parents.
+ *   - The context keys "strict_hierarchy", "contraction_policy" and
+ *     "admin_override" accept only "true", "none" and "false" respectively;
+ *     any other key than those, "caller", "lot_home" and the integer key
+ *     "db_timeout" is refused.
  */
 
 #ifndef LOTMAN_H

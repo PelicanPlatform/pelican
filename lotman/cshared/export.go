@@ -901,11 +901,71 @@ func parseDirUsage(updateJSON string) ([]core.DirUsage, error) {
 
 // --- context ------------------------------------------------------------------
 
+// The reference library accepts five string keys and one integer key, and
+// refuses any other. This engine always enforces the strict hierarchy, has no
+// contraction policy (the reference's "none") and no per-call admin override,
+// so those three keys accept only the value that describes this library. A
+// caller asking for behaviour the library lacks gets an error rather than a
+// success that quietly does something else; a misspelled key is an error too.
+const (
+	ctxKeyCaller            = "caller"
+	ctxKeyLotHome           = "lot_home"
+	ctxKeyStrictHierarchy   = "strict_hierarchy"
+	ctxKeyContractionPolicy = "contraction_policy"
+	ctxKeyAdminOverride     = "admin_override"
+	ctxKeyDBTimeout         = "db_timeout"
+)
+
+// checkFixedContext validates a value for one of the keys whose setting this
+// library cannot change.
+func checkFixedContext(key, value string) error {
+	isTrue := value == "true" || value == "1"
+	isFalse := value == "false" || value == "0"
+	switch key {
+	case ctxKeyStrictHierarchy:
+		if isTrue {
+			return nil
+		}
+		if isFalse {
+			return errors.New("strict_hierarchy cannot be disabled: this implementation always enforces the strict hierarchy")
+		}
+		return errors.New("value for strict_hierarchy must be 'true', 'false', '1', or '0'")
+	case ctxKeyAdminOverride:
+		if isFalse {
+			return nil
+		}
+		if isTrue {
+			return errors.New("admin_override is not supported by this implementation: callers are always authorized against lot ownership")
+		}
+		return errors.New("value for admin_override must be 'true', 'false', '1', or '0'")
+	case ctxKeyContractionPolicy:
+		switch value {
+		case "none":
+			return nil
+		case "alive", "always":
+			return fmt.Errorf("contraction_policy %q is not supported by this implementation, which never refuses a contraction (policy \"none\")", value)
+		}
+		return fmt.Errorf("invalid contraction_policy %q: must be 'none', 'alive', or 'always'", value)
+	}
+	return fmt.Errorf("unrecognized context key %q", key)
+}
+
 //export lotman_set_context_str
 func lotman_set_context_str(key, value *C.char, errMsg **C.char) (rc C.int) {
 	defer guard(errMsg, &rc)
 	clearStr(errMsg)
-	setContextStr(C.GoString(key), C.GoString(value))
+	if key == nil {
+		return fail(errMsg, errors.New("a context key must be provided"))
+	}
+	k, v := C.GoString(key), C.GoString(value)
+	switch k {
+	case ctxKeyCaller, ctxKeyLotHome:
+		setContextStr(k, v)
+		return 0
+	}
+	if err := checkFixedContext(k, v); err != nil {
+		return fail(errMsg, err)
+	}
 	return 0
 }
 
@@ -914,7 +974,22 @@ func lotman_get_context_str(key *C.char, output **C.char, errMsg **C.char) (rc C
 	defer guard(errMsg, &rc)
 	clearStr(errMsg)
 	clearStr(output)
-	v, _ := getContextStr(C.GoString(key))
+	if key == nil {
+		return fail(errMsg, errors.New("a context key must be provided"))
+	}
+	var v string
+	switch k := C.GoString(key); k {
+	case ctxKeyCaller, ctxKeyLotHome:
+		v, _ = getContextStr(k)
+	case ctxKeyStrictHierarchy:
+		v = "true"
+	case ctxKeyContractionPolicy:
+		v = "none"
+	case ctxKeyAdminOverride:
+		v = "false"
+	default:
+		return fail(errMsg, fmt.Errorf("unrecognized context key %q", k))
+	}
 	putString(output, v)
 	return 0
 }
@@ -923,7 +998,13 @@ func lotman_get_context_str(key *C.char, output **C.char, errMsg **C.char) (rc C
 func lotman_set_context_int(key *C.char, value C.int, errMsg **C.char) (rc C.int) {
 	defer guard(errMsg, &rc)
 	clearStr(errMsg)
-	setContextInt(C.GoString(key), int(value))
+	if key == nil {
+		return fail(errMsg, errors.New("a context key must be provided"))
+	}
+	if k := C.GoString(key); k != ctxKeyDBTimeout {
+		return fail(errMsg, fmt.Errorf("unrecognized context key %q", k))
+	}
+	setContextInt(ctxKeyDBTimeout, int(value))
 	return 0
 }
 
@@ -932,7 +1013,17 @@ func lotman_get_context_int(key *C.char, output *C.int, errMsg **C.char) (rc C.i
 	defer guard(errMsg, &rc)
 	clearStr(errMsg)
 	clearInt(output)
-	v, _ := getContextInt(C.GoString(key))
+	if key == nil {
+		return fail(errMsg, errors.New("a context key must be provided"))
+	}
+	if k := C.GoString(key); k != ctxKeyDBTimeout {
+		return fail(errMsg, fmt.Errorf("unrecognized context key %q", k))
+	}
+	// Unset reports the timeout in effect, as the reference does.
+	v, ok := getContextInt(ctxKeyDBTimeout)
+	if !ok {
+		v = defaultBusyTimeoutMs
+	}
 	if output != nil {
 		*output = C.int(v)
 	}

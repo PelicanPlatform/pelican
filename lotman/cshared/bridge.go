@@ -68,6 +68,52 @@ func setContextStrGo(key, value string) {
 	_ = errFromMsg(rc, e)
 }
 
+// setContextStrErrGo is setContextStrGo that reports the entry point's error.
+func setContextStrErrGo(key, value string) error {
+	var err error
+	withCStr(key, func(k *C.char) {
+		withCStr(value, func(v *C.char) {
+			var e *C.char
+			err = errFromMsg(lotman_set_context_str(k, v, &e), e)
+		})
+	})
+	return err
+}
+
+func getContextStrGo(key string) (string, error) {
+	var out *C.char
+	var err error
+	withCStr(key, func(k *C.char) {
+		var e *C.char
+		err = errFromMsg(lotman_get_context_str(k, &out, &e), e)
+	})
+	if err != nil {
+		return "", err
+	}
+	s := C.GoString(out)
+	C.free(unsafe.Pointer(out))
+	return s, nil
+}
+
+func setContextIntGo(key string, value int) error {
+	var err error
+	withCStr(key, func(k *C.char) {
+		var e *C.char
+		err = errFromMsg(lotman_set_context_int(k, C.int(value), &e), e)
+	})
+	return err
+}
+
+func getContextIntGo(key string) (int, error) {
+	var out C.int
+	var err error
+	withCStr(key, func(k *C.char) {
+		var e *C.char
+		err = errFromMsg(lotman_get_context_int(k, &out, &e), e)
+	})
+	return int(out), err
+}
+
 func addToLotGo(jsonStr string) error {
 	var err error
 	withCStr(jsonStr, func(c *C.char) {
