@@ -100,6 +100,9 @@ func newArchiveExport(export server_utils.OriginExport, be *blobBackend) (*origi
 // origin-buffered export whose online tier (see newTierLayer) is tier.  The
 // backend's recalls stop when ctx ends.
 func newBufferedArchiveExport(ctx context.Context, egrp *errgroup.Group, export server_utils.OriginExport, tier *cacheOnlineTier) (*origin_archive.Export, error) {
+	// The copies' reads also take the cache's fetch pool, which the same
+	// setting sizes; this bounds the copies in progress, each of which has
+	// taken its room in the cache.
 	be := origin_archive.NewBufferedBackend(tier, param.Origin_StorageCacheMaxConcurrentFetches.GetInt())
 	ae, err := origin_archive.NewExport(export.FederationPrefix, be, export.Archive)
 	if err != nil {

@@ -2118,7 +2118,8 @@ name: Origin.StorageCacheMaxConcurrentFetches
 description: |+
   The most reads of the backend the origin's storage cache (see Origin.StorageCacheLocation) makes at
   once to fill its copies.  A request for an object the cache does not fully hold, made while the
-  cache is at this limit, is served directly from the backend.
+  cache is at this limit, is served directly from the backend.  It also bounds how many objects each
+  export with an Archive block that the storage cache buffers copies in at once.
 type: int
 default: 32
 components: ["origin"]

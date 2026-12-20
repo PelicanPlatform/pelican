@@ -30,6 +30,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	log "github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/webdav"
@@ -390,6 +392,25 @@ func TestOnlineTierKeepsCopiesAcrossARestart(t *testing.T) {
 	require.NoError(t, err)
 	cache.knowTiers()
 	assert.True(t, cache.retains(tierKey), "the tier is back, and keeps its copies until the service can say")
+}
+
+// TestOnlineTierWarnsOnceOfFailingPins checks that when the archive service
+// cannot say what is pinned, eviction's many questions make one warning, not
+// one each.
+func TestOnlineTierWarnsOnceOfFailingPins(t *testing.T) {
+	hook := logrustest.NewLocal(log.StandardLogger())
+	_, layer, tier := newTestTierLayer(t, newFakeUpstream(), time.Hour, "/archive")
+	tier.setPinned(func(string) (bool, error) { return false, errors.New("database unavailable") })
+	for _, p := range []string{"/a", "/b", "/c", "/d"} {
+		assert.True(t, layer.cache.retains(layer.key(p)), "when in doubt, keep")
+	}
+	warnings := 0
+	for _, e := range hook.AllEntries() {
+		if e.Level == log.WarnLevel {
+			warnings++
+		}
+	}
+	assert.Equal(t, 1, warnings)
 }
 
 // newOnlineTierRecallFixture runs an origin whose export /archive is

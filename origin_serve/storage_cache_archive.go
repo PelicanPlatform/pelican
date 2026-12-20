@@ -63,7 +63,15 @@ type cacheOnlineTier struct {
 	// pinned asks the archive service whether a federation path is pinned;
 	// nil until the service is running.
 	pinned atomic.Pointer[func(fedPath string) (bool, error)]
+	// warned is when a failure to ask was last logged as a warning, in
+	// Unix nanoseconds; see retains.
+	warned atomic.Int64
 }
+
+// pinnedWarnInterval is how often a tier warns that it cannot learn what is
+// pinned.  Eviction asks about every candidate, so each pass could fail for
+// up to a thousand of them.
+const pinnedWarnInterval = time.Minute
 
 // newTierLayer returns the layer of an origin-buffered export, which is the
 // online tier of its archive.
@@ -147,7 +155,13 @@ func (t *cacheOnlineTier) retains(p string) bool {
 	}
 	ok, err := (*pinned)(t.prefix + p)
 	if err != nil {
-		log.Warningf("Archive: cannot tell whether %s%s is pinned, so keeping it: %v", t.prefix, p, err)
+		now, last := time.Now().UnixNano(), t.warned.Load()
+		if now-last >= int64(pinnedWarnInterval) && t.warned.CompareAndSwap(last, now) {
+			log.Warningf("Archive: cannot tell whether %s%s is pinned, so keeping it (and not warning of the like again for %s): %v",
+				t.prefix, p, pinnedWarnInterval, err)
+		} else {
+			log.Debugf("Archive: cannot tell whether %s%s is pinned, so keeping it: %v", t.prefix, p, err)
+		}
 		return true
 	}
 	return ok
