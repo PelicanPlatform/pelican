@@ -78,12 +78,15 @@ type CacheDB struct {
 	latestETagObserver func(objectHash ObjectHash, oldETag, newETag string)
 
 	// usageMu protects usageMergeOps and countMergeOps for lazy creation of
-	// merge operators
+	// merge operators, and usageClosed, which Close sets so that none is
+	// created once it has stopped them: each runs a goroutine that would
+	// read the closed database.
 	usageMu       sync.RWMutex
 	usageMergeOps map[StorageUsageKey]*badger.MergeOperator
 	// countMergeOps are the merge operators of the per-bucket object counts
 	// (PrefixObjectCount), kept the same way as the byte counters.
 	countMergeOps map[StorageUsageKey]*badger.MergeOperator
+	usageClosed   bool
 
 	// objectCounts is whether this store keeps the per-bucket object counts
 	// (PrefixObjectCount).  Only lot tracking reads them, so a store opened
@@ -246,6 +249,7 @@ func (cdb *CacheDB) Close() error {
 	var closeErr error
 	cdb.closeOnce.Do(func() {
 		cdb.usageMu.Lock()
+		cdb.usageClosed = true
 		for key, op := range cdb.usageMergeOps {
 			op.Stop()
 			delete(cdb.usageMergeOps, key)
@@ -1588,26 +1592,31 @@ func usageMergeFunc(existingVal, newVal []byte) []byte {
 const usageCompactionInterval = 1 * time.Second
 
 // getUsageMergeOp returns the MergeOperator for the given usage key,
-// creating one lazily if it does not yet exist.
-func (cdb *CacheDB) getUsageMergeOp(storageID StorageID, namespaceID NamespaceID) *badger.MergeOperator {
+// creating one lazily if it does not yet exist.  Once Close has begun it
+// returns badger.ErrDBClosed instead: the operator's compaction goroutine
+// would otherwise run against the closed database and panic.
+func (cdb *CacheDB) getUsageMergeOp(storageID StorageID, namespaceID NamespaceID) (*badger.MergeOperator, error) {
 	key := StorageUsageKey{StorageID: storageID, NamespaceID: namespaceID}
 
 	cdb.usageMu.RLock()
 	op, ok := cdb.usageMergeOps[key]
 	cdb.usageMu.RUnlock()
 	if ok {
-		return op
+		return op, nil
 	}
 
 	cdb.usageMu.Lock()
 	defer cdb.usageMu.Unlock()
+	if cdb.usageClosed {
+		return nil, badger.ErrDBClosed
+	}
 	// Double-check after acquiring write lock
 	if op, ok = cdb.usageMergeOps[key]; ok {
-		return op
+		return op, nil
 	}
 	op = cdb.db.GetMergeOperator(UsageKey(storageID, namespaceID), usageMergeFunc, usageCompactionInterval)
 	cdb.usageMergeOps[key] = op
-	return op
+	return op, nil
 }
 
 // AddUsage atomically adjusts the namespace-scoped usage counter by delta
@@ -1621,7 +1630,11 @@ func (cdb *CacheDB) AddUsage(storageID StorageID, namespaceID NamespaceID, delta
 	if delta == 0 {
 		return nil
 	}
-	return cdb.getUsageMergeOp(storageID, namespaceID).Add(encodeUsage(delta))
+	op, err := cdb.getUsageMergeOp(storageID, namespaceID)
+	if err != nil {
+		return err
+	}
+	return op.Add(encodeUsage(delta))
 }
 
 // ChargeUsage is an alias for AddUsage for backward compatibility.
@@ -2052,35 +2065,43 @@ func (cdb *CacheDB) applyObjectCountDeltas(d objectCountDeltas) {
 		if delta == 0 {
 			continue
 		}
-		if err := cdb.getObjectCountMergeOp(key.StorageID, key.NamespaceID).Add(encodeUsage(delta)); err != nil {
+		op, err := cdb.getObjectCountMergeOp(key.StorageID, key.NamespaceID)
+		if err == nil {
+			err = op.Add(encodeUsage(delta))
+		}
+		if err != nil {
 			log.Warnf("Failed to adjust the object count for storage %d namespace %d: %v", key.StorageID, key.NamespaceID, err)
 		}
 	}
 }
 
 // getObjectCountMergeOp returns the MergeOperator for the given object-count
-// key, creating one lazily if it does not yet exist.
-func (cdb *CacheDB) getObjectCountMergeOp(storageID StorageID, namespaceID NamespaceID) *badger.MergeOperator {
+// key, creating one lazily if it does not yet exist.  Once Close has begun it
+// returns badger.ErrDBClosed instead, as getUsageMergeOp does.
+func (cdb *CacheDB) getObjectCountMergeOp(storageID StorageID, namespaceID NamespaceID) (*badger.MergeOperator, error) {
 	key := StorageUsageKey{StorageID: storageID, NamespaceID: namespaceID}
 
 	cdb.usageMu.RLock()
 	op, ok := cdb.countMergeOps[key]
 	cdb.usageMu.RUnlock()
 	if ok {
-		return op
+		return op, nil
 	}
 
 	cdb.usageMu.Lock()
 	defer cdb.usageMu.Unlock()
+	if cdb.usageClosed {
+		return nil, badger.ErrDBClosed
+	}
 	if op, ok = cdb.countMergeOps[key]; ok {
-		return op
+		return op, nil
 	}
 	if cdb.countMergeOps == nil {
 		cdb.countMergeOps = make(map[StorageUsageKey]*badger.MergeOperator)
 	}
 	op = cdb.db.GetMergeOperator(ObjectCountKey(storageID, namespaceID), usageMergeFunc, usageCompactionInterval)
 	cdb.countMergeOps[key] = op
-	return op
+	return op, nil
 }
 
 // stopObjectCountMergeOps stops the merge operators of the keys that match and
