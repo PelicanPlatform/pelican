@@ -1333,6 +1333,35 @@ Origin:
 		assert.NotNil(t, exports[0].Archive)
 	})
 
+	// A plugin's own Tape REST API needs no credential or discovery
+	// settings, so an Archive.TapeREST block on a plugin export, with or
+	// without a staging credential, is refused, and the error says why.
+	for name, tape := range map[string]string{
+		"TapeREST refused on plugin":                           "          {}\n",
+		"TapeREST staging credential refused on plugin":        "          TokenFile: SHOULD-OVERRIDE-TEMPFILE\n",
+		"TapeREST OAuth2 staging credential refused on plugin": "          OAuth2ClientID: stager\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ResetTestState()
+			defer ResetTestState()
+			socket := filepath.Join(t.TempDir(), "plugin.sock")
+			setup(t, fmt.Sprintf(`
+Origin:
+  StorageType: plugin
+  StoragePluginSocket: %q
+  Exports:
+    - StoragePrefix: /archive
+      FederationPrefix: /archive
+      Capabilities: ["PublicReads"]
+      Archive:
+        TapeREST:
+%s`, socket, tape), true)
+			_, err := GetOriginExports()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "storage plugin that fronts an archive serves its own Tape REST API")
+		})
+	}
+
 	// The refusal above must be for the Archive block and nothing else.
 	t.Run("same xrootd s3 config is valid without it", func(t *testing.T) {
 		ResetTestState()

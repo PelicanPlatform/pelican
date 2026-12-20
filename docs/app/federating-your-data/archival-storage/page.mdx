@@ -553,6 +553,7 @@ Then:
 - Staging an object asks the plugin to recall it; cancelling and releasing are passed on to the plugin.
 - If the plugin evicts an object while a client is reading it, the client gets a truncated response.
 - Staging uses no credential: only the Origin can reach the plugin's socket.
+- The `Archive` block takes no `TapeREST` block: the plugin serves its own Tape REST API on its socket, so there is no discovery URL, path prefix or staging credential to set, and the Origin does not start if one is given.
 
 ### The script archive plugin
 

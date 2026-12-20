@@ -1101,6 +1101,14 @@ func validateArchive(e *OriginExport, storageType server_structs.OriginStorageTy
 // its upstream's Tape REST API.  The origin stages with its own credential,
 // never a client's, so it must have one.
 func validateArchiveTapeREST(e *OriginExport, storageType server_structs.OriginStorageType) error {
+	if storageType == server_structs.OriginStoragePlugin {
+		// The plugin's own Tape REST API, on its socket, is used
+		// without any credential: nothing here applies.
+		return errors.Wrapf(ErrInvalidOriginConfig,
+			"export %s has an Archive.TapeREST block, but a storage plugin that fronts an archive serves its own Tape REST API "+
+				"on its socket and needs no discovery URL, path prefix or staging credential; remove the Archive.TapeREST block",
+			e.FederationPrefix)
+	}
 	if storageType != server_structs.OriginStorageHTTPSv2 {
 		return errors.Wrapf(ErrInvalidOriginConfig,
 			"export %s has an Archive.TapeREST block, which only the httpsv2 storage type supports, not %q",
