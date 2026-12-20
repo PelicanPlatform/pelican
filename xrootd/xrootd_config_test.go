@@ -301,11 +301,9 @@ func renderGlobusConfig(t *testing.T, exports []map[string]any, activated bool) 
 	// The config is never loaded, so stand-ins for the plugins are enough
 	pluginDir := t.TempDir()
 	for _, plugin := range []string{"libXrdHTTPServer.so", "libXrdOssGlobus.so"} {
-		require.NoError(t, os.WriteFile(filepath.Join(pluginDir, plugin), nil, 0600))
+		writeStandInPlugin(t, pluginDir, plugin, globusMultiExportFeature)
 	}
-	t.Setenv("LD_LIBRARY_PATH", strings.Trim(os.Getenv("LD_LIBRARY_PATH")+string(os.PathListSeparator)+pluginDir, string(os.PathListSeparator)))
-	resetPluginSearchPathsForTesting()
-	t.Cleanup(resetPluginSearchPathsForTesting)
+	searchPluginsFirstIn(t, pluginDir)
 
 	server_utils.ResetOriginExports()
 	parsed, err := server_utils.GetOriginExports()

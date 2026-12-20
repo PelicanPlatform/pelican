@@ -113,8 +113,7 @@ You activate the collection once, for all of its exports.
 
 More than one export requires a version of `xrootd-s3-http` later than `v0.6.10`.
 On bare metal installations, check the installed version with `rpm -q xrootd-s3-http`.
-Do not configure more than one export with an older version.
-The Origin starts, but reads and writes fail for every export except the last, and listings of the other exports can show the names of objects in the last one.
+With an older version and more than one export, the Origin does not start; its error names the plugin libraries to upgrade.
 
 ## 3. Start the Origin and Activate the Collection
 

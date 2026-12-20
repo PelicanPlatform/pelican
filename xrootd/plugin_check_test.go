@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -579,5 +580,90 @@ func TestGetXRootDRPaths(t *testing.T) {
 	// All returned paths should be valid directories
 	for _, path := range paths {
 		assert.True(t, filepath.IsAbs(path), "All paths should be absolute")
+	}
+}
+
+// writeStandInPlugin writes a stand-in for a plugin library into dir.  If
+// features is not empty, the stand-in carries it as its xrootd-s3-http
+// feature list, among other bytes as in a real library.
+func writeStandInPlugin(t *testing.T, dir, name, features string) {
+	var content []byte
+	if features != "" {
+		content = []byte("\x7fELF\x00\x01" + pluginFeatureMarker + features + "\x00httpserver.\x00")
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, name), content, 0600))
+}
+
+// searchPluginsFirstIn makes dir the first place the plugin checks look.
+func searchPluginsFirstIn(t *testing.T, dir string) {
+	t.Setenv("LD_LIBRARY_PATH", strings.TrimSuffix(dir+string(os.PathListSeparator)+os.Getenv("LD_LIBRARY_PATH"), string(os.PathListSeparator)))
+	resetPluginSearchPathsForTesting()
+	t.Cleanup(resetPluginSearchPathsForTesting)
+}
+
+func TestPluginFeatures(t *testing.T) {
+	dir := t.TempDir()
+
+	writeStandInPlugin(t, dir, "new.so", "multi-export,later-feature")
+	features, err := pluginFeatures(filepath.Join(dir, "new.so"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"multi-export", "later-feature"}, features)
+
+	writeStandInPlugin(t, dir, "old.so", "")
+	features, err = pluginFeatures(filepath.Join(dir, "old.so"))
+	require.NoError(t, err)
+	assert.Empty(t, features)
+
+	_, err = pluginFeatures(filepath.Join(dir, "missing.so"))
+	assert.Error(t, err)
+}
+
+// An xrootd-s3-http plugin without multi-export support starts with a
+// multi-export config and then serves it wrongly, so the Origin must refuse
+// to start instead.
+func TestValidateRequiredPlugins_GlobusMultiExport(t *testing.T) {
+	oneExport := []GlobusExportConfig{{FederationPrefix: "/first"}}
+	twoExports := []GlobusExportConfig{{FederationPrefix: "/first"}, {FederationPrefix: "/second"}}
+
+	tests := []struct {
+		name           string
+		httpFeatures   string
+		globusFeatures string
+		exports        []GlobusExportConfig
+		lacking        []string // plugins the error must name; none means no error
+	}{
+		{"OldPluginsOneExport", "", "", oneExport, nil},
+		{"OldPluginsTwoExports", "", "", twoExports, []string{"libXrdHTTPServer.so", "libXrdOssGlobus.so"}},
+		{"NewPluginsTwoExports", "multi-export", "multi-export", twoExports, nil},
+		{"OldGlobusPluginTwoExports", "multi-export", "", twoExports, []string{"libXrdOssGlobus.so"}},
+		{"OtherFeaturesOnlyTwoExports", "other", "other", twoExports, []string{"libXrdHTTPServer.so", "libXrdOssGlobus.so"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeStandInPlugin(t, dir, "libXrdHttpPelican.so", "")
+			writeStandInPlugin(t, dir, "libXrdHTTPServer.so", tc.httpFeatures)
+			writeStandInPlugin(t, dir, "libXrdOssGlobus.so", tc.globusFeatures)
+			searchPluginsFirstIn(t, dir)
+
+			err := ValidateRequiredPlugins(true, &XrootdConfig{Origin: OriginConfig{
+				StorageType:   "globus",
+				GlobusExports: tc.exports,
+			}})
+			if len(tc.lacking) == 0 {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "do not support more than one export")
+			for _, plugin := range []string{"libXrdHTTPServer.so", "libXrdOssGlobus.so"} {
+				path := filepath.Join(dir, plugin)
+				if slices.Contains(tc.lacking, plugin) {
+					assert.Contains(t, err.Error(), path)
+				} else {
+					assert.NotContains(t, err.Error(), path)
+				}
+			}
+		})
 	}
 }
