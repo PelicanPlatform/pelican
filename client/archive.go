@@ -258,8 +258,8 @@ func (ac *ArchiveClient) token(g *archiveGroup, operation config.TokenOperation)
 }
 
 // Stage asks for objects, named by pelican URLs, to be brought online.  It
-// returns the requests it made, one or more for each origin.  On an error, it
-// also returns those it had made by then.
+// returns the requests it made, one or more for each origin and namespace.  On
+// an error, it also returns those it had made by then.
 func (ac *ArchiveClient) Stage(ctx context.Context, objects []string, opts StageOptions) ([]ArchiveRequest, error) {
 	groups, err := ac.group(ctx, objects, nil)
 	if err != nil {
@@ -379,6 +379,11 @@ func (ac *ArchiveClient) infoOf(ctx context.Context, groups []*archiveGroup) (ma
 				return nil, errors.Errorf("the origin of %s gave %d answers about %d objects", batch[0].name, len(entries), len(batch))
 			}
 			for i, e := range entries {
+				// Answers come in the order of the questions, naming
+				// each path as it was asked about.
+				if e.Path != "" && e.Path != batch[i].url.Path {
+					return nil, errors.Errorf("the origin of %s answered about %s when asked about %s", batch[i].name, e.Path, batch[i].url.Path)
+				}
 				info := ArchiveInfo{Object: batch[i].name, Error: e.Error}
 				if e.Error == "" {
 					loc, err := archive.LocalityFromTapeREST(e.Locality)
@@ -652,7 +657,8 @@ func archiveError(resp *http.Response) error {
 	err := errors.Errorf("%s answered %d: %s", resp.Request.URL.Host, resp.StatusCode, text)
 	switch resp.StatusCode {
 	case http.StatusNotFound:
-		// A missing stage request, not a missing object.
+		// A missing stage request or, from an origin without the
+		// endpoint, a missing endpoint; not a missing object.
 		return error_codes.NewSpecificationError(err)
 	case http.StatusTooManyRequests:
 		// The user's own requests, not an overloaded cache.

@@ -48,6 +48,7 @@ import (
 	dbutils "github.com/pelicanplatform/pelican/database/utils"
 	"github.com/pelicanplatform/pelican/origin_archive"
 	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/pelican_url"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/test_utils"
@@ -930,4 +931,22 @@ func TestStageReregistrationKeepsRefreshWorking(t *testing.T) {
 	assert.Equal(t, "new-client", client)
 	_, ok = refreshed.Load("old-read-refresh")
 	assert.False(t, ok, "nothing presents the old client's refresh tokens")
+}
+
+// Answers about objects are matched to them by position, which only holds if
+// the origin answers in order.
+func TestArchiveInfoChecksTheOrder(t *testing.T) {
+	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `[{"path":"/ns/b","locality":"TAPE"},{"path":"/ns/a","locality":"DISK"}]`)
+	}))
+	t.Cleanup(svr.Close)
+	ac := (&TransferEngine{}).NewArchiveClient()
+	t.Cleanup(ac.Close)
+	g := &archiveGroup{endpoint: &archiveEndpoint{uri: svr.URL, maxFiles: 10}}
+	for _, p := range []string{"/ns/a", "/ns/b"} {
+		g.objects = append(g.objects, archiveObject{name: "pelican://fed" + p, url: &pelican_url.PelicanURL{Path: p}})
+	}
+	_, err := ac.infoOf(testContext(t), []*archiveGroup{g})
+	require.ErrorContains(t, err, "answered about /ns/b when asked about /ns/a")
 }
