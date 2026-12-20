@@ -110,34 +110,39 @@ func (fs *blobFileSystem) openNearline(ctx context.Context, name, key string) (w
 		}
 		return nil, fmt.Errorf("blob attributes %q: %w", key, err)
 	}
-	contentType := attrs.ContentType
+	loc := archive.Locality{}
+	if fs.reportLocality {
+		// The refused read is the authority here: whatever the object's
+		// metadata says, its data is not online.
+		loc = archive.LocalityNearline
+	}
+	return newNearlineFile(ctx, name, blobFileInfo{
+		name: path.Base(name),
+		size: attrs.Size,
+		mod:  attrs.ModTime,
+		etag: attrs.ETag,
+	}, attrs.ContentType, loc), nil
+}
+
+// newNearlineFile returns an open nearline object, which can be stat'd but
+// not read, and records its locality, if known, and content type on the
+// response.
+func newNearlineFile(ctx context.Context, name string, info blobFileInfo, contentType string, loc archive.Locality) *nearlineFile {
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
 	f := &nearlineFile{
-		name: name,
-		info: &nearlineFileInfo{
-			blobFileInfo: blobFileInfo{
-				name: path.Base(name),
-				size: attrs.Size,
-				mod:  attrs.ModTime,
-				etag: attrs.ETag,
-			},
-			contentType: contentType,
-		},
+		name:     name,
+		info:     &nearlineFileInfo{blobFileInfo: info, contentType: contentType},
+		locality: loc,
 	}
-	if fs.reportLocality {
-		// The refused read is the authority here: whatever the object's
-		// metadata says, its data is not online.
-		f.locality = archive.LocalityNearline
-		recordObjectLocality(ctx, f.locality)
-	}
+	recordObjectLocality(ctx, loc)
 	// http.ServeContent would otherwise sniff the type from the first bytes
 	// of the object, which cannot be read.
 	if h := objectHeaders(ctx); h != nil && h.Get("Content-Type") == "" {
 		h.Set("Content-Type", contentType)
 	}
-	return f, nil
+	return f
 }
 
 // nearlineFileInfo describes a nearline object.  It supplies the content type

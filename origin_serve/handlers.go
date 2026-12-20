@@ -1053,11 +1053,19 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 				}
 				socketPath = storagePluginSupervisor.SocketPath()
 			}
-			backend = newPluginBackend(pluginBackendOptions{
+			pb := newPluginBackend(pluginBackendOptions{
 				SocketPath:    socketPath,
 				StoragePrefix: export.StoragePrefix,
 				Supervisor:    storagePluginSupervisor,
 			})
+			backend = pb
+			if export.Archive != nil {
+				caps, err := pb.enableArchive(ctx, export.FederationPrefix, export.Archive)
+				if err != nil {
+					return err
+				}
+				log.Infof("The storage plugin behind %s fronts archival storage (%s)", export.FederationPrefix, caps)
+			}
 			log.Infof("Initialized storage plugin backend for %s (socket: %s)", export.FederationPrefix, socketPath)
 
 		case server_structs.OriginStorageGlobusv2:
@@ -1466,6 +1474,13 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 				// at commit; the check above is only the fast path.
 				modifiedReq = modifiedReq.WithContext(
 					contextWithWriteCondition(modifiedReq.Context(), cond))
+			}
+			// Archive hints go on to a backend that takes them.
+			if hw, ok := backend.(archiveHintsWriter); ok {
+				if modifiedReq, ok = checkArchiveHints(c.Writer, modifiedReq, hw); !ok {
+					c.Abort()
+					return
+				}
 			}
 			// Expose the response header to the close hook so it can stamp
 			// X-Pelican-Metadata-* result headers on the PUT response (the

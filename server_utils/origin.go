@@ -971,10 +971,15 @@ func NamespaceAdsFromExports(exports []OriginExport) ([]server_structs.Namespace
 // archiveStorageTypes are the storage types that can serve an export with an
 // Archive block: those whose backend can tell an online object from a
 // nearline one, and those the origin's storage cache can buffer.
+//
+// A storage plugin may or may not front an archive; whether it does is known
+// only once it answers, so the origin checks its declaration when it starts
+// (see docs/storage-plugin-design.md).
 var archiveStorageTypes = []server_structs.OriginStorageType{
 	server_structs.OriginStorageS3v2,
 	server_structs.OriginStorageHTTPSv2,
 	server_structs.OriginStorageGlobusv2,
+	server_structs.OriginStoragePlugin,
 }
 
 // ArchiveIsOriginBuffered reports whether an export of the storage type with
