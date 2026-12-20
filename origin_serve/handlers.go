@@ -1207,14 +1207,22 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 		// from the previous one.
 		if storageCacheMgr != nil {
 			backendID := storageCacheBackendID(storageType, export)
-			layer, err := storageCacheMgr.newLayer(export.FederationPrefix, backendID, backend.FileSystem())
+			buffered := export.Archive != nil && server_utils.ArchiveIsOriginBuffered(storageType)
+			var layer *storageCacheFS
+			var tier *cacheOnlineTier
+			var err error
+			if buffered {
+				layer, tier, err = storageCacheMgr.newTierLayer(export.FederationPrefix, backendID, backend.FileSystem())
+			} else {
+				layer, err = storageCacheMgr.newLayer(export.FederationPrefix, backendID, backend.FileSystem())
+			}
 			if err != nil {
 				return err
 			}
 			backend = newCachedBackend(backend, layer)
 			log.Infof("Storage cache layered over backend for %s", export.FederationPrefix)
-			if export.Archive != nil && server_utils.ArchiveIsOriginBuffered(storageType) {
-				ae, tier, err := newBufferedArchiveExport(ctx, egrp, export, layer)
+			if buffered {
+				ae, err := newBufferedArchiveExport(ctx, egrp, export, tier)
 				if err != nil {
 					return err
 				}

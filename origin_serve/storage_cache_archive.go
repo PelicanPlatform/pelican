@@ -65,19 +65,35 @@ type cacheOnlineTier struct {
 	pinned atomic.Pointer[func(fedPath string) (bool, error)]
 }
 
-// asOnlineTier makes the layer the online tier of its export's archive.
-func (l *storageCacheFS) asOnlineTier(federationPrefix string) *cacheOnlineTier {
+// newTierLayer returns the layer of an origin-buffered export, which is the
+// online tier of its archive.
+//
+// The tier's copies are its own: its scope is that of the storage it reads
+// (backendID) and of the export, so that no other export's reads can fill
+// it, which would make objects online that were never staged, and so that
+// two archives over the same storage keep their pinned copies apart.  The
+// price is that a write through another export of the same storage does not
+// drop the tier's copy; the tier sees the change, as it sees one made at the
+// source directly, once its copy is no longer fresh.
+func (c *storageCache) newTierLayer(federationPrefix, backendID string, upstream webdav.FileSystem) (*storageCacheFS, *cacheOnlineTier, error) {
+	scopeID := backendID + "\x00archive\x00" + strings.TrimSuffix(federationPrefix, "/")
+	l, err := c.newScopedLayer(federationPrefix, scopeID, upstream, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	return l, l.tier, nil
+}
+
+// addTierLocked makes the layer the online tier of its export's archive.
+// The caller holds tiersMu.
+func (c *storageCache) addTierLocked(l *storageCacheFS, federationPrefix string) {
 	t := &cacheOnlineTier{layer: l, prefix: strings.TrimSuffix(federationPrefix, "/")}
 	l.tier = t
-	c := l.cache
-	c.tiersMu.Lock()
-	defer c.tiersMu.Unlock()
 	if c.tiers == nil {
 		c.tiers = map[string]*cacheOnlineTier{}
 		c.store.SetRetainer(c.retains)
 	}
 	c.tiers[l.scope] = t
-	return t
 }
 
 // setPinned tells the tier how to learn whether an object is pinned.

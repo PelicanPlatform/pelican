@@ -96,23 +96,22 @@ func newArchiveExport(export server_utils.OriginExport, be *blobBackend) (*origi
 	return origin_archive.NewExport(export.FederationPrefix, backend, export.Archive)
 }
 
-// newBufferedArchiveExport makes the storage cache layer of an
-// origin-buffered export the online tier of its archive, and returns the
-// export for the archive service.  The backend's recalls stop when ctx ends.
-func newBufferedArchiveExport(ctx context.Context, egrp *errgroup.Group, export server_utils.OriginExport, layer *storageCacheFS) (*origin_archive.Export, *cacheOnlineTier, error) {
-	tier := layer.asOnlineTier(export.FederationPrefix)
+// newBufferedArchiveExport returns the export for the archive service of an
+// origin-buffered export whose online tier (see newTierLayer) is tier.  The
+// backend's recalls stop when ctx ends.
+func newBufferedArchiveExport(ctx context.Context, egrp *errgroup.Group, export server_utils.OriginExport, tier *cacheOnlineTier) (*origin_archive.Export, error) {
 	be := origin_archive.NewBufferedBackend(tier, param.Origin_StorageCacheMaxConcurrentFetches.GetInt())
 	ae, err := origin_archive.NewExport(export.FederationPrefix, be, export.Archive)
 	if err != nil {
 		be.Close()
-		return nil, nil, fmt.Errorf("archive settings of export %s: %w", export.FederationPrefix, err)
+		return nil, fmt.Errorf("archive settings of export %s: %w", export.FederationPrefix, err)
 	}
 	egrp.Go(func() error {
 		<-ctx.Done()
 		be.Close()
 		return nil
 	})
-	return ae, tier, nil
+	return ae, nil
 }
 
 // newArchiveService returns the archive service over the given exports.

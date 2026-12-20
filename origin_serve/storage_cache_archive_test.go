@@ -42,12 +42,21 @@ import (
 	"github.com/pelicanplatform/pelican/server_utils"
 )
 
+// newTestTierLayer returns a storage cache with one layer, the online tier of
+// an export at federationPrefix.
+func newTestTierLayer(t *testing.T, upstream webdav.FileSystem, maxAge time.Duration, federationPrefix string) (*storageCache, *storageCacheFS, *cacheOnlineTier) {
+	t.Helper()
+	cache := newTestStorageCache(t, maxAge)
+	layer, tier, err := cache.newTierLayer(federationPrefix, "backend", upstream)
+	require.NoError(t, err)
+	return cache, layer, tier
+}
+
 // newOnlineTierEngine serves an export, /archive, whose storage cache layer
 // over upstream is its archive's online tier.
 func newOnlineTierEngine(t *testing.T, upstream *fakeUpstream, maxAge time.Duration) (*gin.Engine, *storageCache, *cacheOnlineTier) {
 	t.Helper()
-	cache, layer := newTestCacheLayer(t, upstream, maxAge)
-	tier := layer.asOnlineTier("/archive")
+	cache, layer, tier := newTestTierLayer(t, upstream, maxAge, "/archive")
 	backend := newCachedBackend(newLocalBackend(upstream, ""), layer)
 	handler := &webdav.Handler{
 		FileSystem: backend.FileSystem(),
@@ -187,10 +196,9 @@ func TestOnlineTierCopyOfAChangedObject(t *testing.T) {
 // then exactly what it pins; and nothing of an export that is not a tier.
 func TestOnlineTierRetainsPinnedCopies(t *testing.T) {
 	upstream := newFakeUpstream()
-	cache, layer := newTestCacheLayer(t, upstream, time.Hour)
+	cache, layer, tier := newTestTierLayer(t, upstream, time.Hour, "/archive/")
 	other, err := cache.newLayer("/plain", "other", upstream)
 	require.NoError(t, err)
-	tier := layer.asOnlineTier("/archive/")
 
 	assert.True(t, cache.retains(layer.key("/a")), "before the service is up, a tier keeps everything")
 	assert.False(t, cache.retains(other.key("/a")), "a plain cache keeps nothing")
@@ -215,6 +223,57 @@ func TestOnlineTierRetainsPinnedCopies(t *testing.T) {
 		"the service is asked about federation paths")
 }
 
+// TestOnlineTierIsPrivateToItsExport checks that an archive's online tier
+// holds only what its own recalls copied: reads through a plain export of the
+// same storage do not make its objects online, and a second archive over that
+// storage neither shares its copies nor decides which of them are kept.
+func TestOnlineTierIsPrivateToItsExport(t *testing.T) {
+	upstream := newFakeUpstream()
+	upstream.put("/cold", "cold data", `"v1"`)
+	cache, layer, tier := newTestTierLayer(t, upstream, time.Hour, "/archive")
+	plain, err := cache.newLayer("/plain", "backend", upstream)
+	require.NoError(t, err)
+	layer2, tier2, err := cache.newTierLayer("/archive2", "backend", upstream)
+	require.NoError(t, err)
+
+	assert.Equal(t, "cold data", readAllViaLayer(t, plain, "/cold"))
+	require.True(t, isCached(t, plain, "/cold"))
+	for _, tr := range []*cacheOnlineTier{tier, tier2} {
+		info, err := tr.Stat(t.Context(), "/cold")
+		require.NoError(t, err)
+		assert.Equal(t, archive.LocalityNearline, info.Locality, "a plain read must not make %s's object online", tr.prefix)
+	}
+
+	release, err := tier.Fill(t.Context(), "/cold")
+	require.NoError(t, err)
+	defer release()
+	info, err := tier2.Stat(t.Context(), "/cold")
+	require.NoError(t, err)
+	assert.Equal(t, archive.LocalityNearline, info.Locality, "another archive's recall is not this one's")
+
+	var asked []string
+	tier.setPinned(func(p string) (bool, error) { asked = append(asked, p); return true, nil })
+	tier2.setPinned(func(p string) (bool, error) { asked = append(asked, p); return false, nil })
+	assert.True(t, cache.retains(layer.key("/cold")), "the first archive's pin keeps its copy")
+	assert.False(t, cache.retains(layer2.key("/cold")))
+	assert.Equal(t, []string{"/archive/cold", "/archive2/cold"}, asked, "each archive is asked about its own copies")
+}
+
+// TestOnlineTierScopeIsNotShared checks that no layer can be made over the
+// scope of an online tier, nor a tier over a scope already in use.
+func TestOnlineTierScopeIsNotShared(t *testing.T) {
+	upstream := newFakeUpstream()
+	cache, _, _ := newTestTierLayer(t, upstream, time.Hour, "/archive")
+	_, _, err := cache.newTierLayer("/archive/", "backend", upstream)
+	assert.Error(t, err, "a second tier for the same export")
+	_, err = cache.newLayer("/plain", "backend\x00archive\x00/archive", upstream)
+	assert.Error(t, err, "a plain layer over a tier's scope")
+	_, err = cache.newScopedLayer("/archive3", "shared", upstream, false)
+	require.NoError(t, err)
+	_, err = cache.newScopedLayer("/archive3", "shared", upstream, true)
+	assert.Error(t, err, "a tier over a scope that a plain layer uses")
+}
+
 // newOnlineTierRecallFixture runs an origin whose export /archive is
 // origin-buffered over upstream, with the archive service behind it, its
 // reads passing through the same response writers as in production.
@@ -222,7 +281,8 @@ func newOnlineTierRecallFixture(t *testing.T, upstream *fakeUpstream) *recallFix
 	t.Helper()
 	verifyNoLeaks(t)
 	gin.SetMode(gin.TestMode)
-	_, layer := newTestCacheLayer(t, upstream, time.Hour)
+	_, _, tier := newTestTierLayer(t, upstream, time.Hour, "/archive")
+	layer := tier.layer
 
 	db, err := dbutils.InitSQLiteDB(filepath.Join(t.TempDir(), "origin.sqlite"))
 	require.NoError(t, err)
@@ -238,10 +298,10 @@ func newOnlineTierRecallFixture(t *testing.T, upstream *fakeUpstream) *recallFix
 		cancel()
 		_ = egrp.Wait()
 	})
-	export, tier, err := newBufferedArchiveExport(ctx, egrp, server_utils.OriginExport{
+	export, err := newBufferedArchiveExport(ctx, egrp, server_utils.OriginExport{
 		FederationPrefix: "/archive",
 		Archive:          &server_utils.OriginExportArchive{MaxPinnedBytes: 1 << 20},
-	}, layer)
+	}, tier)
 	require.NoError(t, err)
 	svc := origin_archive.NewService(db, []*origin_archive.Export{export}, origin_archive.ServiceOptions{
 		EndpointURL: "https://origin.example" + origin_archive.APIPath,
@@ -314,15 +374,17 @@ func (c *countingChecksummer) GetDigests(string, string) ([]string, error) {
 // never asked for a digest, which it might compute by reading the object.
 func TestOnlineTierNeverDigestsTheSource(t *testing.T) {
 	upstream := newFakeUpstream()
-	_, layer := newTestCacheLayer(t, upstream, time.Hour)
+	cache, layer, _ := newTestTierLayer(t, upstream, time.Hour, "/archive")
+	plainLayer, err := cache.newLayer("/plain", "backend", upstream)
+	require.NoError(t, err)
 	inner := &countingChecksummer{}
-	plain := &cachedChecksummer{inner: inner, layer: layer}
+	plain := &cachedChecksummer{inner: inner, layer: plainLayer}
 	digests, err := plain.GetDigests("/obj", "md5")
 	require.NoError(t, err)
 	require.NotEmpty(t, digests, "a plain cache asks the backend")
 
-	layer.asOnlineTier("/archive")
-	digests, err = plain.GetDigests("/obj", "md5")
+	tiered := &cachedChecksummer{inner: inner, layer: layer}
+	digests, err = tiered.GetDigests("/obj", "md5")
 	require.NoError(t, err)
 	assert.Empty(t, digests)
 	assert.Equal(t, 1, inner.asked, "an online tier never asks its source")

@@ -138,10 +138,12 @@ type storageCache struct {
 	// maxSize is the configured bound, or 0 when sized to the filesystem.
 	maxSize uint64
 
-	// tiers are the layers that are an archive's online tier, by scope;
-	// see storage_cache_archive.go.
+	// tiers are the layers that are an archive's online tier, by scope,
+	// and scopes counts the layers of each scope; see
+	// storage_cache_archive.go.
 	tiersMu sync.Mutex
 	tiers   map[string]*cacheOnlineTier
+	scopes  map[string]int
 }
 
 // storageCacheMutation records that a write through this origin is changing,
@@ -272,25 +274,47 @@ func (c *storageCache) publish(scope, p, key, etag string, statSent time.Time) (
 // object is cached under: repointing an export at other storage cannot serve
 // copies made from the old, and exports of the same storage share its copies,
 // so that a write through one is seen through the other.
+//
+// An archive's online tier has a scope of its own; see newTierLayer.
 func (c *storageCache) newLayer(federationPrefix, backendID string, upstream webdav.FileSystem) (*storageCacheFS, error) {
+	return c.newScopedLayer(federationPrefix, backendID, upstream, false)
+}
+
+// newScopedLayer returns a layer whose scope is derived from scopeID; with
+// tier, the online tier of the export's archive (see newTierLayer), whose
+// scope may be shared with no other layer.
+func (c *storageCache) newScopedLayer(federationPrefix, scopeID string, upstream webdav.FileSystem, tier bool) (*storageCacheFS, error) {
 	ranger, ok := upstream.(versionRangeReader)
 	if !ok {
 		return nil, fmt.Errorf("the storage backend of %s cannot be cached", federationPrefix)
 	}
-	sum := sha256.Sum256([]byte(backendID))
+	sum := sha256.Sum256([]byte(scopeID))
 	scope := hex.EncodeToString(sum[:8])
+	c.tiersMu.Lock()
+	defer c.tiersMu.Unlock()
+	if c.tiers[scope] != nil || (tier && c.scopes[scope] > 0) {
+		return nil, fmt.Errorf("the storage cache of %s would share the online tier of an archive export", federationPrefix)
+	}
 	ns, err := c.store.Namespace(scope)
 	if err != nil {
 		return nil, err
 	}
-	return &storageCacheFS{
+	if c.scopes == nil {
+		c.scopes = map[string]int{}
+	}
+	c.scopes[scope]++
+	l := &storageCacheFS{
 		cache:     c,
 		upstream:  upstream,
 		ranger:    ranger,
 		scope:     scope,
 		namespace: ns,
 		showETag:  ranger.ShowsEntityTag(),
-	}, nil
+	}
+	if tier {
+		c.addTierLocked(l, federationPrefix)
+	}
+	return l, nil
 }
 
 // ---------------------------------------------------------------------------
