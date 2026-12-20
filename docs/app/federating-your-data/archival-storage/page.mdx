@@ -443,8 +443,9 @@ Origin:
 - A staged object is copied into the storage cache and kept there, whatever else the cache needs room for, until no request pins it.
   This holds even when the source marks the object `private` or `no-store`.
   It then becomes ordinary cached data, which stays online until the cache needs the room.
-- `Origin.StorageCacheLocation`, `Origin.StorageCacheSize` and the export's `MaxPinnedBytes` are required, and the `MaxPinnedBytes` of all such exports together may not exceed `Origin.StorageCacheSize`, so that pinned objects always fit.
-  Leave room beyond that for objects that are no longer pinned.
+- `Origin.StorageCacheLocation`, `Origin.StorageCacheSize` and the export's `MaxPinnedBytes` are required.
+  The `MaxPinnedBytes` of all such exports together may not exceed 80% of `Origin.StorageCacheSize`, the level the cache is brought down to when it fills, so that pinned objects always fit.
+  The closer they come to that, the less room is left for objects that are no longer pinned.
 - When an object changes at the source, the old copy is no longer served, and the object is nearline until it is staged again.
   How soon the Origin notices depends on [`Origin.StorageCacheDefaultMaxAge`](/parameters#Origin-StorageCacheDefaultMaxAge), as for any cached object.
 - Writes go straight to the source, and a newly written object is nearline until it is staged.

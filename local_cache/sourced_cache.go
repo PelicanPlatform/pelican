@@ -153,7 +153,7 @@ func OpenSourcedCache(ctx context.Context, egrp *errgroup.Group, cfg SourcedCach
 				return nil, errors.Wrapf(err, "failed to size the cache in %s", cfg.Dir)
 			}
 		}
-		dirConfigs[id] = EvictionDirConfig{MaxSize: maxSize, HighWaterPercentage: 90, LowWaterPercentage: 80}
+		dirConfigs[id] = EvictionDirConfig{MaxSize: maxSize, HighWaterPercentage: SourcedCacheHighWaterPercentage, LowWaterPercentage: SourcedCacheLowWaterPercentage}
 	}
 	eviction := NewEvictionManager(db, storage, EvictionConfig{DirConfigs: dirConfigs})
 	storage.SetChooseDir(eviction.ChooseDiskStorage)
@@ -176,6 +176,15 @@ func OpenSourcedCache(ctx context.Context, egrp *errgroup.Group, cfg SourcedCach
 	eviction.Start(c.ctx, &c.loops)
 	return c, nil
 }
+
+// A SourcedCache starts evicting once it holds SourcedCacheHighWaterPercentage
+// of its size, and evicts until it holds SourcedCacheLowWaterPercentage.
+// What it must never evict should therefore fit below the low-water mark, or
+// every pass would evict everything else.
+const (
+	SourcedCacheHighWaterPercentage = 90
+	SourcedCacheLowWaterPercentage  = 80
+)
 
 // claimSourcedCacheDir creates dir if need be and marks it as a
 // SourcedCache's, refusing a directory that holds anything else.

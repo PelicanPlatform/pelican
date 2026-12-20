@@ -44,6 +44,7 @@ import (
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/identity"
+	"github.com/pelicanplatform/pelican/local_cache"
 	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/origin_archive"
 	"github.com/pelicanplatform/pelican/param"
@@ -1264,14 +1265,18 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 	}
 
 	// Pins in an online tier cannot be evicted, so the storage cache must be
-	// able to hold everything the exports may pin, with room to spare for
-	// the reads of everything else.
-	if len(onlineTiers) > 0 && storageCacheMgr.maxSize == 0 {
-		return fmt.Errorf("the archive exports keep their pinned copies in the storage cache, which needs a size (Origin.StorageCacheSize)")
-	}
-	if len(onlineTiers) > 0 && bufferedPinnedBytes > storageCacheMgr.maxSize {
-		return fmt.Errorf("the archive exports may pin %d bytes in all (Archive.MaxPinnedBytes), more than the %d bytes of Origin.StorageCacheSize that holds them",
-			bufferedPinnedBytes, storageCacheMgr.maxSize)
+	// able to hold everything the exports may pin below the level eviction
+	// brings it down to; otherwise every pass would evict all else, and
+	// still not get there.
+	// An online tier exists only in the storage cache.
+	if len(onlineTiers) > 0 {
+		if storageCacheMgr.maxSize == 0 {
+			return fmt.Errorf("the archive exports keep their pinned copies in the storage cache, which needs a size (Origin.StorageCacheSize)")
+		}
+		if pinnable := storageCacheMgr.maxSize / 100 * local_cache.SourcedCacheLowWaterPercentage; bufferedPinnedBytes > pinnable {
+			return fmt.Errorf("the archive exports may pin %d bytes in all (Archive.MaxPinnedBytes), more than the %d%% of Origin.StorageCacheSize (%d bytes) that the storage cache can keep pinned",
+				bufferedPinnedBytes, local_cache.SourcedCacheLowWaterPercentage, pinnable)
+		}
 	}
 
 	if len(archiveExports) > 0 {

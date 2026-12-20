@@ -482,6 +482,9 @@ func TestBufferedExportRefusals(t *testing.T) {
 		{name: "pins beyond the cache", cacheSize: "4MB", exports: []server_utils.OriginExport{
 			archiveExport("/archive", 3<<20), archiveExport("/archive2", 3<<20)},
 			want: "may pin"},
+		{name: "pins beyond the low-water mark", cacheSize: "4MB", exports: []server_utils.OriginExport{
+			archiveExport("/archive", 7<<19)},
+			want: "may pin"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server_utils.ResetTestState()
