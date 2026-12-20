@@ -133,6 +133,20 @@ type (
 		// export's objects in their URLs: the path of
 		// Origin.HttpServiceUrl followed by the StoragePrefix.
 		PathPrefix string `json:"pathPrefix,omitempty" mapstructure:"pathprefix" yaml:"PathPrefix"`
+		// TokenFile, or the OAuth2 client of OAuth2ClientID, is the
+		// origin's credential for the upstream's Tape REST API alone,
+		// which must grant storage.stage.  When neither is set, the
+		// export's read credential (Origin.HttpAuthTokenFile or
+		// Origin.HttpAuthOAuth2ClientID) is used for both.  A separate
+		// one lets reads use a credential that cannot stage, so that no
+		// read can make the upstream stage an object.
+		TokenFile string `json:"tokenFile,omitempty" mapstructure:"tokenfile" yaml:"TokenFile"`
+		// OAuth2ClientID, OAuth2ClientSecretFile and OAuth2Issuer get the
+		// staging credential from an OAuth2 issuer, with the client
+		// credentials grant, as Origin.HttpAuthOAuth2* do for reads.
+		OAuth2ClientID         string `json:"oauth2ClientID,omitempty" mapstructure:"oauth2clientid" yaml:"OAuth2ClientID"`
+		OAuth2ClientSecretFile string `json:"oauth2ClientSecretFile,omitempty" mapstructure:"oauth2clientsecretfile" yaml:"OAuth2ClientSecretFile"`
+		OAuth2Issuer           string `json:"oauth2Issuer,omitempty" mapstructure:"oauth2issuer" yaml:"OAuth2Issuer"`
 	}
 
 	// OriginExportArchiveS3 configures recalls from S3 archive storage
@@ -1001,6 +1015,12 @@ func TapeRESTDiscoveryURL(t *OriginExportArchiveTapeREST) (string, error) {
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: "/.well-known/wlcg-tape-rest-api"}).String(), nil
 }
 
+// HasStagingCredential reports whether the export has a credential for the
+// upstream's Tape REST API apart from its read credential.
+func (t *OriginExportArchiveTapeREST) HasStagingCredential() bool {
+	return t != nil && (t.TokenFile != "" || t.OAuth2ClientID != "")
+}
+
 // TapeRESTPathPrefix returns the path by which an httpsv2 export's upstream
 // knows its StoragePrefix; see OriginExportArchiveTapeREST.PathPrefix.
 func TapeRESTPathPrefix(e *OriginExport) string {
@@ -1086,9 +1106,27 @@ func validateArchiveTapeREST(e *OriginExport, storageType server_structs.OriginS
 			"export %s has an Archive.TapeREST block, which stages with the origin's own credential, but Origin.HttpAuthTokenPassthrough sends clients' tokens instead; use Origin.HttpAuthTokenFile or an OAuth2 client",
 			e.FederationPrefix)
 	}
-	if param.Origin_HttpAuthTokenFile.GetString() == "" && param.Origin_HttpAuthOAuth2ClientID.GetString() == "" {
+	t := e.Archive.TapeREST
+	switch {
+	case t.TokenFile != "" && t.OAuth2ClientID != "":
 		return errors.Wrapf(ErrInvalidOriginConfig,
-			"export %s has an Archive.TapeREST block, which needs the origin's own credential for the upstream, with the storage.stage scope; set Origin.HttpAuthTokenFile or Origin.HttpAuthOAuth2ClientID",
+			"export %s sets both Archive.TapeREST.TokenFile and Archive.TapeREST.OAuth2ClientID; set one", e.FederationPrefix)
+	case t.TokenFile != "":
+		if err := validateFile(filepath.Clean(t.TokenFile)); err != nil {
+			return errors.Wrapf(ErrInvalidOriginConfig, "export %s: Archive.TapeREST.TokenFile %q: %v", e.FederationPrefix, t.TokenFile, err)
+		}
+	case t.OAuth2ClientID != "":
+		if t.OAuth2ClientSecretFile == "" || t.OAuth2Issuer == "" {
+			return errors.Wrapf(ErrInvalidOriginConfig,
+				"export %s sets Archive.TapeREST.OAuth2ClientID, which needs Archive.TapeREST.OAuth2ClientSecretFile and Archive.TapeREST.OAuth2Issuer too",
+				e.FederationPrefix)
+		}
+		if err := validateFile(filepath.Clean(t.OAuth2ClientSecretFile)); err != nil {
+			return errors.Wrapf(ErrInvalidOriginConfig, "export %s: Archive.TapeREST.OAuth2ClientSecretFile %q: %v", e.FederationPrefix, t.OAuth2ClientSecretFile, err)
+		}
+	case param.Origin_HttpAuthTokenFile.GetString() == "" && param.Origin_HttpAuthOAuth2ClientID.GetString() == "":
+		return errors.Wrapf(ErrInvalidOriginConfig,
+			"export %s has an Archive.TapeREST block, which needs the origin's own credential for the upstream, with the storage.stage scope; set Archive.TapeREST.TokenFile, or Origin.HttpAuthTokenFile or Origin.HttpAuthOAuth2ClientID to use the read credential for staging too",
 			e.FederationPrefix)
 	}
 	if _, err := TapeRESTDiscoveryURL(e.Archive.TapeREST); err != nil {

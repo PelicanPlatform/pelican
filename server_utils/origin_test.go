@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -1271,6 +1272,36 @@ Origin:
 			}
 		})
 	}
+	// A separate staging credential lets reads use one without
+	// storage.stage, or none at all.
+	stagingToken := filepath.Join(t.TempDir(), "staging.token")
+	require.NoError(t, os.WriteFile(stagingToken, []byte("token\n"), 0600))
+	for _, tc := range []struct {
+		name, auth, tape string
+		fail             bool
+	}{
+		{"staging token file with a read token", tokenFile, "          TokenFile: " + stagingToken + "\n", false},
+		{"staging token file with anonymous reads", "", "          TokenFile: " + stagingToken + "\n", false},
+		{"staging OAuth2 client", "", "          OAuth2ClientID: stager\n          OAuth2ClientSecretFile: " + stagingToken + "\n          OAuth2Issuer: https://issuer.example.org\n", false},
+		{"staging token file that does not exist", tokenFile, "          TokenFile: " + stagingToken + ".missing\n", true},
+		{"staging OAuth2 client without a secret", "", "          OAuth2ClientID: stager\n          OAuth2Issuer: https://issuer.example.org\n", true},
+		{"staging OAuth2 client without an issuer", "", "          OAuth2ClientID: stager\n          OAuth2ClientSecretFile: " + stagingToken + "\n", true},
+		{"both a staging token file and OAuth2 client", "", "          TokenFile: " + stagingToken + "\n          OAuth2ClientID: stager\n          OAuth2ClientSecretFile: " + stagingToken + "\n          OAuth2Issuer: https://issuer.example.org\n", true},
+		{"staging credential with passthrough reads", "  HttpAuthTokenPassthrough: true\n", "          TokenFile: " + stagingToken + "\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ResetTestState()
+			defer ResetTestState()
+			exports := setup(t, fmt.Sprintf(tapeTemplate, "httpsv2", tc.auth, tc.tape), tc.fail)
+			if tc.fail {
+				return
+			}
+			require.Len(t, exports, 1)
+			assert.True(t, exports[0].Archive.TapeREST.HasStagingCredential())
+		})
+	}
+	assert.False(t, (&OriginExportArchiveTapeREST{}).HasStagingCredential())
+
 	t.Run("an httpsv2 Archive block without TapeREST is origin-buffered", func(t *testing.T) {
 		a := &OriginExportArchive{}
 		assert.True(t, ArchiveIsOriginBuffered(server_structs.OriginStorageHTTPSv2, a))
