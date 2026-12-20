@@ -1188,6 +1188,8 @@ description: |+
       The origin then reports whether each object can be read now or must first be staged, using the
       `X-Pelican-Locality` response header and a `locality` property in `PROPFIND` responses.
       Reads of objects that must be staged fail with `409 Conflict` whether or not this is set.
+      Archive storage is supported only for S3; an `Origin.ObjectProviderURL` of another kind is refused.
+      An export with this block cannot yet be served through the origin storage cache (`Origin.StorageCacheLocation`).
 
   If Origin.StorageType == "globus", the following additional fields are available:
   - GlobusCollectionID: [REQUIRED] See `Origin.GlobusCollectionID` for details

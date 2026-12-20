@@ -134,8 +134,9 @@ func (fs *FS) Open(name string) (afero.File, error) {
 // OpenFile opens a path with the given flags.
 //
 // Objects are immutable, so the write flags all mean the same thing: build a
-// new version and swap it in at Close.  O_APPEND is refused rather than
-// silently truncating, since there is no way to honor it.
+// new version and swap it in at Close.  A bare O_RDWR is not a write flag;
+// see isWrite.  O_APPEND is refused rather than silently truncating, since
+// there is no way to honor it.
 func (fs *FS) OpenFile(name string, flag int, _ os.FileMode) (afero.File, error) {
 	writing := isWrite(flag)
 

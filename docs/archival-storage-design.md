@@ -1,6 +1,6 @@
 # Archival Storage Design
 
-> **Status:** Draft proposal, 2026-12-19, revised after a first review the same day. Nothing here is implemented.
+> **Status:** Draft proposal, 2026-12-19, revised after a first review the same day. The phases of §13 are implemented one pull request at a time; this document describes the whole design.
 >
 > **Scope:** How a Pelican origin serves data whose storage is not always online: tape, cloud archive tiers, and slow or costly remote sources. V2 (non-XRootD) origins only. Written for developers; operator documentation comes later.
 
@@ -78,7 +78,7 @@ An archived blob is offline; reading it returns `409 BlobArchived`, and `409 Blo
 
 ### 3.6 Google Cloud Storage Archive class
 
-Archive-class objects are readable immediately, with retrieval fees and a minimum storage duration. "Archive" does not always mean "nearline". A backend like this reports objects as online; the cost question is the one [PR #5](https://github.com/bbockelm/pelican/pull/5)'s origin storage cache answers, by keeping a local copy.
+Archive-class objects are readable immediately, with retrieval fees and a minimum storage duration. "Archive" does not always mean "nearline". A backend like this reports objects as online; the cost question is the one the origin storage cache ([#3684](https://github.com/PelicanPlatform/pelican/pull/3684)) answers, by keeping a local copy.
 
 ### 3.7 HSM interfaces: dCache, Lustre, iRODS
 
@@ -97,7 +97,7 @@ FTS does "bring online, then transfer" as one job, polling Tape REST. Globus mod
 **Archival support is built into the origin, not a new server type.**
 
 - An archive is a property of where a namespace's data lives, which is the origin's job. The origin already owns the export configuration, the backend, authorization for the namespace, its registration and its advertisement to the director.
-- Staging needs an online tier next to the backend. For backends without their own, that is the V2 block store (`local_cache.SourcedCache`) that PR #5 puts in front of remote backends (§5.3). A separate service would add a hop between that tier and the server that serves it.
+- Staging needs an online tier next to the backend. For backends without their own, that is the V2 block store (`local_cache.SourcedCache`) that the origin storage cache puts in front of remote backends (§5.3). A separate service would add a hop between that tier and the server that serves it.
 - Every operation is authorized against the namespace with the same tokens and issuer configuration as reads and writes. A separate service would duplicate that, and two copies of an authorization policy eventually disagree.
 - The origin already has a server database (`Server.DbLocation`) and an embedded transfer API (`Origin.EnableTransferAPI`), so persistent asynchronous requests are not new to it.
 - Clients already find an origin per namespace through the director, as they do for writes.
@@ -139,7 +139,7 @@ The rest of the Tape REST vocabulary is not medium-specific and is used as is: r
 
 **Backend-buffered.** The archive system has its own online tier, and the origin only asks it to move data between tiers: dCache, EOS+CTA, HPSS, Versity/ScoutAM, S3 Glacier (the restored copy lives in S3), Azure, the script archive plugin (§7.6), and HSM file systems. The origin keeps request state and translates; it never holds object data. Reads go to the backend once the object is online there.
 
-**Origin-buffered.** The backend can only produce an object's bytes eventually, or accept them: a custom tape robot API, a vault-style archive API, or another Pelican origin that is slow, distant or costly to read. The origin provides the online tier with the V2 block store, through the storage cache layer of PR #5. **This shape assumes PR #5 has merged**; nothing in it is built before then.
+**Origin-buffered.** The backend can only produce an object's bytes eventually, or accept them: a custom tape robot API, a vault-style archive API, or another Pelican origin that is slow, distant or costly to read. The origin provides the online tier with the V2 block store, through the origin storage cache's layer.
 
 - **Stage** fills the online tier from the backend and pins the object.
 - **Release** drops the pin, and the object becomes ordinary least-recently-used data the tier may evict.
@@ -239,7 +239,7 @@ Events replace polling for Pelican's own clients and for the origin's own use of
 
 ### 6.4 Locality on WebDAV
 
-- `HEAD` and `GET` responses for objects in an archive-enabled export carry `X-Pelican-Locality`, for example `X-Pelican-Locality: online, nearline`. Exports without archive support send it only on the `409` of §6.5, which every export returns for a nearline object; before, such a read failed with an opaque `404`.
+- `HEAD` and `GET` responses for objects in an archive-enabled export carry `X-Pelican-Locality`, for example `X-Pelican-Locality: online, nearline`. Exports without archive support send it only on the `409` of §6.5, which every export that can tell a nearline object (today, `s3v2`) returns for one; before, such a read failed with an opaque `404`.
 - `PROPFIND` reports a `locality` property in a Pelican XML namespace, at depth 0 and 1, so a listing shows which objects are online. A backend that cannot report locality cheaply in a listing omits the property (§7.1).
 - `HEAD` on a nearline object succeeds: size, modification time and ETag are online metadata. So does `HEAD` with `Want-Digest` when the backend has the checksum stored, as tape systems generally do. `pelican object stat` and `ls -l` therefore work on nearline data without recalling it.
 
@@ -425,7 +425,7 @@ RecallMode: batch                        # or per-file
 MaxConcurrent: 4
 ```
 
-- **Backend-buffered.** The plugin owns a POSIX directory as its online tier and records each object's archive ID and state beside it. It does not depend on PR #5.
+- **Backend-buffered.** The plugin owns a POSIX directory as its online tier and records each object's archive ID and state beside it. It does not depend on the origin storage cache.
 - **Writes** land in the online directory; the plugin runs `Archive` for each, records the archive ID it prints, and from then on reports the object as `online, nearline`.
 - **Recalls** run `Recall`. In `per-file` mode the plugin runs one process per object, up to `MaxConcurrent`. In `batch` mode it runs one process per batch, writes the batch to its standard input as JSON lines, and reads a JSON line back as each object finishes, so a script that knows its medium can sort the batch first.
 - **Hints** are passed to scripts as `ARCHIVE_HINT_<KEY>` environment variables. They avoid the `PELICAN_` prefix, which Pelican reads as configuration, in case a script runs a Pelican command.
@@ -435,9 +435,9 @@ Uses: tests and CI (`sleep 30 && cp` is a fake tape), demos, and small sites who
 
 ### 7.7 Another origin as the archive
 
-This is the "staging from another origin" case, and it **assumes PR #5 has merged**: an origin-buffered export whose backend is a source reached through the federation, with PR #5's storage cache as the online tier. A recall is a pinned fill from the source, and a flush is an upload to it.
+This is the "staging from another origin" case, and it builds on the origin storage cache: an origin-buffered export whose backend is a source reached through the federation, with the storage cache as the online tier. A recall is a pinned fill from the source, and a flush is an upload to it.
 
-- PR #5 fills its cache from `s3v2`, `httpsv2` and `globusv2`. `httpsv2` pointed at another origin works once PR #5 is in; a native `pelican://` source, with director lookup and token handling through the client library, is the new piece.
+- The storage cache fills from `s3v2`, `httpsv2` and `globusv2`. `httpsv2` pointed at another origin works today; a native `pelican://` source, with director lookup and token handling through the client library, is the new piece.
 - If the source is itself an archive origin, a recall first submits a stage request to the source's Tape REST endpoint, follows its event stream, and fills once the source reports `COMPLETED`. Archive origins chain without special cases.
 - Third-party copy through the transfer server is the complement: it moves data *into* an archive origin from elsewhere, as a user-initiated ingest. Recalls use the cache fill rather than TPC, because the fill already integrates with pins and eviction.
 
@@ -487,7 +487,7 @@ archive_flushes                 (export, path, etag, hints json, state, attempts
 
 - Eviction skips pinned and dirty objects, through the same kind of skip predicate that already keeps reader-pinned objects (`local_cache/pin.go`).
 - A recall is not started while the tier lacks room for the object beyond pinned and dirty data; it stays `SUBMITTED`. Pins expire (lifetimes are capped by the export's `MaxPinLifetime`), so this cannot deadlock, and the export's total pin quota (§9.3) keeps pins from claiming the whole tier.
-- PR #5 treats its cache as an optimization that steps aside when the disk is full. For an archive export the online tier is not optional, so the step-aside path is off for those exports.
+- The origin storage cache treats itself as an optimization that steps aside when the disk is full. For an archive export the online tier is not optional, so the step-aside path is off for those exports.
 
 ### 9.3 Pin quotas
 
@@ -567,7 +567,7 @@ Origin:
           AllowedRestoreTiers: [Bulk, Standard]
 ```
 
-Origin-wide settings are few: `Origin.ArchiveBatchWindow` and `Origin.ArchiveRequestRetention`. An origin-buffered export also uses PR #5's storage cache settings for its online tier. Recall-on-read is on by default, as a `Disable` setting, because it is already gated by `storage.stage`.
+Origin-wide settings are few: `Origin.ArchiveBatchWindow` and `Origin.ArchiveRequestRetention`. An origin-buffered export also uses the origin storage cache's settings for its online tier. Recall-on-read is on by default, as a `Disable` setting, because it is already gated by `storage.stage`.
 
 ## 12. Open questions
 
@@ -581,8 +581,8 @@ Origin-wide settings are few: `Origin.ArchiveBatchWindow` and `Origin.ArchiveReq
 
 1. **Locality.** The vocabulary, `X-Pelican-Locality`, the `PROPFIND` property, the fail-fast `409`, and S3 archive-class and Versity detection. On its own this turns today's opaque error into a clear answer for clients that read from the origin directly; a read through a cache still fails opaquely until caches pass the `409` through (phase 5).
 1. **Staging.** The request engine, tables, capabilities, event streams, pin quotas and the Tape REST facade; `storage.stage` enforcement; recall-on-read with interim responses; `pelican archive`; and the S3 (with Versity) and upstream Tape REST backends. Test against a real dCache with the harness in the cache tiering work.
-1. **Plugins.** Archive support in the plugin protocol (after PR #4088) and the script archive plugin, which also becomes the CI backend for everything above.
-1. **Origin-buffered exports** (after PR #5): flushes, dirty pins, archive confirmation for writes, and another origin as the archive.
+1. **Plugins.** Archive support in the plugin protocol and the script archive plugin, which also becomes the CI backend for everything above.
+1. **Origin-buffered exports**: flushes, dirty pins, archive confirmation for writes, and another origin as the archive.
 1. **Federation.** Director advertisement, cache pass-through, and stage-then-copy in the transfer server.
 
 ## 14. Alternatives considered
@@ -612,5 +612,5 @@ Origin-wide settings are few: `Origin.ArchiveBatchWindow` and `Origin.ArchiveReq
 - Versity S3 gateway, ScoutFS glacier mode: <https://github.com/versity/versitygw> (`backend/scoutfs`, `extra/example.conf`)
 - iRODS near-line storage integration (`univMSS`): <https://eudat.eu/public/411-integrating-near-line-storage-irods>
 - Pelican storage plugins: PR #4088, `docs/storage-plugin-design.md`
-- Pelican origin storage cache: bbockelm/pelican PR #5
+- Pelican origin storage cache: PelicanPlatform/pelican PR #3684
 - Pelican transfer server: `docs/transfer-server-design.md`

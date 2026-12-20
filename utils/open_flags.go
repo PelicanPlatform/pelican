@@ -22,9 +22,8 @@ import "os"
 
 // OpenReplacesObject reports whether an OpenFile with these flags is a write
 // that replaces the object, for a store whose objects cannot be updated in
-// place.  Such a store streams what is written into a new version as it
-// arrives, and that version replaces the object only when the file is
-// closed.
+// place.  Such a store writes what arrives into a new version, which
+// replaces the object only when the file is closed.
 //
 // O_RDWR alone is not such a write.  golang.org/x/net/webdav opens a file that
 // way to change its properties (PROPPATCH) and writes nothing to it; a store

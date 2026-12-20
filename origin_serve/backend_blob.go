@@ -295,8 +295,9 @@ func (fs *blobFileSystem) Mkdir(ctx context.Context, name string, _ os.FileMode)
 func (fs *blobFileSystem) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode) (webdav.File, error) {
 	key := blobKey(name)
 
-	// Write mode — open a streaming writer immediately so permission
-	// or connectivity errors surface now, not on the first Write call.
+	// Write mode: return a writer that uploads as data arrives.  Nothing
+	// reaches the bucket until the first Write (or Close, for an empty
+	// object), so permission and connectivity errors surface there.
 	// O_RDWR alone is not a write: see utils.OpenReplacesObject.
 	if utils.OpenReplacesObject(flag) {
 		wf, err := newBlobWriteFile(ctx, fs.bucket, key, name)

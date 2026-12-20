@@ -37,7 +37,7 @@ const WebDAVNamespace = "https://pelicanplatform.org/webdav"
 var LocalityProperty = xml.Name{Space: WebDAVNamespace, Local: "locality"}
 
 // ProblemNearline is the RFC 9457 problem type of the 409 an origin returns
-// when asked to read an object that is not online.
+// when asked to read an object whose data is nearline.
 const ProblemNearline = "https://pelicanplatform.org/errors/object-nearline"
 
 // ErrNearline reports that an object exists but is not online, so its data

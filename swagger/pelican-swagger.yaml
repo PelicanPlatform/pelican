@@ -968,6 +968,9 @@ definitions:
         type: string
         example: "sentinel.txt"
         description: "The relative path to the file that contains the sentinel file to test the storage device"
+      archive:
+        type: object
+        description: "The export's archive settings; present only on an export configured with an Archive block"
   OriginExportRes:
     type: object
     properties:
