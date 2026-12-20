@@ -48,6 +48,7 @@ type fakeBackend struct {
 	objects   map[string]ObjectInfo
 	progress  map[string]RecallProgress // default RecallInProgress
 	refuse    map[string]string
+	decline   map[string]bool // declined for now, as if throttled
 	submitErr error
 	statErr   map[string]error
 	until     map[string]time.Time // when recalled copies expire
@@ -65,6 +66,7 @@ func newFakeBackend() *fakeBackend {
 		objects:  map[string]ObjectInfo{},
 		progress: map[string]RecallProgress{},
 		refuse:   map[string]string{},
+		decline:  map[string]bool{},
 		statErr:  map[string]error{},
 		until:    map[string]time.Time{},
 	}
@@ -136,13 +138,15 @@ func (b *fakeBackend) SubmitRecalls(_ context.Context, batch []RecallSpec) (stri
 		return "", nil, b.submitErr
 	}
 	b.batches = append(b.batches, batch)
-	var refused []RecallStatus
+	var declined []RecallStatus
 	for _, s := range batch {
 		if msg, ok := b.refuse[s.Path]; ok {
-			refused = append(refused, RecallStatus{Path: s.Path, Progress: RecallFailed, Error: msg})
+			declined = append(declined, RecallStatus{Path: s.Path, Progress: RecallFailed, Error: msg})
+		} else if b.decline[s.Path] {
+			declined = append(declined, RecallStatus{Path: s.Path, Progress: RecallUnknown})
 		}
 	}
-	return fmt.Sprintf("batch-%d", len(b.batches)), refused, nil
+	return fmt.Sprintf("batch-%d", len(b.batches)), declined, nil
 }
 
 func (b *fakeBackend) RecallStatus(_ context.Context, _ string, paths []string) ([]RecallStatus, error) {
@@ -583,6 +587,43 @@ func TestStoppedRecallIsRetriedThenFails(t *testing.T) {
 	assert.Equal(t, archive.StateFailed, st.Files[0].State)
 	assert.Contains(t, st.Files[0].Error, "2 times")
 	assert.Len(t, f.backend.submitted(), 2)
+}
+
+func TestDeclinedRecallCostsNoAttempt(t *testing.T) {
+	f := newEngineFixture(t, func(_ *Settings, c *Config) { c.GiveUpAfter = 5 * time.Hour }) // MaxAttempts is 2
+	f.backend.put("/cold", 10, archive.LocalityNearline)
+	f.backend.put("/throttled", 10, archive.LocalityNearline)
+	f.backend.decline["/throttled"] = true
+	alice := f.user(t, "alice")
+	attempts := func() int {
+		var rc recallRow
+		require.NoError(t, f.db.Where("path = ?", "/tape/throttled").Take(&rc).Error)
+		return rc.Attempts
+	}
+
+	s := f.submit(t, alice, "/tape/cold", "/tape/throttled")
+	f.settle(t)
+	for range 3 {
+		f.step(t)
+	}
+	assert.Len(t, f.backend.submitted(), 4, "a declined recall is submitted again")
+	assert.Equal(t, archive.StateStarted, f.states(t, s.ID)["/tape/cold"])
+	assert.Equal(t, archive.StateSubmitted, f.states(t, s.ID)["/tape/throttled"], "the archive has not taken it on")
+	assert.Zero(t, attempts(), "the archive never tried it")
+
+	f.backend.set(func() { f.backend.decline["/throttled"] = false })
+	f.step(t)
+	assert.Equal(t, archive.StateStarted, f.states(t, s.ID)["/tape/throttled"])
+	assert.Equal(t, 1, attempts())
+
+	// A recall that is declined for too long is given up on.
+	f.backend.put("/stuck", 10, archive.LocalityNearline)
+	f.backend.set(func() { f.backend.decline["/stuck"] = true })
+	stuck := f.submit(t, alice, "/tape/stuck")
+	f.settle(t)
+	f.clock.advance(6 * time.Hour)
+	f.step(t)
+	assert.Equal(t, archive.StateFailed, f.states(t, stuck.ID)["/tape/stuck"])
 }
 
 func TestSubmitFailureLeavesRecallQueued(t *testing.T) {

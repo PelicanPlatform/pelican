@@ -299,9 +299,10 @@ func TestS3BackendSubmitSurvivesTransientFailures(t *testing.T) {
 	fake.put("data/flaky", 10, "GLACIER", "")
 	fake.broken["data/flaky"] = true
 
-	_, refused, err := b.SubmitRecalls(context.Background(), []RecallSpec{{Path: "/cold"}, {Path: "/flaky"}})
+	_, declined, err := b.SubmitRecalls(context.Background(), []RecallSpec{{Path: "/cold"}, {Path: "/flaky"}})
 	require.NoError(t, err)
-	assert.Empty(t, refused, "a failure that may pass is left for the status check to retry")
+	assert.Equal(t, []RecallStatus{{Path: "/flaky", Progress: RecallUnknown}}, declined,
+		"a failure that may pass is declined for now, so that it costs no attempt")
 
 	fake.mu.Lock()
 	fake.broken["data/cold"] = true

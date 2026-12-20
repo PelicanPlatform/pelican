@@ -216,8 +216,8 @@ func restoreDays(lifetimeSeconds int64) int32 {
 
 // SubmitRecalls implements Backend.  An object S3 refuses for good -- it is
 // gone, or a restore of it cannot be asked for -- is refused; one that hit a
-// failure that may pass is left for the status check, which will find it not
-// restoring and have the service submit it again.
+// failure that may pass, such as throttling, is declined for now, so that the
+// service submits it again without counting an attempt.
 func (b *S3Backend) SubmitRecalls(ctx context.Context, batch []RecallSpec) (string, []RecallStatus, error) {
 	refused := make([]*RecallStatus, len(batch))
 	transient := make([]error, len(batch))
@@ -248,6 +248,7 @@ func (b *S3Backend) SubmitRecalls(ctx context.Context, batch []RecallSpec) (stri
 			out = append(out, *refused[i])
 		}
 		if transient[i] != nil {
+			out = append(out, RecallStatus{Path: batch[i].Path, Progress: RecallUnknown})
 			failures++
 			if firstErr == nil {
 				firstErr = transient[i]
@@ -258,6 +259,10 @@ func (b *S3Backend) SubmitRecalls(ctx context.Context, batch []RecallSpec) (stri
 		// Nothing got through: most likely the service is down.  Report
 		// it, so the batch is tried again without counting an attempt.
 		return "", nil, fmt.Errorf("no restore of %d objects was accepted: %w", len(batch), firstErr)
+	}
+	if failures > 0 {
+		log.Warnf("Archive service: S3 did not accept the restores of %d of %d objects, which will be tried again: %v",
+			failures, len(batch), firstErr)
 	}
 	return "s3", out, nil
 }

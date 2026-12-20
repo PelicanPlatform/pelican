@@ -117,10 +117,13 @@ type Backend interface {
 	// them fails when submitted rather than when recalled.
 	ValidateHints(hints map[string]string) error
 	// SubmitRecalls hands the backend a batch, which it may order as it
-	// likes.  It returns a reference for later calls, and the objects it
-	// refused outright, each with Progress RecallFailed.  An error means
+	// likes.  It returns a reference for later calls, and the objects it did
+	// not take on: those it refused outright, each with Progress
+	// RecallFailed, and those it could not submit this time but may later,
+	// each with Progress RecallUnknown.  The service fails the first and
+	// submits the second again without counting an attempt.  An error means
 	// nothing was submitted, and the service will try again.
-	SubmitRecalls(ctx context.Context, batch []RecallSpec) (ref string, refused []RecallStatus, err error)
+	SubmitRecalls(ctx context.Context, batch []RecallSpec) (ref string, declined []RecallStatus, err error)
 	// RecallStatus reports the progress of objects submitted under ref.
 	// Trouble with one object belongs in its status, not in the error, so
 	// that it does not hold up the rest.

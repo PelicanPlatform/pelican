@@ -970,11 +970,11 @@ func (e *Engine) submitBatch(ctx context.Context, ex *Export) error {
 		return err
 	}
 
-	ref, refused, submitErr := ex.Backend.SubmitRecalls(ctx, specs)
+	ref, declinedList, submitErr := ex.Backend.SubmitRecalls(ctx, specs)
 
-	failed := map[string]string{}
-	for _, r := range refused {
-		failed[r.Path] = r.Error
+	declined := map[string]RecallStatus{}
+	for _, r := range declinedList {
+		declined[r.Path] = r
 	}
 	var abandoned []recallRow
 	now = e.now()
@@ -985,21 +985,23 @@ func (e *Engine) submitBatch(ctx context.Context, ex *Export) error {
 			if err != nil {
 				return err
 			}
-			msg, wasRefused := failed[specs[i].Path]
+			st, wasDeclined := declined[specs[i].Path]
+			notNow := submitErr != nil || (wasDeclined && st.Progress != RecallFailed)
 			switch {
-			case submitErr != nil && !current:
-			case submitErr != nil && now.Sub(rc.QueuedAt) > e.cfg.GiveUpAfter:
+			case notNow && !current:
+			case notNow && now.Sub(rc.QueuedAt) > e.cfg.GiveUpAfter:
 				err = failObject(tx, rc, msgGaveUp, now, touched)
-			case submitErr != nil:
-				// Keeps its place in the queue for the next try.
+			case notNow:
+				// Keeps its place in the queue for the next try, which
+				// costs no attempt: the archive never took this one on.
 				err = tx.Model(&recallRow{}).Where("id = ?", rc.ID).Update("state", recallQueued).Error
-			case !current && !wasRefused:
+			case !current && !wasDeclined:
 				// Cancelled while the batch was being submitted.
 				rc.BatchRef = ref
 				abandoned = append(abandoned, *rc)
 			case !current:
-			case wasRefused:
-				err = failObject(tx, rc, msg, now, touched)
+			case wasDeclined:
+				err = failObject(tx, rc, st.Error, now, touched)
 			default:
 				err = recallAccepted(tx, rc, ref, now, touched)
 			}
