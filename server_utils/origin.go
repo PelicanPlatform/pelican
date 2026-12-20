@@ -42,6 +42,13 @@ import (
 
 var originExports []OriginExport
 
+// OriginMonitoringDir is the directory an origin serves the monitoring
+// namespace (MonitoringBaseNs) from. The director's health probe and the
+// origin's self-test write their test objects here.
+func OriginMonitoringDir() string {
+	return filepath.Join(param.Origin_RunLocation.GetString(), "export", MonitoringBaseNs)
+}
+
 type (
 	// TODO: pull storage-specific fields into a separate struct and mixin
 	OriginExport struct {

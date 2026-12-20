@@ -419,7 +419,8 @@ func authMiddleware() gin.HandlerFunc {
 		// If DisableDirectClients is enabled, validate federation token presence
 		var fedIssuers map[string]bool
 		if disableDirectClients {
-			fedInfo, err := config.GetFederation(c.Request.Context())
+			var err error
+			fedIssuers, err = federationIssuers(c.Request.Context())
 			if err != nil {
 				reqLog.Errorf("DisableDirectClients enabled but failed to get federation info: %v", err)
 				c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
@@ -427,17 +428,6 @@ func authMiddleware() gin.HandlerFunc {
 					"detail": "failed to retrieve federation info",
 				})
 				return
-			}
-			fedIssuers = make(map[string]bool)
-			if fedInfo.DiscoveryEndpoint != "" {
-				fedIssuers[fedInfo.DiscoveryEndpoint] = true
-			}
-			// Also accept DirectorEndpoint because the director may create
-			// federation tokens before the canonical discovery URL has been
-			// established.  This is safe because the origin's own issuer URL
-			// is now a distinct sub-path when co-located with the director.
-			if fedInfo.DirectorEndpoint != "" {
-				fedIssuers[fedInfo.DirectorEndpoint] = true
 			}
 			if len(fedIssuers) == 0 {
 				reqLog.Error("DisableDirectClients enabled but no federation issuer URLs configured")
@@ -454,6 +444,11 @@ func authMiddleware() gin.HandlerFunc {
 		// (authorizedContext) and a federation token (federationCtx).  The
 		// federation token's issuer matches a known federation URL; any
 		// other valid token is treated as the user token.
+		//
+		// The director's health probe is the exception: the federation is
+		// the only party to that request, so its token is both the
+		// credential and the proof that the request did not come from a
+		// direct client.
 		var authorizedContext context.Context
 		var federationCtx context.Context
 
@@ -468,7 +463,7 @@ func authMiddleware() gin.HandlerFunc {
 						isFedToken = true
 					}
 				}
-				if !isFedToken {
+				if !isFedToken || isMonitoringPath(resource) {
 					authorizedContext = ctx
 				}
 				if authorizedContext != nil && (!disableDirectClients || federationCtx != nil) {
@@ -486,8 +481,8 @@ func authMiddleware() gin.HandlerFunc {
 		// not need scopes matching the origin's exports.
 		if disableDirectClients && federationCtx == nil && len(fedIssuers) > 0 {
 			for _, tok := range tokens {
-				_, issuer, fedErr := ac.getResourceScopes(tok)
-				if fedErr != nil {
+				_, issuer, monitoringOnly, fedErr := ac.getResourceScopes(tok)
+				if fedErr != nil || monitoringOnly {
 					continue
 				}
 				if fedIssuers[issuer] {
@@ -1248,6 +1243,29 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 			copyEnabledPrefixes[export.FederationPrefix] = true
 		}
 		log.Infof("Initialized WebDAV handler for %s -> %s (storage: %s)", export.FederationPrefix, export.StoragePrefix, storageType)
+	}
+
+	// Mount the monitoring namespace the director's health probe targets.
+	// It rides the same maps as the exports so RegisterHandlers mounts it
+	// under the same route prefix and middleware.
+	if monitoringNamespaceEnabled() {
+		logger := func(r *http.Request, err error) {
+			if err != nil {
+				log.Debugf("WebDAV error for %s %s: %v", r.Method, r.URL.Path, err)
+			}
+		}
+		backend, dir, err := newMonitoringBackend(logger)
+		if err != nil {
+			return fmt.Errorf("failed to set up the %s namespace for director tests: %w", server_utils.MonitoringBaseNs, err)
+		}
+		backends[server_utils.MonitoringBaseNs] = backend
+		webdavHandlers[server_utils.MonitoringBaseNs] = &webdav.Handler{
+			FileSystem: backend.FileSystem(),
+			LockSystem: webdav.NewMemLS(),
+			Logger:     logger,
+		}
+		exportPrefixMap[server_utils.MonitoringBaseNs] = dir
+		log.Infof("Initialized WebDAV handler for %s -> %s (director tests)", server_utils.MonitoringBaseNs, dir)
 	}
 
 	// Now that preMultiuserFs is fully populated, it is safe to start the

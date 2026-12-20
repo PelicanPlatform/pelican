@@ -719,7 +719,7 @@ func TestGetResourceScopes(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tok := createTestToken(t, key, issuer, "test-user", nil, tt.scope)
-			scopes, gotIssuer, err := ac.getResourceScopes(tok)
+			scopes, gotIssuer, _, err := ac.getResourceScopes(tok)
 			require.NoError(t, err)
 			assert.Equal(t, issuer, gotIssuer)
 			assert.ElementsMatch(t, tt.wantScope, scopes)
