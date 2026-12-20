@@ -300,6 +300,7 @@ These are the values the origin serves in response to Want-Digest.`,
 
 func init() {
 	originCmd.AddCommand(originPStoreCmd)
+	originPStoreCmd.AddCommand(newPStoreDowngradeSchemaCmd())
 	originPStoreCmd.AddCommand(originPStoreLsCmd)
 	originPStoreCmd.AddCommand(originPStoreStatCmd)
 	originPStoreCmd.AddCommand(originPStoreDuCmd)
@@ -346,30 +347,10 @@ func init() {
 // Inspection commands pass allowWrites=false so a mistake cannot modify the
 // store; only fsck --repair asks for write access.
 func openPStoreForCLI(cmd *cobra.Command, allowWrites bool) (*pstore.Store, error) {
-	if err := config.InitClient(); err != nil {
-		return nil, errors.Wrap(err, "failed to initialize configuration")
-	}
-	// The catalog's master key is wrapped under the origin's issuer private
-	// keys, so they must be loaded before the store can be opened.  This
-	// deliberately avoids config.InitServer, which brings up far more of the
-	// origin than reading a database needs.
-	if _, err := config.GetIssuerPublicJWKS(); err != nil {
-		return nil, errors.Wrap(err,
-			"failed to load the origin's issuer keys, which the store is encrypted under")
-	}
-
-	location, err := cmd.Flags().GetString("location")
+	location, err := pstoreLocationForCLI(cmd)
 	if err != nil {
 		return nil, err
 	}
-	if location == "" {
-		location = param.Origin_PStoreLocation.GetString()
-	}
-	if location == "" {
-		return nil, errors.Errorf("no store location; set %s or pass --location",
-			param.Origin_PStoreLocation.GetName())
-	}
-
 	store, err := pstore.OpenMaintenance(cmd.Context(), location, allowWrites)
 	if err != nil {
 		// A running origin holding the directory lock is the overwhelmingly
@@ -378,6 +359,35 @@ func openPStoreForCLI(cmd *cobra.Command, allowWrites bool) (*pstore.Store, erro
 			"failed to open the store at %s (is the origin still running?)", location)
 	}
 	return store, nil
+}
+
+// pstoreLocationForCLI returns the directory of the store a command works on,
+// with the configuration and the keys needed to open it loaded.
+func pstoreLocationForCLI(cmd *cobra.Command) (string, error) {
+	if err := config.InitClient(); err != nil {
+		return "", errors.Wrap(err, "failed to initialize configuration")
+	}
+	// The catalog's master key is wrapped under the origin's issuer private
+	// keys, so they must be loaded before the store can be opened.  This
+	// deliberately avoids config.InitServer, which brings up far more of the
+	// origin than reading a database needs.
+	if _, err := config.GetIssuerPublicJWKS(); err != nil {
+		return "", errors.Wrap(err,
+			"failed to load the origin's issuer keys, which the store is encrypted under")
+	}
+
+	location, err := cmd.Flags().GetString("location")
+	if err != nil {
+		return "", err
+	}
+	if location == "" {
+		location = param.Origin_PStoreLocation.GetString()
+	}
+	if location == "" {
+		return "", errors.Errorf("no store location; set %s or pass --location",
+			param.Origin_PStoreLocation.GetName())
+	}
+	return location, nil
 }
 
 func pstorePathArg(args []string) string {

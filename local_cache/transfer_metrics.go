@@ -39,6 +39,11 @@ import (
 // an object's.  The label values are typed, so a call site cannot pass a
 // value the metric does not document.
 //
+// A copy back to local storage from a cold tiering target's copy is not a
+// fill here, though it fills the same gaps: it moves no traffic upstream, and
+// the tiering promotion metrics count it.  Only an object it condemns and
+// drops is counted here, under its own source, condemnedByColdCopy.
+//
 // pstore (an origin's data store) shares the storage layer but runs none of
 // these transfers; it suppresses the one metric the storage layer itself
 // counts, the write fence's (see StorageManager.SuppressCacheMetrics).
@@ -81,9 +86,10 @@ const (
 type condemnSource string
 
 const (
-	condemnedByDownload condemnSource = "download" // the whole-object download of a miss
-	condemnedByFill     condemnSource = "fill"     // a background fill of a partly cached object
-	condemnedByRange    condemnSource = "range"    // a reader's own range fetch, or a prefetch
+	condemnedByDownload condemnSource = "download"  // the whole-object download of a miss
+	condemnedByFill     condemnSource = "fill"      // a background fill of a partly cached object from upstream
+	condemnedByRange    condemnSource = "range"     // a reader's own range fetch, or a prefetch
+	condemnedByColdCopy condemnSource = "cold_copy" // a copy back to local storage from a cold tiering target's copy
 )
 
 // condemnReason classifies why an instance was condemned: the "reason"
@@ -116,13 +122,13 @@ const (
 	fencedBlocks     fencedWriteKind = "blocks"     // blocks, and the rows marking them present
 	fencedCompletion fencedWriteKind = "completion" // the record of the object's completion
 	fencedFile       fencedWriteKind = "file"       // creating the object's file, or caching its descriptor
-	fencedMetadata   fencedWriteKind = "metadata"   // other fields of the object's record, such as its checksums
+	fencedMetadata   fencedWriteKind = "metadata"   // other records of the object: its checksums, its cold copy, a pending promotion
 )
 
 var (
 	cacheFillsStartedTotal = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "pelican_cache_fills_started_total",
-		Help: "Background fills started: transfers that fetch a gap of a partly cached object, from the first block a reader needs to the next block present",
+		Help: "Background fills started: transfers that fetch a gap of a partly cached object from upstream, from the first block a reader needs to the next block present",
 	})
 	cacheFillsEndedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "pelican_cache_fills_ended_total",
@@ -143,7 +149,7 @@ var (
 	}, []string{"cause", "outcome"})
 	cacheObjectsCondemnedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "pelican_cache_objects_condemned_total",
-		Help: "Cached objects condemned as bad and dropped by the transfer writing them, by source (download, fill, or range) " +
+		Help: "Cached objects condemned as bad and dropped by the transfer writing them, by source (download, fill, range, or cold_copy) " +
 			"and reason (version_changed, checksum_mismatch, server_reported, unknown_size, or other)",
 	}, []string{"source", "reason"})
 	cacheReadsPastDownloadTotal = promauto.NewCounterVec(prometheus.CounterOpts{
@@ -154,7 +160,7 @@ var (
 	cacheWriteFenceRefusalsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "pelican_cache_write_fence_refusals_total",
 		Help: "Writers refused by the write fence because the object instance they were writing had been deleted (evicted, purged, " +
-			"or dropped as bad), counted once per writer however many writes it makes, by the kind of its first refused write: " +
+			"or dropped as bad) or moved to a tiering target, counted once per writer however many writes it makes, by the kind of its first refused write: " +
 			"blocks, completion, file, or metadata",
 	}, []string{"kind"})
 	cacheDownloadHandOffFailuresTotal = promauto.NewCounter(prometheus.CounterOpts{
@@ -170,7 +176,7 @@ var (
 	allFillOutcomes         = []fillOutcome{fillCompleted, fillStoppedEarly, fillCondemned, fillFailed}
 	allDownloadStopCauses   = []downloadStopCause{downloadStopIdle, downloadStopShutdown, downloadStopCancelled, downloadStopTransport, downloadStopUnreported, downloadStopError}
 	allDownloadStopOutcomes = []downloadStopOutcome{downloadStopKept, downloadStopCondemned}
-	allCondemnSources       = []condemnSource{condemnedByDownload, condemnedByFill, condemnedByRange}
+	allCondemnSources       = []condemnSource{condemnedByDownload, condemnedByFill, condemnedByRange, condemnedByColdCopy}
 	allCondemnReasons       = []condemnReason{condemnVersionChanged, condemnChecksumMismatch, condemnServerReported, condemnUnknownSize, condemnOther}
 	allPastDownloadReasons  = []pastDownloadReason{pastDistantDownload, pastLateDownload}
 	allFencedWriteKinds     = []fencedWriteKind{fencedBlocks, fencedCompletion, fencedFile, fencedMetadata}

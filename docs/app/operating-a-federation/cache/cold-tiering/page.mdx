@@ -1,0 +1,96 @@
+# Tiering a Cache to Cold Storage
+
+The V2 Cache (`Cache.EnableV2`) can move objects from its local disks to remote storage, configured through [`Cache.TieringTargets`](/parameters#Cache-TieringTargets).
+Ordinarily the Cache uploads an object to a tiering target as soon as it has the whole object, and serves it from the target from then on.
+A target marked `Cold: true` works the other way around: it is storage that is bigger but slower than the Cache's local disks, and it holds what local storage has no room for.
+This page describes what a Cache with cold targets does and how to size them.
+
+## Configuring the Cache
+
+Any object-store or WebDAV target can be cold:
+
+```yaml
+Cache:
+  TieringThreshold: 64MB
+  TieringTargets:
+    - ProviderURL: s3://pelican-cold
+      Prefix: objects
+      MaxSize: 200TB
+      Cold: true
+```
+
+Either every target is cold or none is; the Cache refuses to start with a mix.
+A shared-filesystem (`file://`) target cannot be cold, since its purpose is to let clients read objects straight off the filesystem.
+See [`Cache.TieringTargets`](/parameters#Cache-TieringTargets) for every key.
+
+## What the Cache Does
+
+Nothing is uploaded when the Cache finishes downloading an object.
+When local storage crosses its high-water mark, the Cache moves its least recently used objects of at least [`Cache.TieringThreshold`](/parameters#Cache-TieringThreshold) to a cold target instead of deleting them.
+Smaller objects are deleted as usual, and so is every object without a copy on a cold target once local storage is past its maximum size, or while no cold target is reachable and has room.
+
+A read of an object on a cold target is never redirected to the target.
+The Cache serves the object itself and copies it back to local storage as it streams, so the client does not wait for the copy.
+After a read of the whole object, the Cache finishes the copy even if the client disconnects, and resumes it after a restart.
+A range read copies only the part it reads, and the copy stops once no client has read the object for [`LocalCache.PrefetchTimeout`](/parameters#LocalCache-PrefetchTimeout).
+Whatever a cold target cannot supply, because it is down or its copy changed or vanished, the Cache fetches from the origin instead.
+A prestage of an object on a cold target copies it back to local storage.
+
+The Cache serves an object from the cold target without copying it back when local storage has no room for it without going past its maximum size, or when the object is larger than the room local eviction keeps free (a directory's maximum size less its low-water mark).
+A prestage of such an object reads it from the cold target and leaves it there.
+
+A cold target evicts its own least recently used objects when it fills up, and an object evicted from a cold target is gone from the Cache.
+
+## Sizing Cold Targets
+
+The Cache keeps an object's copy on the cold target after copying the object back to local storage, so that evicting it again costs no upload.
+An object with such a copy goes back to it whenever it is evicted from local storage, even past local storage's maximum size.
+While an object is local it therefore takes room on both tiers; the extra room this takes on the cold targets is at most the size of local storage.
+
+A cold target's own eviction cannot remove these copies.
+Size the cold targets well above local storage: a target that fills up with them has no room left for newly evicted objects, and from then on objects evicted from local storage are deleted instead.
+
+A copy on a cold target that is found changed or missing is dropped; the object stays on local storage, and anything missing from it is fetched from the origin.
+
+## Downgrading
+
+Once this version of Pelican has opened a V2 Cache's database, with or without cold targets, an older version refuses to start on it and names the schema version it supports.
+If that is schema version 2, you can go back to the older version without losing the cache:
+
+1. Stop the Cache.
+1. With the newer version still installed, and the Cache's usual configuration, run:
+
+   ```bash copy
+   pelican-server cache downgrade-schema --to 2
+   ```
+
+   In a container deployment, run it in a container of the newer image with the Cache's configuration, keys, and storage mounted.
+1. Change every entry of `Cache.TieringTargets` that has `Cold: true`, since the older version refuses to start while it is set.
+   Remove `Cold: true`, and the older version uses the target as an ordinary tiering target: it moves complete objects there, including those already cached, and redirects clients to them.
+   If you do not want that, remove the whole entry instead; the objects that were on that target are then fetched again from the origin.
+1. Install and start the older version.
+
+Cached objects stay cached, on local storage and on the cold targets.
+Objects that were only partly copied back from a cold target are on that target again, as they were before they were read.
+Copies that cold targets kept of objects now on local storage are no longer used; they take room on the targets until the older version deletes them.
+The command prints how many objects each of these affected, and how much room the unused copies take.
+
+The command does not contact the tiering targets.
+If it is interrupted, run it again, or start the newer version again instead.
+If it reports that the database is in use, the Cache is still running.
+
+Pelican 26.0 supports only schema version 1, and the command cannot take a database back to that.
+
+## Monitoring
+
+Cold targets report the same tiering metrics as other targets, along with:
+
+- `pelican_cache_tiering_demotions_total` and `pelican_cache_tiering_demoted_bytes_total`: objects moved to a cold target on eviction, and their size, by target and method (`upload`, or `retained_copy` for an object returned to its kept copy).
+- `pelican_cache_tiering_promotions_total`: objects copied back to local storage, by target and result (`started`, `completed`, `failed`, `declined` when the object was served from the target instead, or `error`).
+- `pelican_cache_tiering_promoted_bytes_total`: bytes copied back from each cold target.
+
+Copies back from a cold target are not background fills, so `pelican_cache_fills_started_total` and `pelican_cache_fill_bytes_total` count none of them.
+An object dropped because its copy on a cold target turned out bad partway through a copy back counts in `pelican_cache_objects_condemned_total` with `source="cold_copy"`, and in `pelican_cache_tiering_changed_objects_total` with `detected_by="read"`.
+
+A steady rise in `declined` promotions means local storage is too small for the objects being read.
+If demotions stop while local storage keeps evicting and a cold target is near its `MaxSize`, the cold target is too small.

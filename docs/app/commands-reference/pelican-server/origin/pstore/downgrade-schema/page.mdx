@@ -1,0 +1,54 @@
+---
+title: pelican server origin pstore downgrade schema
+---
+
+## pelican-server origin pstore downgrade-schema
+
+Prepare the store for an older version of Pelican
+
+### Synopsis
+
+Take the store's database back to an older schema version, so that an older
+version of Pelican can open it.
+
+An older version refuses to start on a store that a newer one has used, and
+names the schema version it supports. To go back to it, stop the origin, run this
+command with the NEWER version of Pelican, and then start the older one. Schema
+version 2 is the only one this command can go back to; Pelican 26.0 supports
+only version 1.
+
+Only the recorded version changes. Every object in the store stays as it is.
+
+An older version also refuses to restore a metadata backup that a newer one
+took. Restore it with the newer version, and then run this command on the
+restored store.
+
+Example:
+  pelican-server origin pstore downgrade-schema --to 2
+
+```
+pelican-server origin pstore downgrade-schema --to <version> [flags]
+```
+
+### Options
+
+```
+  -h, --help        help for downgrade-schema
+      --to uint32   Schema version to go back to (only 2 is supported)
+```
+
+### Options inherited from parent commands
+
+```
+      --config string       config file (default is $HOME/.config/pelican/pelican.yaml)
+  -d, --debug               Enable debug log messages
+  -f, --federation string   Pelican federation to utilize
+      --json                output results in JSON format
+      --location string     Store directory (defaults to Origin.PStoreLocation)
+  -L, --log string          Specified log output file
+      --version             Print the version and exit
+```
+
+### SEE ALSO
+
+* [pelican-server origin pstore](/commands-reference/pelican-server/origin/pstore/)	 - Inspect and repair a Pelican store

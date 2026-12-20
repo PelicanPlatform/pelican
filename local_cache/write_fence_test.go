@@ -230,6 +230,40 @@ func TestExcludeAsShutsOutOnlyTheWritersInstance(t *testing.T) {
 	assert.Zero(t, fs.size())
 }
 
+// TestWriteFenceMoveEndsTheLocalLifeOnly checks the fence against a move of
+// the instance's record to a tiering target: a writer that joined before it
+// writes no more blocks, but may still record what is true of the object,
+// and drop it.  A deletion after the move ends both, also for a clone.
+func TestWriteFenceMoveEndsTheLocalLifeOnly(t *testing.T) {
+	fs := newInstanceFences()
+	const h = InstanceHash("h")
+	w := fs.join(h)
+	defer w.leave()
+	fs.excludeForMove(h)(false)
+	assert.True(t, w.write(fencedBlocks, func() {}), "a move that did not happen fences nothing")
+
+	fs.excludeForMove(h)(true)
+	clone := w.clone()
+	defer clone.leave()
+	for name, member := range map[string]*writeFence{"writer": w, "clone": clone} {
+		assert.True(t, member.stale(), name)
+		assert.False(t, member.write(fencedBlocks, func() { t.Errorf("the %s wrote blocks after the move", name) }))
+		assert.True(t, member.writeRecord(func() {}), name)
+		release := fs.excludeAs(member)
+		require.NotNil(t, release, name)
+		release(false)
+	}
+	after := fs.join(h)
+	defer after.leave()
+	assert.False(t, after.stale(), "a writer that joined after the move is of the new life")
+
+	fs.exclude(h)(true)
+	for name, member := range map[string]*writeFence{"writer": w, "clone": clone} {
+		assert.False(t, member.writeRecord(func() { t.Errorf("the %s wrote the record after the deletion", name) }))
+		assert.Nil(t, fs.excludeAs(member), name)
+	}
+}
+
 // raceRefetchAgainstFileDeletion runs deleteObject, a deletion of the
 // environment's object, and holds it just as it is about to delete the
 // object's files; meanwhile the same version is fetched again (reinit).

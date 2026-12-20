@@ -72,6 +72,17 @@ import (
 // only if the record still carries it, checked under the fence
 // (StorageManager.deleteIf, clearCorruptBlocks).
 //
+// The move of an object's record to a tiering target, which the upload's
+// relocation makes, also ends the life of the local copy: a writer's
+// blocks, and a completion, would describe files about to be released.  But
+// it does not end the instance, which is the same object with the same
+// bytes, now held by the target.  So a move is counted apart from a
+// deletion (moves, not gen).  It refuses what a writer writes about the
+// local copy (writeFence.write), but not what is true of the object
+// wherever it is held -- the checksums a transfer reports after the object
+// was already uploaded (writeFence.writeRecord) -- nor the drop of an object
+// its own writer condemns (excludeAs), whose bad bytes the upload copied.
+//
 // A fence lives only while a writer has joined it or a deletion holds it,
 // so the registry holds an entry per instance being written or deleted
 // now, not one per instance ever written.  Generations are compared only
@@ -102,6 +113,9 @@ type instanceFence struct {
 	// gen counts the deletions of the instance while the fence has lived;
 	// written with mu held exclusively.
 	gen uint64
+	// moves counts the moves of the instance's record to a tiering target
+	// while the fence has lived; written with mu held exclusively.
+	moves uint64
 	// refs counts the writers that have joined the fence and the deletions
 	// and creations holding it; guarded by instanceFences.mu.
 	refs int
@@ -115,6 +129,7 @@ type writeFence struct {
 	hash   InstanceHash
 	f      *instanceFence
 	gen    uint64
+	moves  uint64
 	leave  func()
 	// dead marks a clone made too late to be fenced (see clone).
 	dead bool
@@ -159,23 +174,47 @@ func (fs *instanceFences) drop(hash InstanceHash, f *instanceFence) {
 func (fs *instanceFences) join(hash InstanceHash) *writeFence {
 	f := fs.hold(hash)
 	f.mu.RLock()
-	gen := f.gen
+	gen, moves := f.gen, f.moves
 	f.mu.RUnlock()
 	return &writeFence{
 		fences:  fs,
 		hash:    hash,
 		f:       f,
 		gen:     gen,
+		moves:   moves,
 		leave:   sync.OnceFunc(func() { fs.drop(hash, f) }),
 		refused: new(atomic.Bool),
 	}
 }
 
 // write runs fn, which makes the writer's database writes, of the given
-// kind, unless the instance has been deleted since the writer joined; it
-// reports whether fn ran.  fn must not delete the instance, nor make a
-// fenced write of its own.
+// kind, unless the instance has been deleted, or its record moved to a
+// tiering target, since the writer joined; it reports whether fn ran.  fn
+// must not delete the instance, nor make a fenced write of its own.
 func (w *writeFence) write(kind fencedWriteKind, fn func()) bool {
+	return w.writeUnless(kind, w.ended, fn)
+}
+
+// writeRecord is write for something that is true of the object wherever it
+// is held, and says nothing of its local copy: the checksums of its
+// contents, say.  It is refused only once the instance has been deleted; a
+// record moved to a tiering target still takes it.
+func (w *writeFence) writeRecord(fn func()) bool {
+	return w.writeUnless(fencedMetadata, w.deleted, fn)
+}
+
+// ended reports whether the instance's local life has ended since the
+// writer joined, by a deletion or a move to a tiering target.  The caller
+// holds the fence's lock.
+func (w *writeFence) ended() bool { return w.deleted() || w.f.moves != w.moves }
+
+// deleted reports whether the instance has been deleted since the writer
+// joined.  The caller holds the fence's lock.
+func (w *writeFence) deleted() bool { return w.f.gen != w.gen }
+
+// writeUnless runs fn, with the fence held shared, unless refuse says
+// otherwise; it reports whether fn ran.
+func (w *writeFence) writeUnless(kind fencedWriteKind, refuse func() bool, fn func()) bool {
 	if w.fences.beforeWrite != nil {
 		w.fences.beforeWrite(w.hash)
 	}
@@ -184,7 +223,7 @@ func (w *writeFence) write(kind fencedWriteKind, fn func()) bool {
 		return false
 	}
 	w.f.mu.RLock()
-	if w.f.gen != w.gen {
+	if refuse() {
 		w.f.mu.RUnlock()
 		w.countRefusal(kind)
 		return false
@@ -203,15 +242,17 @@ func (w *writeFence) countRefusal(kind fencedWriteKind) {
 	}
 }
 
-// stale reports whether the instance has been deleted since the writer
-// joined, so that the hash may now name another instance.
+// stale reports whether the instance's local life has ended since the writer
+// joined -- it was deleted, so that the hash may now name another instance,
+// or its record moved to a tiering target -- so that write would refuse the
+// writer.
 func (w *writeFence) stale() bool {
 	if w.dead {
 		return true
 	}
 	w.f.mu.RLock()
 	defer w.f.mu.RUnlock()
-	return w.f.gen != w.gen
+	return w.ended()
 }
 
 // clone makes another member of the fence at the writer's generation, for
@@ -224,7 +265,7 @@ func (w *writeFence) clone() *writeFence {
 	fs := w.fences
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	c := &writeFence{fences: fs, hash: w.hash, f: w.f, gen: w.gen, refused: w.refused}
+	c := &writeFence{fences: fs, hash: w.hash, f: w.f, gen: w.gen, moves: w.moves, refused: w.refused}
 	if fs.m[w.hash] != w.f {
 		c.dead = true
 		c.leave = func() {}
@@ -241,10 +282,7 @@ func (w *writeFence) clone() *writeFence {
 // and in-memory state in between, and passes the release whether it did,
 // which fences off every writer that joined before.
 func (fs *instanceFences) exclude(hash InstanceHash) (release func(deleted bool)) {
-	f := fs.hold(hash)
-	f.waiting.Add(1)
-	f.mu.Lock()
-	f.waiting.Add(-1)
+	f := fs.lock(hash)
 	return func(deleted bool) {
 		if deleted {
 			f.gen++
@@ -254,11 +292,37 @@ func (fs *instanceFences) exclude(hash InstanceHash) (release func(deleted bool)
 	}
 }
 
+// excludeForMove is exclude for a caller that moves the instance's record to
+// a tiering target instead of deleting it, and passes the release whether it
+// did: that ends the local life of every writer that joined before, and not
+// the instance they wrote.
+func (fs *instanceFences) excludeForMove(hash InstanceHash) (release func(moved bool)) {
+	f := fs.lock(hash)
+	return func(moved bool) {
+		if moved {
+			f.moves++
+		}
+		f.mu.Unlock()
+		fs.drop(hash, f)
+	}
+}
+
+// lock holds the hash's fence exclusively, counting the caller in.
+func (fs *instanceFences) lock(hash InstanceHash) *instanceFence {
+	f := fs.hold(hash)
+	f.waiting.Add(1)
+	f.mu.Lock()
+	f.waiting.Add(-1)
+	return f
+}
+
 // excludeAs is exclude for a deletion made on behalf of writer w, which
 // still holds its membership: it shuts the instance's writers out only if
 // the instance is still the one w joined, and otherwise returns nil.  Once
 // the instance has been deleted since w joined, the hash may name a new
-// instance, which is not w's to delete.
+// instance, which is not w's to delete.  An instance whose record has only
+// moved to a tiering target is still w's: what it condemned is what the
+// target now holds.
 func (fs *instanceFences) excludeAs(w *writeFence) (release func(deleted bool)) {
 	if w.dead {
 		return nil
@@ -266,7 +330,7 @@ func (fs *instanceFences) excludeAs(w *writeFence) (release func(deleted bool)) 
 	release = fs.exclude(w.hash)
 	// w holds w.f, so exclude took w.f; gen is written only under its lock,
 	// which exclude now holds.
-	if w.f.gen != w.gen {
+	if w.deleted() {
 		release(false)
 		return nil
 	}
