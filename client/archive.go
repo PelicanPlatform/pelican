@@ -19,11 +19,8 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"io"
-	"mime"
 	"net/http"
 	"net/url"
 	"path"
@@ -213,35 +210,24 @@ func (ac *ArchiveClient) discoverLocked(ctx context.Context, origin url.URL) (*a
 	if ep, ok := ac.endpoints[origin.String()]; ok {
 		return ep, nil
 	}
-	where := origin
-	where.Path = archive.TapeRESTDiscoveryPath
-	var doc archive.TapeRESTDiscovery
-	status, err := ac.call(ctx, http.MethodGet, where.String(), "", nil, &doc)
-	if status == http.StatusNotFound {
+	found, err := archive.DiscoverTapeREST(ctx, ac.http, archive.TapeRESTDiscoveryURL(&origin), nil, ac.tapeOptions())
+	switch {
+	case errors.Is(err, archive.ErrNoTapeREST):
 		ac.endpoints[origin.String()] = nil
 		return nil, nil
-	}
-	if err != nil {
+	case errors.Is(err, archive.ErrBadTapeRESTEndpoint):
+		return nil, errors.Errorf("the origin at %s published an unusable staging endpoint", origin.Host)
+	case errors.Is(err, archive.ErrNoTapeRESTVersion):
+		return nil, errors.Errorf("the origin at %s offers no version of the staging API that this client knows", origin.Host)
+	case err != nil:
 		return nil, err
 	}
-	for _, e := range doc.Endpoints {
-		if e.Version != "v1" {
-			continue
-		}
-		uri, err := url.Parse(e.URI)
-		if err != nil || uri.Host == "" || (uri.Scheme != "https" && uri.Scheme != origin.Scheme) {
-			return nil, errors.Errorf("the origin at %s published an unusable staging endpoint", origin.Host)
-		}
-		ep := &archiveEndpoint{uri: strings.TrimSuffix(e.URI, "/"), sitename: doc.Sitename, maxFiles: defaultArchiveBatch}
-		if md, ok := e.Metadata["pelican"].(map[string]any); ok {
-			if n, ok := md["maxFilesPerRequest"].(float64); ok && n >= 1 {
-				ep.maxFiles = int(n)
-			}
-		}
-		ac.endpoints[origin.String()] = ep
-		return ep, nil
+	ep := &archiveEndpoint{uri: found.URI, sitename: found.Sitename, maxFiles: found.MaxFilesPerRequest}
+	if ep.maxFiles < 1 {
+		ep.maxFiles = defaultArchiveBatch
 	}
-	return nil, errors.Errorf("the origin at %s offers no version of the staging API that this client knows", origin.Host)
+	ac.endpoints[origin.String()] = ep
+	return ep, nil
 }
 
 // token gets a token for an operation on all of a group's objects.
@@ -309,17 +295,12 @@ func (ac *ArchiveClient) stageGroups(ctx context.Context, groups []*archiveGroup
 					req.Files[i].DiskLifetime = archive.FormatISO8601Duration(opts.Lifetime)
 				}
 			}
-			var resp archive.StageResponse
-			if _, err := ac.call(ctx, http.MethodPost, g.endpoint.uri+"/stage", token, req, &resp); err != nil {
+			tc := ac.tape(g.endpoint.uri, token)
+			resp, err := tc.Stage(ctx, req)
+			if err != nil {
 				return made, errors.Wrapf(err, "failed to stage %s", describeObjects(batch))
 			}
-			if resp.RequestID == "" {
-				return made, errors.Errorf("the origin of %s did not identify the stage request it made", batch[0].name)
-			}
-			made = append(made, ArchiveRequest{
-				URL:        g.endpoint.uri + "/stage/" + url.PathEscape(resp.RequestID),
-				Capability: resp.Capability,
-			})
+			made = append(made, ArchiveRequest{URL: tc.RequestURL(resp.RequestID), Capability: resp.Capability})
 		}
 	}
 	return made, nil
@@ -371,13 +352,10 @@ func (ac *ArchiveClient) infoOf(ctx context.Context, groups []*archiveGroup) (ma
 			for i, o := range batch {
 				req.Paths[i] = o.url.Path
 			}
-			var entries []archive.ArchiveInfoEntry
-			if _, err := ac.call(ctx, http.MethodPost, g.endpoint.uri+"/archiveinfo", token, req, &entries); err != nil {
-				return nil, errors.Wrapf(err, "failed to look up %s", describeObjects(batch))
-			}
 			// An origin may answer for fewer than it was asked about.
-			if len(entries) == 0 || len(entries) > len(batch) {
-				return nil, errors.Errorf("the origin of %s gave %d answers about %d objects", batch[0].name, len(entries), len(batch))
+			entries, err := ac.tape(g.endpoint.uri, token).ArchiveInfo(ctx, req.Paths)
+			if err != nil {
+				return nil, errors.Wrapf(err, "failed to look up %s", describeObjects(batch))
 			}
 			for i, e := range entries {
 				// Answers come in the order of the questions, naming
@@ -427,11 +405,11 @@ func (ac *ArchiveClient) Usage(ctx context.Context, location string) (*archive.U
 	if err != nil {
 		return nil, err
 	}
-	var u archive.UsageResponse
-	if _, err := ac.call(ctx, http.MethodGet, ep.uri+"/usage", token, nil, &u); err != nil {
+	u, err := ac.tape(ep.uri, token).Usage(ctx)
+	if err != nil {
 		return nil, errors.Wrap(err, "failed to read usage")
 	}
-	return &u, nil
+	return u, nil
 }
 
 // ListOptions selects requests for ListRequests.
@@ -457,6 +435,7 @@ func (ac *ArchiveClient) ListRequests(ctx context.Context, location string, opts
 	if err != nil {
 		return nil, err
 	}
+	tc := ac.tape(ep.uri, token)
 	var out []ArchiveRequestSummary
 	before := ""
 	for {
@@ -470,12 +449,12 @@ func (ac *ArchiveClient) ListRequests(ctx context.Context, location string, opts
 		if before != "" {
 			q.Set("before", before)
 		}
-		var page archive.RequestList
-		if _, err := ac.call(ctx, http.MethodGet, ep.uri+"/requests?"+q.Encode(), token, nil, &page); err != nil {
+		page, err := tc.Requests(ctx, q)
+		if err != nil {
 			return nil, errors.Wrap(err, "failed to list stage requests")
 		}
 		for _, r := range page.Requests {
-			out = append(out, ArchiveRequestSummary{RequestSummary: r, URL: ep.uri + "/stage/" + url.PathEscape(r.ID)})
+			out = append(out, ArchiveRequestSummary{RequestSummary: r, URL: tc.RequestURL(r.ID)})
 		}
 		if page.Next == "" || len(page.Requests) == 0 || (opts.Limit > 0 && len(out) >= opts.Limit) {
 			return out, nil
@@ -594,60 +573,46 @@ func walletNamespaces() []string {
 	return out
 }
 
+// managing returns a client of the endpoint of a stage request, presenting
+// what authorizes managing it, and the request's ID.  The credential is read
+// again for each call: a token, unlike a capability, may expire during a wait
+// of hours.
+func (ac *ArchiveClient) managing(req ArchiveRequest) (*archive.TapeRESTClient, string, error) {
+	endpoint, id, err := archive.SplitRequestURL(req.URL)
+	if err != nil {
+		return nil, "", err
+	}
+	cred := func(ctx context.Context) (string, error) { return ac.credential(ctx, req) }
+	return ac.tapeWith(endpoint, cred), id, nil
+}
+
 // Status reads a stage request.
 func (ac *ArchiveClient) Status(ctx context.Context, req ArchiveRequest) (*archive.StageStatus, error) {
-	st, _, err := ac.status(ctx, req)
-	return st, err
-}
-
-// status is Status, also returning whether trying again might succeed.
-func (ac *ArchiveClient) status(ctx context.Context, req ArchiveRequest) (st *archive.StageStatus, transient bool, err error) {
-	cred, err := ac.credential(ctx, req)
+	tc, id, err := ac.managing(req)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	st = &archive.StageStatus{}
-	code, err := ac.call(ctx, http.MethodGet, req.URL, cred, nil, st)
+	st, err := tc.Status(ctx, id)
 	if err != nil {
-		return nil, transientFailure(code, err), errors.Wrap(err, "failed to read the stage request")
+		return nil, errors.Wrap(err, "failed to read the stage request")
 	}
-	return st, false, nil
-}
-
-// transientFailure reports whether a call that failed, with the given status
-// if it was answered, might succeed later: the origin could not be reached,
-// broke off, or said to try again, as it does while restarting.
-func transientFailure(status int, err error) bool {
-	switch {
-	case status == 0:
-		// No answer.  A request that could not even be made will never
-		// be.
-		var urlErr *url.Error
-		return errors.As(err, &urlErr) && urlErr.Op != "parse"
-	case status == http.StatusRequestTimeout, status == http.StatusTooManyRequests, status >= 500:
-		return true
-	}
-	return false
+	return st, nil
 }
 
 // Cancel stops staging the files of a request with the given federation paths,
 // or with none, all of them.  Files already staged are left online.
 func (ac *ArchiveClient) Cancel(ctx context.Context, req ArchiveRequest, paths []string) error {
-	return ac.endFiles(ctx, req, req.URL+"/cancel", paths, "cancel")
+	return ac.endFiles(ctx, req, paths, "cancel")
 }
 
 // Release says that files of a request, named as for Cancel, are no longer
 // needed online.  It cancels those not yet staged.
 func (ac *ArchiveClient) Release(ctx context.Context, req ArchiveRequest, paths []string) error {
-	i := strings.LastIndex(req.URL, "/stage/")
-	if i < 0 {
-		return errors.Errorf("%s is not the URL of a stage request", req.URL)
-	}
-	return ac.endFiles(ctx, req, req.URL[:i]+"/release/"+req.URL[i+len("/stage/"):], paths, "release")
+	return ac.endFiles(ctx, req, paths, "release")
 }
 
-func (ac *ArchiveClient) endFiles(ctx context.Context, req ArchiveRequest, where string, paths []string, verb string) error {
-	cred, err := ac.credential(ctx, req)
+func (ac *ArchiveClient) endFiles(ctx context.Context, req ArchiveRequest, paths []string, verb string) error {
+	tc, id, err := ac.managing(req)
 	if err != nil {
 		return err
 	}
@@ -660,95 +625,68 @@ func (ac *ArchiveClient) endFiles(ctx context.Context, req ArchiveRequest, where
 			paths = append(paths, f.Path)
 		}
 	}
-	_, err = ac.call(ctx, http.MethodPost, where, cred, archive.PathsRequest{Paths: paths}, nil)
+	if verb == "release" {
+		err = tc.Release(ctx, id, paths)
+	} else {
+		err = tc.Cancel(ctx, id, paths)
+	}
 	return errors.Wrapf(err, "failed to %s files of the stage request", verb)
 }
 
 // Delete ends a request: what it has not staged is cancelled, what it has is
 // released, and the origin forgets it.
 func (ac *ArchiveClient) Delete(ctx context.Context, req ArchiveRequest) error {
-	cred, err := ac.credential(ctx, req)
+	tc, id, err := ac.managing(req)
 	if err != nil {
 		return err
 	}
-	_, err = ac.call(ctx, http.MethodDelete, req.URL, cred, nil, nil)
-	return errors.Wrap(err, "failed to delete the stage request")
+	return errors.Wrap(tc.Delete(ctx, id), "failed to delete the stage request")
 }
 
-// call makes one request of the Tape REST API.  It returns the status of the
-// answer, if there was one, and an error unless the answer was a success.
-func (ac *ArchiveClient) call(ctx context.Context, method, where, credential string, in, out any) (int, error) {
-	var body io.Reader
-	if in != nil {
-		encoded, err := json.Marshal(in)
-		if err != nil {
-			return 0, err
+// tape returns a client of a Tape REST endpoint that presents credential.
+func (ac *ArchiveClient) tape(endpoint, credential string) *archive.TapeRESTClient {
+	return ac.tapeWith(endpoint, archive.StaticCredential(credential))
+}
+
+// tapeWith is tape for a credential read at each call.  It never sends a
+// credential but over https.
+func (ac *ArchiveClient) tapeWith(endpoint string, cred archive.TapeRESTCredential) *archive.TapeRESTClient {
+	httpsOnly := func(ctx context.Context) (string, error) {
+		credential, err := cred(ctx)
+		if err == nil && credential != "" && !strings.HasPrefix(endpoint, "https://") {
+			return "", errors.Errorf("%s is not an https URL, so no credential will be sent to it", endpoint)
 		}
-		body = bytes.NewReader(encoded)
+		return credential, err
 	}
-	resp, err := ac.send(ctx, method, where, credential, body, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return resp.StatusCode, archiveError(resp)
-	}
-	if out == nil {
-		return resp.StatusCode, nil
-	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return resp.StatusCode, errors.Wrapf(err, "the answer from %s is not what the staging API promises", resp.Request.URL.Host)
-	}
-	return resp.StatusCode, nil
+	return archive.NewTapeRESTClient(ac.http, endpoint, httpsOnly, ac.tapeOptions())
 }
 
-func (ac *ArchiveClient) send(ctx context.Context, method, where, credential string, body io.Reader, header map[string]string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, where, body)
-	if err != nil {
-		return nil, err
-	}
-	if credential != "" && req.URL.Scheme != "https" {
-		return nil, errors.Errorf("%s is not an https URL, so no credential will be sent to it", where)
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if credential != "" {
-		req.Header.Set("Authorization", "Bearer "+credential)
-	}
+// tapeOptions are the options of every Tape REST call the client makes.
+func (ac *ArchiveClient) tapeOptions() archive.TapeRESTOptions {
 	project, _ := searchJobAd(attrProjectName)
-	req.Header.Set("User-Agent", getUserAgent(project))
-	for k, v := range header {
-		req.Header.Set(k, v)
+	return archive.TapeRESTOptions{
+		UserAgent:         getUserAgent(project),
+		WrapError:         archiveError,
+		ReconnectDelay:    ac.reconnectDelay,
+		MaxReconnectDelay: maxReconnectDelay,
+		IdleTimeout:       ac.idleTimeout,
+		PollInterval:      ac.pollInterval,
+		GiveUp:            followGiveUp,
+		MaxEventSize:      maxEventSize,
 	}
-	log.Debugf("Archival storage: %s %s", method, where)
-	return ac.http.Do(req)
 }
 
-// archiveError describes an unsuccessful answer, classified by its status so
-// that callers know whether to try again.
-func archiveError(resp *http.Response) error {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
-	text := http.StatusText(resp.StatusCode)
-	if mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mt == archive.ProblemContentType {
-		var p archive.Problem
-		if json.Unmarshal(body, &p) == nil && p.Title != "" {
-			text = p.Title
-			if p.Detail != "" {
-				text += ": " + p.Detail
-			}
-		}
-	}
-	err := errors.Errorf("%s answered %d: %s", resp.Request.URL.Host, resp.StatusCode, text)
-	switch resp.StatusCode {
+// archiveError classifies an unsuccessful answer by its status, so that
+// callers know whether to try again.
+func archiveError(e *archive.TapeRESTError) error {
+	switch e.Status {
 	case http.StatusNotFound:
 		// A missing stage request or, from an origin without the
 		// endpoint, a missing endpoint; not a missing object.
-		return error_codes.NewSpecificationError(err)
+		return error_codes.NewSpecificationError(e)
 	case http.StatusTooManyRequests:
 		// The user's own requests, not an overloaded cache.
-		return error_codes.NewTransferError(err)
+		return error_codes.NewTransferError(e)
 	}
-	return wrapErrorByStatusCode(resp.StatusCode, err)
+	return wrapErrorByStatusCode(e.Status, e)
 }
