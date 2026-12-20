@@ -535,7 +535,7 @@ X-Pelican-Locality: online, nearline
 
 **Format:** An RFC 9651 dictionary with two strings: `state`, the object's state in the stage request (`SUBMITTED`, `STARTED`, `COMPLETED`, `FAILED` or `CANCELLED`), and `request`, the stage request's URL.
 
-**Description:** Sent on interim `102 Processing` responses while the client waits, and on the `409 Conflict` that says the object is still nearline. An interim response without it means that nothing has changed.
+**Description:** Sent on interim `102 Processing` responses while the client waits, and on the `409 Conflict` that says the object is still nearline. An interim response without it means that nothing has changed or, before the first that carries it, that the request is still being made.
 
 **Example:**
 
@@ -551,7 +551,7 @@ X-Pelican-Recall-Status: state="STARTED", request="https://origin.example.org:84
 
 **Format:** A secret, to be presented as a bearer token.
 
-**Description:** The capability by itself authorizes following, cancelling, releasing and deleting that one stage request, as the `capability` in the answer to a stage request does. It is sent on the first interim response, and again on a final `409 Conflict`. A `GET` that joined a recall already under way does not receive one.
+**Description:** The capability by itself authorizes following, cancelling, releasing and deleting that one stage request, as the `capability` in the answer to a stage request does. It is sent on the first interim response that names the request, and again on a final `409 Conflict`. A `GET` that joined a recall already under way does not receive one.
 
 **Example:**
 

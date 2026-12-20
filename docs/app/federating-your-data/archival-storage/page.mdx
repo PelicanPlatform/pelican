@@ -218,11 +218,12 @@ Otherwise the Origin makes an ordinary stage request for it, which counts agains
 | The archive is unavailable or too slow, or the Origin is shutting down | `503 Service Unavailable`. Staging may still start; reading again joins it.              |
 
 While the client waits, the Origin sends it an interim `102 Processing` response at least every 15 seconds.
-The `409` names the stage request in its `X-Pelican-Recall-Status` header, and gives its [capability](#request-capabilities) in `X-Pelican-Request-Capability`, so the client can follow the request and read the object later.
+The `409` names the stage request in its `X-Pelican-Recall-Status` header, so the client can follow the request with its own token and read the object later.
+If this read made the request, the `409` also gives the request's [capability](#request-capabilities) in `X-Pelican-Request-Capability`; a read that joins a request already under way does not get it.
 
 A read with conditions or a range that the object could never meet, such as a `Range` past its end, is answered at once with `304`, `412` or `416`, and stages nothing.
 
-A read with the header that receives the whole object releases what was staged for that client's reads of it, even if it was staged before this read; a read of part of the object leaves it online for its lifetime.
+A read with the header that receives the whole object releases what was staged for that client's reads of it, even if it was staged before this read, and stops any such staging still under way; a read of part of the object leaves it online for its lifetime.
 Disconnecting early does not stop the staging.
 
 <Callout type="info">
