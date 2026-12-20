@@ -21,12 +21,13 @@ This directory holds Pelican's CI, testing, and release workflows. This README g
 
 Images are built by `build-and-test.yml` from `images/Dockerfile` using `images/docker-bake.hcl`. Each architecture is built on its own runner, and the per-arch images are then combined into multi-arch manifests. The registry is OSG's Harbor instance at [hub.osg-htc.org](https://hub.osg-htc.org). The CI and release repos, and the list of release images are defined in `.github/scripts/container-images/config.sh`.
 
-| Event          | Images pushed                  | Repo               | Tags                                 |
-| -------------- | ------------------------------ | ------------------ | ------------------------------------ |
-| Pull request   | none                           | n/a                | n/a                                  |
-| Push to `main` | `pelican-dev`, `pelican-test`  | `pelican-ci`       | `latest-itb`, `sha-<sha>`, timestamp |
-| Semver tag     | release images, `pelican-test` | `pelican-ci`       | `<tag>`, `sha-<sha>`, timestamp      |
-| Promotion      | release images                 | `pelican_platform` | `<tag>`, plus floating tags          |
+| Event            | Images pushed                  | Repo               | Tags                                 |
+| ---------------- | ------------------------------ | ------------------ | ------------------------------------ |
+| Pull request     | none                           | n/a                | n/a                                  |
+| Push to `main`   | `pelican-dev`, `pelican-test`  | `pelican-ci`       | `latest-itb`, `sha-<sha>`, timestamp |
+| Semver tag       | release images, `pelican-test` | `pelican-ci`       | `<tag>`, `sha-<sha>`, timestamp      |
+| Experimental tag | release images, `pelican-test` | `pelican-ci`       | `<tag>`, `sha-<sha>`, timestamp      |
+| Promotion        | release images                 | `pelican_platform` | `<tag>`, plus floating tags          |
 
 The PR, scheduled, and coverage workflows test against `pelican-ci/pelican-test:latest-itb`, the image from the most recent push to `main`.
 
@@ -34,6 +35,12 @@ Images built off of a semver tag stay in the CI repo until someone promotes them
 
 - `latest` tracks the highest release before v26.
 - From v26 on, `vN.0` tracks the highest `vN.0.z`, and `vN.x` tracks the highest `vN.y.z` with `y >= 1` (`x` being a literal, here).
+
+## Experimental builds
+
+An experimental tag, such as `v26.2.0-experimental.1`, builds the release images from any commit in this repo, so that unreleased code can run on a test deployment such as the OSDF ITB. Only `build-and-test.yml` runs for it. Its images stay in `pelican-ci` under the tag: `promote-images.yml` refuses experimental tags, and no GitHub release or macOS and Windows tests are made for them.
+
+To make one, push the commit to a branch of this repo, then tag it with the next unused `vX.Y.Z-experimental.N`, where `vX.Y.Z` is the release the code is headed for. Each tag can be built only once (see the tag immutability rule below), so use a new `N` for each build. The `harbor-ci` and `harbor-pull` tag policies must admit these tags; a policy of `v[0-9]*.[0-9]*.[0-9]*` does.
 
 ## GitHub releases
 

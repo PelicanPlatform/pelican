@@ -36,6 +36,9 @@ on:
       - "v[7-9].[0-9]+.[0-9]+-rc.[0-9]+"
       - "v[1-9][0-9]+.[0-9]+.[0-9]+"
       - "v[1-9][0-9]+.[0-9]+.[0-9]+-rc.[0-9]+"
+      # Experimental builds, for trying out unreleased code on test
+      # deployments: images only, never promoted (see README.md).
+      - "v[1-9][0-9]+.[0-9]+.[0-9]+-experimental.[0-9]+"
   repository_dispatch:
     types:
       - dispatch-build
