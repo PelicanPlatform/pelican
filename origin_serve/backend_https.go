@@ -428,7 +428,15 @@ func (fs *httpsFileSystem) ensureParentDirs(ctx context.Context, name string) er
 func (fs *httpsFileSystem) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
 	// For write operations, return a writer that PUTs on Close.
 	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0 {
-		return newHTTPSWriteFile(ctx, fs, name), nil
+		f := newHTTPSWriteFile(ctx, fs, name)
+		// webdav's handlePut closes the file even when the request body
+		// broke off, and a clean Close would end the upstream upload early
+		// but well-formed, so the upstream would install the partial object.
+		// Let the handler's guard abort the upload instead.
+		if guard := writeGuardFromCtx(ctx); guard != nil {
+			guard.register(f)
+		}
+		return f, nil
 	}
 
 	// In WebDAV mode, check whether the path is a directory first.
@@ -939,6 +947,10 @@ func (f *httpsReadFile) Stat() (os.FileInfo, error) {
 //     its body. Subsequent Writes feed the pipe.
 //   - Close shuts the pipe writer (signaling EOF to the body) and waits
 //     for the PUT goroutine to return its status.
+//   - AbortWrite, called when the client's body broke off, fails the pipe
+//     and cancels the request instead, so the upstream sees a broken upload
+//     rather than a short, well-formed one; Close then reports the failure
+//     and, if nothing was sent yet, never contacts the upstream.
 //
 // Auto-mkdir trade-off: the old code retried on 409/404, but with a
 // streamed body the request body is already consumed by the time we'd
@@ -960,7 +972,10 @@ type httpsWriteFile struct {
 
 	// pipeW is the local end the WebDAV handler's bytes are written into;
 	// the goroutine consumes the matching reader as the request body.
+	// Set under abortMu, which AbortWrite also takes.
 	pipeW *io.PipeWriter
+	// cancel ends the upstream request; set with pipeW.
+	cancel context.CancelFunc
 	// putErrCh receives exactly one value: the PUT goroutine's terminal
 	// error (or nil on success). Buffered so the goroutine never blocks.
 	putErrCh chan error
@@ -969,6 +984,10 @@ type httpsWriteFile struct {
 	mu     sync.Mutex
 	offset int64
 	closed bool
+
+	// abortMu guards abortErr, pipeW and cancel against AbortWrite.
+	abortMu  sync.Mutex
+	abortErr error
 }
 
 func newHTTPSWriteFile(ctx context.Context, fs *httpsFileSystem, name string) *httpsWriteFile {
@@ -992,13 +1011,23 @@ func (f *httpsWriteFile) ensureStarted() error {
 			}
 		}
 
+		f.abortMu.Lock()
+		if f.abortErr != nil {
+			f.startErr = f.abortErr
+			f.abortMu.Unlock()
+			return
+		}
 		pipeR, pipeW := io.Pipe()
+		reqCtx, cancel := context.WithCancel(f.ctx)
 		f.pipeW = pipeW
+		f.cancel = cancel
+		f.abortMu.Unlock()
 		f.putErrCh = make(chan error, 1)
 
 		urlStr := f.fs.upstreamURL(f.name)
-		req, err := http.NewRequestWithContext(f.ctx, http.MethodPut, urlStr, pipeR)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPut, urlStr, pipeR)
 		if err != nil {
+			cancel()
 			_ = pipeR.CloseWithError(err)
 			f.startErr = err
 			return
@@ -1023,6 +1052,7 @@ func (f *httpsWriteFile) ensureStarted() error {
 		}
 
 		go func() {
+			defer cancel()
 			resp, err := f.fs.httpClient.Do(req)
 			if err != nil {
 				// Wake any blocked Write with the same error so the caller
@@ -1070,8 +1100,17 @@ func (f *httpsWriteFile) Close() error {
 	f.mu.Unlock()
 
 	// Even an empty PUT (no Write calls) must hit the wire so the upstream
-	// observes a zero-byte file. ensureStarted is idempotent.
+	// observes a zero-byte file -- unless the client's body broke off, in
+	// which case ensureStarted refuses to begin. ensureStarted is
+	// idempotent.
 	if err := f.ensureStarted(); err != nil {
+		return err
+	}
+	if err := f.abortError(); err != nil {
+		// AbortWrite has failed the pipe and cancelled the request; wait
+		// for the PUT goroutine so it does not outlive the handler. Its
+		// error only reports that cancellation; the abort is the cause.
+		_ = <-f.putErrCh
 		return err
 	}
 	// Signal EOF to the request body and wait for the PUT goroutine to
@@ -1080,6 +1119,31 @@ func (f *httpsWriteFile) Close() error {
 		return err
 	}
 	return <-f.putErrCh
+}
+
+// AbortWrite implements writeAborter: the client's body broke off, so the
+// upload must not end cleanly. It fails the request body and cancels the
+// request, so the upstream sees the upload break rather than a short,
+// well-formed body that it would install.
+func (f *httpsWriteFile) AbortWrite(err error) {
+	f.abortMu.Lock()
+	if f.abortErr == nil {
+		f.abortErr = err
+	}
+	pipeW, cancel := f.pipeW, f.cancel
+	f.abortMu.Unlock()
+	if pipeW != nil {
+		_ = pipeW.CloseWithError(err)
+	}
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (f *httpsWriteFile) abortError() error {
+	f.abortMu.Lock()
+	defer f.abortMu.Unlock()
+	return f.abortErr
 }
 
 func (f *httpsWriteFile) Read(_ []byte) (int, error) {
