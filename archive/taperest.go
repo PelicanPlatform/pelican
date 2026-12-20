@@ -105,10 +105,12 @@ type StageStatus struct {
 
 // StageFileStatus is one file of a StageStatus.  Pelican always reports
 // State, never the specification's alternative onDisk, because State also
-// reports failure and cancellation.
+// reports failure and cancellation.  Other servers may send onDisk instead,
+// which TapeRESTClient translates into a State.
 type StageFileStatus struct {
 	Path       string    `json:"path"`
 	State      FileState `json:"state"`
+	OnDisk     *bool     `json:"onDisk,omitempty"`
 	Error      string    `json:"error,omitempty"`
 	StartedAt  *int64    `json:"startedAt,omitempty"`
 	FinishedAt *int64    `json:"finishedAt,omitempty"`

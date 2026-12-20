@@ -19,12 +19,9 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"mime"
 	"net/http"
 	"net/url"
 	"path"
@@ -227,35 +224,24 @@ func (ac *ArchiveClient) discoverLocked(ctx context.Context, origin url.URL) (*a
 	if ep, ok := ac.endpoints[origin.String()]; ok {
 		return ep, nil
 	}
-	where := origin
-	where.Path = archive.TapeRESTDiscoveryPath
-	var doc archive.TapeRESTDiscovery
-	status, err := ac.call(ctx, http.MethodGet, where.String(), "", nil, &doc)
-	if status == http.StatusNotFound {
+	found, err := archive.DiscoverTapeREST(ctx, ac.http, archive.TapeRESTDiscoveryURL(&origin), nil, ac.tapeOptions())
+	switch {
+	case errors.Is(err, archive.ErrNoTapeREST):
 		ac.endpoints[origin.String()] = nil
 		return nil, nil
-	}
-	if err != nil {
+	case errors.Is(err, archive.ErrBadTapeRESTEndpoint):
+		return nil, errors.Errorf("the origin at %s published an unusable staging endpoint", origin.Host)
+	case errors.Is(err, archive.ErrNoTapeRESTVersion):
+		return nil, errors.Errorf("the origin at %s offers no version of the staging API that this client knows", origin.Host)
+	case err != nil:
 		return nil, err
 	}
-	for _, e := range doc.Endpoints {
-		if e.Version != "v1" {
-			continue
-		}
-		uri, err := url.Parse(e.URI)
-		if err != nil || uri.Host == "" || (uri.Scheme != "https" && uri.Scheme != origin.Scheme) {
-			return nil, errors.Errorf("the origin at %s published an unusable staging endpoint", origin.Host)
-		}
-		ep := &archiveEndpoint{uri: strings.TrimSuffix(e.URI, "/"), sitename: doc.Sitename, maxFiles: defaultArchiveBatch}
-		if md, ok := e.Metadata["pelican"].(map[string]any); ok {
-			if n, ok := md["maxFilesPerRequest"].(float64); ok && n >= 1 {
-				ep.maxFiles = int(n)
-			}
-		}
-		ac.endpoints[origin.String()] = ep
-		return ep, nil
+	ep := &archiveEndpoint{uri: found.URI, sitename: found.Sitename, maxFiles: found.MaxFilesPerRequest}
+	if ep.maxFiles < 1 {
+		ep.maxFiles = defaultArchiveBatch
 	}
-	return nil, errors.Errorf("the origin at %s offers no version of the staging API that this client knows", origin.Host)
+	ac.endpoints[origin.String()] = ep
+	return ep, nil
 }
 
 // token gets a token for an operation on all of a group's objects.
@@ -323,23 +309,18 @@ func (ac *ArchiveClient) stageGroups(ctx context.Context, groups []*archiveGroup
 					req.Files[i].DiskLifetime = archive.FormatISO8601Duration(opts.Lifetime)
 				}
 			}
-			var resp archive.StageResponse
+			tc := ac.tape(g.endpoint.uri, token)
 			// Each POST makes a request, so one is made again only if the
 			// origin cannot have seen it.
-			err := ac.retry(ctx, "stage "+describeObjects(batch), unsent, func() error {
-				_, err := ac.call(ctx, http.MethodPost, g.endpoint.uri+"/stage", token, req, &resp)
+			var resp *archive.StageResponse
+			err := ac.retry(ctx, "stage "+describeObjects(batch), unsent, func() (err error) {
+				resp, err = tc.Stage(ctx, req)
 				return err
 			})
 			if err != nil {
 				return made, errors.Wrapf(err, "failed to stage %s", describeObjects(batch))
 			}
-			if resp.RequestID == "" {
-				return made, errors.Errorf("the origin of %s did not identify the stage request it made", batch[0].name)
-			}
-			made = append(made, ArchiveRequest{
-				URL:        g.endpoint.uri + "/stage/" + url.PathEscape(resp.RequestID),
-				Capability: resp.Capability,
-			})
+			made = append(made, ArchiveRequest{URL: tc.RequestURL(resp.RequestID), Capability: resp.Capability})
 		}
 	}
 	return made, nil
@@ -391,19 +372,16 @@ func (ac *ArchiveClient) infoOf(ctx context.Context, groups []*archiveGroup) (ma
 			for i, o := range batch {
 				req.Paths[i] = o.url.Path
 			}
+			// An origin may answer for fewer than it was asked about.
+			tc := ac.tape(g.endpoint.uri, token)
 			var entries []archive.ArchiveInfoEntry
 			// A POST, but one that only reads.
-			err := ac.retry(ctx, "look up "+describeObjects(batch), IsRetryable, func() error {
-				entries = nil
-				_, err := ac.call(ctx, http.MethodPost, g.endpoint.uri+"/archiveinfo", token, req, &entries)
+			err := ac.retry(ctx, "look up "+describeObjects(batch), IsRetryable, func() (err error) {
+				entries, err = tc.ArchiveInfo(ctx, req.Paths)
 				return err
 			})
 			if err != nil {
 				return nil, errors.Wrapf(err, "failed to look up %s", describeObjects(batch))
-			}
-			// An origin may answer for fewer than it was asked about.
-			if len(entries) == 0 || len(entries) > len(batch) {
-				return nil, errors.Errorf("the origin of %s gave %d answers about %d objects", batch[0].name, len(entries), len(batch))
 			}
 			for i, e := range entries {
 				// Answers come in the order of the questions, naming
@@ -451,11 +429,11 @@ func (ac *ArchiveClient) Usage(ctx context.Context, location string) (*archive.U
 	if err != nil {
 		return nil, err
 	}
-	var u archive.UsageResponse
-	if _, err := ac.call(ctx, http.MethodGet, ep.uri+"/usage", token, nil, &u); err != nil {
+	u, err := ac.tape(ep.uri, token).Usage(ctx)
+	if err != nil {
 		return nil, errors.Wrap(err, "failed to read usage")
 	}
-	return &u, nil
+	return u, nil
 }
 
 // ListOptions selects requests for ListRequests.
@@ -481,6 +459,7 @@ func (ac *ArchiveClient) ListRequests(ctx context.Context, location string, opts
 	if err != nil {
 		return nil, err
 	}
+	tc := ac.tape(ep.uri, token)
 	var out []ArchiveRequestSummary
 	before := ""
 	for {
@@ -494,12 +473,12 @@ func (ac *ArchiveClient) ListRequests(ctx context.Context, location string, opts
 		if before != "" {
 			q.Set("before", before)
 		}
-		var page archive.RequestList
-		if _, err := ac.call(ctx, http.MethodGet, ep.uri+"/requests?"+q.Encode(), token, nil, &page); err != nil {
+		page, err := tc.Requests(ctx, q)
+		if err != nil {
 			return nil, errors.Wrap(err, "failed to list stage requests")
 		}
 		for _, r := range page.Requests {
-			out = append(out, ArchiveRequestSummary{RequestSummary: r, URL: ep.uri + "/stage/" + url.PathEscape(r.ID)})
+			out = append(out, ArchiveRequestSummary{RequestSummary: r, URL: tc.RequestURL(r.ID)})
 		}
 		if page.Next == "" || len(page.Requests) == 0 || (opts.Limit > 0 && len(out) >= opts.Limit) {
 			return out, nil
@@ -619,25 +598,33 @@ func walletNamespaces() []string {
 	return out
 }
 
+// managing returns a client of the endpoint of a stage request, presenting
+// what authorizes managing it, and the request's ID.  The credential is read
+// again for each call: a token, unlike a capability, may expire during a wait
+// of hours.
+func (ac *ArchiveClient) managing(req ArchiveRequest) (*archive.TapeRESTClient, string, error) {
+	endpoint, id, err := archive.SplitRequestURL(req.URL)
+	if err != nil {
+		return nil, "", err
+	}
+	cred := func(ctx context.Context) (string, error) { return ac.credential(ctx, req) }
+	return ac.tapeWith(endpoint, cred), id, nil
+}
+
 // Status reads a stage request.  Like the other calls that change nothing, or
 // that change nothing more when made again, it tries again through lost
 // connections and restarts of the origin, as Follow does.
-func (ac *ArchiveClient) Status(ctx context.Context, req ArchiveRequest) (st *archive.StageStatus, err error) {
-	err = ac.retry(ctx, "read the stage request", IsRetryable, func() error {
-		st, err = ac.status(ctx, req)
-		return err
-	})
-	return st, err
-}
-
-// status is Status, trying once.
-func (ac *ArchiveClient) status(ctx context.Context, req ArchiveRequest) (*archive.StageStatus, error) {
-	cred, err := ac.credential(ctx, req)
+func (ac *ArchiveClient) Status(ctx context.Context, req ArchiveRequest) (*archive.StageStatus, error) {
+	tc, id, err := ac.managing(req)
 	if err != nil {
 		return nil, err
 	}
-	st := &archive.StageStatus{}
-	if _, err := ac.call(ctx, http.MethodGet, req.URL, cred, nil, st); err != nil {
+	var st *archive.StageStatus
+	err = ac.retry(ctx, "read the stage request", IsRetryable, func() (err error) {
+		st, err = tc.Status(ctx, id)
+		return err
+	})
+	if err != nil {
 		return nil, errors.Wrap(err, "failed to read the stage request")
 	}
 	return st, nil
@@ -677,24 +664,32 @@ func unsent(err error) bool {
 	return IsRetryable(err) && (isDialError(err) || isDNSError(err))
 }
 
+// sleep waits for d, or until ctx is done.
+func sleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Cancel stops staging the files of a request with the given federation paths,
 // or with none, all of them.  Files already staged are left online.
 func (ac *ArchiveClient) Cancel(ctx context.Context, req ArchiveRequest, paths []string) error {
-	return ac.endFiles(ctx, req, req.URL+"/cancel", paths, "cancel")
+	return ac.endFiles(ctx, req, paths, "cancel")
 }
 
 // Release says that files of a request, named as for Cancel, are no longer
 // needed online.  It cancels those not yet staged.
 func (ac *ArchiveClient) Release(ctx context.Context, req ArchiveRequest, paths []string) error {
-	i := strings.LastIndex(req.URL, "/stage/")
-	if i < 0 {
-		return errors.Errorf("%s is not the URL of a stage request", req.URL)
-	}
-	return ac.endFiles(ctx, req, req.URL[:i]+"/release/"+req.URL[i+len("/stage/"):], paths, "release")
+	return ac.endFiles(ctx, req, paths, "release")
 }
 
-func (ac *ArchiveClient) endFiles(ctx context.Context, req ArchiveRequest, where string, paths []string, verb string) error {
-	cred, err := ac.credential(ctx, req)
+func (ac *ArchiveClient) endFiles(ctx context.Context, req ArchiveRequest, paths []string, verb string) error {
+	tc, id, err := ac.managing(req)
 	if err != nil {
 		return err
 	}
@@ -709,8 +704,10 @@ func (ac *ArchiveClient) endFiles(ctx context.Context, req ArchiveRequest, where
 	}
 	// Ending files that have ended already changes nothing.
 	err = ac.retry(ctx, verb+" files of the stage request", IsRetryable, func() error {
-		_, err := ac.call(ctx, http.MethodPost, where, cred, archive.PathsRequest{Paths: paths}, nil)
-		return err
+		if verb == "release" {
+			return tc.Release(ctx, id, paths)
+		}
+		return tc.Cancel(ctx, id, paths)
 	})
 	return errors.Wrapf(err, "failed to %s files of the stage request", verb)
 }
@@ -718,14 +715,15 @@ func (ac *ArchiveClient) endFiles(ctx context.Context, req ArchiveRequest, where
 // Delete ends a request: what it has not staged is cancelled, what it has is
 // released, and the origin forgets it.
 func (ac *ArchiveClient) Delete(ctx context.Context, req ArchiveRequest) error {
-	cred, err := ac.credential(ctx, req)
+	tc, id, err := ac.managing(req)
 	if err != nil {
 		return err
 	}
 	tried := false
 	err = ac.retry(ctx, "delete the stage request", IsRetryable, func() error {
-		status, err := ac.call(ctx, http.MethodDelete, req.URL, cred, nil, nil)
-		if status == http.StatusNotFound && tried {
+		err := tc.Delete(ctx, id)
+		var refusal *archive.TapeRESTError
+		if tried && errors.As(err, &refusal) && refusal.Status == http.StatusNotFound {
 			// An earlier try deleted it, but its answer was lost.
 			return nil
 		}
@@ -735,63 +733,42 @@ func (ac *ArchiveClient) Delete(ctx context.Context, req ArchiveRequest) error {
 	return errors.Wrap(err, "failed to delete the stage request")
 }
 
-// call makes one request of the Tape REST API.  It returns the status of the
-// answer, if there was one, and an error unless the answer was a success.
-func (ac *ArchiveClient) call(ctx context.Context, method, where, credential string, in, out any) (int, error) {
-	var body io.Reader
-	if in != nil {
-		encoded, err := json.Marshal(in)
-		if err != nil {
-			return 0, err
-		}
-		body = bytes.NewReader(encoded)
-	}
-	resp, err := ac.send(ctx, method, where, credential, body, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return resp.StatusCode, archiveError(resp)
-	}
-	if out == nil {
-		return resp.StatusCode, nil
-	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return resp.StatusCode, errors.Wrapf(err, "the answer from %s is not what the staging API promises", resp.Request.URL.Host)
-	}
-	return resp.StatusCode, nil
+// tape returns a client of a Tape REST endpoint that presents credential.
+func (ac *ArchiveClient) tape(endpoint, credential string) *archive.TapeRESTClient {
+	return ac.tapeWith(endpoint, archive.StaticCredential(credential))
 }
 
-func (ac *ArchiveClient) send(ctx context.Context, method, where, credential string, body io.Reader, header map[string]string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, where, body)
-	if err != nil {
-		return nil, err
+// tapeWith is tape for a credential read at each call.  It never sends a
+// credential but over https.
+func (ac *ArchiveClient) tapeWith(endpoint string, cred archive.TapeRESTCredential) *archive.TapeRESTClient {
+	httpsOnly := func(ctx context.Context) (string, error) {
+		credential, err := cred(ctx)
+		if err == nil && credential != "" && !strings.HasPrefix(endpoint, "https://") {
+			return "", errors.Errorf("%s is not an https URL, so no credential will be sent to it", endpoint)
+		}
+		return credential, err
 	}
-	if req.URL.Scheme != "https" && req.URL.Scheme != "http" {
-		// Not worth trying, then or ever.
-		return nil, errors.Errorf("%s is not an http or https URL", where)
-	}
-	if credential != "" && req.URL.Scheme != "https" {
-		return nil, errors.Errorf("%s is not an https URL, so no credential will be sent to it", where)
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if credential != "" {
-		req.Header.Set("Authorization", "Bearer "+credential)
-	}
+	return archive.NewTapeRESTClient(ac.http, endpoint, httpsOnly, ac.tapeOptions())
+}
+
+// tapeOptions are the options of every Tape REST call the client makes.  Its
+// errors are classified as the download path's are, so that IsRetryable, and
+// the exit codes of the commands, treat them the same way, and Follow retries
+// what IsRetryable says to.
+func (ac *ArchiveClient) tapeOptions() archive.TapeRESTOptions {
 	project, _ := searchJobAd(attrProjectName)
-	req.Header.Set("User-Agent", getUserAgent(project))
-	for k, v := range header {
-		req.Header.Set(k, v)
+	return archive.TapeRESTOptions{
+		UserAgent:         getUserAgent(project),
+		WrapError:         archiveError,
+		WrapCallError:     archiveTransportError,
+		Retryable:         IsRetryable,
+		ReconnectDelay:    ac.reconnectDelay,
+		MaxReconnectDelay: maxReconnectDelay,
+		IdleTimeout:       ac.idleTimeout,
+		PollInterval:      ac.pollInterval,
+		GiveUp:            followGiveUp,
+		MaxEventSize:      maxEventSize,
 	}
-	log.Debugf("Archival storage: %s %s", method, where)
-	resp, err := ac.http.Do(req)
-	if err != nil {
-		return nil, archiveTransportError(err, where)
-	}
-	return resp, nil
 }
 
 // archiveTransportError classifies a call that got no answer as the download
@@ -813,34 +790,22 @@ func archiveTransportError(err error, where string) error {
 	return wrapped
 }
 
-// archiveError describes an unsuccessful answer, classified by its status as
-// the download path classifies one, so that IsRetryable says whether to try
-// again.  Every error it returns carries a PelicanError.
-func archiveError(resp *http.Response) error {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
-	text := http.StatusText(resp.StatusCode)
-	if mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mt == archive.ProblemContentType {
-		var p archive.Problem
-		if json.Unmarshal(body, &p) == nil && p.Title != "" {
-			text = p.Title
-			if p.Detail != "" {
-				text += ": " + p.Detail
-			}
-		}
-	}
-	err := errors.Errorf("%s answered %d: %s", resp.Request.URL.Host, resp.StatusCode, text)
-	switch resp.StatusCode {
+// archiveError classifies an unsuccessful answer by its status as the download
+// path classifies one, so that IsRetryable says whether to try again.  Every
+// error it returns carries a PelicanError.
+func archiveError(e *archive.TapeRESTError) error {
+	switch e.Status {
 	case http.StatusNotFound:
 		// A missing stage request or, from an origin without the
 		// endpoint, a missing endpoint; not a missing object.
-		return error_codes.NewSpecificationError(err)
+		return error_codes.NewSpecificationError(e)
 	case http.StatusTooManyRequests:
 		// The user's own requests, not an overloaded cache.
-		return error_codes.NewTransferError(err)
+		return error_codes.NewTransferError(e)
 	case http.StatusRequestTimeout:
 		// The origin gave up waiting for the request, as it may while
 		// busy; the download path never sees one.
-		return error_codes.NewTransfer_TimedOutError(err)
+		return error_codes.NewTransfer_TimedOutError(e)
 	}
-	return wrapErrorByStatusCode(resp.StatusCode, err)
+	return wrapErrorByStatusCode(e.Status, e)
 }
