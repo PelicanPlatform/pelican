@@ -66,6 +66,8 @@ type fakeBackend struct {
 	// calls waiting.
 	hangStat bool
 	hanging  int
+	// statGate, if set, holds Stat until it is closed.
+	statGate chan struct{}
 	// releaseGate, if set, holds Release until it is closed.
 	releaseGate chan struct{}
 }
@@ -148,6 +150,15 @@ func (b *fakeBackend) Stat(ctx context.Context, p string) (ObjectInfo, error) {
 		<-ctx.Done()
 		b.set(func() { b.hanging-- })
 		return ObjectInfo{}, ctx.Err()
+	}
+	if gate := b.statGate; gate != nil {
+		b.mu.Unlock()
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ObjectInfo{}, ctx.Err()
+		}
+		b.mu.Lock()
 	}
 	defer b.mu.Unlock()
 	if err := b.statErr[p]; err != nil {

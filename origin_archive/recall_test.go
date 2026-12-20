@@ -358,9 +358,32 @@ func TestRecallStartIsBounded(t *testing.T) {
 	err = f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{}, noKeepAlive)
 	requireProblem(t, err, http.StatusServiceUnavailable, "")
 
-	// And the start itself ends.
-	err = f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{Wait: time.Hour}, noKeepAlive)
-	assert.Error(t, err)
+	// And the start itself ends.  Waiting for it is bounded only by the
+	// start's own timeout; this one fails the test should that be lost.
+	ctx, cancel = context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	err = f.beginRead(t, "/tape/cold").Recall(ctx, archive.RecallOptions{Wait: time.Hour}, noKeepAlive)
+	requireProblem(t, err, http.StatusServiceUnavailable, "")
+}
+
+func TestReadAfterASlowStartJoinsIt(t *testing.T) {
+	f := newAPIFixture(t)
+	f.service.readers.limits = startLimits{timeout: time.Hour, minWait: 10 * time.Millisecond}
+	gate := make(chan struct{})
+	f.backend.set(func() { f.backend.statGate = gate })
+
+	err := f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{}, noKeepAlive)
+	requireProblem(t, err, http.StatusServiceUnavailable, "")
+	assert.ErrorContains(t, err, "may still start", "the read is not told that nothing was staged")
+
+	// The start goes on and makes a request, which a later read joins.
+	close(gate)
+	var id string
+	require.Eventually(t, func() bool {
+		return f.db.Model(&stageRequest{}).Select("id").Take(&id).Error == nil
+	}, 20*time.Second, time.Millisecond)
+	r := f.startRecall(t, "alice-jwt", "/tape/cold", archive.RecallOptions{})
+	assert.Equal(t, id, r.id)
 }
 
 func TestTooManyWaitingReadsAreAnsweredAtOnce(t *testing.T) {

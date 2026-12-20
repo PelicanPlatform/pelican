@@ -207,15 +207,15 @@ A read without the header never stages anything.
 If the object is online, it is returned as usual.
 Otherwise the Origin makes an ordinary stage request for it, which counts against the client's quota, and answers when one of these happens:
 
-| What happens                                | Answer                                                                                        |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| The object comes online                     | The object, as usual.                                                                         |
-| The client's `wait` runs out                | `409 Conflict`. Staging continues.                                                            |
-| The object cannot be staged                 | `502 Bad Gateway`, with problem type `https://pelicanplatform.org/errors/recall-failed`.      |
-| No recoverable copy of the object exists    | `410 Gone`, with problem type `https://pelicanplatform.org/errors/object-lost`.               |
-| The object is larger than a quota allows    | `507 Insufficient Storage`.                                                                   |
-| The client has too many files waiting       | `429 Too Many Requests`.                                                                      |
-| The archive is unavailable, or too slow     | `503 Service Unavailable`.                                                                    |
+| What happens                                                           | Answer                                                                                   |
+| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| The object comes online                                                | The object, as usual.                                                                    |
+| The client's `wait` runs out                                           | `409 Conflict`. Staging continues.                                                       |
+| The object cannot be staged                                            | `502 Bad Gateway`, with problem type `https://pelicanplatform.org/errors/recall-failed`. |
+| No recoverable copy of the object exists                               | `410 Gone`, with problem type `https://pelicanplatform.org/errors/object-lost`.          |
+| The object is larger than a quota allows                               | `507 Insufficient Storage`.                                                              |
+| The client has too many files waiting                                  | `429 Too Many Requests`.                                                                 |
+| The archive is unavailable or too slow, or the Origin is shutting down | `503 Service Unavailable`. Staging may still start; reading again joins it.              |
 
 While the client waits, the Origin sends it an interim `102 Processing` response at least every 15 seconds.
 The `409` names the stage request in its `X-Pelican-Recall-Status` header, and gives its [capability](#request-capabilities) in `X-Pelican-Request-Capability`, so the client can follow the request and read the object later.

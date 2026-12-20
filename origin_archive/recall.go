@@ -190,8 +190,10 @@ func (r *ReadRecall) Recall(ctx context.Context, opts archive.RecallOptions, kee
 		case <-s.done:
 			return errShuttingDown
 		case <-slow.C:
-			return &RequestError{Status: http.StatusServiceUnavailable, Title: "Archive is not answering",
-				Detail: "The archive was too slow to answer for the object to be staged; try again later."}
+			// The start goes on, and may yet make a request, which a
+			// later read joins.
+			return &RequestError{Status: http.StatusServiceUnavailable, Title: "Archive is slow to answer",
+				Detail: "The archive is slow to answer the lookups that start staging the object; staging may still start, and reading again later joins it."}
 		}
 	}
 	if res.Err != nil {
