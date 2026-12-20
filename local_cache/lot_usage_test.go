@@ -37,7 +37,7 @@ import (
 
 func TestObjectCountStore(t *testing.T) {
 	InitIssuerKeyForTests(t)
-	cdb, err := NewCacheDB(context.Background(), t.TempDir())
+	cdb, err := NewCacheDB(context.Background(), t.TempDir(), WithObjectCounts())
 	if err != nil {
 		t.Fatalf("open cache db: %v", err)
 	}
@@ -77,7 +77,7 @@ func TestObjectCountStore(t *testing.T) {
 
 func TestReconcileObjectCounts(t *testing.T) {
 	InitIssuerKeyForTests(t)
-	cdb, err := NewCacheDB(context.Background(), t.TempDir())
+	cdb, err := NewCacheDB(context.Background(), t.TempDir(), WithObjectCounts())
 	if err != nil {
 		t.Fatalf("open cache db: %v", err)
 	}
@@ -119,7 +119,7 @@ func TestTrimObjectCaps(t *testing.T) {
 		MPA: core.MPA{DedicatedBytes: 0, OpportunisticBytes: -1, MaxNumObjects: 5}})
 
 	InitIssuerKeyForTests(t)
-	cdb, err := NewCacheDB(context.Background(), t.TempDir())
+	cdb, err := NewCacheDB(context.Background(), t.TempDir(), WithObjectCounts())
 	if err != nil {
 		t.Fatalf("open cache db: %v", err)
 	}
@@ -177,7 +177,7 @@ func TestTrimObjectCapsEvicts(t *testing.T) {
 		MPA: core.MPA{DedicatedBytes: 0, OpportunisticBytes: -1, MaxNumObjects: 5}})
 
 	InitIssuerKeyForTests(t)
-	cdb, err := NewCacheDB(context.Background(), t.TempDir())
+	cdb, err := NewCacheDB(context.Background(), t.TempDir(), WithObjectCounts())
 	if err != nil {
 		t.Fatalf("open cache db: %v", err)
 	}
@@ -257,7 +257,7 @@ func TestTrimObjectCapsZeroCapIsNoOp(t *testing.T) {
 		MPA: core.MPA{DedicatedBytes: 0, OpportunisticBytes: 0, MaxNumObjects: 0}})
 
 	InitIssuerKeyForTests(t)
-	cdb, err := NewCacheDB(context.Background(), t.TempDir())
+	cdb, err := NewCacheDB(context.Background(), t.TempDir(), WithObjectCounts())
 	if err != nil {
 		t.Fatalf("open cache db: %v", err)
 	}
@@ -411,7 +411,7 @@ func TestPriorityBuckets(t *testing.T) {
 	}
 
 	InitIssuerKeyForTests(t)
-	cdb, err := NewCacheDB(context.Background(), t.TempDir())
+	cdb, err := NewCacheDB(context.Background(), t.TempDir(), WithObjectCounts())
 	if err != nil {
 		t.Fatalf("open cache db: %v", err)
 	}
@@ -486,7 +486,7 @@ func TestSyncLotUsage(t *testing.T) {
 	mustAdd(core.LotSpec{LotName: "sub", Owner: "fed", Parents: []string{"ns"}, MPA: mpa(100_000)})
 
 	InitIssuerKeyForTests(t) // CacheDB encryption needs an issuer key
-	cdb, err := NewCacheDB(context.Background(), t.TempDir())
+	cdb, err := NewCacheDB(context.Background(), t.TempDir(), WithObjectCounts())
 	if err != nil {
 		t.Fatalf("open cache db: %v", err)
 	}
@@ -558,7 +558,7 @@ func TestSyncLotUsage(t *testing.T) {
 // successful scan an hour later.
 func TestReconcileObjectCountsPartialScanDoesNotZero(t *testing.T) {
 	InitIssuerKeyForTests(t)
-	cdb, err := NewCacheDB(context.Background(), t.TempDir())
+	cdb, err := NewCacheDB(context.Background(), t.TempDir(), WithObjectCounts())
 	if err != nil {
 		t.Fatalf("open cache db: %v", err)
 	}
@@ -625,7 +625,7 @@ func newObjectCapTestCache(t *testing.T, objCap int64) (*PersistentCache, *Cache
 		}
 	}
 	InitIssuerKeyForTests(t)
-	cdb, err := NewCacheDB(context.Background(), t.TempDir())
+	cdb, err := NewCacheDB(context.Background(), t.TempDir(), WithObjectCounts())
 	if err != nil {
 		t.Fatalf("open cache db: %v", err)
 	}
@@ -697,7 +697,7 @@ func TestTrimObjectCapsToleratesHighCount(t *testing.T) {
 // waiting for a metadata scan.
 func TestObjectCountsFollowRecords(t *testing.T) {
 	InitIssuerKeyForTests(t)
-	cdb, err := NewCacheDB(context.Background(), t.TempDir())
+	cdb, err := NewCacheDB(context.Background(), t.TempDir(), WithObjectCounts())
 	require.NoError(t, err)
 	defer cdb.Close()
 

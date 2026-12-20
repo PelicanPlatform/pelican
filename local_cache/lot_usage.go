@@ -78,9 +78,15 @@ func (pc *PersistentCache) syncLotUsage() error {
 	if err != nil {
 		return errors.Wrap(err, "reading cache usage for lot sync")
 	}
-	objCounts, err := pc.db.GetAllObjectCounts()
-	if err != nil {
-		return errors.Wrap(err, "reading cache object counts for lot sync")
+	// Object counts are published only once a complete metadata scan has
+	// settled them (see CacheDB.ObjectCountsSettled); until then the lots
+	// keep the object counts they had.
+	countsSettled := pc.db.ObjectCountsSettled()
+	var objCounts map[StorageUsageKey]int64
+	if countsSettled {
+		if objCounts, err = pc.db.GetAllObjectCounts(); err != nil {
+			return errors.Wrap(err, "reading cache object counts for lot sync")
+		}
 	}
 
 	// Reverse the persisted bucket mapping: bucket id -> lot name.
@@ -111,10 +117,14 @@ func (pc *PersistentCache) syncLotUsage() error {
 		// between a write proportional to churn and one proportional to the
 		// size of the federation.
 		if view, err := pc.lotMgr.GetLot(name); err == nil &&
-			view.Usage.SelfBytes == bytes && view.Usage.SelfObjects == objects {
+			view.Usage.SelfBytes == bytes && (!countsSettled || view.Usage.SelfObjects == objects) {
 			continue
 		}
-		updates = append(updates, core.UsageUpdate{LotName: name, SelfBytes: &bytes, SelfObjects: &objects})
+		update := core.UsageUpdate{LotName: name, SelfBytes: &bytes}
+		if countsSettled {
+			update.SelfObjects = &objects
+		}
+		updates = append(updates, update)
 	}
 	if len(updates) == 0 {
 		return nil
@@ -301,9 +311,15 @@ func (pc *PersistentCache) trimObjectCaps() error {
 	if err != nil {
 		return errors.Wrap(err, "listing lots for object-cap trim")
 	}
-	counts, err := pc.db.GetAllObjectCounts()
-	if err != nil {
-		return errors.Wrap(err, "reading object counts for trim")
+	// The stored counts are a cheap first look at which lots are over their
+	// cap, but only once settled (see CacheDB.ObjectCountsSettled); before
+	// that, every capped lot is counted in the LRU index.
+	countsSettled := pc.db.ObjectCountsSettled()
+	var counts map[StorageUsageKey]int64
+	if countsSettled {
+		if counts, err = pc.db.GetAllObjectCounts(); err != nil {
+			return errors.Wrap(err, "reading object counts for trim")
+		}
 	}
 	rl := log.WithField("component", "lotObjTrim")
 
@@ -337,12 +353,14 @@ func (pc *PersistentCache) trimObjectCaps() error {
 			}
 		}
 
-		var total int64
-		for _, sid := range storageIDs {
-			total += counts[StorageUsageKey{StorageID: sid, NamespaceID: bucket}]
-		}
-		if total <= objCap {
-			continue
+		if countsSettled {
+			var total int64
+			for _, sid := range storageIDs {
+				total += counts[StorageUsageKey{StorageID: sid, NamespaceID: bucket}]
+			}
+			if total <= objCap {
+				continue
+			}
 		}
 
 		// Confirm against the LRU index before evicting anything.

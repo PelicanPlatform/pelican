@@ -85,6 +85,17 @@ type CacheDB struct {
 	// (PrefixObjectCount), kept the same way as the byte counters.
 	countMergeOps map[StorageUsageKey]*badger.MergeOperator
 
+	// objectCounts is whether this store keeps the per-bucket object counts
+	// (PrefixObjectCount).  Only lot tracking reads them, so a store opened
+	// without WithObjectCounts -- a cache without lots, a pstore, a sourced
+	// cache -- spends nothing on them.  Fixed at construction.
+	objectCounts bool
+	// objectCountsSettled is set once a complete metadata scan of this
+	// process has written every count.  Until then the stored counts may be
+	// missing or stale: a previous run, or an older binary, may have changed
+	// records without keeping them.  See ObjectCountsSettled.
+	objectCountsSettled atomic.Bool
+
 	// skipBudget overrides evictionSkipBudget when non-zero.  Set only by
 	// tests, so that budget exhaustion can be exercised without building a
 	// thousand protected objects.
@@ -156,11 +167,22 @@ func cacheDBOptions(dbPath string, dbKey []byte) badger.Options {
 	return opts
 }
 
+// CacheDBOption configures a CacheDB at construction.
+type CacheDBOption func(*CacheDB)
+
+// WithObjectCounts makes the store keep a count of the object records in each
+// (storage, bucket) pair (PrefixObjectCount), which lot tracking reads.  It
+// costs a write per record created, removed or moved, so stores that do not
+// track lots leave it off.
+func WithObjectCounts() CacheDBOption {
+	return func(cdb *CacheDB) { cdb.objectCounts = true }
+}
+
 // NewCacheDB creates and initializes a new cache database.
 //
 // Requires issuer keys to be initialized via config.GetIssuerPublicJWKS() or
 // InitIssuerKeyForTests() before calling this function.
-func NewCacheDB(ctx context.Context, baseDir string) (*CacheDB, error) {
+func NewCacheDB(ctx context.Context, baseDir string, opts ...CacheDBOption) (*CacheDB, error) {
 	dbPath := filepath.Join(baseDir, dbSubDir)
 
 	// Ensure directory exists
@@ -191,6 +213,9 @@ func NewCacheDB(ctx context.Context, baseDir string) (*CacheDB, error) {
 		encMgr:        encMgr,
 		baseDir:       baseDir,
 		usageMergeOps: make(map[StorageUsageKey]*badger.MergeOperator),
+	}
+	for _, opt := range opts {
+		opt(cdb)
 	}
 
 	// Settle the schema version before writing anything else: a database
@@ -807,6 +832,11 @@ func (cdb *CacheDB) SetMetadata(instanceHash InstanceHash, meta *CacheMetadata) 
 	// record fail this write with a conflict, which it never has.  A record
 	// created or removed in between leaves a count off by one until the
 	// next metadata scan.
+	if !cdb.objectCounts {
+		return cdb.db.Update(func(txn *badger.Txn) error {
+			return txn.Set(MetaKey(instanceHash), data)
+		})
+	}
 	prev, err := cdb.GetMetadata(instanceHash)
 	if err != nil {
 		return err
@@ -910,7 +940,7 @@ func (cdb *CacheDB) updateMetadata(instanceHash InstanceHash, create bool, updat
 			// record between buckets; it may mutate existing in place, so
 			// keep what the record was before calling it.
 			var before *CacheMetadata
-			if existing != nil {
+			if existing != nil && cdb.objectCounts {
 				snapshot := *existing
 				before = &snapshot
 			}
@@ -918,7 +948,9 @@ func (cdb *CacheDB) updateMetadata(instanceHash InstanceHash, create bool, updat
 			if err != nil {
 				return err
 			}
-			deltas.move(before, merged)
+			if cdb.objectCounts {
+				deltas.move(before, merged)
+			}
 
 			data, err := msgpack.Marshal(merged)
 			if err != nil {
@@ -1088,6 +1120,11 @@ func mergeSetOnceComparable[T comparable](name string, existing *T, incoming T) 
 func (cdb *CacheDB) DeleteMetadata(instanceHash InstanceHash) error {
 	if err := cdb.checkWritable(); err != nil {
 		return err
+	}
+	if !cdb.objectCounts {
+		return cdb.db.Update(func(txn *badger.Txn) error {
+			return txn.Delete(MetaKey(instanceHash))
+		})
 	}
 	var prev *CacheMetadata
 	if err := cdb.db.Update(func(txn *badger.Txn) error {
@@ -2008,6 +2045,9 @@ func (d objectCountDeltas) move(before, after *CacheMetadata) {
 // failure is logged rather than returned: the records are already committed,
 // and the metadata scan corrects the count.
 func (cdb *CacheDB) applyObjectCountDeltas(d objectCountDeltas) {
+	if !cdb.objectCounts {
+		return
+	}
 	for key, delta := range d {
 		if delta == 0 {
 			continue
@@ -2054,6 +2094,20 @@ func (cdb *CacheDB) stopObjectCountMergeOps(match func(StorageUsageKey) bool) {
 			delete(cdb.countMergeOps, key)
 		}
 	}
+}
+
+// KeepsObjectCounts reports whether the store was opened WithObjectCounts.
+func (cdb *CacheDB) KeepsObjectCounts() bool {
+	return cdb.objectCounts
+}
+
+// ObjectCountsSettled reports whether the stored object counts can be trusted:
+// the store keeps them and a complete metadata scan of this process has
+// written them all.  Before that, a count may be missing (the store ran
+// without counts, or under a binary that never kept them) or stale, so a
+// reader must count the LRU index instead and must not publish the counts.
+func (cdb *CacheDB) ObjectCountsSettled() bool {
+	return cdb.objectCounts && cdb.objectCountsSettled.Load()
 }
 
 // SetObjectCount stores the object count for a (storage, bucket) pair,

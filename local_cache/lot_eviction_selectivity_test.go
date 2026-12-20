@@ -61,7 +61,7 @@ func TestEviction_TargetsOverQuotaLot_SparesProtected(t *testing.T) {
 	InitIssuerKeyForTests(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cdb, err := NewCacheDB(ctx, t.TempDir())
+	cdb, err := NewCacheDB(ctx, t.TempDir(), WithObjectCounts())
 	require.NoError(t, err)
 	defer cdb.Close()
 	egrp, _ := errgroup.WithContext(ctx)

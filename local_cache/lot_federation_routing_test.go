@@ -37,7 +37,7 @@ import (
 func newFederationRoutingCache(t *testing.T) *PersistentCache {
 	t.Helper()
 	InitIssuerKeyForTests(t)
-	cdb, err := NewCacheDB(context.Background(), t.TempDir())
+	cdb, err := NewCacheDB(context.Background(), t.TempDir(), WithObjectCounts())
 	require.NoError(t, err)
 	t.Cleanup(func() { cdb.Close() })
 

@@ -565,8 +565,13 @@ func NewPersistentCache(ctx context.Context, egrp *errgroup.Group, cfg Persisten
 		}
 	}
 
-	// Initialize database
-	db, err := NewCacheDB(ctx, cfg.BaseDir)
+	// Initialize database.  Only lot tracking reads the per-bucket object
+	// counts, so only a cache that tracks lots pays to keep them.
+	var dbOpts []CacheDBOption
+	if cfg.LotManager != nil {
+		dbOpts = append(dbOpts, WithObjectCounts())
+	}
+	db, err := NewCacheDB(ctx, cfg.BaseDir, dbOpts...)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to initialize cache database")
 	}

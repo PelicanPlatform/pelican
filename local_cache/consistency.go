@@ -1064,12 +1064,21 @@ func (cc *ConsistencyChecker) RunMetadataScan(ctx context.Context, progressCh ch
 // scan, and a truncated one would otherwise zero every bucket it never
 // reached -- silently disabling the object caps that read these counters,
 // cache-wide, until the next successful scan an hour later.
+//
+// A store that keeps no counts (see WithObjectCounts) is left alone.  In one
+// that does, a complete scan settles the counts (CacheDB.ObjectCountsSettled):
+// whatever a previous run left -- nothing, if lots were off then -- has now
+// been replaced by what the records say.
 func (cc *ConsistencyChecker) reconcileObjectCounts(ctx context.Context, sl *log.Entry, actual map[StorageUsageKey]int64, scanComplete bool) error {
+	if !cc.db.KeepsObjectCounts() {
+		return nil
+	}
 	stored, err := cc.db.GetAllObjectCounts()
 	if err != nil {
 		return errors.Wrap(err, "failed to read stored object counts")
 	}
 
+	settled := true
 	for key, count := range actual {
 		select {
 		case <-ctx.Done():
@@ -1080,6 +1089,7 @@ func (cc *ConsistencyChecker) reconcileObjectCounts(ctx context.Context, sl *log
 			continue
 		}
 		if err := cc.db.SetObjectCount(key.StorageID, key.NamespaceID, count); err != nil {
+			settled = false
 			sl.WithError(err).WithFields(log.Fields{"storageID": key.StorageID, "namespaceID": key.NamespaceID}).Warn("Failed to set object count")
 		}
 	}
@@ -1092,8 +1102,12 @@ func (cc *ConsistencyChecker) reconcileObjectCounts(ctx context.Context, sl *log
 			continue
 		}
 		if err := cc.db.SetObjectCount(key.StorageID, key.NamespaceID, 0); err != nil {
+			settled = false
 			sl.WithError(err).WithFields(log.Fields{"storageID": key.StorageID, "namespaceID": key.NamespaceID}).Warn("Failed to zero object count")
 		}
+	}
+	if settled && !cc.db.objectCountsSettled.Swap(true) {
+		sl.Info("Object counts settled by a complete metadata scan")
 	}
 	return nil
 }

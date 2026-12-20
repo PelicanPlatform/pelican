@@ -123,7 +123,7 @@ func TestPriorityBucketsSparesRetiredLotStillCoveredByASuccessor(t *testing.T) {
 			CreationTime: now - hour, ExpirationTime: now + 24*hour, DeletionTime: now + 48*hour}})
 
 	InitIssuerKeyForTests(t)
-	cdb, err := NewCacheDB(context.Background(), t.TempDir())
+	cdb, err := NewCacheDB(context.Background(), t.TempDir(), WithObjectCounts())
 	require.NoError(t, err)
 	defer cdb.Close()
 
