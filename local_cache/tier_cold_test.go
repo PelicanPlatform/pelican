@@ -40,6 +40,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/lotman/core"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/pelican_url"
 	"github.com/pelicanplatform/pelican/server_structs"
@@ -502,6 +503,13 @@ func newColdCache(t *testing.T, diskMax uint64) *coldCacheEnv {
 // newColdCacheWith is newColdCache with a chosen Cache.TieringTargets entry.
 func newColdCacheWith(t *testing.T, diskMax uint64, target map[string]interface{}) *coldCacheEnv {
 	t.Helper()
+	return newColdCacheConfigured(t, diskMax, target, nil)
+}
+
+// newColdCacheConfigured is newColdCacheWith with a lot manager, which turns
+// on lot tracking when not nil.
+func newColdCacheConfigured(t *testing.T, diskMax uint64, target map[string]interface{}, lotMgr *core.Manager) *coldCacheEnv {
+	t.Helper()
 	server_utils.ResetTestState()
 	t.Cleanup(server_utils.ResetTestState)
 	InitIssuerKeyForTests(t)
@@ -534,6 +542,7 @@ func newColdCacheWith(t *testing.T, diskMax uint64, target map[string]interface{
 		BaseDir:     tmpDir,
 		StorageDirs: []StorageDirConfig{{Path: tmpDir, MaxSize: diskMax}},
 		DeferConfig: true,
+		LotManager:  lotMgr,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = pc.Close() })
@@ -568,9 +577,11 @@ func (e *coldCacheEnv) putColdObject(t *testing.T, path string, data []byte) Ins
 	objectHash := pc.db.ObjectHash(normalized)
 	etag := "etag-" + path
 	hash := pc.db.InstanceHash(etag, objectHash)
-	storeTestObject(t, e.ctx, pc.storage, hash, data, e.diskID, pc.getNamespaceID(t.Context(), path))
+	ns := pc.getNamespaceID(t.Context(), path)
+	storeTestObject(t, e.ctx, pc.storage, hash, data, e.diskID, ns)
 	meta, err := pc.storage.GetMetadata(hash)
 	require.NoError(t, err)
+	meta.LotID = pc.lotIDOf(ns)
 	meta.ETag = etag
 	meta.SourceURL = normalized
 	meta.LastValidated = time.Now()

@@ -280,7 +280,7 @@ func TestOpenCacheDBReadOnlyRefusesWrites(t *testing.T) {
 			return err
 		},
 		"PromoteObject": func() error {
-			_, err := db.PromoteObject(instHash, 2, 1, nil)
+			_, err := db.PromoteObject(instHash, 2, 1, 0, nil)
 			return err
 		},
 		"DropColdCopy": func() error {

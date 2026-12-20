@@ -2617,14 +2617,19 @@ func (cdb *CacheDB) updateWithRetry(retries int, fn func(txn *badger.Txn) error)
 //   - StorageID becomes localID, with dataKey (a fresh, wrapped DEK) as the
 //     key for the local blocks;
 //   - the copy on the cold target is recorded in ColdCopy, and Remote cleared;
-//   - the LRU entry moves to localID, keeping its timestamp; and
+//     the copy stays charged to the bucket the object had there, which is
+//     recorded with it;
+//   - the object moves to bucket localNS (zero keeps its bucket), which with
+//     lot tracking is the local lot owning its path, where the object
+//     counts from now on;
+//   - the LRU entry moves to localID and localNS, keeping its timestamp; and
 //   - an empty block bitmap is stored.  The object stays Completed -- its
 //     content and freshness are unchanged -- so without an explicit bitmap
 //     GetBlockState would report every block present.
 //
-// The caller has already created the local file and charged localID for it.
-// The local blocks are filled from the cold copy as they are read.
-func (cdb *CacheDB) PromoteObject(instanceHash InstanceHash, coldID, localID StorageID, dataKey []byte) (*CacheMetadata, error) {
+// The caller has already created the local file and charged localID for it,
+// to localNS.  The local blocks are filled from the cold copy as they are read.
+func (cdb *CacheDB) PromoteObject(instanceHash InstanceHash, coldID, localID StorageID, localNS NamespaceID, dataKey []byte) (*CacheMetadata, error) {
 	if err := cdb.checkWritable(); err != nil {
 		return nil, err
 	}
@@ -2632,7 +2637,7 @@ func (cdb *CacheDB) PromoteObject(instanceHash InstanceHash, coldID, localID Sto
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to serialize empty block bitmap")
 	}
-	var updated CacheMetadata
+	var before, updated CacheMetadata
 	err = cdb.updateWithRetry(tierPromoteRetries, func(txn *badger.Txn) error {
 		meta, err := readMetadataInTxn(txn, instanceHash)
 		if err != nil {
@@ -2647,11 +2652,15 @@ func (cdb *CacheDB) PromoteObject(instanceHash InstanceHash, coldID, localID Sto
 		if meta.Completed.IsZero() || meta.ContentLength <= 0 {
 			return errors.New("only a completed, non-empty object can be promoted")
 		}
+		ns := localNS
+		if ns == 0 {
+			ns = meta.NamespaceID
+		}
 		if !meta.LastAccessTime.IsZero() {
 			if err := txn.Delete(LRUKey(coldID, meta.NamespaceID, meta.LastAccessTime, instanceHash)); err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
 				return errors.Wrap(err, "failed to delete old LRU key")
 			}
-			if err := txn.Set(LRUKey(localID, meta.NamespaceID, meta.LastAccessTime, instanceHash), nil); err != nil {
+			if err := txn.Set(LRUKey(localID, ns, meta.LastAccessTime, instanceHash), nil); err != nil {
 				return errors.Wrap(err, "failed to set new LRU key")
 			}
 		}
@@ -2659,11 +2668,18 @@ func (cdb *CacheDB) PromoteObject(instanceHash InstanceHash, coldID, localID Sto
 		if meta.Remote != nil {
 			remote = *meta.Remote
 		}
+		before = *meta
 		updated = *meta
 		updated.StorageID = localID
+		updated.NamespaceID = ns
+		if meta.LotID != 0 {
+			// With lot tracking the bucket is the lot.
+			updated.LotID = LotID(ns)
+		}
 		updated.DataKey = dataKey
 		updated.Remote = nil
-		updated.ColdCopy = &ColdCopy{StorageID: coldID, Remote: remote}
+		// The target stays charged for the copy where the upload charged it.
+		updated.ColdCopy = &ColdCopy{StorageID: coldID, Remote: remote, NamespaceID: meta.NamespaceID}
 		updated.ChunkSizeCode = ChunkingDisabled
 		updated.ChunkLocations = nil
 		data, err := msgpack.Marshal(&updated)
@@ -2678,6 +2694,9 @@ func (cdb *CacheDB) PromoteObject(instanceHash InstanceHash, coldID, localID Sto
 	if err != nil {
 		return nil, err
 	}
+	deltas := objectCountDeltas{}
+	deltas.move(&before, &updated)
+	cdb.applyObjectCountDeltas(deltas)
 	return &updated, nil
 }
 
@@ -3046,10 +3065,10 @@ func (cdb *CacheDB) DeleteObject(instanceHash InstanceHash) error {
 		// Deduct the on-disk size (content + per-block MAC overhead)
 		// to match what was charged in InitDiskStorage / AllocateChunk.
 		// Inline objects have no MAC overhead.
-		for sid, bytes := range meta.PerDirectoryBytes() {
-			if err := cdb.AddUsage(sid, meta.NamespaceID, -bytes); err != nil {
+		for key, bytes := range meta.UsageByBucket() {
+			if err := cdb.AddUsage(key.StorageID, key.NamespaceID, -bytes); err != nil {
 				log.Warnf("Failed to decrease usage for storage %d namespace %d: %v",
-					sid, meta.NamespaceID, err)
+					key.StorageID, key.NamespaceID, err)
 			}
 		}
 	}
@@ -3161,44 +3180,51 @@ type EvictResult struct {
 
 // demoteToColdCopyInTxn points a promoted object back at the cold copy it
 // kept, the inverse of PromoteObject.  The object becomes resident on the cold
-// target again exactly as it was before it was promoted; its local bytes are
-// left for the caller to release, and the returned metadata is the local
-// layout they had.
-func demoteToColdCopyInTxn(txn *badger.Txn, instanceHash InstanceHash, meta *CacheMetadata) error {
+// target again exactly as it was before it was promoted, in the bucket the
+// copy is charged to there (see ColdCopy.NamespaceID); the object's LRU entry
+// and record move to it.  Its local bytes are left for the caller to release:
+// meta is the local layout they had.  Returns the demoted record.
+func demoteToColdCopyInTxn(txn *badger.Txn, instanceHash InstanceHash, meta *CacheMetadata) (*CacheMetadata, error) {
 	cold := meta.ColdCopy
 	if cold == nil {
-		return errors.New("object has no cold copy to demote to")
+		return nil, errors.New("object has no cold copy to demote to")
 	}
+	bucket := meta.coldCopyBucket()
 	if !meta.LastAccessTime.IsZero() {
 		if err := txn.Delete(LRUKey(meta.StorageID, meta.NamespaceID, meta.LastAccessTime, instanceHash)); err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
-			return errors.Wrap(err, "failed to delete old LRU key")
+			return nil, errors.Wrap(err, "failed to delete old LRU key")
 		}
-		if err := txn.Set(LRUKey(cold.StorageID, meta.NamespaceID, meta.LastAccessTime, instanceHash), nil); err != nil {
-			return errors.Wrap(err, "failed to set new LRU key")
+		if err := txn.Set(LRUKey(cold.StorageID, bucket, meta.LastAccessTime, instanceHash), nil); err != nil {
+			return nil, errors.Wrap(err, "failed to set new LRU key")
 		}
 	}
 	updated := *meta
 	remote := cold.Remote
 	updated.StorageID = cold.StorageID
+	updated.NamespaceID = bucket
+	if meta.LotID != 0 {
+		// With lot tracking the bucket is the lot.
+		updated.LotID = LotID(bucket)
+	}
 	updated.Remote = &remote
 	updated.ColdCopy = nil
 	updated.ChunkSizeCode = ChunkingDisabled
 	updated.ChunkLocations = nil
 	data, err := msgpack.Marshal(&updated)
 	if err != nil {
-		return errors.Wrap(err, "failed to marshal demoted metadata")
+		return nil, errors.Wrap(err, "failed to marshal demoted metadata")
 	}
 	if err := txn.Set(MetaKey(instanceHash), data); err != nil {
-		return err
+		return nil, err
 	}
 	// The local block bitmap described the local copy, which is going; a
 	// partly promoted object has one, and a completed one has none.
 	if err := txn.Delete(StateKey(instanceHash)); err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
-		return err
+		return nil, err
 	}
 	// Nothing is promoting it any more.
 	_ = txn.Delete(TierPromoteKey(instanceHash))
-	return nil
+	return &updated, nil
 }
 
 // evictionSkipBudget bounds how many protected objects the LRU walk (phases 2
@@ -3304,7 +3330,7 @@ func (cdb *CacheDB) EvictByLRU(storageID StorageID, namespaceID NamespaceID, max
 					}
 				}
 				if known != nil {
-					demoted, err := cdb.tryDemoteInTxn(txn, storageID, hash, known, opts, &res, usageDeltas)
+					demoted, err := cdb.tryDemoteInTxn(txn, storageID, hash, known, opts, &res, usageDeltas, countDeltas)
 					if err != nil {
 						log.Warnf("Failed to demote object %s during eviction: %v", hash, err)
 						return nil
@@ -3348,9 +3374,9 @@ func (cdb *CacheDB) EvictByLRU(storageID StorageID, namespaceID NamespaceID, max
 				coldCopy:       meta.ColdCopy,
 			})
 			// Refund every copy the object was charged for: each directory
-			// holding a chunk, and a retained cold copy's target.
-			for sid, bytes := range meta.PerDirectoryBytes() {
-				key := StorageUsageKey{StorageID: sid, NamespaceID: meta.NamespaceID}
+			// holding a chunk, and a retained cold copy's target, each in
+			// the bucket it was charged to.
+			for key, bytes := range meta.UsageByBucket() {
 				usageDeltas[key] -= bytes
 			}
 			if meta.StorageID == StorageIDInline {
@@ -3531,7 +3557,7 @@ func (cdb *CacheDB) EvictByLRU(storageID StorageID, namespaceID NamespaceID, max
 // by an earlier pass is not demoted again and not deleted either; it reports
 // -1, which frees nothing.
 func (cdb *CacheDB) tryDemoteInTxn(txn *badger.Txn, storageID StorageID, hash InstanceHash, meta *CacheMetadata, opts *EvictOptions,
-	res *EvictResult, usageDeltas map[StorageUsageKey]int64) (int64, error) {
+	res *EvictResult, usageDeltas map[StorageUsageKey]int64, countDeltas objectCountDeltas) (int64, error) {
 	if meta.ColdCopy != nil {
 		if opts.ColdTarget == nil || !opts.ColdTarget(meta.ColdCopy.StorageID) {
 			return 0, nil // the copy's target is not a configured cold target; delete both
@@ -3541,9 +3567,13 @@ func (cdb *CacheDB) tryDemoteInTxn(txn *badger.Txn, storageID StorageID, hash In
 		if opts.Claim != nil {
 			opts.Claim(hash)
 		}
-		if err := demoteToColdCopyInTxn(txn, hash, meta); err != nil {
+		demoted, err := demoteToColdCopyInTxn(txn, hash, meta)
+		if err != nil {
 			return 0, err
 		}
+		// The object now counts where it lives again: on the cold target,
+		// in its copy's bucket.
+		countDeltas.move(meta, demoted)
 		res.Evicted = append(res.Evicted, evictedObject{
 			instanceHash:   hash,
 			storageID:      meta.StorageID,
@@ -3553,8 +3583,8 @@ func (cdb *CacheDB) tryDemoteInTxn(txn *badger.Txn, storageID StorageID, hash In
 			chunkLocations: meta.ChunkLocations,
 			demotedTo:      meta.ColdCopy.StorageID,
 		})
-		// Only the local copy is released; the cold target was charged for
-		// its copy all along.
+		// Only the local copy is released, from the object's local bucket;
+		// the cold target was charged for its copy all along.
 		var freed int64
 		for sid, bytes := range meta.ResidentBytes() {
 			usageDeltas[StorageUsageKey{StorageID: sid, NamespaceID: meta.NamespaceID}] -= bytes

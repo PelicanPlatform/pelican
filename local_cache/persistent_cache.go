@@ -3536,11 +3536,12 @@ func (pc *PersistentCache) getNamespaceID(ctx context.Context, objectPath string
 // An object stored in both tiers at once -- data on local storage with a kept
 // copy on a target -- is charged to each tier's bucket for that tier's bytes.
 //
-// The local bucket is the one the object was given at ingest. The tiered one
-// is resolved now, against the lots that exist now. Without lot tracking both
-// are the object's own bucket.
+// For the tier the object is stored in, that is the object's own bucket, the
+// one it was given when it got there.  For the other tier -- where an upload
+// or a promotion is about to move it -- it is resolved now, against the lots
+// that exist now.  Without lot tracking both are the object's own bucket.
 func (pc *PersistentCache) bucketInTier(meta *CacheMetadata, tier core.Tier) NamespaceID {
-	if pc.lotIndex == nil || tier != core.TierTiered {
+	if pc.lotIndex == nil || tier == pc.storageTier(meta.StorageID) {
 		return meta.NamespaceID
 	}
 	objectPath := meta.SourceURL
@@ -3549,23 +3550,23 @@ func (pc *PersistentCache) bucketInTier(meta *CacheMetadata, tier core.Tier) Nam
 		// the federation its lots are qualified with.
 		objectPath = u.Path
 	}
-	// The federation an object belongs to is not recorded with it, but its
-	// local lot's paths carry it; an object in the default lot belongs to the
-	// cache's own federation.
+	// The federation an object belongs to is not recorded with it, but the
+	// paths of the lot it is in carry it; an object in a default lot belongs
+	// to the cache's own federation.
 	fedHost := pc.defaultFed
 	pc.namespaceMapMu.RLock()
-	localLot := ""
+	ownLot := ""
 	for name, id := range pc.namespaceMap {
 		if id == meta.NamespaceID {
-			localLot = name
+			ownLot = name
 			break
 		}
 	}
 	pc.namespaceMapMu.RUnlock()
-	if host := pc.lotIndex.federationOf(localLot); host != "" {
+	if host := pc.lotIndex.federationOf(ownLot); host != "" {
 		fedHost = host
 	}
-	return pc.bucketIDFor(pc.lotIndex.ResolveIn(federationQualifiedKey(objectPath, fedHost), core.TierTiered))
+	return pc.bucketIDFor(pc.lotIndex.ResolveIn(federationQualifiedKey(objectPath, fedHost), tier))
 }
 
 // storageTier reports which tier a storage ID belongs to: a tiering target's

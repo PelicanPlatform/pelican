@@ -568,6 +568,23 @@ type ColdCopy struct {
 	// Remote is the copy as the target reported it at upload; every read of
 	// it is pinned to this record, exactly as for an object resident there.
 	Remote TierObjectInfo `msgpack:"rmt"`
+	// NamespaceID is the accounting bucket the target is charged to for the
+	// copy: the bucket the object had while it lived there, which with lot
+	// tracking is a tiered lot's, while the object's own bucket is now a
+	// local lot's.  Recorded so that releasing the copy refunds the bucket
+	// that was charged, whatever the lots say by then.  Zero, as in a record
+	// written before the bucket was recorded, means the object's own bucket;
+	// see CacheMetadata.coldCopyBucket.  Older binaries ignore the field.
+	NamespaceID NamespaceID `msgpack:"ns,omitempty"`
+}
+
+// coldCopyBucket returns the accounting bucket the object's kept cold copy is
+// charged to (see ColdCopy.NamespaceID).  Only meaningful when ColdCopy is set.
+func (m *CacheMetadata) coldCopyBucket() NamespaceID {
+	if m.ColdCopy != nil && m.ColdCopy.NamespaceID != 0 {
+		return m.ColdCopy.NamespaceID
+	}
+	return m.NamespaceID
 }
 
 // TierCopyOn returns the record of the copy that the tiering target sid holds
@@ -698,17 +715,34 @@ func (m *CacheMetadata) AllStorageIDs() []StorageID {
 }
 
 // PerDirectoryBytes returns a map from StorageID to the number of bytes the
-// object is charged on each storage target -- the single definition of an
-// object's usage, which every charge, refund and usage recount goes through.
-// For non-chunked objects the entire object is attributed to the base
-// StorageID.  For chunked objects the byte count is split according to each
-// chunk's assigned directory.  Unallocated chunks (StorageID 0) are skipped.
-// A retained cold copy (see ColdCopy) is charged to its cold target as well,
-// since it occupies room there.
+// object is charged on each storage target.  For non-chunked objects the
+// entire object is attributed to the base StorageID.  For chunked objects the
+// byte count is split according to each chunk's assigned directory.
+// Unallocated chunks (StorageID 0) are skipped.  A retained cold copy (see
+// ColdCopy) is charged to its cold target as well, since it occupies room
+// there.  UsageByBucket says which bucket each of those bytes is charged to.
 func (m *CacheMetadata) PerDirectoryBytes() map[StorageID]int64 {
 	result := m.ResidentBytes()
 	if m.ColdCopy != nil && m.ContentLength > 0 {
 		result[m.ColdCopy.StorageID] += CalculateFileSize(m.ContentLength)
+	}
+	return result
+}
+
+// UsageByBucket returns the bytes the object is charged, by storage target and
+// accounting bucket -- the single definition of an object's usage, which every
+// charge, refund and usage recount of a whole object goes through.  It is
+// PerDirectoryBytes split by bucket: the object's resident bytes are charged
+// to its own bucket, and a retained cold copy's to the bucket recorded with
+// the copy, which with lot tracking is a different lot's.
+func (m *CacheMetadata) UsageByBucket() map[StorageUsageKey]int64 {
+	resident := m.ResidentBytes()
+	result := make(map[StorageUsageKey]int64, len(resident)+1)
+	for sid, bytes := range resident {
+		result[StorageUsageKey{StorageID: sid, NamespaceID: m.NamespaceID}] += bytes
+	}
+	if m.ColdCopy != nil && m.ContentLength > 0 {
+		result[StorageUsageKey{StorageID: m.ColdCopy.StorageID, NamespaceID: m.coldCopyBucket()}] += CalculateFileSize(m.ContentLength)
 	}
 	return result
 }

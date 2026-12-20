@@ -78,6 +78,8 @@ import (
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/singleflight"
+
+	"github.com/pelicanplatform/pelican/lotman/core"
 )
 
 const (
@@ -322,14 +324,18 @@ func (p *tierPromoter) flip(hash InstanceHash, target *tierTarget) (*CacheMetada
 		return nil, errors.Wrapf(errPromotionDeclined, "local storage has no room for a %d-byte object", fileSize)
 	}
 
+	// On local storage the object counts toward the local tier's bucket for
+	// its path, not the one its copy has on the cold target.
+	localNS := p.pc.bucketInTier(meta, core.TierLocal)
+
 	// Charge first, as an upload does: a crash between here and the commit
 	// over-counts until the next usage reconciliation, never under-counts.
-	if err := p.db.AddUsage(sid, meta.NamespaceID, fileSize); err != nil {
+	if err := p.db.AddUsage(sid, localNS, fileSize); err != nil {
 		p.eviction.NoteUsageDecrease(sid, fileSize)
 		return nil, errors.Wrap(err, "failed to charge local storage")
 	}
 	refund := func() {
-		if err := p.db.AddUsage(sid, meta.NamespaceID, -fileSize); err != nil {
+		if err := p.db.AddUsage(sid, localNS, -fileSize); err != nil {
 			log.Warnf("Failed to refund local storage for %s: %v", hash, err)
 		}
 		p.eviction.NoteUsageDecrease(sid, fileSize)
@@ -352,7 +358,7 @@ func (p *tierPromoter) flip(hash InstanceHash, target *tierTarget) (*CacheMetada
 	}
 	var promoted *CacheMetadata
 	p.storage.fences.create(hash, func() {
-		promoted, err = p.createLocal(hash, target, sid, wrapped, fileSize)
+		promoted, err = p.createLocal(hash, target, sid, localNS, wrapped, fileSize)
 	})
 	if err != nil {
 		refund()
@@ -378,7 +384,7 @@ func (p *tierPromoter) flip(hash InstanceHash, target *tierTarget) (*CacheMetada
 // fetch of the same version may have created a new local instance under the
 // hash since, whose file is where this one would go.  Creating or removing
 // the file then would destroy the new instance's.
-func (p *tierPromoter) createLocal(hash InstanceHash, target *tierTarget, sid StorageID, wrapped []byte, fileSize int64) (*CacheMetadata, error) {
+func (p *tierPromoter) createLocal(hash InstanceHash, target *tierTarget, sid StorageID, localNS NamespaceID, wrapped []byte, fileSize int64) (*CacheMetadata, error) {
 	meta, err := p.storage.GetMetadata(hash)
 	if err != nil {
 		return nil, err
@@ -410,7 +416,7 @@ func (p *tierPromoter) createLocal(hash InstanceHash, target *tierTarget, sid St
 	// the new key and bitmap become visible, and again after, so no reader
 	// pairs the new metadata with stale state.
 	p.storage.invalidateObjectCaches(hash, 1)
-	promoted, err := p.db.PromoteObject(hash, target.id, sid, wrapped)
+	promoted, err := p.db.PromoteObject(hash, target.id, sid, localNS, wrapped)
 	p.storage.invalidateObjectCaches(hash, 1)
 	if err != nil {
 		_ = os.Remove(path)

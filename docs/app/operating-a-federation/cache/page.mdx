@@ -114,6 +114,7 @@ Once it moves to a tiering target it counts toward the tiered lot that owns its 
 A path can have a lot in each tier, and the two do not affect each other.
 An object is assigned its tiered lot when it moves to a target, so a new tiered lot governs only the objects that move after it takes effect, up to one `Cache.LotUsageReconcileInterval` after it is created.
 Objects already on the targets are not reassigned: they keep counting toward the lot they had, usually `tiered-default`, and objects that moved before the cache was upgraded to a version with tiered lots count toward no lot.
+An object copied back from a [cold tiering target](./cold-tiering) counts toward its local lot again, and the copy it keeps on the target goes on counting toward the tiered lot it counted toward there, by size only and not as an object, until the copy is removed or the object goes back to it.
 
 Lots created without a tier are `local`.
 Each namespace the Director advertises gets a lot of its own in both tiers, so the tiering targets are shared among namespaces the same way local storage is; `Lotman.DisableAutoCreateOnDiscover`, or `DiscoverPrefixes: false` in the enabled policy, turns this off for both tiers.

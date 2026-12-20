@@ -673,18 +673,21 @@ func (cc *ConsistencyChecker) RunMetadataScan(ctx context.Context, progressCh ch
 			// for disk objects (which accounts for the 16-byte MAC per
 			// 4080-byte block), or ContentLength for inline objects.
 			//
-			// PerDirectoryBytes is the one definition of what an object is
+			// UsageByBucket is the one definition of what an object is
 			// charged where -- the same one every charge and refund uses --
 			// so a chunked object is counted against each directory holding
-			// a chunk, and a retained cold copy against its cold target.
-			for sid, bytes := range meta.PerDirectoryBytes() {
-				usageDuringScan[StorageUsageKey{StorageID: sid, NamespaceID: meta.NamespaceID}] += bytes
+			// a chunk, and a retained cold copy against its cold target, in
+			// the bucket recorded with the copy.
+			for key, bytes := range meta.UsageByBucket() {
+				usageDuringScan[key] += bytes
 			}
 
 			// Every metadata entry is one cached object instance; count it in
 			// its (storage, bucket) regardless of size, for object-cap
 			// enforcement.  Counted before the age check below so the totals
 			// match the real state of the database, as the usage sums do.
+			// An object counts once, where it lives: a copy it keeps on a
+			// cold target is charged there but is not another object.
 			objectCountDuringScan[StorageUsageKey{StorageID: meta.StorageID, NamespaceID: meta.NamespaceID}]++
 
 			// Process all files that are less than current DB entry (orphaned files)
