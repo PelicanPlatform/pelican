@@ -11007,6 +11007,10 @@ paths:
           description: No token, or one this origin does not accept
           schema:
             $ref: "#/definitions/ArchiveProblem"
+        "403":
+          description: The caller's account is inactive at this origin
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
   /archive/requests:
     get:
       tags:
@@ -11041,6 +11045,10 @@ paths:
             $ref: "#/definitions/ArchiveProblem"
         "401":
           description: No token, or one this origin does not accept
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "403":
+          description: The caller's account is inactive at this origin
           schema:
             $ref: "#/definitions/ArchiveProblem"
   /origin_ui/archive/usage:
