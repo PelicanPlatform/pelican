@@ -55,19 +55,17 @@ func archiveAdminRoutes() []adminRoute {
 	}
 }
 
-// localToken mints a token from the origin's own issuer for subject, as the
-// web UI accepts in place of a login.
+// localToken mints the admin token the way the CLI does
+// (fetchOrGenerateWebAPIAdminToken in cmd): from the origin's own issuer,
+// for any audience, with the web UI access scope.
 func localToken(t *testing.T, subject string) string {
 	t.Helper()
-	issuerURL := config.GetLocalIssuerUrl()
 	tc := token.NewWLCGToken()
 	tc.Lifetime = time.Minute
-	tc.Issuer = issuerURL
+	tc.Issuer = config.GetLocalIssuerUrl()
 	tc.Subject = subject
-	tc.AddAudiences(issuerURL)
-	scope, err := token_scopes.Wlcg_Storage_Read.Path("/")
-	require.NoError(t, err)
-	tc.AddScopes(scope)
+	tc.AddAudienceAny()
+	tc.AddScopes(token_scopes.WebUi_Access)
 	tkn, err := tc.CreateToken()
 	require.NoError(t, err)
 	return tkn
