@@ -105,9 +105,8 @@ type TransferManager struct {
 	// the life of the manager.  Guarded by its own lock rather than mu,
 	// which transfer bookkeeping holds far too often to also serialize
 	// engine construction behind.
-	engineMu  sync.Mutex
-	engine    *client.TransferEngine
-	engineErr error
+	engineMu sync.Mutex
+	engine   *client.TransferEngine
 }
 
 // transferEngine returns the manager's shared transfer engine, building it on
@@ -124,18 +123,23 @@ type TransferManager struct {
 func (tm *TransferManager) transferEngine() (*client.TransferEngine, error) {
 	tm.engineMu.Lock()
 	defer tm.engineMu.Unlock()
-	if tm.engine != nil || tm.engineErr != nil {
-		return tm.engine, tm.engineErr
+	if tm.engine != nil {
+		return tm.engine, nil
 	}
 	workers := param.Client_WorkerCount.GetInt()
 	if workers <= 0 {
 		workers = 1
 	}
-	tm.engine, tm.engineErr = client.NewTransferEngine(tm.ctx, client.WithWorkerCount(workers*tm.maxJobs))
-	if tm.engineErr != nil {
-		log.Errorf("Failed to create the transfer engine: %v", tm.engineErr)
+	// A failure is not kept: the next transfer tries again, so a manager whose
+	// first transfer ran before the client was ready does not fail every
+	// transfer until the process restarts.
+	te, err := client.NewTransferEngine(tm.ctx, client.WithWorkerCount(workers*tm.maxJobs))
+	if err != nil {
+		log.Errorf("Failed to create the transfer engine: %v", err)
+		return nil, err
 	}
-	return tm.engine, tm.engineErr
+	tm.engine = te
+	return te, nil
 }
 
 // shutdownEngine stops the shared engine if one was ever built.
