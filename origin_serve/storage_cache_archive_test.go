@@ -45,6 +45,9 @@ import (
 	"github.com/pelicanplatform/pelican/server_utils"
 )
 
+// noSizeLimit is a Fill's maxSize that no test object reaches.
+const noSizeLimit = 1 << 40
+
 // newTestTierLayer returns a storage cache with one layer, the online tier of
 // an export at federationPrefix.
 func newTestTierLayer(t *testing.T, upstream webdav.FileSystem, maxAge time.Duration, federationPrefix string) (*storageCache, *storageCacheFS, *cacheOnlineTier) {
@@ -130,7 +133,7 @@ func TestOnlineTierServesWhatWasFilled(t *testing.T) {
 	upstream.put("/cold", "cold data", `"v1"`)
 	engine, _, tier := newOnlineTierEngine(t, upstream, time.Hour)
 
-	release, err := tier.Fill(t.Context(), "/cold")
+	release, err := tier.Fill(t.Context(), "/cold", noSizeLimit)
 	require.NoError(t, err)
 	defer release()
 	reads, _ := upstream.ranged("/cold")
@@ -156,17 +159,24 @@ func TestOnlineTierServesWhatWasFilled(t *testing.T) {
 	assert.Equal(t, reads, after, "reads of a copy are served from the tier")
 
 	// Filling what is already there copies nothing.
-	again, err := tier.Fill(t.Context(), "/cold")
+	again, err := tier.Fill(t.Context(), "/cold", noSizeLimit)
 	require.NoError(t, err)
 	again()
 	after, _ = upstream.ranged("/cold")
 	assert.Equal(t, reads, after)
 
-	_, err = tier.Fill(t.Context(), "/missing")
+	_, err = tier.Fill(t.Context(), "/missing", noSizeLimit)
 	assert.True(t, errors.Is(err, fs.ErrNotExist), "a missing object is reported as such: %v", err)
 
+	upstream.put("/grown", "grown data", `"v1"`)
+	_, err = tier.Fill(t.Context(), "/grown", 9)
+	assert.ErrorIs(t, err, origin_archive.ErrCannotCopy, "an object larger than it was admitted at is refused")
+	again, err = tier.Fill(t.Context(), "/grown", 10)
+	require.NoError(t, err, "an object of the size it was admitted at is copied")
+	again()
+
 	upstream.put("/weak", "weak data", `W/"v1"`)
-	_, err = tier.Fill(t.Context(), "/weak")
+	_, err = tier.Fill(t.Context(), "/weak", noSizeLimit)
 	assert.ErrorIs(t, err, origin_archive.ErrCannotCopy, "without a strong entity tag, no copy can be made")
 }
 
@@ -184,7 +194,7 @@ func TestOnlineTierStatHoldsAnOnlineCopy(t *testing.T) {
 	assert.Equal(t, archive.LocalityNearline, info.Locality)
 	assert.Nil(t, held, "there is no copy to hold")
 
-	fillRelease, err := tier.Fill(t.Context(), "/cold")
+	fillRelease, err := tier.Fill(t.Context(), "/cold", noSizeLimit)
 	require.NoError(t, err)
 	fillRelease()
 	ih, _, err := cache.store.Lookup(layer.key("/cold"))
@@ -210,7 +220,7 @@ func TestOnlineTierKeepsACopyTheSourceWouldNotCache(t *testing.T) {
 			upstream := newFakeUpstream()
 			upstream.putCC("/cold", "cold data", `"v1"`, cc)
 			engine, cache, tier := newOnlineTierEngine(t, upstream, time.Hour)
-			release, err := tier.Fill(t.Context(), "/cold")
+			release, err := tier.Fill(t.Context(), "/cold", noSizeLimit)
 			require.NoError(t, err)
 			defer release()
 
@@ -243,7 +253,7 @@ func TestOnlineTierCopyOfAChangedObject(t *testing.T) {
 	// current.
 	engine, _, tier := newOnlineTierEngine(t, upstream, 0)
 
-	release, err := tier.Fill(t.Context(), "/obj")
+	release, err := tier.Fill(t.Context(), "/obj", noSizeLimit)
 	require.NoError(t, err)
 	defer release()
 	rec := serveArchiveRequest(engine, http.MethodGet, "/archive/obj", nil, nil)
@@ -255,7 +265,7 @@ func TestOnlineTierCopyOfAChangedObject(t *testing.T) {
 	rec = serveArchiveRequest(engine, http.MethodGet, "/archive/obj", nil, nil)
 	assert.Equal(t, http.StatusConflict, rec.Code, "the copy is of a version the source no longer has")
 
-	release2, err := tier.Fill(t.Context(), "/obj")
+	release2, err := tier.Fill(t.Context(), "/obj", noSizeLimit)
 	require.NoError(t, err)
 	defer release2()
 	rec = serveArchiveRequest(engine, http.MethodGet, "/archive/obj", nil, nil)
@@ -316,7 +326,7 @@ func TestOnlineTierIsPrivateToItsExport(t *testing.T) {
 		assert.Equal(t, archive.LocalityNearline, info.Locality, "a plain read must not make %s's object online", tr.prefix)
 	}
 
-	release, err := tier.Fill(t.Context(), "/cold")
+	release, err := tier.Fill(t.Context(), "/cold", noSizeLimit)
 	require.NoError(t, err)
 	defer release()
 	info, _, err := tier2.Stat(t.Context(), "/cold")

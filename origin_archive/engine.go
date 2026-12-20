@@ -1159,6 +1159,7 @@ func (e *Engine) submitBatch(ctx context.Context, ex *Export) error {
 			spec := RecallSpec{Path: relPath(ex, rc.Path), Hints: waiting[0].hintMap()}
 			for _, f := range waiting {
 				spec.PinLifetimeSeconds = max(spec.PinLifetimeSeconds, f.PinLifetimeSeconds)
+				spec.AdmittedSize = max(spec.AdmittedSize, f.Size)
 			}
 			pins, err := pinsOn(tx, ex.FederationPrefix, rc.Path, now)
 			if err != nil {

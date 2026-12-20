@@ -50,14 +50,16 @@ type OnlineTier interface {
 	// already and so makes no recall.
 	Stat(ctx context.Context, path string) (info ObjectInfo, release func(), err error)
 	// Fill copies the current version of the object into the tier and
-	// returns once the copy is complete.  The copy cannot be evicted until
+	// returns once the copy is complete.  A version larger than maxSize is
+	// refused with ErrCannotCopy, since the room for the copy was admitted
+	// at maxSize.  The copy cannot be evicted until
 	// release is called, which gives the service time to record its pins.
 	// The error is fs.ErrNotExist when the source no longer has the object,
 	// and wraps ErrCannotCopy when the copy could never be made.
 	//
 	// The tier must have room for every pinned object, which the export's
 	// MaxPinnedBytes ensures, since a recall is admitted only within it.
-	Fill(ctx context.Context, path string) (release func(), err error)
+	Fill(ctx context.Context, path string, maxSize int64) (release func(), err error)
 }
 
 // ErrCannotCopy is the error of a copy into the online tier that no retry
@@ -232,13 +234,13 @@ func (b *BufferedBackend) SubmitRecalls(_ context.Context, batch []RecallSpec) (
 		f := &bufferedFill{ref: ref, cancel: cancel}
 		b.fills[spec.Path] = f
 		b.wg.Add(1)
-		go b.fill(ctx, spec.Path, f)
+		go b.fill(ctx, spec.Path, spec.AdmittedSize, f)
 	}
 	return ref, nil, nil
 }
 
 // fill copies one object into the tier, once a slot is free.
-func (b *BufferedBackend) fill(ctx context.Context, path string, f *bufferedFill) {
+func (b *BufferedBackend) fill(ctx context.Context, path string, maxSize int64, f *bufferedFill) {
 	defer b.wg.Done()
 	defer f.cancel()
 	release, err := func() (func(), error) {
@@ -248,7 +250,7 @@ func (b *BufferedBackend) fill(ctx context.Context, path string, f *bufferedFill
 			return nil, ctx.Err()
 		}
 		defer func() { <-b.slot }()
-		return b.tier.Fill(ctx, path)
+		return b.tier.Fill(ctx, path, maxSize)
 	}()
 	b.mu.Lock()
 	defer b.mu.Unlock()

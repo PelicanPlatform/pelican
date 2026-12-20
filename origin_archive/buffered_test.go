@@ -49,6 +49,8 @@ type fakeTierObject struct {
 	// fills counts copies started; held, holds not yet released;
 	// cancelled, copies that gave up because their context ended.
 	fills, held, cancelled int
+	// maxSize is the limit the last copy was given.
+	maxSize int64
 }
 
 func newFakeTier() *fakeTier { return &fakeTier{objects: map[string]*fakeTierObject{}} }
@@ -98,11 +100,12 @@ func (t *fakeTier) holdLocked(o *fakeTierObject) func() {
 	}
 }
 
-func (t *fakeTier) Fill(ctx context.Context, p string) (func(), error) {
+func (t *fakeTier) Fill(ctx context.Context, p string, maxSize int64) (func(), error) {
 	t.mu.Lock()
 	o, ok := t.objects[p]
 	if ok {
 		o.fills++
+		o.maxSize = maxSize
 	}
 	t.mu.Unlock()
 	if !ok {
@@ -179,6 +182,7 @@ func TestBufferedRecall(t *testing.T) {
 	assert.False(t, pinned(t, f, "/tape/cold"), "a released file pins nothing")
 	o, _ = tier.object("/cold")
 	assert.Equal(t, 1, o.fills, "an object is copied once")
+	assert.EqualValues(t, 10, o.maxSize, "the copy may be no larger than the object was admitted at")
 }
 
 // TestBufferedOnlineObjectIsNotCopied checks that staging an object the tier

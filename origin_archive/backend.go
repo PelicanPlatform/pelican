@@ -71,6 +71,11 @@ type RecallSpec struct {
 	// Hints are opaque to the service; keys beginning "pelican." are
 	// Pelican's own.
 	Hints map[string]string
+	// AdmittedSize is the size the object was admitted at: the largest of
+	// those of the files waiting for it, which is what their quotas were
+	// charged.  A backend whose online copies the quotas must account for
+	// may refuse a larger object.
+	AdmittedSize int64
 }
 
 // RecallProgress is where a recall stands.

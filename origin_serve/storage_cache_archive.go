@@ -178,8 +178,10 @@ func (t *cacheOnlineTier) Stat(ctx context.Context, name string) (oi origin_arch
 }
 
 // Fill copies the current version of an object into the tier, and holds
-// it against eviction until release is called.
-func (t *cacheOnlineTier) Fill(ctx context.Context, name string) (release func(), err error) {
+// it against eviction until release is called.  A version larger than
+// maxSize, the size the recall was admitted at, is refused: its pin would
+// hold more of the cache than the export's MaxPinnedBytes accounts for.
+func (t *cacheOnlineTier) Fill(ctx context.Context, name string, maxSize int64) (release func(), err error) {
 	l := t.layer
 	p := cleanObjectPath(name)
 	key := l.key(p)
@@ -190,6 +192,10 @@ func (t *cacheOnlineTier) Fill(ctx context.Context, name string) (release func()
 	}
 	if info.IsDir() {
 		return nil, fmt.Errorf("%s is a directory", p)
+	}
+	if info.Size() > maxSize {
+		return nil, fmt.Errorf("%w: %s has grown to %d bytes since it was staged at %d; stage it again",
+			origin_archive.ErrCannotCopy, p, info.Size(), maxSize)
 	}
 	ih, _, ok := l.currentCopy(p, info)
 	if !ok {
