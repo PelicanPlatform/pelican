@@ -492,7 +492,7 @@ func (rr *RangeReader) ensureBlocks(ctx context.Context, startBlock, endBlock ui
 		if err := rr.blockState.Condemned(); err != nil {
 			return errors.Wrap(err, "the cached copy was dropped")
 		}
-		if past != "" {
+		if past != "" && rr.storage.countsCacheMetrics() {
 			recordReadPastDownload(past)
 		}
 

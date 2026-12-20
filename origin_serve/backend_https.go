@@ -36,6 +36,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/local_cache"
 	"github.com/pelicanplatform/pelican/server_utils"
 )
 
@@ -428,10 +429,7 @@ func (fs *httpsFileSystem) OpenFile(ctx context.Context, name string, flag int, 
 		// Regular file — we already have size & mod-time from the Stat above,
 		// so skip the HEAD request and return a lazy-read file directly.
 		if err == nil {
-			var etag string
-			if gf, ok := info.(interface{ ETag() string }); ok {
-				etag = gf.ETag()
-			}
+			etag := davETag(info)
 			return &httpsReadFile{
 				name:          name,
 				fs:            fs,
@@ -511,7 +509,12 @@ func (fs *httpsFileSystem) Stat(ctx context.Context, name string) (os.FileInfo, 
 			}
 			return nil, err
 		}
-		return info, nil
+		if info.IsDir() {
+			return info, nil
+		}
+		// Carry the server's entity tag as the files OpenFile opens do, so
+		// that a stat says what a client is given (see clientEntityTag).
+		return davFileInfo{FileInfo: info, etag: davETag(info)}, nil
 	}
 
 	// HTTP-only: use HEAD.
@@ -530,12 +533,64 @@ func (fs *httpsFileSystem) Stat(ctx context.Context, name string) (os.FileInfo, 
 	}
 
 	return &httpsFileInfo{
-		name:    path.Base(name),
-		size:    resp.ContentLength,
-		modTime: parseHTTPDate(resp.Header.Get("Last-Modified")),
-		isDir:   false,
-		etag:    resp.Header.Get("ETag"),
+		name:         path.Base(name),
+		size:         resp.ContentLength,
+		modTime:      parseHTTPDate(resp.Header.Get("Last-Modified")),
+		isDir:        false,
+		etag:         resp.Header.Get("ETag"),
+		cacheControl: resp.Header.Get("Cache-Control"),
 	}, nil
+}
+
+// ShowsEntityTag implements versionRangeReader.  In either mode the files
+// it opens carry the server's entity tag as a webdav.ETager (see
+// httpsFileInfo.ETag): in plain-HTTP mode from the HEAD response, in WebDAV
+// mode from the PROPFIND.
+func (fs *httpsFileSystem) ShowsEntityTag() bool { return true }
+
+// ReadVersionRange implements versionRangeReader: it writes bytes start
+// through end of version etag of name to w, with a ranged GET conditional on
+// the entity tag.  Unlike httpsReadFile it insists on getting what it asked
+// for: a server that ignores the Range header answers 200 with the object
+// from its first byte, which is only the requested bytes when the range
+// starts there.
+func (fs *httpsFileSystem) ReadVersionRange(ctx context.Context, name string, w io.Writer, start, end int64, etag string) error {
+	quoted := etag
+	if !strings.HasPrefix(quoted, `"`) {
+		// gowebdav reports a PROPFIND getetag without its quotes.
+		quoted = `"` + quoted + `"`
+	}
+	resp, err := fs.doRequest(ctx, http.MethodGet, fs.upstreamURL(name), nil, map[string]string{
+		"Range":    fmt.Sprintf("bytes=%d-%d", start, end),
+		"If-Match": quoted,
+	})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		var gotStart int64
+		if _, err := fmt.Sscanf(resp.Header.Get("Content-Range"), "bytes %d-", &gotStart); err != nil || gotStart != start {
+			return fmt.Errorf("https range get of %s returned Content-Range %q for bytes %d-%d",
+				name, resp.Header.Get("Content-Range"), start, end)
+		}
+	case http.StatusOK:
+		if start != 0 {
+			return fmt.Errorf("https range get of %s: the server ignored the range", name)
+		}
+	case http.StatusPreconditionFailed, http.StatusNotFound:
+		return fmt.Errorf("https range get of %s: %w", name, local_cache.ErrSourceVersionChanged)
+	default:
+		return fmt.Errorf("https range get of %s failed with status %d", name, resp.StatusCode)
+	}
+	// A server that does not evaluate If-Match still says which version
+	// it sent.
+	if got := strings.Trim(resp.Header.Get("ETag"), `"`); got != "" && got != strings.Trim(etag, `"`) {
+		return fmt.Errorf("https range get of %s: %w", name, local_cache.ErrSourceVersionChanged)
+	}
+	_, err = io.CopyN(w, resp.Body, end-start+1)
+	return err
 }
 
 // ---------------------------------------------------------------------------
@@ -603,14 +658,18 @@ func (auth *simpleBearerAuthenticator) Clone() gowebdav.Authenticator {
 // HTTPS/WebDAV server.  Returned by httpsFileInfo.Sys() when populated.
 type HTTPSFileSysInfo struct {
 	ETag string
+	// CacheControl is the upstream response's Cache-Control header, if any
+	// (only available in HTTP-only mode; WebDAV PROPFIND does not carry it).
+	CacheControl string
 }
 
 type httpsFileInfo struct {
-	name    string
-	size    int64
-	modTime time.Time
-	isDir   bool
-	etag    string
+	name         string
+	size         int64
+	modTime      time.Time
+	isDir        bool
+	etag         string
+	cacheControl string
 }
 
 func (fi *httpsFileInfo) Name() string      { return fi.name }
@@ -624,8 +683,8 @@ func (fi *httpsFileInfo) ModTime() time.Time {
 }
 func (fi *httpsFileInfo) IsDir() bool { return fi.isDir }
 func (fi *httpsFileInfo) Sys() interface{} {
-	if fi.etag != "" {
-		return &HTTPSFileSysInfo{ETag: fi.etag}
+	if fi.etag != "" || fi.cacheControl != "" {
+		return &HTTPSFileSysInfo{ETag: fi.etag, CacheControl: fi.cacheControl}
 	}
 	return nil
 }
@@ -638,6 +697,30 @@ func (fi *httpsFileInfo) ETag(_ context.Context) (string, error) {
 	}
 	// Return ErrNotImplemented so the webdav handler falls back to its
 	// default ETag computation (modtime + size).
+	return "", webdav.ErrNotImplemented
+}
+
+// davETag returns the entity tag a WebDAV server reported for a file, if
+// any; gowebdav's FileInfo carries it.
+func davETag(info os.FileInfo) string {
+	if gf, ok := info.(interface{ ETag() string }); ok {
+		return gf.ETag()
+	}
+	return ""
+}
+
+// davFileInfo is a file's information, as a WebDAV server reported it, with
+// its entity tag shown to clients as httpsFileInfo shows it.
+type davFileInfo struct {
+	os.FileInfo
+	etag string
+}
+
+// ETag implements webdav.ETager; see httpsFileInfo.ETag.
+func (fi davFileInfo) ETag(_ context.Context) (string, error) {
+	if fi.etag != "" {
+		return fi.etag, nil
+	}
 	return "", webdav.ErrNotImplemented
 }
 
