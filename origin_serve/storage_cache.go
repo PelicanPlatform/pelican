@@ -75,6 +75,7 @@ import (
 	"github.com/pelicanplatform/pelican/cache_control"
 	"github.com/pelicanplatform/pelican/local_cache"
 	"github.com/pelicanplatform/pelican/server_utils"
+	"github.com/pelicanplatform/pelican/utils"
 )
 
 const (
@@ -554,7 +555,7 @@ func (l *storageCacheFS) OpenFile(ctx context.Context, name string, flag int, pe
 	// Writes pass through.  One ends when it is closed (a blob upload
 	// commits then), successfully or not, since a failed upload may still
 	// have changed the object; until then reads go to the backend.
-	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0 {
+	if utils.OpenReplacesObject(flag) {
 		end := l.beginChange(name, false)
 		if err := l.drop(name); err != nil {
 			end()
@@ -566,6 +567,12 @@ func (l *storageCacheFS) OpenFile(ctx context.Context, name string, flag int, pe
 			return nil, err
 		}
 		return &writeThroughFile{File: wf, onClose: end}, nil
+	}
+	// O_RDWR alone changes an object's properties (PROPPATCH), which are the
+	// backend's to keep, and leaves its data -- and so the cached copy --
+	// alone.  See utils.OpenReplacesObject.
+	if flag&os.O_RDWR != 0 {
+		return l.upstream.OpenFile(ctx, name, flag, perm)
 	}
 
 	p := cleanObjectPath(name)

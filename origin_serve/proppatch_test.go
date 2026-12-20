@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
@@ -104,4 +105,19 @@ func TestPropPatchDoesNotCommit(t *testing.T) {
 	got, err := afero.ReadFile(mem, "/obj")
 	require.NoError(t, err)
 	assert.Equal(t, "precious", string(got))
+}
+
+// TestPropPatchKeepsStorageCacheCopy checks the storage cache: a PROPPATCH
+// changes no data, so the cached copy stays.
+func TestPropPatchKeepsStorageCacheCopy(t *testing.T) {
+	upstream := newFakeUpstream()
+	upstream.put("/obj", "precious", `"e-1"`)
+	_, layer := newTestCacheLayer(t, upstream, time.Hour)
+	require.Equal(t, "precious", readAllViaLayer(t, layer, "/obj"))
+	require.True(t, isCached(t, layer, "/obj"))
+
+	rec := sendPropPatch(t, layer, "/obj")
+	assert.Equal(t, http.StatusMultiStatus, rec.Code, rec.Body.String())
+	assert.True(t, isCached(t, layer, "/obj"), "a PROPPATCH must not drop the cached copy")
+	assert.Equal(t, "precious", readAllViaLayer(t, layer, "/obj"))
 }
