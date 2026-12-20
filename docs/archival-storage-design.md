@@ -522,7 +522,7 @@ Pins are what an archive's online tier, or an S3 restore bill, is made of, so th
 - Per export: maximum files per request. Per user: maximum files waiting, which is ten times the largest per-request maximum of any export.
 - A recall that the archive does not accept, or stops answering about, is given up after three days.
 - Per origin: maximum concurrent backend recalls and flushes.
-- Per request: at most 64 event streams and waiting reads at once; beyond that an event stream gets `429`, and a waiting read the `409` at once. The watchers one change wakes share one read of the request.
+- Event streams and waiting reads, each of which holds a connection for as long as hours: at most 64 at once on one request, 1,000 on the requests of one user, however they were authorized, and 10,000 on the origin. Beyond the first two an event stream gets `429`, and beyond the last `503`; a read that would wait gets the `409` at once. The watchers one change wakes share one read of the request.
 - Metrics (to come with the operations work; none exist yet): requests by state, recalls in flight, recall latency, pinned bytes and objects per export, flush backlog (bytes and oldest age), recall failures by reason, and waiting recall-on-read `GET`s.
 
 ## 10. Federation integration

@@ -76,7 +76,9 @@ func TestWriteProblem(t *testing.T) {
 	assert.JSONEq(t, `{"type":"https://pelicanplatform.org/errors/recall-failed","title":"No","status":502}`, rec.Body.String())
 	assert.Empty(t, rec.Header().Get("Retry-After"))
 
-	rec = httptest.NewRecorder()
-	WriteProblem(rec, Problem{Title: "Later", Status: http.StatusTooManyRequests})
-	assert.Equal(t, "60", rec.Header().Get("Retry-After"))
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		rec = httptest.NewRecorder()
+		WriteProblem(rec, Problem{Title: "Later", Status: status})
+		assert.Equal(t, "60", rec.Header().Get("Retry-After"), status)
+	}
 }

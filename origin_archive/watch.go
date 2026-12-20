@@ -21,6 +21,7 @@ package origin_archive
 import (
 	"database/sql"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
@@ -53,16 +54,39 @@ func (e *Engine) update(now time.Time, fn func(tx *gorm.DB, touched map[string]b
 	return err
 }
 
-// maxWatchersPerRequest bounds the event streams and waiting reads on one
-// request.  Each is woken by every change to the request, and a client that
-// holds a request's capability could otherwise open them without limit.
-const maxWatchersPerRequest = 64
+// Bounds on the event streams and waiting reads open at once, each of which
+// holds a connection, possibly for hours.  A user may have many requests, and
+// many may follow each with its capability, so bounding each request is not
+// enough.
+const (
+	// maxWatchersPerRequest bounds those on one request, each of which is
+	// woken by every change to it.
+	maxWatchersPerRequest = 64
+	// maxWatchersPerUser bounds those on the requests of one user, however
+	// they were authorized.
+	maxWatchersPerUser = 1000
+	// maxWatchers bounds those on the whole origin.
+	maxWatchers = 10000
+)
+
+// watchLimits are the bounds a watchers enforces.
+type watchLimits struct {
+	perRequest, perUser, total int
+}
+
+var defaultWatchLimits = watchLimits{perRequest: maxWatchersPerRequest, perUser: maxWatchersPerUser, total: maxWatchers}
 
 // watchers holds the channels to signal when a request changes.  A signal
 // says only that something changed; the watcher reads what.
 type watchers struct {
+	limits watchLimits
+
 	mu    sync.Mutex
 	byReq map[string]*requestWatchers
+	// byUser counts the watchers of each user's requests, and total those
+	// of all.
+	byUser map[string]int
+	total  int
 	// changes counts the changes to watched requests.
 	changes uint64
 	// reads lets the watchers a change wakes together share one read of
@@ -113,23 +137,36 @@ func (w *watchers) progressKey(id string, since int64) (string, bool) {
 }
 
 // Watch returns a channel that is signalled after each change to a request,
-// and a function that ends the watch.  Changes close together may share a
-// signal.  To miss nothing, start the watch and then read the request.
+// which owner made, and a function that ends the watch.  Changes close
+// together may share a signal.  To miss nothing, start the watch and then
+// read the request.
 //
-// It returns ok false, and nothing to end, if the request already has as many
-// watchers as it may.
-func (e *Engine) Watch(id string) (changed <-chan struct{}, stop func(), ok bool) {
+// If the request, its owner or the origin already has as many watchers as it
+// may, Watch returns a *RequestError, of 429 or for the origin 503, and
+// nothing to end.
+func (e *Engine) Watch(id, owner string) (changed <-chan struct{}, stop func(), err error) {
 	w := &e.watchers
 	ch := make(chan struct{}, 1)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.byReq == nil {
 		w.byReq = map[string]*requestWatchers{}
+		w.byUser = map[string]int{}
 	}
 	rw := w.byReq[id]
-	if rw != nil && len(rw.chans) >= maxWatchersPerRequest {
-		return nil, nil, false
+	switch {
+	case w.total >= w.limits.total:
+		return nil, nil, &RequestError{Status: http.StatusServiceUnavailable, Title: "Too many watchers",
+			Detail: "The origin has as many event streams and waiting reads open as it may; poll the request's status instead."}
+	case w.byUser[owner] >= w.limits.perUser:
+		return nil, nil, &RequestError{Status: http.StatusTooManyRequests, Title: "Too many watchers",
+			Detail: "The requests of this request's owner have as many event streams and waiting reads open as they may; poll the request's status instead."}
+	case rw != nil && len(rw.chans) >= w.limits.perRequest:
+		return nil, nil, &RequestError{Status: http.StatusTooManyRequests, Title: "Too many watchers",
+			Detail: "This request has as many event streams and waiting reads as it may; poll its status instead."}
 	}
+	w.total++
+	w.byUser[owner]++
 	if rw == nil {
 		// A number of its own, which no read begun earlier can have.
 		w.changes++
@@ -144,7 +181,11 @@ func (e *Engine) Watch(id string) (changed <-chan struct{}, stop func(), ok bool
 		if len(rw.chans) == 0 {
 			delete(w.byReq, id)
 		}
-	}, true
+		w.total--
+		if w.byUser[owner]--; w.byUser[owner] == 0 {
+			delete(w.byUser, owner)
+		}
+	}, nil
 }
 
 // requestProgress is a request's state, or what has changed in it.

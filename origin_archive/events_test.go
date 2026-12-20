@@ -152,10 +152,13 @@ func (s *eventStream) wantComplete() (id int64) {
 }
 
 // eventsAfter asks for a request's events after the given ID, without
-// following them.
+// following them.  A stream that opens after all is cut off, so that it fails
+// the test rather than hanging it.
 func (f *apiFixture) eventsAfter(t *testing.T, id, token, lastEventID string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, APIPath+"/stage/"+id+"/events", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, APIPath+"/stage/"+id+"/events", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Last-Event-ID", lastEventID)
 	rec := httptest.NewRecorder()
@@ -256,17 +259,90 @@ func TestEventsEnd(t *testing.T) {
 	})
 }
 
+// watch watches a request as its owner would, until the test ends.
+func (f *apiFixture) watch(t *testing.T, id string) {
+	t.Helper()
+	req, err := f.engine.Lookup(id)
+	require.NoError(t, err)
+	_, stop, err := f.engine.Watch(id, req.UserID)
+	require.NoError(t, err)
+	t.Cleanup(stop)
+}
+
+// stageAs submits a path as the holder of token, and returns the request ID.
+func (f *apiFixture) stageAs(t *testing.T, token, path string) string {
+	t.Helper()
+	rec := f.do(t, http.MethodPost, APIPath+"/stage", token, archive.StageRequest{Files: []archive.StageRequestFile{{Path: path}}})
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var resp archive.StageResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	return resp.RequestID
+}
+
 func TestEventsAreLimitedPerRequest(t *testing.T) {
 	f := newAPIFixture(t)
 	resp := f.stage(t, "/tape/cold")
 	for range maxWatchersPerRequest {
-		_, stop, ok := f.engine.Watch(resp.RequestID)
-		require.True(t, ok)
-		defer stop()
+		f.watch(t, resp.RequestID)
 	}
 	rec := f.eventsAfter(t, resp.RequestID, "alice-jwt", "")
 	assertProblem(t, rec, http.StatusTooManyRequests)
 	assert.NotEmpty(t, rec.Header().Get("Retry-After"))
+}
+
+func TestEventsAreLimitedPerUser(t *testing.T) {
+	f := newAPIFixture(t)
+	f.engine.watchers.limits.perUser = 3
+	var ids []string
+	for _, p := range []string{"/tape/cold", "/tape/other", "/tape/public/cold"} {
+		ids = append(ids, f.stageAs(t, "alice-jwt", p))
+	}
+	for _, id := range ids {
+		f.watch(t, id)
+	}
+	// However the stream is authorized, it counts against the owner.
+	first, err := f.engine.Lookup(ids[0])
+	require.NoError(t, err)
+	_, stop, err := f.engine.Watch(ids[0], first.UserID)
+	assert.Nil(t, stop)
+	var re *RequestError
+	require.ErrorAs(t, err, &re)
+	assert.Equal(t, http.StatusTooManyRequests, re.Status)
+	rec := f.eventsAfter(t, ids[1], "alice-jwt", "")
+	assertProblem(t, rec, http.StatusTooManyRequests)
+	assert.NotEmpty(t, rec.Header().Get("Retry-After"))
+
+	// Other users are not held up by one that has reached the limit.
+	bob := f.stageAs(t, "bob-jwt", "/tape/cold")
+	s := f.openEvents(t, bob, "bob-jwt", "")
+	s.wantSnapshot("0")
+}
+
+func TestEventsAreLimitedPerOrigin(t *testing.T) {
+	f := newAPIFixture(t)
+	f.engine.watchers.limits.total = 2
+	f.watch(t, f.stageAs(t, "alice-jwt", "/tape/cold"))
+	bob := f.stageAs(t, "bob-jwt", "/tape/cold")
+	f.watch(t, bob)
+	rec := f.eventsAfter(t, bob, "bob-jwt", "")
+	assertProblem(t, rec, http.StatusServiceUnavailable)
+	assert.NotEmpty(t, rec.Header().Get("Retry-After"))
+}
+
+func TestEndedWatchesFreeTheirPlaces(t *testing.T) {
+	f := newAPIFixture(t)
+	f.engine.watchers.limits = watchLimits{perRequest: 1, perUser: 1, total: 1}
+	id := f.stageAs(t, "alice-jwt", "/tape/cold")
+	req, err := f.engine.Lookup(id)
+	require.NoError(t, err)
+	for range 3 {
+		_, stop, err := f.engine.Watch(id, req.UserID)
+		require.NoError(t, err)
+		stop()
+	}
+	assert.Empty(t, f.engine.watchers.byReq)
+	assert.Empty(t, f.engine.watchers.byUser)
+	assert.Zero(t, f.engine.watchers.total)
 }
 
 func TestEventsAccess(t *testing.T) {
@@ -281,8 +357,10 @@ func TestEventsAccess(t *testing.T) {
 func TestWatcherWokenByAChangeReadsWhatFollowsIt(t *testing.T) {
 	f := newAPIFixture(t)
 	resp := f.stage(t, "/tape/cold")
-	changed, stop, ok := f.engine.Watch(resp.RequestID)
-	require.True(t, ok)
+	req, err := f.engine.Lookup(resp.RequestID)
+	require.NoError(t, err)
+	changed, stop, err := f.engine.Watch(resp.RequestID, req.UserID)
+	require.NoError(t, err)
 	defer stop()
 
 	// Another watcher's read, begun before the change.

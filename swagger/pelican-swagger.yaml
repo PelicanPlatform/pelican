@@ -10665,8 +10665,18 @@ paths:
             This is what stops an EventSource from reconnecting.
         "429":
           description: >-
-            The request has as many event streams and waiting reads as it may; poll its
+            The request, or its owner's requests together, have as many event streams and
+            waiting reads as they may, however these were authorized; poll the request's
             status instead.
+          headers:
+            Retry-After:
+              type: integer
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "503":
+          description: >-
+            The origin has as many event streams and waiting reads as it may; poll the
+            request's status instead.
           headers:
             Retry-After:
               type: integer

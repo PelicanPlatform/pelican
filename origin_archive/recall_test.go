@@ -364,17 +364,28 @@ func TestRecallStartIsBounded(t *testing.T) {
 }
 
 func TestTooManyWaitingReadsAreAnsweredAtOnce(t *testing.T) {
-	f := newAPIFixture(t)
-	r := f.startRecall(t, "alice-jwt", "/tape/cold", archive.RecallOptions{Wait: time.Hour})
-	for range maxWatchersPerRequest {
-		_, stop, ok := f.engine.Watch(r.id)
-		require.True(t, ok)
-		defer stop()
-	}
-	_, _, ok := f.engine.Watch(r.id)
-	assert.False(t, ok)
-	requireProblem(t, r.Await(context.Background(), func(archive.RecallStatus) { t.Error("this read does not wait") }),
-		http.StatusConflict, archive.ProblemNearline)
+	// A read that waited after all would fail with its context's error.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	t.Run("on one request", func(t *testing.T) {
+		f := newAPIFixture(t)
+		r := f.startRecall(t, "alice-jwt", "/tape/cold", archive.RecallOptions{Wait: time.Hour})
+		for range maxWatchersPerRequest {
+			f.watch(t, r.id)
+		}
+		requireProblem(t, r.Await(ctx, func(archive.RecallStatus) { t.Error("this read does not wait") }),
+			http.StatusConflict, archive.ProblemNearline)
+	})
+	t.Run("for one user", func(t *testing.T) {
+		f := newAPIFixture(t)
+		f.engine.watchers.limits.perUser = 1
+		f.watch(t, f.stageAs(t, "alice-jwt", "/tape/other"))
+		r := f.startRecall(t, "alice-jwt", "/tape/cold", archive.RecallOptions{Wait: time.Hour})
+		requireProblem(t, r.Await(ctx, func(archive.RecallStatus) { t.Error("this read does not wait") }),
+			http.StatusConflict, archive.ProblemNearline)
+		_, ok := r.Status()
+		assert.True(t, ok, "the read is told how to follow the request")
+	})
 }
 
 func TestStopEndsRecallStarts(t *testing.T) {

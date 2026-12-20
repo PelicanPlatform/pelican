@@ -141,11 +141,11 @@ type Problem struct {
 const ProblemContentType = "application/problem+json"
 
 // WriteProblem answers a request with a problem document.  An answer of 429
-// also asks the client to wait a minute before it tries again.
+// or 503 also asks the client to wait a minute before it tries again.
 func WriteProblem(w http.ResponseWriter, p Problem) {
 	body, _ := json.Marshal(p)
 	w.Header().Set("Content-Type", ProblemContentType)
-	if p.Status == http.StatusTooManyRequests {
+	if p.Status == http.StatusTooManyRequests || p.Status == http.StatusServiceUnavailable {
 		w.Header().Set("Retry-After", "60")
 	}
 	w.WriteHeader(p.Status)

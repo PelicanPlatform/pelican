@@ -42,11 +42,9 @@ func (s *Service) stageEvents(c *gin.Context) {
 		return
 	}
 	// Watch before reading, so that no change falls between the two.
-	changed, stop, ok := s.engine.Watch(req.ID)
-	if !ok {
-		c.Header("Retry-After", "60")
-		problem(c, http.StatusTooManyRequests, "Too many watchers",
-			"This request has as many event streams and waiting reads as it may; poll its status instead.")
+	changed, stop, err := s.engine.Watch(req.ID, req.UserID)
+	if err != nil {
+		fail(c, err)
 		return
 	}
 	defer stop()

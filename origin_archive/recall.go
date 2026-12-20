@@ -82,9 +82,10 @@ type ReadRecall struct {
 	svc    *Service
 	reader *Reader
 	key    readKey
-	// id is the stage request, once Recall has found or made one.
-	id   string
-	wait time.Duration
+	// id is the stage request, once Recall has found or made one, and
+	// userID the reader's user, who owns it.
+	id, userID string
+	wait       time.Duration
 	// state is the object's last known state in the request.
 	state archive.FileState
 }
@@ -111,7 +112,8 @@ func (s *Service) BeginRead(reader *Reader) *ReadRecall {
 
 // startedRecall is what reads that start a recall together share.
 type startedRecall struct {
-	sub *Submitted
+	userID string
+	sub    *Submitted
 	// claimed is set by the first read to take the capability.
 	claimed atomic.Bool
 }
@@ -166,7 +168,7 @@ func (r *ReadRecall) Recall(ctx context.Context, opts archive.RecallOptions, kee
 		if err != nil {
 			return nil, err
 		}
-		return &startedRecall{sub: sub}, nil
+		return &startedRecall{userID: userID, sub: sub}, nil
 	})
 	slow := time.NewTimer(max(r.wait, s.readers.limits.minWait))
 	defer slow.Stop()
@@ -196,7 +198,7 @@ func (r *ReadRecall) Recall(ctx context.Context, opts archive.RecallOptions, kee
 		return res.Err
 	}
 	st := res.Val.(*startedRecall)
-	r.id = st.sub.ID
+	r.id, r.userID = st.sub.ID, st.userID
 	if st.claimed.CompareAndSwap(false, true) {
 		r.Capability = st.sub.ManageCapability
 	}
@@ -238,12 +240,12 @@ func (e *Engine) recallForRead(ctx context.Context, userID, fedPath string, life
 // It returns nil once the object is online, the context's error if that ends
 // first, and otherwise a *RequestError to answer the read with.
 func (r *ReadRecall) Await(ctx context.Context, report func(archive.RecallStatus)) error {
-	changed, stop, ok := r.svc.engine.Watch(r.id)
-	if ok {
+	changed, stop, err := r.svc.engine.Watch(r.id, r.userID)
+	if err == nil {
 		defer stop()
 	} else {
-		// Enough reads are waiting already; this one is told how things
-		// stand and may follow the request.
+		// Enough are waiting already; this read is told how things
+		// stand, and may follow the request.
 		r.wait = 0
 	}
 	deadline := time.NewTimer(max(r.wait, 0))

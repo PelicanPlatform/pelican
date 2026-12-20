@@ -281,6 +281,7 @@ func NewEngine(db *gorm.DB, exports []*Export, cfg Config) *Engine {
 		retry:    map[string]*backoff{},
 
 		infoSlots: make(chan struct{}, 2*statConcurrency),
+		watchers:  watchers{limits: defaultWatchLimits},
 	}
 }
 
