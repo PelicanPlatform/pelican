@@ -104,7 +104,8 @@ type versionRangeReader interface {
 	// does not, the WebDAV handler derives a tag from the size and
 	// modification time.  A copy shows clients what the backend would, so
 	// that a client's conditional requests mean the same with or without
-	// the cache.
+	// the cache.  The answer must agree with what clientEntityTag, which a
+	// write's preconditions are checked with, finds in the backend's Stat.
 	ShowsEntityTag() bool
 }
 

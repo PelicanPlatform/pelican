@@ -21,18 +21,25 @@ package origin_serve
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/webdav"
+
+	"github.com/pelicanplatform/pelican/server_utils"
 )
 
 // The objects every backend below holds.  One name has no extension, so its
@@ -198,5 +205,143 @@ func TestStorageCacheLooksLikeEachBackend(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// writablePlainStore is an object store that speaks only GET, HEAD and PUT,
+// giving each version an entity tag of its own.
+type writablePlainStore struct {
+	mu       sync.Mutex
+	objects  map[string][]byte
+	versions map[string]int
+	modTime  time.Time
+}
+
+func (s *writablePlainStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch r.Method {
+	case http.MethodOptions:
+		w.Header().Set("Allow", "OPTIONS, GET, HEAD, PUT")
+	case http.MethodPut:
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		s.objects[r.URL.Path] = data
+		s.versions[r.URL.Path]++
+		w.WriteHeader(http.StatusCreated)
+	case http.MethodGet, http.MethodHead:
+		data, ok := s.objects[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("ETag", fmt.Sprintf(`"plain-%d"`, s.versions[r.URL.Path]))
+		http.ServeContent(w, r, path.Base(r.URL.Path), s.modTime, bytes.NewReader(data))
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+// A write's If-Match and If-None-Match are checked against the entity tag a
+// client is given for the object, on every backend and with or without the
+// cache: a client that read an object can make a write conditional on it.
+func TestPutPreconditionsUseTheTagClientsSee(t *testing.T) {
+	type origin struct {
+		backend       server_utils.OriginBackend
+		storagePrefix string // for POSIXv2, whose GET reads the host filesystem
+	}
+	backends := map[string]func(t *testing.T) origin{
+		"https-plain": func(t *testing.T) origin {
+			store := &writablePlainStore{objects: map[string][]byte{}, versions: map[string]int{}, modTime: time.Now().Add(-time.Hour).Truncate(time.Second)}
+			srv := httptest.NewServer(store)
+			t.Cleanup(srv.Close)
+			b := newHTTPSBackend(HTTPSBackendOptions{ServiceURL: srv.URL, TokenMode: HTTPSTokenNone})
+			require.NoError(t, b.CheckAvailability())
+			require.Equal(t, BackendModeHTTP, b.BackendMode())
+			return origin{backend: b}
+		},
+		"https-webdav": func(t *testing.T) origin {
+			srv := httptest.NewServer(&webdav.Handler{FileSystem: ownTagFS{webdav.NewMemFS()}, LockSystem: webdav.NewMemLS()})
+			t.Cleanup(srv.Close)
+			b := newHTTPSBackend(HTTPSBackendOptions{ServiceURL: srv.URL, TokenMode: HTTPSTokenNone})
+			require.NoError(t, b.CheckAvailability())
+			require.Equal(t, BackendModeWebDAV, b.BackendMode())
+			return origin{backend: b}
+		},
+		"blob": func(t *testing.T) origin {
+			fs, _ := newMemBlobFS(t)
+			return origin{backend: &stubBackend{fs: fs}}
+		},
+		"posixv2": func(t *testing.T) origin {
+			// The origin roots its storage with server_utils.OsRootFs, which
+			// holds the directory open for the life of the process: on
+			// Windows the test's directory could then not be removed.  The
+			// entity tag comes from the layers above it.
+			dir := t.TempDir()
+			root := afero.NewBasePathFs(afero.NewOsFs(), dir)
+			return origin{backend: newLocalBackend(newAferoFileSystem(newAutoCreateDirFs(root), "", nil), dir), storagePrefix: dir}
+		},
+	}
+	for name, newOrigin := range backends {
+		for _, cached := range []bool{false, true} {
+			if cached && name == "posixv2" {
+				continue // a POSIXv2 origin's storage is local; it is not cached
+			}
+			t.Run(fmt.Sprintf("%s/cached=%t", name, cached), func(t *testing.T) {
+				o := newOrigin(t)
+				backend := o.backend
+				if cached {
+					_, layer := newTestCacheLayer(t, backend.FileSystem(), time.Hour)
+					backend = newCachedBackend(o.backend, layer)
+				}
+				handler := &webdav.Handler{FileSystem: backend.FileSystem(), LockSystem: webdav.NewMemLS()}
+				const object = "/obj.txt"
+				serve := func(method string, header map[string]string, body string) *httptest.ResponseRecorder {
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(method, object, strings.NewReader(body))
+					for k, v := range header {
+						c.Request.Header.Set(k, v)
+					}
+					req := withReadHint(c.Request.WithContext(t.Context()))
+					c.Request = req
+					if method == http.MethodGet {
+						handleGetWithETag(c, handler, req, object, backend, o.storagePrefix)
+						return rec
+					}
+					cond, ok := checkPutPreconditions(c, backend, object)
+					if ok {
+						if cond.isSet() {
+							req = req.WithContext(contextWithWriteCondition(req.Context(), cond))
+						}
+						handlePutWithETag(c, handler, req, object, backend, o.storagePrefix, cond.isSet())
+					}
+					return rec
+				}
+				read := func() string {
+					rec := serve(http.MethodGet, nil, "")
+					require.Equal(t, http.StatusOK, rec.Code)
+					require.NotEmpty(t, rec.Header().Get("ETag"))
+					return rec.Header().Get("ETag")
+				}
+				written := func(rec *httptest.ResponseRecorder) bool {
+					return rec.Code == http.StatusCreated || rec.Code == http.StatusNoContent
+				}
+
+				require.True(t, written(serve(http.MethodPut, nil, "version one")))
+				tag := read()
+				assert.Equal(t, http.StatusPreconditionFailed, serve(http.MethodPut, map[string]string{"If-None-Match": tag}, "x").Code,
+					"If-None-Match with the tag just read fails")
+				assert.Equal(t, http.StatusPreconditionFailed, serve(http.MethodPut, map[string]string{"If-Match": `"stale"`}, "x").Code,
+					"If-Match with another tag fails")
+				rec := serve(http.MethodPut, map[string]string{"If-Match": tag}, "version two")
+				assert.True(t, written(rec), "If-Match with the tag just read succeeds: %d %s", rec.Code, rec.Body.String())
+				rec = serve(http.MethodPut, map[string]string{"If-None-Match": `"stale"`}, "version three")
+				assert.True(t, written(rec), "If-None-Match with another tag succeeds: %d %s", rec.Code, rec.Body.String())
+			})
+		}
 	}
 }

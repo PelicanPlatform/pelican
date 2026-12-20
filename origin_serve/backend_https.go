@@ -429,10 +429,7 @@ func (fs *httpsFileSystem) OpenFile(ctx context.Context, name string, flag int, 
 		// Regular file — we already have size & mod-time from the Stat above,
 		// so skip the HEAD request and return a lazy-read file directly.
 		if err == nil {
-			var etag string
-			if gf, ok := info.(interface{ ETag() string }); ok {
-				etag = gf.ETag()
-			}
+			etag := davETag(info)
 			return &httpsReadFile{
 				name:          name,
 				fs:            fs,
@@ -512,7 +509,12 @@ func (fs *httpsFileSystem) Stat(ctx context.Context, name string) (os.FileInfo, 
 			}
 			return nil, err
 		}
-		return info, nil
+		if info.IsDir() {
+			return info, nil
+		}
+		// Carry the server's entity tag as the files OpenFile opens do, so
+		// that a stat says what a client is given (see clientEntityTag).
+		return davFileInfo{FileInfo: info, etag: davETag(info)}, nil
 	}
 
 	// HTTP-only: use HEAD.
@@ -695,6 +697,30 @@ func (fi *httpsFileInfo) ETag(_ context.Context) (string, error) {
 	}
 	// Return ErrNotImplemented so the webdav handler falls back to its
 	// default ETag computation (modtime + size).
+	return "", webdav.ErrNotImplemented
+}
+
+// davETag returns the entity tag a WebDAV server reported for a file, if
+// any; gowebdav's FileInfo carries it.
+func davETag(info os.FileInfo) string {
+	if gf, ok := info.(interface{ ETag() string }); ok {
+		return gf.ETag()
+	}
+	return ""
+}
+
+// davFileInfo is a file's information, as a WebDAV server reported it, with
+// its entity tag shown to clients as httpsFileInfo shows it.
+type davFileInfo struct {
+	os.FileInfo
+	etag string
+}
+
+// ETag implements webdav.ETager; see httpsFileInfo.ETag.
+func (fi davFileInfo) ETag(_ context.Context) (string, error) {
+	if fi.etag != "" {
+		return fi.etag, nil
+	}
 	return "", webdav.ErrNotImplemented
 }
 

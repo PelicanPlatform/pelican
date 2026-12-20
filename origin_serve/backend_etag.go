@@ -35,9 +35,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"time"
+
+	"golang.org/x/net/webdav"
 
 	"github.com/pelicanplatform/pelican/utils"
 )
@@ -73,6 +76,23 @@ func BackendETag(info os.FileInfo) string {
 		}
 	}
 	return ""
+}
+
+// clientEntityTag returns the entity tag the WebDAV handler gives clients
+// for an object with this information -- on a GET, a HEAD or a PROPFIND --
+// so that what a precondition is checked against is what a client was given.
+// It is the handler's rule (findETag in golang.org/x/net/webdav): the
+// FileInfo's own tag if it has one (webdav.ETager, as POSIXv2, pstore and the
+// HTTPS backend's files do), else one derived from the modification time and
+// size.  A backend's Stat must describe an object as its opened files do.
+func clientEntityTag(ctx context.Context, info os.FileInfo) (string, error) {
+	if tagger, ok := info.(webdav.ETager); ok {
+		tag, err := tagger.ETag(ctx)
+		if !errors.Is(err, webdav.ErrNotImplemented) {
+			return tag, err
+		}
+	}
+	return fmt.Sprintf(`"%x%x"`, info.ModTime().UnixNano(), info.Size()), nil
 }
 
 // etagFileInfo wraps an os.FileInfo with the POSIXv2 backend's ETag, so that

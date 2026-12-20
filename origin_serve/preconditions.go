@@ -49,7 +49,6 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"golang.org/x/net/webdav"
 
 	"github.com/pelicanplatform/pelican/server_utils"
 )
@@ -122,12 +121,8 @@ func checkPutPreconditions(c *gin.Context, backend server_utils.OriginBackend, r
 	return cond, true
 }
 
-// currentEntityTag returns the target's current ETag and whether it exists.
-//
-// It prefers the backend's own tag (webdav.ETager, which pstore implements to
-// expose an object's generation) and falls back to the same size-and-mtime
-// formula the WebDAV handler would use, so the value a client compares against
-// is the one it was given.
+// currentEntityTag returns the target's current ETag, as a client is given
+// it (see clientEntityTag), and whether it exists.
 //
 // It asks the storage itself, beneath any storage cache: a cached copy may be
 // older than the object a write would replace.
@@ -140,14 +135,11 @@ func currentEntityTag(ctx context.Context, backend server_utils.OriginBackend, r
 		return "", false, err
 	}
 
-	if tagger, ok := info.(webdav.ETager); ok {
-		tag, tagErr := tagger.ETag(ctx)
-		if tagErr == nil && tag != "" {
-			return tag, true, nil
-		}
-		// ErrNotImplemented means "use the default", which is not a failure.
+	tag, err := clientEntityTag(ctx, info)
+	if err != nil {
+		return "", false, err
 	}
-	return computeETag(info), true, nil
+	return tag, true, nil
 }
 
 // splitETagList splits a comma-separated entity-tag list, dropping empties.
