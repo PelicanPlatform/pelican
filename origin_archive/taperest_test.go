@@ -222,6 +222,45 @@ func TestTapeRESTBackendLocalityIsRemembered(t *testing.T) {
 	assert.Equal(t, 3, f.count("POST archiveinfo"))
 }
 
+// A read trusts a remembered "online" only while the origin's own upstream
+// pin holds the object; the upstream may have evicted it since.
+func TestTapeRESTBackendLocalityForRead(t *testing.T) {
+	f := newTapeFixture(t, nil)
+	ctx := context.Background()
+	f.put("/warm", 10, archive.LocalityOnlineNearline)
+	f.put("/cold", 10, archive.LocalityNearline)
+
+	for _, p := range []string{"/warm", "/cold"} {
+		_, err := f.backend.Locality(ctx, p)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 2, f.count("POST archiveinfo"))
+
+	loc, err := f.backend.LocalityForRead(ctx, "/cold")
+	require.NoError(t, err)
+	assert.Equal(t, archive.LocalityNearline, loc)
+	assert.Equal(t, 2, f.count("POST archiveinfo"), "a remembered nearline is safe to trust")
+
+	require.True(t, f.fake.Evict(upstreamPrefix+"/warm"))
+	loc, err = f.backend.LocalityForRead(ctx, "/warm")
+	require.NoError(t, err)
+	assert.Equal(t, archive.LocalityNearline, loc, "a remembered online is checked")
+	assert.Equal(t, 3, f.count("POST archiveinfo"))
+
+	// Once the origin holds a pin, the object is online without asking.
+	ref, _, err := f.backend.SubmitRecalls(ctx, []RecallSpec{{Path: "/cold", PinLifetimeSeconds: 600}})
+	require.NoError(t, err)
+	f.fake.Finish(upstreamPrefix + "/cold")
+	statuses, err := f.backend.RecallStatus(ctx, ref, []string{"/cold"})
+	require.NoError(t, err)
+	require.Equal(t, RecallOnline, statuses[0].Progress)
+	before := f.count("POST archiveinfo")
+	loc, err = f.backend.LocalityForRead(ctx, "/cold")
+	require.NoError(t, err)
+	assert.True(t, loc.Online)
+	assert.Equal(t, before, f.count("POST archiveinfo"))
+}
+
 func TestTapeRESTBackendRecalls(t *testing.T) {
 	f := newTapeFixture(t, func(_ *taperesttest.Server, o *TapeRESTBackendOptions) {
 		o.MaxFilesPerRequest = 2
