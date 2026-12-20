@@ -1,0 +1,46 @@
+---
+title: pelican server storage plugin script archive
+---
+
+## pelican-server storage-plugin script-archive
+
+Serve an archive driven by site scripts
+
+### Synopsis
+
+Serve an archive driven by site scripts.
+
+The plugin keeps recently written and recalled objects in an online
+directory and runs the site's Archive, Recall and Remove scripts to move
+them to and from the archive.  Its configuration file, given with --config,
+is its own YAML file, not a Pelican configuration file.
+
+Run by an origin (Origin.StoragePluginCommand), it serves the socket the
+origin passes it.  Run by something else, give it --socket and point the
+origin's Origin.StoragePluginSocket at the same path.
+
+```
+pelican-server storage-plugin script-archive --config <file> [flags]
+```
+
+### Options
+
+```
+      --config string   the plugin's YAML configuration file (required)
+  -h, --help            help for script-archive
+      --socket string   Unix socket to listen on; default: the socket the origin passes
+```
+
+### Options inherited from parent commands
+
+```
+  -d, --debug               Enable debug log messages
+  -f, --federation string   Pelican federation to utilize
+      --json                output results in JSON format
+  -L, --log string          Specified log output file
+      --version             Print the version and exit
+```
+
+### SEE ALSO
+
+* [pelican-server storage-plugin](/commands-reference/pelican-server/storage-plugin/)	 - Run a storage plugin built into Pelican

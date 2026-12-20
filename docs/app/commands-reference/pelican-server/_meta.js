@@ -12,6 +12,7 @@ export default {
     "origin": "pelican-server origin",
     "registry": "pelican-server registry",
     "server": "pelican-server server",
+    "storage-plugin": "pelican-server storage-plugin",
     "token": "pelican-server token",
     "transfer": "pelican-server transfer",
 }
