@@ -146,6 +146,9 @@ type TapeRESTBackend struct {
 
 // upstreamRequest is what the backend knows of a stage request it made.
 type upstreamRequest struct {
+	// paths are the request's paths, in the order the backend sent them;
+	// empty for a request made before a restart.
+	paths []string
 	// lifetime is the diskLifetime asked for each path.
 	lifetime map[string]time.Duration
 	// waitingSeen is when each path was last known not to be online, which
@@ -493,8 +496,9 @@ func (b *TapeRESTBackend) stage(ctx context.Context, c *archive.TapeRESTClient, 
 		return nil, nil, err
 	}
 	r := &upstreamRequest{lifetime: lifetimes, waitingSeen: make(map[string]time.Time, len(lifetimes))}
-	for up := range lifetimes {
-		r.waitingSeen[up] = submitted
+	for _, f := range req.Files {
+		r.paths = append(r.paths, f.Path)
+		r.waitingSeen[f.Path] = submitted
 	}
 	b.mu.Lock()
 	b.requests[resp.RequestID] = r
@@ -546,9 +550,9 @@ func (b *TapeRESTBackend) follow(c *archive.TapeRESTClient, id string) {
 }
 
 // observe records what the upstream says of one of its requests, and tells
-// the service if it came by an event stream.  It reports whether the request
-// has files still to finish.
-func (b *TapeRESTBackend) observe(id string, st *archive.StageStatus, live bool) bool {
+// the service if it came by an event stream.  It returns the status with the
+// paths the backend sent, and whether the request has files still to finish.
+func (b *TapeRESTBackend) observe(id string, st *archive.StageStatus, live bool) (*archive.StageStatus, bool) {
 	now := b.now()
 	b.mu.Lock()
 	r := b.requests[id]
@@ -556,6 +560,7 @@ func (b *TapeRESTBackend) observe(id string, st *archive.StageStatus, live bool)
 		r = &upstreamRequest{lifetime: map[string]time.Duration{}, waitingSeen: map[string]time.Time{}}
 		b.requests[id] = r
 	}
+	st = ownPaths(r, st)
 	done := true
 	for _, f := range st.Files {
 		if f.State != archive.StateCompleted {
@@ -571,16 +576,35 @@ func (b *TapeRESTBackend) observe(id string, st *archive.StageStatus, live bool)
 	r.done = done
 	var notify func()
 	if live {
-		copied := *st
-		copied.Files = append([]archive.StageFileStatus(nil), st.Files...)
-		r.status = &copied
+		r.status = st
 		notify = b.notify
 	}
 	b.mu.Unlock()
 	if notify != nil {
 		notify()
 	}
-	return !done
+	return st, !done
+}
+
+// ownPaths returns a copy of a status of r, with its files' paths written as
+// the backend sent them: an upstream may write them in a form of its own,
+// and list them in an order of its own.
+func ownPaths(r *upstreamRequest, st *archive.StageStatus) *archive.StageStatus {
+	copied := *st
+	copied.Files = append([]archive.StageFileStatus(nil), st.Files...)
+	if len(r.paths) == 0 {
+		return &copied
+	}
+	answered := make([]string, len(copied.Files))
+	for i, f := range copied.Files {
+		answered[i] = f.Path
+	}
+	for i, at := range archive.MatchPaths(r.paths, answered) {
+		if at >= 0 {
+			copied.Files[i].Path = r.paths[at]
+		}
+	}
+	return &copied
 }
 
 func statusOf(st *archive.StageStatus, up string) *archive.StageFileStatus {
@@ -622,11 +646,12 @@ func (b *TapeRESTBackend) RecallStatus(ctx context.Context, ref string, paths []
 				unsure = true
 				continue
 			}
-			if b.observe(id, fetched, false) && ep.Events && !b.opts.DisableEvents {
+			own, pending := b.observe(id, fetched, false)
+			if pending && ep.Events && !b.opts.DisableEvents {
 				// A request made before a restart, perhaps.
 				b.follow(c, id)
 			}
-			st = fetched
+			st = own
 		}
 		for _, f := range st.Files {
 			known[f.Path] = f
