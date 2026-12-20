@@ -1448,14 +1448,22 @@ func (e *Engine) endNamed(ctx context.Context, id string, paths []string, releas
 		for i := range files {
 			byPath[files[i].Path] = &files[i]
 		}
-		named := make([]*stageFile, len(paths))
-		for i, p := range paths {
+		// Each file is ended once, however often it is named: endFile
+		// relies on the state it read before the first change.
+		named := make([]*stageFile, 0, len(paths))
+		seen := make(map[string]bool, len(paths))
+		for _, p := range paths {
 			clean, err := CleanFederationPath(p)
 			if err != nil {
 				return nil, err
 			}
-			if named[i] = byPath[clean]; named[i] == nil {
+			f := byPath[clean]
+			if f == nil {
 				return nil, badRequest("path %q is not part of request %s", p, id)
+			}
+			if !seen[clean] {
+				seen[clean] = true
+				named = append(named, f)
 			}
 		}
 		return named, nil

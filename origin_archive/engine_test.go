@@ -1229,6 +1229,34 @@ func TestReleaseOfARestoredCopyKeepsCounting(t *testing.T) {
 	assert.Equal(t, archive.StateCompleted, f.states(t, warm.ID)["/tape/warm"])
 }
 
+func TestReleaseNamingAPathTwiceRefundsNothing(t *testing.T) {
+	f := newEngineFixture(t, nil)
+	f.restoring()
+	f.backend.put("/x", 10, archive.LocalityOnline)
+	alice := f.user(t, "alice")
+	s := f.submit(t, alice, "/tape/x")
+	// The object leaves online storage before the file is admitted, so it
+	// is recalled for a file that was submitted as needing no recall.
+	f.backend.put("/x", 10, archive.LocalityNearline)
+	f.step(t)
+
+	f.backend.set(func() {
+		f.backend.duringSubmit = func() {
+			require.NoError(t, f.engine.Release(context.Background(), s.ID, []string{"/tape/x", "/tape//x"}))
+		}
+	})
+	f.clock.advance(f.cfg.BatchWindow)
+	f.step(t)
+	require.Len(t, f.backend.submitted(), 1)
+	assert.Equal(t, archive.StateCancelled, f.states(t, s.ID)["/tape/x"])
+
+	var file stageFile
+	require.NoError(t, f.db.Where("request_id = ?", s.ID).Take(&file).Error)
+	require.NotNil(t, file.ChargedUntil)
+	assert.True(t, file.ChargedUntil.After(f.clock.Now().Add(time.Hour)),
+		"a recall that may have begun goes on counting, however often the file is named")
+}
+
 func TestTooManyWaitingFiles(t *testing.T) {
 	f := newEngineFixture(t, func(s *Settings, _ *Config) {
 		s.MaxFilesPerRequest = 1
