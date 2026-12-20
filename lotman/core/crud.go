@@ -81,6 +81,7 @@ func (m *Manager) AddLot(spec LotSpec, caller string) error {
 			CreatedAt:          now,
 			UpdatedAt:          now,
 			Tier:               spec.Tier,
+			Renewable:          spec.Renewable,
 		}
 		if err := tx.Create(&lot).Error; err != nil {
 			return wrap(err, "creating lot row")

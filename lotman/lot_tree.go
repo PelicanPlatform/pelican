@@ -209,9 +209,10 @@ func buildLotTree(rootLot Lot, nsAds []server_structs.NamespaceAd, federationIss
 		// owns the same path during the overlap window.
 		node := &lotTreeNode{
 			lot: Lot{
-				LotName: uuid.NewString(),
-				Owner:   ns.issuer,
-				Parents: []string{parent.lot.LotName},
+				LotName:   uuid.NewString(),
+				Owner:     ns.issuer,
+				Renewable: true,
+				Parents:   []string{parent.lot.LotName},
 				Paths: []LotPath{{
 					Path:      ns.path,
 					Recursive: true,

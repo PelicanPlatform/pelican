@@ -63,6 +63,9 @@ type Manager struct {
 	opts Options
 	log  Logger
 	now  func() time.Time
+	// beforeCarryOver, when set, runs in CarryOverChildren between finding
+	// the children to move and moving each. Set only by tests.
+	beforeCarryOver func(child, from string)
 }
 
 // New constructs a Manager over the supplied GORM handle. It does not run

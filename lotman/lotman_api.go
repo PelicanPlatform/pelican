@@ -366,6 +366,7 @@ func createLot(ctx *gin.Context) {
 		abortWithErr(ctx, http.StatusInternalServerError, "failed to create lot", err)
 		return
 	}
+	carryOverChildLots(time.Now().Add(2 * renewalCheckInterval()))
 	// Re-fetch to capture lotman-derived fields like the assigned Owner,
 	// Parents, etc. before projecting onto the public Reservation shape.
 	created, err := GetLot(lot.LotName, false)
@@ -473,6 +474,7 @@ func patchLot(ctx *gin.Context) {
 		abortWithErr(ctx, http.StatusInternalServerError, "failed to update lot", err)
 		return
 	}
+	carryOverChildLots(time.Now().Add(2 * renewalCheckInterval()))
 	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
 		Status: server_structs.RespOK,
 		Msg:    "lot updated",

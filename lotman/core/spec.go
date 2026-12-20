@@ -61,6 +61,12 @@ type LotSpec struct {
 	// Tier is the storage the lot accounts for. Empty means TierLocal. Every
 	// parent must be in the same tier. There is no way to change it later.
 	Tier Tier
+	// Renewable marks the lot as a generation of a reservation that is
+	// renewed: one of the successive lots, made by the renewal scheduler,
+	// that carry a namespace's reservation from window to window. Only such
+	// lots continue one another (see lineage.go). There is no way to change
+	// it later.
+	Renewable bool
 	// Children are existing lots to hang below the new lot. Each must
 	// currently be a child of one of Parents; that edge moves to the new lot,
 	// inserting it between the two.

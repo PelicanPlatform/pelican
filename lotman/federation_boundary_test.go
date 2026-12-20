@@ -237,7 +237,8 @@ func TestLotsAPIUnderFederationPrefix(t *testing.T) {
 	})
 
 	// With the lifetime left to the defaults, the new lot is cut to fit the
-	// namespace lot it lands under, which was created earlier.
+	// namespace lot it lands under, which was created earlier and which
+	// nothing renews yet.
 	t.Run("default-lifetime-fits-parent", func(t *testing.T) {
 		ded := 1.0
 		rec := doRequest(t, eng, http.MethodPost, "/api/v1.0/lots", cookie, CreateLotRequest{
@@ -251,6 +252,74 @@ func TestLotsAPIUnderFederationPrefix(t *testing.T) {
 		assert.Equal(t, []string{"ns-lot"}, resv.Parents)
 		assert.Equal(t, expiration, resv.ExpirationTimeMs)
 		assert.Equal(t, deletion, resv.DeletionTimeMs)
+	})
+
+	// A namespace's lot is a generation the renewal scheduler made and
+	// renews. Under one, the defaults are not cut to the generation the lot
+	// lands under, and the new lot moves onto the next generation before
+	// that one expires.
+	t.Run("default-lifetime-reaches-renewals", func(t *testing.T) {
+		require.NoError(t, param.Lotman_DefaultLotExpirationLifetime.Set(24*time.Hour))
+		require.NoError(t, param.Lotman_DefaultLotDeletionLifetime.Set(48*time.Hour))
+		m := getManager()
+		nsLot, err := m.GetLot("ns-lot")
+		require.NoError(t, err)
+		hour := time.Hour.Milliseconds()
+		gen1Exp := time.Now().UnixMilli() + hour/2
+		for _, g := range []struct {
+			name    string
+			c, e, d int64
+		}{
+			{"cms-gen1", gen1Exp - 24*hour, gen1Exp, gen1Exp + 24*hour},
+			{"cms-gen2", gen1Exp, gen1Exp + 48*hour, gen1Exp + 72*hour},
+		} {
+			require.NoError(t, m.AddLot(core.LotSpec{
+				LotName: g.name, Owner: nsLot.Owner, Parents: nsLot.Parents, Renewable: true,
+				Paths: []core.PathSpec{{Path: qualifyLotPath("/cms"), Recursive: true}},
+				MPA: core.MPA{DedicatedBytes: 2e9, OpportunisticBytes: -1, MaxNumObjects: -1,
+					CreationTime: g.c, ExpirationTime: g.e, DeletionTime: g.d},
+			}, ""))
+		}
+
+		ded := 1.0
+		rec := doRequest(t, eng, http.MethodPost, "/api/v1.0/lots", cookie, CreateLotRequest{
+			LotName:               "cms-defaults",
+			Paths:                 []LotPathInput{{Path: "/cms/renewed", Recursive: true}},
+			ManagementPolicyAttrs: &MPAInput{DedicatedGB: &ded},
+		})
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+		var resv Reservation
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resv))
+		assert.Equal(t, resv.CreationTimeMs+param.Lotman_DefaultLotExpirationLifetime.GetDuration().Milliseconds(), resv.ExpirationTimeMs)
+		assert.Equal(t, resv.CreationTimeMs+param.Lotman_DefaultLotDeletionLifetime.GetDuration().Milliseconds(), resv.DeletionTimeMs)
+		// cms-gen1 expires within the hour, before the next renewal tick, so
+		// creating the lot already moved it.
+		assert.Equal(t, []string{"cms-gen2"}, resv.Parents)
+	})
+
+	// A lot that is not one the renewal scheduler made does not renew the
+	// namespace lot, however much it looks like the next one.
+	t.Run("lookalike-is-not-a-renewal", func(t *testing.T) {
+		m := getManager()
+		nsLot, err := m.GetLot("ns-lot")
+		require.NoError(t, err)
+		require.NoError(t, m.AddLot(core.LotSpec{
+			LotName: "-lookalike", Owner: nsLot.Owner, Parents: nsLot.Parents,
+			Paths: []core.PathSpec{{Path: qualifyLotPath("/atlas"), Recursive: true}},
+			MPA: core.MPA{DedicatedBytes: nsLot.DedicatedBytes, OpportunisticBytes: -1, MaxNumObjects: -1, CreationTime: expiration,
+				ExpirationTime: expiration + 48*time.Hour.Milliseconds(), DeletionTime: expiration + 72*time.Hour.Milliseconds()},
+		}, ""))
+		ded := 1.0
+		rec := doRequest(t, eng, http.MethodPost, "/api/v1.0/lots", cookie, CreateLotRequest{
+			LotName:               "atlas-defaults",
+			Paths:                 []LotPathInput{{Path: "/atlas/lookalike", Recursive: true}},
+			ManagementPolicyAttrs: &MPAInput{DedicatedGB: &ded},
+		})
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+		var resv Reservation
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resv))
+		assert.Equal(t, expiration, resv.ExpirationTimeMs, "the default must be cut to ns-lot")
+		assert.Equal(t, []string{"ns-lot"}, resv.Parents)
 	})
 }
 
@@ -272,4 +341,58 @@ func TestNamespaceOwnerMayCreateAndReadUnderItsLot(t *testing.T) {
 	modifiers, err := GetAuthorizedCallers("ns-lot")
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"https://fed"}, *modifiers)
+}
+
+// A namespace's issuer may create lots under its namespace lot, but a lot it
+// creates is never taken for the namespace lot's next generation: one with
+// the namespace's own path, starting when the current generation ends and
+// lasting for years, is refused, and the namespace still passes to the
+// generation the renewal scheduler made.
+func TestNamespaceIssuerLotDoesNotRenewTheNamespace(t *testing.T) {
+	withFederationPrefix(t, "/fed.example:8443")
+	m, err := core.New(newAdapterTestDB(t), core.Options{StrictHierarchy: true, Logger: coreLogger{}})
+	require.NoError(t, err)
+	require.NoError(t, m.Migrate())
+	setManager(m)
+	t.Cleanup(func() { setManager(nil) })
+
+	require.NoError(t, m.AddLot(core.LotSpec{LotName: "root", Owner: "https://fed", Parents: []string{"root"},
+		Paths: []core.PathSpec{{Path: "/"}}, MPA: core.MPA{DedicatedBytes: int64(1e12), OpportunisticBytes: -1, MaxNumObjects: -1}}, ""))
+	hour := time.Hour.Milliseconds()
+	g1Exp := time.Now().UnixMilli() + hour/2
+	nsPath := qualifyLotPath("/atlas")
+	for _, g := range []struct {
+		name    string
+		c, e, d int64
+	}{
+		{"a1b2c3d4-ns-g1", g1Exp - hour, g1Exp, g1Exp + 24*hour},
+		{"b1b2c3d4-ns-g2", g1Exp, g1Exp + 24*hour, g1Exp + 48*hour},
+	} {
+		require.NoError(t, m.AddLot(core.LotSpec{LotName: g.name, Owner: "https://ns-issuer", Parents: []string{"root"},
+			Renewable: true, Paths: []core.PathSpec{{Path: nsPath, Recursive: true}},
+			MPA: core.MPA{DedicatedBytes: 1000, OpportunisticBytes: -1, MaxNumObjects: -1,
+				CreationTime: g.c, ExpirationTime: g.e, DeletionTime: g.d}}, ""))
+	}
+
+	parents, err := resolveParentsForPath("/atlas", core.TierLocal)
+	require.NoError(t, err)
+	creators, err := creatorsOfChildren(parents)
+	require.NoError(t, err)
+	require.Contains(t, creators, "https://ns-issuer", "the namespace's issuer may create lots under its namespace lot")
+
+	tenYears := 10 * 365 * 24 * hour
+	tiny, unbounded := 0.0000001, -1.0
+	for _, name := range []string{"-forged", "zz-forged"} {
+		lot := Lot{LotName: name, Owner: "https://ns-issuer", Parents: parents,
+			Paths: []LotPath{{Path: nsPath, Recursive: true}},
+			MPA: &MPA{DedicatedGB: &tiny, OpportunisticGB: &unbounded, MaxNumObjects: &Int64FromFloat{Value: -1},
+				CreationTime: &Int64FromFloat{Value: g1Exp}, ExpirationTime: &Int64FromFloat{Value: g1Exp + tenYears},
+				DeletionTime: &Int64FromFloat{Value: g1Exp + tenYears}}}
+		assert.Error(t, CreateLot(&lot, "https://ns-issuer"), "%s must not be accepted as the namespace's renewal", name)
+	}
+
+	carryOverChildLots(time.Now().Add(2 * time.Hour))
+	lots, err := GetLotsFromDir(qualifyLotPath("/atlas/obj"), false, g1Exp+hour)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"b1b2c3d4-ns-g2"}, lots, "the namespace must pass to the generation renewal made")
 }

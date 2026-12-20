@@ -229,7 +229,8 @@ func LotToSpec(l *Lot) core.LotSpec {
 		MPA:                MpaToCore(l.MPA),
 		ParentAttributions: ParentAttrToCore(l.ParentAttributions),
 		// Passed through as given; the core refuses a name it does not know.
-		Tier: core.Tier(l.Tier),
+		Tier:      core.Tier(l.Tier),
+		Renewable: l.Renewable,
 	}
 }
 
@@ -272,6 +273,8 @@ func LotViewToAdapter(v *core.LotView) *Lot {
 		MPA:     CoreMPAToAdapter(v.Lot),
 		Usage:   UsageRowToLotUsage(v.Usage, v.Lot),
 		Tier:    TierToAdapter(v.Tier),
+		// Not serialized; kept so a lot read back says what it is.
+		Renewable: v.Renewable,
 	}
 }
 

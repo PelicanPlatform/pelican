@@ -98,6 +98,7 @@ func TestRenewalEndToEnd(t *testing.T) {
 	for _, name := range mintedFooBar {
 		lot, err := GetLot(name, false)
 		require.NoError(t, err)
+		assert.True(t, lot.Renewable, "/foo/bar lot %s was made by renewal and must say so", name)
 		require.NotEmpty(t, lot.Parents, "/foo/bar lot %s must have a parent", name)
 		// Parent must be one of the /foo lots (not root/default).
 		parent := lot.Parents[0]

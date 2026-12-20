@@ -152,6 +152,10 @@ type (
 		// empty) or "tiered". Output leaves it out for a local lot, so lots
 		// read through the C ABI look exactly as they did before tiers.
 		Tier string `json:"tier,omitempty" mapstructure:"Tier"`
+		// Renewable marks a lot the renewal scheduler makes for a namespace;
+		// see core.LotSpec.Renewable. Only Pelican's own scheduler sets it, so
+		// it is neither read from JSON (the C ABI) nor from configuration.
+		Renewable bool `json:"-" mapstructure:"-"`
 		// Again, these are derived
 		RestrictiveMPA *RestrictiveMPA `json:"restrictive_management_policy_attrs,omitempty"`
 		Usage          *LotUsage       `json:"usage,omitempty"`

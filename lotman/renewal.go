@@ -156,6 +156,7 @@ package lotman
 import (
 	"context"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -164,6 +165,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/pelicanplatform/pelican/lotman/core"
+	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 )
@@ -450,9 +452,10 @@ func renewExpiringLots(cfg renewalConfig, fedAds []server_structs.NamespaceAd, e
 			// overwrite these defaults before apply.
 			unboundedOpp := float64(-1)
 			newLot := Lot{
-				LotName: uuid.NewString(),
-				Owner:   issuer,
-				Tier:    tierField(cfg.Tier),
+				LotName:   uuid.NewString(),
+				Owner:     issuer,
+				Renewable: true,
+				Tier:      tierField(cfg.Tier),
 				// Parent UUID is filled in by the apply step.
 				Paths: []LotPath{{Path: p, Recursive: true}},
 				MPA: &MPA{
@@ -646,10 +649,7 @@ func issuerForPath(p string, ads []server_structs.NamespaceAd) string {
 // getNamespaceAds is supplied by the cache server so the routine reads
 // the live ad set on every tick (rather than capturing a stale snapshot).
 func LaunchRenewalRoutine(ctx context.Context, getNamespaceAds func() []server_structs.NamespaceAd) {
-	interval := param.Lotman_RenewalCheckInterval.GetDuration()
-	if interval <= 0 {
-		interval = time.Hour
-	}
+	interval := renewalCheckInterval()
 	// Federation-qualify the ads the renewal planner sees (no-op for V1) so
 	// renewal successors share the same path space as the init lots and the
 	// persistent cache's resolution keys.
@@ -677,6 +677,61 @@ func LaunchRenewalRoutine(ctx context.Context, getNamespaceAds func() []server_s
 			}
 		}
 	}()
+}
+
+// renewalCheckInterval is how often the renewal routine runs.
+func renewalCheckInterval() time.Duration {
+	if interval := param.Lotman_RenewalCheckInterval.GetDuration(); interval > 0 {
+		return interval
+	}
+	return time.Hour
+}
+
+var (
+	// carryOverMu serializes carryOverChildLots.
+	carryOverMu sync.Mutex
+	// carryOverFailed holds the lots a carry-over has already reported
+	// failing to move, keyed by lot and the parent it could not leave, so
+	// each is reported once rather than on every run until it expires.
+	carryOverFailed = map[[2]string]bool{}
+)
+
+// carryOverChildLots moves the lots that outlive a renewed lot expiring by
+// before -- lots created under a namespace's lot through the API, the CLI or
+// configuration -- onto the lot that renews it, so that they last as long as
+// they were created to rather than expiring with it. The renewal routine runs
+// it on every tick with before two intervals out, so each move happens at
+// least one tick ahead of the expiry; creating or changing a lot runs it too,
+// for a lot whose parent expires before the next tick.
+func carryOverChildLots(before time.Time) {
+	m := getManager()
+	if m == nil {
+		return
+	}
+	// The renewal tick and the REST handlers each carry over; one at a time.
+	carryOverMu.Lock()
+	defer carryOverMu.Unlock()
+	moved, err := m.CarryOverChildren(before.UnixMilli())
+	if err != nil {
+		log.Warnf("Lotman: failed to find the lots that outlive their parent: %v", err)
+		return
+	}
+	failed := make(map[[2]string]bool)
+	defer func() { carryOverFailed = failed }()
+	for _, c := range moved {
+		if c.Err != nil {
+			key := [2]string{c.Child, c.From}
+			failed[key] = true
+			if carryOverFailed[key] {
+				continue
+			}
+			metrics.LotmanCarryOverFailuresTotal.Inc()
+			log.Warnf("Lotman: lot %s outlives its parent lot %s, which expires soon, but cannot move to the lot renewing it, so it will expire with it: %v",
+				c.Child, c.From, c.Err)
+			continue
+		}
+		log.Infof("Lotman: moved lot %s from its parent lot %s, which expires soon, to %s, which renews it", c.Child, c.From, c.To)
+	}
 }
 
 // resolveSuccessorParent picks the lot UUID under which a freshly-planned
@@ -769,6 +824,11 @@ func resolveSuccessorParent(path string, successorCreate int64, existing []Lot, 
 // runRenewalTick executes one cycle of the renewal scheduler. Errors are
 // logged and swallowed so a transient failure does not crash the cache.
 func runRenewalTick(getNamespaceAds func() []server_structs.NamespaceAd, period time.Duration) {
+	// Last, once this tick's successors exist -- and also when there is
+	// nothing to plan, since the successors already scheduled still
+	// continue the lots expiring now.
+	defer carryOverChildLots(time.Now().Add(2 * period))
+
 	ads := getNamespaceAds()
 	if len(ads) == 0 {
 		// Distinguish cold-start (cache just booted, director may not

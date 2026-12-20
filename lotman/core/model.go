@@ -39,6 +39,9 @@ type Lot struct {
 	// Tier is the storage the lot accounts for; see Tier. Set at creation
 	// and never changed.
 	Tier Tier `gorm:"column:tier;not null;default:local"`
+	// Renewable marks a generation the renewal scheduler made; see
+	// LotSpec.Renewable. Set at creation and never changed.
+	Renewable bool `gorm:"column:renewable;not null;default:false"`
 }
 
 func (Lot) TableName() string { return "lots" }

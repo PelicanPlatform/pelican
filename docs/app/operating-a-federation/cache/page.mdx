@@ -90,6 +90,13 @@ Cache:
 Lots are usually derived automatically from the namespaces the Director advertises, but you can also declare them explicitly under `Lotman.PolicyDefinitions`, or manage them at runtime over the REST API (`/api/v1.0/lots`, enabled with `Lotman.EnableAPI`).
 Lots can also be inspected and edited from the command line with `pelican-server lot` (`create`, `update`, `delete`, `get`, `list`, `usage`, `reclaim`).
 
+A lot may not outlive the lot it sits under.
+A namespace's lot is renewed ahead of its expiration for as long as the Director advertises the namespace, and a lot created under it lasts as long as it was created to, provided the renewals already scheduled cover its lifetime.
+A lot created without an expiration or deletion time gets `Lotman.DefaultLotExpirationLifetime` and `Lotman.DefaultLotDeletionLifetime`, shortened if the lot above it and that lot's renewals end sooner.
+Its quota is reserved on each of those renewals when it is created, so a lot is refused if a renewal it would reach is already fully reserved.
+Only the lots the cache makes for a namespace renew it; a lot created by hand on the namespace's path does not.
+If a renewal a lot needs is removed later, the lot expires with the lot above it; the cache logs a warning naming the lot and counts it in `pelican_lotman_carry_over_failures_total`.
+
 A few commonly-tuned settings (see the [Parameters](../parameters.mdx) page for the full list):
 
 * **`Cache.LotUsageReconcileInterval`**: how often the cache reconciles per-lot usage with the lot database and enforces object-count caps (default `1m`).

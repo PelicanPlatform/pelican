@@ -20,6 +20,14 @@ the cache's tiering targets, and counts the objects under its path once they
 have moved there. An object on a tiering target whose path has no tiered lot
 counts toward the "tiered-default" lot.
 
+A lot may not outlive the lot it is created under. Most lots are created under
+a namespace's lot, which the cache renews before it expires; such a lot lasts
+as long as it asks to, provided the renewals already scheduled cover it and
+have room for its quota, which is reserved on them.
+Without --expiration and --deletion, a lot gets the server's default lifetimes
+(Lotman.DefaultLotExpirationLifetime and Lotman.DefaultLotDeletionLifetime),
+shortened if its parent and the lots renewing it end sooner.
+
 ```
 pelican-server lot create [flags]
 ```
@@ -29,8 +37,8 @@ pelican-server lot create [flags]
 ```
       --creation string          Creation time, UTC 'YYYY-MM-DD HH:MM:SS' (optional)
       --dedicated-gb float       Dedicated (guaranteed) quota, in GB
-      --deletion string          Deletion time, UTC 'YYYY-MM-DD HH:MM:SS' (optional)
-      --expiration string        Expiration time, UTC 'YYYY-MM-DD HH:MM:SS' (optional)
+      --deletion string          Deletion time, UTC 'YYYY-MM-DD HH:MM:SS' (optional; defaults to the server's default lifetime)
+      --expiration string        Expiration time, UTC 'YYYY-MM-DD HH:MM:SS' (optional; defaults to the server's default lifetime)
   -h, --help                     help for create
       --max-objects int          Maximum number of objects
       --name string              Optional lot name; the server generates a UUID if omitted

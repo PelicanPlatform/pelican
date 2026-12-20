@@ -309,6 +309,18 @@ func (m *Manager) validateAxioms(tx *gorm.DB, lotName string, checkChildren bool
 		return err
 	}
 	if checkChildren {
+		// The lots carried onto this one from earlier generations are not
+		// its children yet, so the loop below does not see them.
+		lot, err := m.loadLot(tx, lotName)
+		if err != nil {
+			return err
+		}
+		if err := m.checkCapacity(tx, *lot, now); err != nil {
+			if errors.Is(err, errAttributionsMissing) {
+				return err
+			}
+			return childrenDoNotFit(err)
+		}
 		children, err := directChildNames(tx, lotName)
 		if err != nil {
 			return err
@@ -413,8 +425,15 @@ func (m *Manager) validateAxiom1(tx *gorm.DB, childName, only string) error {
 
 // validateAxiom2: for each parent, the peak concurrent attributed usage across
 // its children (sweep-line over their active windows) must not exceed the
-// parent's MPA, per axis.
+// parent's MPA, per axis. A child that outlasts a generation of a renewed
+// parent also counts against each later generation its window reaches,
+// which is where carry-over will move it: the room it will need there is
+// reserved now, so the move cannot later fail for want of it.
 func (m *Manager) validateAxiom2(tx *gorm.DB, childName, only string, nowMs int64) error {
+	child, err := m.loadLot(tx, childName)
+	if err != nil {
+		return err
+	}
 	parents, err := checkedParents(tx, childName, only)
 	if err != nil {
 		return err
@@ -424,31 +443,123 @@ func (m *Manager) validateAxiom2(tx *gorm.DB, childName, only string, nowMs int6
 		if err != nil {
 			return err
 		}
-		if isPartialStorageSentinel(parent.DedicatedBytes, parent.OpportunisticBytes) {
+		if err := m.checkCapacity(tx, *parent, nowMs); err != nil {
+			return err
+		}
+		if !parent.Renewable || !hasFiniteWindow(*parent) || !hasFiniteWindow(*child) ||
+			child.ExpirationTime <= parent.ExpirationTime {
 			continue
 		}
-		pUnbDed := IsUnboundedBytes(parent.DedicatedBytes)
-		pUnbOpp := IsUnboundedBytes(parent.OpportunisticBytes)
-		pUnbObj := IsUnboundedObjects(parent.MaxNumObjects)
-		if pUnbDed && pUnbOpp && pUnbObj {
-			continue
-		}
-		events, err := m.buildAttributionEvents(tx, pn, 0, 0, nowMs)
+		gens, err := lineage(tx, *parent, parent.CreationTime, child.ExpirationTime)
 		if err != nil {
 			return err
 		}
-		peak := runSweepLine(events)
-		if !pUnbDed && peak.ded > parent.DedicatedBytes {
-			return wrapf(ErrInvalidLot, "peak concurrent dedicated_bytes across children of %q is %d exceeding its %d", pn, peak.ded, parent.DedicatedBytes)
-		}
-		if !pUnbOpp && peak.opp > parent.OpportunisticBytes {
-			return wrapf(ErrInvalidLot, "peak concurrent opportunistic_bytes across children of %q is %d exceeding its %d", pn, peak.opp, parent.OpportunisticBytes)
-		}
-		if !pUnbObj && peak.obj > parent.MaxNumObjects {
-			return wrapf(ErrInvalidLot, "peak concurrent max_num_objects across children of %q is %d exceeding its %d", pn, peak.obj, parent.MaxNumObjects)
+		for _, g := range gens {
+			if g.CreationTime < parent.ExpirationTime || g.CreationTime >= child.ExpirationTime {
+				continue
+			}
+			if err := m.checkCapacity(tx, g, nowMs); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+// checkCapacity checks that the peak concurrent attributed usage of the lots
+// counted against parent -- see capacityContributors -- fits parent's MPA.
+func (m *Manager) checkCapacity(tx *gorm.DB, parent Lot, nowMs int64) error {
+	if isPartialStorageSentinel(parent.DedicatedBytes, parent.OpportunisticBytes) {
+		return nil
+	}
+	pUnbDed := IsUnboundedBytes(parent.DedicatedBytes)
+	pUnbOpp := IsUnboundedBytes(parent.OpportunisticBytes)
+	pUnbObj := IsUnboundedObjects(parent.MaxNumObjects)
+	if pUnbDed && pUnbOpp && pUnbObj {
+		return nil
+	}
+	events, err := m.buildAttributionEvents(tx, parent.LotName, 0, 0, nowMs)
+	if err != nil {
+		return err
+	}
+	peak := runSweepLine(events)
+	pn := parent.LotName
+	if !pUnbDed && peak.ded > parent.DedicatedBytes {
+		return wrapf(ErrInvalidLot, "peak concurrent dedicated_bytes across children of %q is %d exceeding its %d", pn, peak.ded, parent.DedicatedBytes)
+	}
+	if !pUnbOpp && peak.opp > parent.OpportunisticBytes {
+		return wrapf(ErrInvalidLot, "peak concurrent opportunistic_bytes across children of %q is %d exceeding its %d", pn, peak.opp, parent.OpportunisticBytes)
+	}
+	if !pUnbObj && peak.obj > parent.MaxNumObjects {
+		return wrapf(ErrInvalidLot, "peak concurrent max_num_objects across children of %q is %d exceeding its %d", pn, peak.obj, parent.MaxNumObjects)
+	}
+	return nil
+}
+
+// capacityContributor is a lot counted against a parent's capacity: one of
+// its children, attributed to it, or a child of an earlier generation of its
+// lineage that carry-over will move onto it, attributed to the generation it
+// is under and counted from fromMs, when the parent's window begins.
+type capacityContributor struct {
+	name, via string
+	fromMs    int64
+}
+
+// capacityContributors returns the lots counted against parent's capacity.
+func capacityContributors(tx *gorm.DB, parent Lot) ([]capacityContributor, error) {
+	children, err := directChildNames(tx, parent.LotName)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]capacityContributor, 0, len(children))
+	for _, c := range children {
+		out = append(out, capacityContributor{name: c, via: parent.LotName, fromMs: math.MinInt64})
+	}
+	if !parent.Renewable || !hasFiniteWindow(parent) {
+		return out, nil
+	}
+	// Children of earlier generations with the parent's owner and tier that
+	// are still live when the parent begins; those whose generation is in
+	// the parent's lineage will move onto it.
+	type edge struct {
+		Child, Via  string
+		ViaCreation int64
+	}
+	var edges []edge
+	if err := tx.Table("lot_parents AS lp").
+		Select("lp.lot_name AS child, lp.parent AS via, g.creation_time AS via_creation").
+		Joins("JOIN lots AS g ON g.lot_name = lp.parent").
+		Joins("JOIN lots AS c ON c.lot_name = lp.lot_name").
+		Where("lp.lot_name != lp.parent").
+		Where("g.renewable AND g.owner = ? AND g.tier = ? AND g.creation_time != 0 AND g.expiration_time <= ?",
+			parent.Owner, parent.Tier, parent.CreationTime).
+		Where("c.expiration_time > ?", parent.CreationTime).
+		Scan(&edges).Error; err != nil {
+		return nil, wrap(err, "finding children carried onto a generation")
+	}
+	if len(edges) == 0 {
+		return out, nil
+	}
+	earliest := parent.CreationTime
+	for _, e := range edges {
+		earliest = min(earliest, e.ViaCreation)
+	}
+	gens, err := lineage(tx, parent, earliest, parent.ExpirationTime)
+	if err != nil {
+		return nil, err
+	}
+	inLineage := make(map[string]bool, len(gens))
+	for _, g := range gens {
+		if g.LotName != parent.LotName {
+			inLineage[g.LotName] = true
+		}
+	}
+	for _, e := range edges {
+		if inLineage[e.Via] {
+			out = append(out, capacityContributor{name: e.Child, via: e.Via, fromMs: parent.CreationTime})
+		}
+	}
+	return out, nil
 }
 
 // validateAxiom3: a child's lifecycle window must fit within every parent's.
@@ -482,17 +593,40 @@ func (m *Manager) validateAxiom3(tx *gorm.DB, childName, only string) error {
 		if childNonExpiring {
 			return wrapf(ErrInvalidLot, "non-expiring child %q cannot fit inside finite parent %q", childName, pn)
 		}
-		if child.CreationTime < parent.CreationTime {
-			return wrapf(ErrInvalidLot, "child %q creation_time %d precedes parent %q creation_time %d", childName, child.CreationTime, pn, parent.CreationTime)
+		misfit := windowMisfit(*child, *parent)
+		if misfit == "" {
+			continue
 		}
-		if child.ExpirationTime > parent.ExpirationTime {
-			return wrapf(ErrInvalidLot, "child %q expiration_time %d exceeds parent %q expiration_time %d", childName, child.ExpirationTime, pn, parent.ExpirationTime)
+		// A child may outlast this generation of its parent when the
+		// generations that continue it cover the rest of its window.
+		gens, err := lineage(tx, *parent, child.CreationTime, child.ExpirationTime)
+		if err != nil {
+			return err
 		}
-		if child.DeletionTime > parent.DeletionTime {
-			return wrapf(ErrInvalidLot, "child %q deletion_time %d exceeds parent %q deletion_time %d", childName, child.DeletionTime, pn, parent.DeletionTime)
+		if len(gens) > 1 && fitsLineage(*child, *parent, gens) {
+			continue
 		}
+		if len(gens) > 1 {
+			last := gens[len(gens)-1]
+			return wrapf(ErrInvalidLot, "%s, and the lots renewing %q cover only %d to %d", misfit, pn, gens[0].CreationTime, last.ExpirationTime)
+		}
+		return wrapf(ErrInvalidLot, "%s", misfit)
 	}
 	return nil
+}
+
+// windowMisfit describes how child's window fails to fit parent's, or is ""
+// if it fits.
+func windowMisfit(child, parent Lot) string {
+	switch {
+	case child.CreationTime < parent.CreationTime:
+		return fmt.Sprintf("child %q creation_time %d precedes parent %q creation_time %d", child.LotName, child.CreationTime, parent.LotName, parent.CreationTime)
+	case child.ExpirationTime > parent.ExpirationTime:
+		return fmt.Sprintf("child %q expiration_time %d exceeds parent %q expiration_time %d", child.LotName, child.ExpirationTime, parent.LotName, parent.ExpirationTime)
+	case child.DeletionTime > parent.DeletionTime:
+		return fmt.Sprintf("child %q deletion_time %d exceeds parent %q deletion_time %d", child.LotName, child.DeletionTime, parent.LotName, parent.DeletionTime)
+	}
+	return ""
 }
 
 // sweepEvent is a start (+delta) or end (-delta) of a child's attributed
@@ -514,12 +648,17 @@ type sweepPeak struct {
 // non-overlapping children are skipped; unbounded axes contribute zero.
 func (m *Manager) buildAttributionEvents(tx *gorm.DB, parentName string, startMs, endMs, nowMs int64) ([]sweepEvent, error) {
 	hasWindow := startMs < endMs
-	children, err := directChildNames(tx, parentName)
+	parent, err := m.loadLot(tx, parentName)
+	if err != nil {
+		return nil, err
+	}
+	contributors, err := capacityContributors(tx, *parent)
 	if err != nil {
 		return nil, err
 	}
 	var events []sweepEvent
-	for _, cn := range children {
+	for _, contributor := range contributors {
+		cn := contributor.name
 		child, err := m.loadLot(tx, cn)
 		if err != nil {
 			return nil, err
@@ -539,10 +678,10 @@ func (m *Manager) buildAttributionEvents(tx *gorm.DB, parentName string, startMs
 		if err != nil {
 			return nil, err
 		}
-		pv := vals[parentName]
+		pv := vals[contributor.via]
 		if pv == nil {
 			if m.opts.StrictHierarchy {
-				return nil, wrapf(ErrInvalidLot, "missing attribution rows for child %q under parent %q", cn, parentName)
+				return nil, wrapf(fmt.Errorf("%w: %w", errAttributionsMissing, ErrInvalidLot), "missing attribution rows for child %q under parent %q", cn, contributor.via)
 			}
 			pv = map[string]int64{}
 		}
@@ -563,6 +702,7 @@ func (m *Manager) buildAttributionEvents(tx *gorm.DB, parentName string, startMs
 			evStart = math.MinInt64
 			evEnd = math.MaxInt64
 		}
+		evStart = max(evStart, contributor.fromMs)
 		if hasWindow {
 			if evStart < startMs {
 				evStart = startMs

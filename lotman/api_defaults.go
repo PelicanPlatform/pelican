@@ -23,7 +23,6 @@ import (
 
 	"github.com/pkg/errors"
 
-	"github.com/pelicanplatform/pelican/lotman/core"
 	"github.com/pelicanplatform/pelican/param"
 )
 
@@ -98,36 +97,36 @@ func applyCreateLotDefaults(req *CreateLotRequest, now time.Time) error {
 }
 
 // fitDefaultedWindowToParents caps the lifetime defaults applied to a new lot
-// at its parents' windows. A lot may not outlive its parent, and a
-// namespace's lot was created, with the same default lifetime, before any lot
-// under it, so an uncapped default would always be refused. Timestamps the
-// caller supplied are left alone: the core refuses them if they do not fit.
+// at what its parents cover. A lot may not outlive its parent; a parent that
+// is renewed -- every namespace's lot is -- covers as far as the lots already
+// scheduled to renew it, and the new lot is moved onto each of those in turn
+// before the one it is under expires. Timestamps the caller supplied are left
+// alone: the core refuses them if they do not fit.
 func fitDefaultedWindowToParents(lot *Lot, expirationDefaulted, deletionDefaulted bool) error {
-	if lot.MPA == nil || (!expirationDefaulted && !deletionDefaulted) {
+	if lot.MPA == nil || lot.MPA.ExpirationTime == nil || lot.MPA.DeletionTime == nil ||
+		(!expirationDefaulted && !deletionDefaulted) {
 		return nil
+	}
+	m, err := requireManager()
+	if err != nil {
+		return err
 	}
 	for _, name := range lot.Parents {
 		if name == lot.LotName {
 			continue
 		}
-		parent, err := GetLot(name, false)
+		latestExp, latestDel, bounded, err := m.CoverageLimits(name, lot.MPA.ExpirationTime.Value)
 		if err != nil {
 			return errors.Wrapf(err, "loading parent lot %s", name)
 		}
-		if parent.MPA == nil {
+		if !bounded {
 			continue
 		}
-		creation := int64PtrValue(parent.MPA.CreationTime, 0)
-		expiration := int64PtrValue(parent.MPA.ExpirationTime, 0)
-		deletion := int64PtrValue(parent.MPA.DeletionTime, 0)
-		if core.IsNonExpiring(creation, expiration, deletion) {
-			continue
+		if expirationDefaulted && latestExp < lot.MPA.ExpirationTime.Value {
+			lot.MPA.ExpirationTime = &Int64FromFloat{Value: latestExp}
 		}
-		if expirationDefaulted && lot.MPA.ExpirationTime != nil && expiration < lot.MPA.ExpirationTime.Value {
-			lot.MPA.ExpirationTime = &Int64FromFloat{Value: expiration}
-		}
-		if deletionDefaulted && lot.MPA.DeletionTime != nil && deletion < lot.MPA.DeletionTime.Value {
-			lot.MPA.DeletionTime = &Int64FromFloat{Value: deletion}
+		if deletionDefaulted && latestDel < lot.MPA.DeletionTime.Value {
+			lot.MPA.DeletionTime = &Int64FromFloat{Value: latestDel}
 		}
 	}
 	return nil

@@ -73,6 +73,7 @@ func TestRenewExpiringLots_NoExistingLots_MintsForEveryNamespace(t *testing.T) {
 		got[l.Paths[0].Path] = true
 		assert.Equal(t, now, l.MPA.CreationTime.Value)
 		assert.Equal(t, now+cfg.DefaultLifetimeMs, l.MPA.ExpirationTime.Value)
+		assert.True(t, l.Renewable, "renewal's lots are generations that later renewals continue")
 	}
 	assert.True(t, got["/a"])
 	assert.True(t, got["/b"])

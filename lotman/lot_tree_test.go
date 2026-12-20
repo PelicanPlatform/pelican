@@ -206,6 +206,8 @@ func TestAllocateQuotas_TopLevel(t *testing.T) {
 	bar := childByPath(tree, "/bar")
 	require.NotNil(t, foo)
 	require.NotNil(t, bar)
+	assert.True(t, foo.lot.Renewable && bar.lot.Renewable, "a namespace's first lot is a generation renewal continues")
+	assert.False(t, tree.lot.Renewable, "root is not renewed")
 	assert.InDelta(t, 3.0, *foo.lot.MPA.DedicatedGB, 1e-9)
 	assert.InDelta(t, 3.0, *bar.lot.MPA.DedicatedGB, 1e-9)
 

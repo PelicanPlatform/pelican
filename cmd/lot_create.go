@@ -45,7 +45,15 @@ A lot covers one tier of the cache's storage. With --tier local (the default)
 it reserves the cache's own storage. With --tier tiered it reserves space on
 the cache's tiering targets, and counts the objects under its path once they
 have moved there. An object on a tiering target whose path has no tiered lot
-counts toward the "tiered-default" lot.`,
+counts toward the "tiered-default" lot.
+
+A lot may not outlive the lot it is created under. Most lots are created under
+a namespace's lot, which the cache renews before it expires; such a lot lasts
+as long as it asks to, provided the renewals already scheduled cover it and
+have room for its quota, which is reserved on them.
+Without --expiration and --deletion, a lot gets the server's default lifetimes
+(Lotman.DefaultLotExpirationLifetime and Lotman.DefaultLotDeletionLifetime),
+shortened if its parent and the lots renewing it end sooner.`,
 	Args: cobra.NoArgs,
 	RunE: createLot,
 }
@@ -60,8 +68,8 @@ func init() {
 	flags.Float64("opportunistic-gb", 0, "Opportunistic (burst) quota, in GB")
 	flags.Int64("max-objects", 0, "Maximum number of objects")
 	flags.String("creation", "", "Creation time, UTC 'YYYY-MM-DD HH:MM:SS' (optional)")
-	flags.String("expiration", "", "Expiration time, UTC 'YYYY-MM-DD HH:MM:SS' (optional)")
-	flags.String("deletion", "", "Deletion time, UTC 'YYYY-MM-DD HH:MM:SS' (optional)")
+	flags.String("expiration", "", "Expiration time, UTC 'YYYY-MM-DD HH:MM:SS' (optional; defaults to the server's default lifetime)")
+	flags.String("deletion", "", "Deletion time, UTC 'YYYY-MM-DD HH:MM:SS' (optional; defaults to the server's default lifetime)")
 	if err := lotCreateCmd.MarkFlagRequired("path"); err != nil {
 		log.Errorln("Failed to mark --path required:", err)
 	}

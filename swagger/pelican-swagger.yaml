@@ -2719,14 +2719,18 @@ definitions:
         description: |
           Expiration time in milliseconds since the Unix epoch.
           When omitted on creation, it is Lotman.DefaultLotExpirationLifetime from now,
-          or the parent lot's expiration time if that is sooner.
+          or the latest expiration time the parent lot covers if that is sooner.
+          A parent that is renewed, as every namespace's lot is, covers as far as its scheduled renewals,
+          and the new lot moves onto each renewal before the lot it is under expires.
+          Its quota is reserved on each renewal its lifetime reaches, so it is refused if one of them has no room.
+          An explicit value later than the parent covers is refused.
       deletionTimeMs:
         type: integer
         format: int64
         description: |
           Deletion time in milliseconds since the Unix epoch.
           When omitted on creation, it is Lotman.DefaultLotDeletionLifetime from now,
-          or the parent lot's deletion time if that is sooner.
+          or the deletion time of the parent lot, or of the renewal of it the new lot expires under, if that is sooner.
   ParentAttributionInput:
     type: object
     description: How much of a parent lot's MPA budget this lot consumes.
