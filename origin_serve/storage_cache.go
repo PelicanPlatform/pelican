@@ -677,20 +677,60 @@ func (l *storageCacheFS) open(ctx context.Context, ih local_cache.InstanceHash, 
 	// Reads take the request's context, so a client that goes away stops
 	// waiting; any background fill goes on for a while without it.
 	rr.SetReadContext(ctx)
+	// The first byte the response will send; -1 when it sends none.
+	first := int64(0)
 	if hint, ok := ctx.Value(readHintKey{}).(readHint); ok {
 		switch {
 		case !hint.readsBody():
 			// A HEAD or PROPFIND reads no body.
 			rr.LimitFill(nil)
+			first = -1
 		case hint.rangeHeader != "" && !hint.conditionalRange:
 			// Fill only the ranges asked for, so a few bytes of a large
 			// object do not fetch the rest of it.  When If-Range fails the
 			// whole object is sent, so with If-Range the whole object may
 			// be filled.
-			rr.LimitFill(satisfiableRanges(hint.rangeHeader, meta.ContentLength))
+			ranges := satisfiableRanges(hint.rangeHeader, meta.ContentLength)
+			rr.LimitFill(ranges)
+			first = -1
+			if len(ranges) > 0 {
+				first = ranges[0].Start
+			}
+		}
+	}
+	if first >= 0 {
+		if complete, _ := l.cache.store.Complete(ih); !complete {
+			if err := readAheadOf(rr, first); err != nil {
+				_ = rr.Close()
+				return nil, err
+			}
 		}
 	}
 	return &cachedReadFile{ReadSeekCloser: rr, info: info}, nil
+}
+
+// readAheadOf reads the byte at offset off, fetching the block that holds
+// it if the copy lacks it, and leaves the reader at the start.
+//
+// The webdav handler serves a file with http.ServeContent, which sends its
+// status and headers before it reads, and ignores a failed read when it
+// sniffs the type.  A backend that fails to send the bytes after answering
+// the stat -- an archived object, an expired credential, a server error --
+// would otherwise get a 200 with the full Content-Length and a truncated
+// body.  Reading the first byte here turns that failure into an open
+// error, which the caller answers as it would without the cache.  A
+// failure later in a large object still cuts the body short, as it does
+// without the cache.
+func readAheadOf(rr io.ReadSeeker, off int64) error {
+	if _, err := rr.Seek(off, io.SeekStart); err != nil {
+		return err
+	}
+	var b [1]byte
+	if _, err := io.ReadFull(rr, b[:]); err != nil {
+		return err
+	}
+	_, err := rr.Seek(0, io.SeekStart)
+	return err
 }
 
 // satisfiableRanges returns the ranges of a Range header that fall within an
