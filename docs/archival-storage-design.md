@@ -499,9 +499,13 @@ archive_flushes                 (export, path, etag, hints json, state, attempts
 
 ### 9.2 Online tier integration (origin-buffered)
 
-- Eviction skips pinned and dirty objects, through the same kind of skip predicate that already keeps reader-pinned objects (`local_cache/pin.go`).
-- A recall is not started while the tier lacks room for the object beyond pinned and dirty data; it stays `SUBMITTED`. Pins expire (lifetimes are capped by the export's `MaxPinLifetime`), so this cannot deadlock, and the export's total pin quota (§9.3) keeps pins from claiming the whole tier.
-- The origin storage cache treats itself as an optimization that steps aside when the disk is full. For an archive export the online tier is not optional, so the step-aside path is off for those exports.
+- An `httpsv2` or `globusv2` export with an `Archive` block is origin-buffered; `s3v2` keeps its backend-buffered S3 archive classes. Its storage cache layer becomes the online tier, and `origin_archive.BufferedBackend` recalls into it.
+- **Reads never fill.** An object is online while the tier holds a complete copy of its current version; otherwise a read is refused with the `409` of §6.5, and `HEAD` and `PROPFIND` report it nearline. A recall is the only fill: the whole object, through the same block store and source as the cache's reads. The cache's step-aside path, which serves from the backend when the disk is full or the fetch pool busy, is therefore never taken for these exports.
+- **Eviction asks the service.** The service's database is the only record of pins (§9.1), so the tier keeps no pins of its own: eviction's skip predicate, which already spares reader-pinned objects (`local_cache/pin.go`), also asks the archive service whether a copy's federation path is pinned (`Service.Pinned`). Nothing has to be rebuilt after a restart, and a pin's expiry needs no notice. Until the service is running, or when it cannot answer, the tier keeps everything. A finished copy is held as a reader would hold it until the service has been told, plus a few minutes, which covers the gap before its pins are recorded.
+- **Room is a configuration check.** Every pinned byte was admitted within the export's `MaxPinnedBytes` (§9.3), which counts recalls in flight, so the tier has room for every recall if the `MaxPinnedBytes` of all origin-buffered exports together fits in `Origin.StorageCacheSize`. The origin refuses to start otherwise, and requires both to be set; unpinned copies are evicted as usual to make room.
+- **A changed source object** is nearline again: the copy is of a version the source no longer has, and is not served once the cache's freshness window has passed. Staging it again copies the new version.
+- Recalls hold no state across a restart: a recall the backend no longer knows is reported stopped, and the service submits it again (§7.1).
+- Not yet built: writes buffered in the tier (*dirty* copies that are never evicted, and flushes to the source, §5.3), archive confirmation for them, and a native `pelican://` source (§7.7). Until then a write goes straight to the source, and the new object is nearline.
 
 ### 9.3 Pin quotas
 
@@ -583,7 +587,7 @@ Origin:
           AllowedRestoreTiers: [Bulk, Standard]
 ```
 
-Origin-wide settings are few: `Origin.ArchiveBatchWindow` and `Origin.ArchiveRequestRetention`. An origin-buffered export also uses the origin storage cache's settings for its online tier. Recall-on-read is on by default, as a `Disable` setting, because it is already gated by `storage.stage`.
+Origin-wide settings are few: `Origin.ArchiveBatchWindow` and `Origin.ArchiveRequestRetention`. An origin-buffered export also uses the origin storage cache's settings for its online tier, and requires `Origin.StorageCacheLocation`, `Origin.StorageCacheSize` and the export's `MaxPinnedBytes`. Recall-on-read is on by default, as a `Disable` setting, because it is already gated by `storage.stage`.
 
 ## 12. Open questions
 
@@ -597,7 +601,7 @@ Origin-wide settings are few: `Origin.ArchiveBatchWindow` and `Origin.ArchiveReq
 1. **Locality.** The vocabulary, `X-Pelican-Locality`, the `PROPFIND` property, the fail-fast `409`, and S3 archive-class and Versity detection. On its own this turns today's opaque error into a clear answer for clients that read from the origin directly; a read through a cache still fails opaquely until caches pass the `409` through (phase 5).
 1. **Staging.** The request engine, tables, capabilities, event streams, pin quotas and the Tape REST facade; `storage.stage` enforcement; recall-on-read; `pelican archive`; and the S3 (with Versity) and upstream Tape REST backends. Test against a real dCache with the harness in the cache tiering work.
 1. **Plugins.** Archive support in the plugin protocol and the script archive plugin, which also becomes the CI backend for everything above.
-1. **Origin-buffered exports**: flushes, dirty pins, archive confirmation for writes, and another origin as the archive.
+1. **Origin-buffered exports**: recalls into the origin storage cache as the online tier (built); then flushes, dirty pins, archive confirmation for writes, and a native `pelican://` source.
 1. **Federation.** Director advertisement, cache pass-through, and stage-then-copy in the transfer server.
 
 ## 14. Alternatives considered

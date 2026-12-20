@@ -1,0 +1,268 @@
+/***************************************************************
+ *
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you
+ * may not use this file except in compliance with the License.  You may
+ * obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ ***************************************************************/
+
+package origin_archive
+
+import (
+	"context"
+	"fmt"
+	"io/fs"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/pelicanplatform/pelican/archive"
+)
+
+// fakeTier is an online tier whose copies finish only when the test says.
+type fakeTier struct {
+	mu      sync.Mutex
+	objects map[string]*fakeTierObject
+}
+
+type fakeTierObject struct {
+	size   int64
+	online bool
+	// gate, while open, holds a copy of the object back; closing it lets
+	// the copy finish.
+	gate chan struct{}
+	// fills counts copies started; held, holds not yet released;
+	// cancelled, copies that gave up because their context ended.
+	fills, held, cancelled int
+}
+
+func newFakeTier() *fakeTier { return &fakeTier{objects: map[string]*fakeTierObject{}} }
+
+func (t *fakeTier) put(p string, size int64, online bool) *fakeTierObject {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	o := &fakeTierObject{size: size, online: online, gate: make(chan struct{})}
+	t.objects[p] = o
+	return o
+}
+
+func (t *fakeTier) object(p string) (fakeTierObject, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	o, ok := t.objects[p]
+	if !ok {
+		return fakeTierObject{}, false
+	}
+	return *o, true
+}
+
+func (t *fakeTier) Stat(_ context.Context, p string) (ObjectInfo, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	o, ok := t.objects[p]
+	if !ok {
+		return ObjectInfo{}, fs.ErrNotExist
+	}
+	loc := archive.LocalityNearline
+	if o.online {
+		loc = archive.LocalityOnlineNearline
+	}
+	return ObjectInfo{Size: o.size, Locality: loc}, nil
+}
+
+func (t *fakeTier) Fill(ctx context.Context, p string) (func(), error) {
+	t.mu.Lock()
+	o, ok := t.objects[p]
+	if ok {
+		o.fills++
+	}
+	t.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("fill %s: %w", p, fs.ErrNotExist)
+	}
+	select {
+	case <-o.gate:
+	case <-ctx.Done():
+		t.mu.Lock()
+		o.cancelled++
+		t.mu.Unlock()
+		return nil, ctx.Err()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	o.online = true
+	o.held++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			o.held--
+		})
+	}, nil
+}
+
+// newBufferedFixture is an engine whose one export, /tape, is
+// origin-buffered over a fake tier.
+func newBufferedFixture(t *testing.T) (*engineFixture, *fakeTier, *BufferedBackend) {
+	t.Helper()
+	f := newEngineFixture(t, nil)
+	tier := newFakeTier()
+	b := NewBufferedBackend(tier, 4)
+	b.hold = 0
+	t.Cleanup(b.Close)
+	f.export.Backend = b
+	return f, tier, b
+}
+
+func pinned(t *testing.T, f *engineFixture, fedPath string) bool {
+	t.Helper()
+	ok, err := f.engine.Pinned(fedPath)
+	require.NoError(t, err)
+	return ok
+}
+
+// TestBufferedRecall follows a stage request through an origin-buffered
+// export: the object is copied into the tier, held until the service has
+// recorded its pin, and pinned until the request releases it.
+func TestBufferedRecall(t *testing.T) {
+	f, tier, _ := newBufferedFixture(t)
+	obj := tier.put("/cold", 10, false)
+	alice := f.user(t, "alice")
+
+	s := f.submit(t, alice, "/tape/cold")
+	f.settle(t)
+	require.Eventually(t, func() bool { o, _ := tier.object("/cold"); return o.fills == 1 },
+		10*time.Second, 10*time.Millisecond, "the recall must start a copy")
+	f.settle(t)
+	assert.Equal(t, archive.StateStarted, f.states(t, s.ID)["/tape/cold"], "a copy in progress is a recall in progress")
+	assert.False(t, pinned(t, f, "/tape/cold"))
+
+	close(obj.gate)
+	require.Eventually(t, func() bool { o, _ := tier.object("/cold"); return o.online },
+		10*time.Second, 10*time.Millisecond)
+	f.settle(t)
+	assert.Equal(t, archive.StateCompleted, f.states(t, s.ID)["/tape/cold"])
+	assert.True(t, pinned(t, f, "/tape/cold"), "a completed file pins its object")
+	assert.False(t, pinned(t, f, "/tape/other"))
+	require.Eventually(t, func() bool { o, _ := tier.object("/cold"); return o.held == 0 },
+		10*time.Second, 10*time.Millisecond, "the copy's own hold ends once the pin is recorded")
+
+	require.NoError(t, f.engine.Release(context.Background(), s.ID, []string{"/tape/cold"}))
+	assert.False(t, pinned(t, f, "/tape/cold"), "a released file pins nothing")
+	o, _ := tier.object("/cold")
+	assert.Equal(t, 1, o.fills, "an object is copied once")
+}
+
+// TestBufferedOnlineObjectIsNotCopied checks that staging an object the tier
+// already holds pins it without copying it again.
+func TestBufferedOnlineObjectIsNotCopied(t *testing.T) {
+	f, tier, _ := newBufferedFixture(t)
+	tier.put("/warm", 10, true)
+	alice := f.user(t, "alice")
+
+	s := f.submit(t, alice, "/tape/warm")
+	f.step(t)
+	assert.Equal(t, archive.StateCompleted, f.states(t, s.ID)["/tape/warm"])
+	assert.True(t, pinned(t, f, "/tape/warm"))
+	f.settle(t)
+	o, _ := tier.object("/warm")
+	assert.Zero(t, o.fills)
+}
+
+// TestBufferedPinExpires checks that a pin lasts only its lifetime.
+func TestBufferedPinExpires(t *testing.T) {
+	f, tier, _ := newBufferedFixture(t)
+	tier.put("/warm", 10, true)
+	alice := f.user(t, "alice")
+	f.submit(t, alice, "/tape/warm")
+	f.step(t)
+	require.True(t, pinned(t, f, "/tape/warm"))
+	f.clock.advance(f.export.Settings.DefaultPinLifetime + time.Second)
+	assert.False(t, pinned(t, f, "/tape/warm"))
+}
+
+// TestBufferedCancelStopsTheCopy checks that cancelling the only request for
+// an object stops its copy.
+func TestBufferedCancelStopsTheCopy(t *testing.T) {
+	f, tier, _ := newBufferedFixture(t)
+	tier.put("/cold", 10, false)
+	alice := f.user(t, "alice")
+
+	s := f.submit(t, alice, "/tape/cold")
+	f.settle(t)
+	require.Eventually(t, func() bool { o, _ := tier.object("/cold"); return o.fills == 1 },
+		10*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, f.engine.Cancel(context.Background(), s.ID, []string{"/tape/cold"}))
+	require.Eventually(t, func() bool { o, _ := tier.object("/cold"); return o.cancelled == 1 },
+		10*time.Second, 10*time.Millisecond, "nobody waits for the copy, so it must stop")
+	assert.Equal(t, archive.StateCancelled, f.states(t, s.ID)["/tape/cold"])
+}
+
+// TestBufferedSourceLosesTheObject checks that an object gone from its
+// source fails its recall rather than being retried.
+func TestBufferedSourceLosesTheObject(t *testing.T) {
+	f, tier, _ := newBufferedFixture(t)
+	tier.put("/cold", 10, false)
+	alice := f.user(t, "alice")
+
+	s := f.submit(t, alice, "/tape/cold")
+	tier.mu.Lock()
+	delete(tier.objects, "/cold")
+	tier.mu.Unlock()
+	require.Eventually(t, func() bool {
+		f.settle(t)
+		return f.states(t, s.ID)["/tape/cold"] == archive.StateFailed
+	}, 10*time.Second, 10*time.Millisecond)
+	st, err := f.engine.Status(s.ID)
+	require.NoError(t, err)
+	require.Len(t, st.Files, 1)
+	assert.Equal(t, archive.StateFailed, st.Files[0].State)
+	assert.Contains(t, st.Files[0].Error, "no longer exists")
+}
+
+// TestBufferedBackendForgetsOnRestart checks that a backend reports a recall
+// it does not know as stopped, so that the service submits it again after a
+// restart, and that Close ends its copies and holds.
+func TestBufferedBackendForgetsOnRestart(t *testing.T) {
+	tier := newFakeTier()
+	obj := tier.put("/a", 1, false)
+	tier.put("/b", 1, false)
+	b := NewBufferedBackend(tier, 4)
+	b.hold = 0
+
+	st, err := b.RecallStatus(context.Background(), "unknown-ref", []string{"/a"})
+	require.NoError(t, err)
+	assert.Equal(t, []RecallStatus{{Path: "/a", Progress: RecallStopped}}, st)
+
+	ref, refused, err := b.SubmitRecalls(context.Background(), []RecallSpec{{Path: "/a"}, {Path: "/b"}})
+	require.NoError(t, err)
+	assert.Empty(t, refused)
+	close(obj.gate)
+	require.Eventually(t, func() bool { o, _ := tier.object("/a"); return o.held == 1 },
+		10*time.Second, 10*time.Millisecond)
+	st, err = b.RecallStatus(context.Background(), ref, []string{"/a", "/b"})
+	require.NoError(t, err)
+	assert.Equal(t, RecallOnline, st[0].Progress)
+	assert.Equal(t, RecallInProgress, st[1].Progress)
+
+	b.Close()
+	o, _ := tier.object("/b")
+	assert.Equal(t, 1, o.cancelled, "Close stops a copy in progress")
+	_, _, err = b.SubmitRecalls(context.Background(), []RecallSpec{{Path: "/a"}})
+	assert.ErrorIs(t, err, ErrUnavailable)
+}

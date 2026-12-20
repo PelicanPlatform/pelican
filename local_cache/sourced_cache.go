@@ -339,6 +339,30 @@ func (c *SourcedCache) Init(key string, namespace NamespaceID, obj SourceObject,
 	return instanceHash, meta, nil
 }
 
+// SetRetainer makes eviction keep every object whose key keep accepts,
+// whatever its age: an archive's pinned copies, which must stay online until
+// their pins end.  keep runs inside eviction (see
+// StorageManager.SetRetainer).  nil removes it.
+func (c *SourcedCache) SetRetainer(keep func(key string) bool) {
+	if keep == nil {
+		c.storage.SetRetainer(nil)
+		return
+	}
+	c.storage.SetRetainer(func(h InstanceHash) bool {
+		meta, err := c.storage.GetMetadata(h)
+		if err != nil || meta == nil {
+			return false
+		}
+		return keep(meta.SourceURL)
+	})
+}
+
+// Pin holds an object version as a reader would, so that neither eviction
+// nor Discard removes it, until the returned function is called.
+func (c *SourcedCache) Pin(instanceHash InstanceHash) func() {
+	return c.storage.PinObject(instanceHash)
+}
+
 // Complete reports whether every block of a version is cached.
 func (c *SourcedCache) Complete(instanceHash InstanceHash) (bool, error) {
 	return c.storage.IsComplete(instanceHash)

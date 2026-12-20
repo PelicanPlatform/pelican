@@ -134,6 +134,14 @@ type storageCache struct {
 	// origin-side write; see publish.
 	mu        sync.Mutex
 	mutations []*storageCacheMutation
+
+	// maxSize is the configured bound, or 0 when sized to the filesystem.
+	maxSize uint64
+
+	// tiers are the layers that are an archive's online tier, by scope;
+	// see storage_cache_archive.go.
+	tiersMu sync.Mutex
+	tiers   map[string]*cacheOnlineTier
 }
 
 // storageCacheMutation records that a write through this origin is changing,
@@ -179,6 +187,7 @@ func newStorageCache(ctx context.Context, egrp *errgroup.Group, cfg storageCache
 			MaxFreshness: cfg.DefaultMaxAge,
 		},
 		fetchSem: make(chan struct{}, max(cfg.MaxConcurrentFetches, 1)),
+		maxSize:  cfg.MaxSize,
 	}, nil
 }
 
@@ -295,6 +304,9 @@ type storageCacheFS struct {
 	scope     string
 	namespace local_cache.NamespaceID
 	showETag  bool // see versionRangeReader.ShowsEntityTag
+	// tier is set when the layer is an archive's online tier, which reads
+	// never fill; see storage_cache_archive.go.
+	tier *cacheOnlineTier
 }
 
 // key names an object in the cache.  It is a URL only because the store
@@ -520,6 +532,16 @@ func (l *storageCacheFS) enumerateSubtree(ctx context.Context, name string) ([]s
 // Results carry a Content-Type: without one, a PROPFIND opens every file it
 // lists and reads its first bytes to sniff one.
 func (l *storageCacheFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	info, err := l.stat(ctx, name)
+	if l.tier != nil && err == nil && info != nil && !info.IsDir() {
+		// An archive's object may be nearline, and cannot be read to
+		// guess its type.
+		return tierFileInfo{contentTypedInfo{info}}, nil
+	}
+	return info, err
+}
+
+func (l *storageCacheFS) stat(ctx context.Context, name string) (os.FileInfo, error) {
 	p := cleanObjectPath(name)
 	if _, meta := l.lookupFresh(p); meta != nil {
 		return l.fileInfo(p, meta), nil
@@ -573,6 +595,10 @@ func (l *storageCacheFS) OpenFile(ctx context.Context, name string, flag int, pe
 	// alone.  See utils.OpenReplacesObject.
 	if flag&os.O_RDWR != 0 {
 		return l.upstream.OpenFile(ctx, name, flag, perm)
+	}
+
+	if l.tier != nil {
+		return l.openOnline(ctx, name, flag, perm)
 	}
 
 	p := cleanObjectPath(name)
@@ -1061,6 +1087,11 @@ type cachedChecksummer struct {
 }
 
 func (c *cachedChecksummer) GetDigests(relativePath string, wantDigest string) ([]string, error) {
+	if c.layer.tier != nil {
+		// An archive's source may have to read a nearline object to digest
+		// it, which only a recall may do.
+		return nil, nil
+	}
 	if _, meta := c.layer.lookupFresh(cleanObjectPath(relativePath)); meta != nil {
 		return nil, nil
 	}

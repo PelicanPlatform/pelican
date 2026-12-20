@@ -1180,6 +1180,41 @@ Origin:
 		})
 	}
 
+	// An httpsv2 or globusv2 export with an Archive block is origin-buffered:
+	// the storage cache is its online tier, which must exist, and must be
+	// bounded, and the export's pins must be bounded too.
+	const bufferedTemplate = `
+Origin:
+  StorageType: httpsv2
+  HttpServiceUrl: "https://example.com/data"
+%s  Exports:
+    - StoragePrefix: /archive
+      FederationPrefix: /archive
+      Capabilities: ["PublicReads"]
+      Archive:
+%s`
+	const withCache = "  StorageCacheLocation: /tmp/pelican-test-cache\n  StorageCacheSize: 1GB\n"
+	for _, tc := range []struct {
+		name, cache, archive string
+		fail                 bool
+	}{
+		{"accepted on httpsv2 with the storage cache", withCache, "        MaxPinnedBytes: 100MB\n", false},
+		{"refused on httpsv2 without the storage cache", "", "        MaxPinnedBytes: 100MB\n", true},
+		{"refused on httpsv2 without a cache size", "  StorageCacheLocation: /tmp/pelican-test-cache\n", "        MaxPinnedBytes: 100MB\n", true},
+		{"refused on httpsv2 without MaxPinnedBytes", withCache, "        DefaultPinLifetime: 1h\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ResetTestState()
+			defer ResetTestState()
+			exports := setup(t, fmt.Sprintf(bufferedTemplate, tc.cache, tc.archive), tc.fail)
+			if !tc.fail {
+				require.Len(t, exports, 1)
+				require.NotNil(t, exports[0].Archive)
+				assert.EqualValues(t, 100<<20, exports[0].Archive.MaxPinnedBytes)
+			}
+		})
+	}
+
 	// The refusal above must be for the Archive block and nothing else.
 	t.Run("same xrootd s3 config is valid without it", func(t *testing.T) {
 		ResetTestState()

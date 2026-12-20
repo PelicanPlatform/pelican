@@ -135,6 +135,14 @@ func readAllFrom(t *testing.T, c *SourcedCache, ih InstanceHash, src BlockSource
 	return got
 }
 
+// waitForFills waits for the background fills that reads started to end.
+// A fill can outlive the read that started it, and it pins the object until
+// it ends, so a test that then evicts the object must wait for it.  No other
+// read may start a fill meanwhile.
+func waitForFills(c *SourcedCache) {
+	c.fills.Wait()
+}
+
 func TestSourcedCacheFillsOnceAndServesFromDisk(t *testing.T) {
 	c := openTestSourcedCache(t, t.TempDir())
 	data := testData(300_000)
@@ -438,4 +446,44 @@ func TestSourcedCacheIgnoresTheCacheServersSize(t *testing.T) {
 	for _, dir := range c.eviction.GetStats().DirStats {
 		assert.Greater(t, dir.MaxSize, uint64(1<<20))
 	}
+}
+
+// TestSourcedCacheEvictionSparesRetainedObjects checks that eviction leaves
+// alone the objects a retainer names, and those Pin holds, however hard it is
+// pressed, and takes the rest.
+func TestSourcedCacheEvictionSparesRetainedObjects(t *testing.T) {
+	c := openTestSourcedCache(t, t.TempDir())
+	keys := []string{"test://scope/kept", "test://scope/pinned", "test://scope/free"}
+	hashes := map[string]InstanceHash{}
+	for _, key := range keys {
+		data := testData(100_000)
+		ih := publishTestObject(t, c, key, `"v1"`, len(data))
+		assert.Equal(t, data, readAllFrom(t, c, ih, newFakeBlockSource(`"v1"`, data)))
+		hashes[key] = ih
+	}
+	waitForFills(c)
+	c.SetRetainer(func(key string) bool { return key == "test://scope/kept" })
+	unpin := c.Pin(hashes["test://scope/pinned"])
+	defer unpin()
+
+	_, _, err := c.eviction.ForcePurgeToBytes(0)
+	require.NoError(t, err)
+
+	for key, want := range map[string]bool{
+		"test://scope/kept":   true,
+		"test://scope/pinned": true,
+		"test://scope/free":   false,
+	} {
+		_, meta, err := c.Lookup(key)
+		require.NoError(t, err)
+		assert.Equal(t, want, meta != nil, "after a full purge, is %s still there?", key)
+	}
+
+	// Without the retainer, only the pin protects.
+	c.SetRetainer(nil)
+	_, _, err = c.eviction.ForcePurgeToBytes(0)
+	require.NoError(t, err)
+	_, meta, err := c.Lookup("test://scope/kept")
+	require.NoError(t, err)
+	assert.Nil(t, meta, "an object no longer retained is evicted")
 }

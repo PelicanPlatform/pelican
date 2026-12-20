@@ -392,6 +392,10 @@ type StorageManager struct {
 	// respects them does not pull data out from under one.  See pin.go.
 	pins *pinSet
 
+	// retain, when set, names more object versions that eviction must
+	// leave alone; see SetRetainer.
+	retain atomic.Pointer[func(InstanceHash) bool]
+
 	// fences orders the database writes of each instance's writers against
 	// the instance's deletion, so that a writer still running when its
 	// instance is deleted writes nothing more of it.  See write_fence.go.
@@ -2642,7 +2646,7 @@ func (sm *StorageManager) evictByLRU(storageID StorageID, namespaceID NamespaceI
 			releases[hash] = sm.fences.exclude(hash)
 		}
 	}
-	opts := &EvictOptions{Skip: sm.pins.isPinned, Demote: demote, Claim: claim}
+	opts := &EvictOptions{Skip: sm.keepOnEviction(), Demote: demote, Claim: claim}
 	if sm.coldTiering() {
 		// Only then can an object have a kept cold copy to be demoted to;
 		// leaving it unset otherwise spares the LRU walk a metadata read
@@ -2735,6 +2739,31 @@ func (sm *StorageManager) GetObjectSize(instanceHash InstanceHash) (int64, error
 // to iterate over objects without loading all into memory.
 
 // GetMetadata retrieves metadata for an object
+// SetRetainer makes LRU eviction leave alone every object version for which
+// keep returns true, as it does those under a live reader.  It is for objects
+// that something outside the store has promised to keep, such as an archive's
+// pinned copies.  keep is called inside the eviction transaction, once per
+// candidate, so it must not block for long and must not start a write
+// transaction on the store; a read of the store is fine.  nil removes it.
+func (sm *StorageManager) SetRetainer(keep func(InstanceHash) bool) {
+	if keep == nil {
+		sm.retain.Store(nil)
+		return
+	}
+	sm.retain.Store(&keep)
+}
+
+// keepOnEviction returns the predicate that spares an eviction candidate.
+func (sm *StorageManager) keepOnEviction() func(InstanceHash) bool {
+	keep := sm.retain.Load()
+	if keep == nil {
+		return sm.pins.isPinned
+	}
+	return func(h InstanceHash) bool {
+		return sm.pins.isPinned(h) || (*keep)(h)
+	}
+}
+
 func (sm *StorageManager) GetMetadata(instanceHash InstanceHash) (*CacheMetadata, error) {
 	return sm.db.GetMetadata(instanceHash)
 }

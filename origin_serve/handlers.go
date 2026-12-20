@@ -874,6 +874,11 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 	}
 
 	var archiveExports []*origin_archive.Export
+	// The online tiers of origin-buffered archive exports, which learn
+	// what is pinned once the archive service is running, and the bytes
+	// all of them may pin.
+	var onlineTiers []*cacheOnlineTier
+	var bufferedPinnedBytes uint64
 	for _, export := range exports {
 		var backend server_utils.OriginBackend
 
@@ -1208,6 +1213,18 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 			}
 			backend = newCachedBackend(backend, layer)
 			log.Infof("Storage cache layered over backend for %s", export.FederationPrefix)
+			if export.Archive != nil && server_utils.ArchiveIsOriginBuffered(storageType) {
+				ae, tier, err := newBufferedArchiveExport(ctx, egrp, export, layer)
+				if err != nil {
+					return err
+				}
+				archiveExports = append(archiveExports, ae)
+				onlineTiers = append(onlineTiers, tier)
+				bufferedPinnedBytes += uint64(export.Archive.MaxPinnedBytes)
+				log.Infof("Storage cache is the online tier of the archive behind %s", export.FederationPrefix)
+			}
+		} else if export.Archive != nil && server_utils.ArchiveIsOriginBuffered(storageType) {
+			return fmt.Errorf("export %s has an Archive block, which needs the origin storage cache (Origin.StorageCacheLocation) as its online tier", export.FederationPrefix)
 		}
 
 		// Create a WebDAV handler
@@ -1238,10 +1255,21 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 		metadataCtl.Start(ctx)
 	}
 
+	// Pins in an online tier cannot be evicted, so the storage cache must be
+	// able to hold everything the exports may pin, with room to spare for
+	// the reads of everything else.
+	if storageCacheMgr != nil && storageCacheMgr.maxSize > 0 && bufferedPinnedBytes > storageCacheMgr.maxSize {
+		return fmt.Errorf("the archive exports may pin %d bytes in all (Archive.MaxPinnedBytes), more than the %d bytes of Origin.StorageCacheSize that holds them",
+			bufferedPinnedBytes, storageCacheMgr.maxSize)
+	}
+
 	if len(archiveExports) > 0 {
 		svc, err := newArchiveService(archiveExports)
 		if err != nil {
 			return err
+		}
+		for _, tier := range onlineTiers {
+			tier.setPinned(svc.Pinned)
 		}
 		svc.Start(ctx)
 		*archiveOut = svc

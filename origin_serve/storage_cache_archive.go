@@ -1,0 +1,335 @@
+/***************************************************************
+ *
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you
+ * may not use this file except in compliance with the License.  You may
+ * obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ ***************************************************************/
+
+package origin_serve
+
+import (
+	"context"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	log "github.com/sirupsen/logrus"
+	"golang.org/x/net/webdav"
+
+	"github.com/pelicanplatform/pelican/archive"
+	"github.com/pelicanplatform/pelican/local_cache"
+	"github.com/pelicanplatform/pelican/origin_archive"
+)
+
+// The storage cache as an archive's online tier.
+//
+// An origin-buffered export (an httpsv2 or globusv2 export with an Archive
+// block; see docs/archival-storage-design.md, §5.3 and §9.2) keeps its online
+// copies in the storage cache.  Its layer then behaves differently from a
+// plain cache in three ways:
+//
+//   - A read never fills.  An object with a complete copy of its current
+//     version is online and served from the copy; any other object is
+//     nearline, and a read of it is refused with archive.ErrNearline, which
+//     the handlers answer with a 409.  Only a recall (cacheOnlineTier.Fill)
+//     makes a copy.
+//   - Eviction leaves alone every copy a stage request pins, asking the
+//     archive service, whose database is the only record of pins.
+//   - Responses report the object's locality, as an archive export's do.
+
+// cacheOnlineTier is one export's online tier in the storage cache.
+type cacheOnlineTier struct {
+	layer *storageCacheFS
+	// prefix is the export's federation prefix, without a trailing slash,
+	// which turns a path in the export into the federation path pins are
+	// recorded under.
+	prefix string
+	// pinned asks the archive service whether a federation path is pinned;
+	// nil until the service is running.
+	pinned atomic.Pointer[func(fedPath string) (bool, error)]
+}
+
+// asOnlineTier makes the layer the online tier of its export's archive.
+func (l *storageCacheFS) asOnlineTier(federationPrefix string) *cacheOnlineTier {
+	t := &cacheOnlineTier{layer: l, prefix: strings.TrimSuffix(federationPrefix, "/")}
+	l.tier = t
+	c := l.cache
+	c.tiersMu.Lock()
+	defer c.tiersMu.Unlock()
+	if c.tiers == nil {
+		c.tiers = map[string]*cacheOnlineTier{}
+		c.store.SetRetainer(c.retains)
+	}
+	c.tiers[l.scope] = t
+	return t
+}
+
+// setPinned tells the tier how to learn whether an object is pinned.
+func (t *cacheOnlineTier) setPinned(pinned func(fedPath string) (bool, error)) {
+	t.pinned.Store(&pinned)
+}
+
+// retains reports whether eviction must keep the copy stored under key: a
+// copy in an online tier that a stage request pins.
+func (c *storageCache) retains(key string) bool {
+	u, err := url.Parse(key)
+	if err != nil || u.Scheme != "origin-cache" {
+		return false
+	}
+	c.tiersMu.Lock()
+	t := c.tiers[u.Host]
+	c.tiersMu.Unlock()
+	if t == nil {
+		return false
+	}
+	return t.retains(u.Path)
+}
+
+// retains reports whether a stage request pins the copy of the object at p.
+// Until the archive service can say, and when it cannot, every copy is kept:
+// evicting a pinned copy breaks a promise, and keeping an unpinned one costs
+// only space until the next pass.
+func (t *cacheOnlineTier) retains(p string) bool {
+	pinned := t.pinned.Load()
+	if pinned == nil {
+		return true
+	}
+	ok, err := (*pinned)(t.prefix + p)
+	if err != nil {
+		log.Warningf("Archive: cannot tell whether %s%s is pinned, so keeping it: %v", t.prefix, p, err)
+		return true
+	}
+	return ok
+}
+
+// currentCopy returns the tier's copy of the object at p if it is complete
+// and of the version the source describes in info.
+func (l *storageCacheFS) currentCopy(p string, info os.FileInfo) (local_cache.InstanceHash, *local_cache.CacheMetadata, bool) {
+	etag, ok := sourceETag(info)
+	if !ok {
+		return "", nil, false
+	}
+	ih, meta, err := l.cache.store.Lookup(l.key(p))
+	if err != nil || meta == nil || meta.ETag != etag || meta.ContentLength != info.Size() {
+		return "", nil, false
+	}
+	if complete, err := l.cache.store.Complete(ih); err != nil || !complete {
+		return "", nil, false
+	}
+	return ih, meta, true
+}
+
+// Stat describes an object at its source, with its locality in the tier.
+func (t *cacheOnlineTier) Stat(ctx context.Context, name string) (origin_archive.ObjectInfo, error) {
+	l := t.layer
+	info, err := l.upstream.Stat(ctx, name)
+	if err != nil {
+		return origin_archive.ObjectInfo{}, err
+	}
+	oi := origin_archive.ObjectInfo{Size: info.Size(), IsDir: info.IsDir()}
+	if info.IsDir() {
+		return oi, nil
+	}
+	oi.Locality = archive.LocalityNearline
+	if _, _, ok := l.currentCopy(cleanObjectPath(name), info); ok {
+		oi.Locality = archive.LocalityOnlineNearline
+	}
+	return oi, nil
+}
+
+// Fill copies the current version of an object into the tier, and holds
+// it against eviction until release is called.
+func (t *cacheOnlineTier) Fill(ctx context.Context, name string) (release func(), err error) {
+	l := t.layer
+	p := cleanObjectPath(name)
+	key := l.key(p)
+	statSent := time.Now()
+	info, err := l.upstream.Stat(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("%s is a directory", p)
+	}
+	ih, _, ok := l.currentCopy(p, info)
+	if !ok {
+		etag, strong := sourceETag(info)
+		if !strong {
+			return nil, fmt.Errorf("the source gives %s no strong entity tag, so it cannot be copied", p)
+		}
+		if !l.cache.mayPublish(l.scope, p, statSent) {
+			return nil, fmt.Errorf("%s is being changed", p)
+		}
+		previous, _, err := l.cache.store.Lookup(key)
+		if err != nil {
+			return nil, err
+		}
+		ih, _, err = l.cache.store.Init(key, l.namespace, local_cache.SourceObject{
+			Size:         info.Size(),
+			ETag:         etag,
+			LastModified: info.ModTime(),
+			CacheControl: upstreamCacheControl(info),
+		}, statSent)
+		if err != nil {
+			return nil, err
+		}
+		applied, err := l.cache.publish(l.scope, p, key, etag, statSent)
+		if err != nil {
+			return nil, err
+		}
+		if !applied {
+			return nil, fmt.Errorf("%s changed while it was being copied", p)
+		}
+		if previous != "" && previous != ih {
+			l.cache.store.Discard(previous)
+		}
+	}
+
+	release = l.cache.store.Pin(ih)
+	if complete, _ := l.cache.store.Complete(ih); complete || info.Size() == 0 {
+		return release, nil
+	}
+	rr, err := l.cache.store.NewReader(ih, &storageCacheSource{cache: l.cache, ranger: l.ranger, name: p}, key)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	rr.SetReadContext(ctx)
+	_, err = io.Copy(io.Discard, rr)
+	_ = rr.Close()
+	if err == nil {
+		if complete, cerr := l.cache.store.Complete(ih); cerr != nil || !complete {
+			err = fmt.Errorf("the copy of %s is incomplete after reading it all (%v)", p, cerr)
+		}
+	}
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+// openOnline opens an object of an online tier's export for reading: its
+// copy, when the tier holds a complete one of the current version, and
+// otherwise, for a request that wants only metadata, a handle that cannot
+// be read.  It never fetches the object.
+func (l *storageCacheFS) openOnline(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	p := cleanObjectPath(name)
+
+	// A fresh complete copy is served without asking the source.
+	if ih, meta := l.lookupFresh(p); meta != nil {
+		if complete, _ := l.cache.store.Complete(ih); complete {
+			if f, err := l.openCopy(ctx, ih, meta, p); err == nil {
+				return f, nil
+			}
+		}
+	}
+
+	statSent := time.Now()
+	info, err := l.upstream.Stat(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		dir, err := l.upstream.OpenFile(ctx, name, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		return &contentTypedDir{File: dir}, nil
+	}
+	if ih, meta, ok := l.currentCopy(p, info); ok {
+		if err := l.cache.store.Revalidated(ih, upstreamCacheControl(info), statSent); err != nil {
+			log.Debugf("Archive: failed to renew the copy of %s: %v", p, err)
+		}
+		f, err := l.openCopy(ctx, ih, meta, p)
+		if err == nil {
+			return f, nil
+		}
+		log.Warningf("Archive: cannot read the copy of %s: %v", p, err)
+	}
+
+	// Not online.  Reading the source would be a recall, which only a
+	// stage request may make.
+	if !wantsMetadataOnly(ctx) {
+		return nil, fmt.Errorf("%s: %w", p, archive.ErrNearline)
+	}
+	etag, _ := sourceETag(info)
+	fi := tierFileInfo{contentTypedInfo{l.fileInfo(p, &local_cache.CacheMetadata{
+		ETag:          etag,
+		ContentLength: info.Size(),
+		LastModified:  info.ModTime(),
+	})}}
+	recordObjectLocality(ctx, archive.LocalityNearline)
+	if h := objectHeaders(ctx); h != nil && h.Get("Content-Type") == "" {
+		// http.ServeContent would otherwise try to read the object to
+		// guess one.
+		ct, _ := fi.ContentType(ctx)
+		h.Set("Content-Type", ct)
+	}
+	return &nearlineFile{name: p, info: fi, locality: archive.LocalityNearline}, nil
+}
+
+// tierFileInfo describes an object of an online tier's export.  Its content
+// type is never left for webdav to guess, since guessing reads the object,
+// which may be nearline.
+type tierFileInfo struct {
+	contentTypedInfo
+}
+
+func (fi tierFileInfo) ContentType(ctx context.Context) (string, error) {
+	if ct, err := fi.contentTypedInfo.ContentType(ctx); err == nil {
+		return ct, nil
+	}
+	return "application/octet-stream", nil
+}
+
+// openCopy opens the tier's complete copy of an object.
+func (l *storageCacheFS) openCopy(ctx context.Context, ih local_cache.InstanceHash, meta *local_cache.CacheMetadata, p string) (webdav.File, error) {
+	f, err := l.open(ctx, ih, meta, p)
+	if err != nil {
+		return nil, err
+	}
+	loc := archive.LocalityOnlineNearline
+	recordObjectLocality(ctx, loc)
+	return &onlineCopyFile{File: f, locality: loc}, nil
+}
+
+// onlineCopyFile is an online tier's copy of an object, reporting its
+// locality as a property.
+type onlineCopyFile struct {
+	webdav.File
+	locality archive.Locality
+}
+
+func (f *onlineCopyFile) DeadProps() (map[xml.Name]webdav.Property, error) {
+	return localityDeadProps(f.locality), nil
+}
+
+// Patch refuses every change: the locality is computed, and the copy holds
+// no other properties.
+func (f *onlineCopyFile) Patch(patches []webdav.Proppatch) ([]webdav.Propstat, error) {
+	return forbidPatches(patches), nil
+}
+
+var (
+	_ webdav.ContentTyper       = tierFileInfo{}
+	_ webdav.ETager             = tierFileInfo{}
+	_ webdav.DeadPropsHolder    = (*onlineCopyFile)(nil)
+	_ origin_archive.OnlineTier = (*cacheOnlineTier)(nil)
+)

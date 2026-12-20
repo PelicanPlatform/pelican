@@ -6,6 +6,7 @@ A **storage cache** keeps copies of the objects the Origin reads on its local di
 
 The storage cache works with the `s3v2`, `httpsv2`, `globusv2` and `plugin` storage types.
 Other storage types ignore it.
+An `httpsv2` or `globusv2` export with an `Archive` block uses the storage cache differently: as the online tier of an archive, which reads never fill; see [Buffering a remote source](/federating-your-data/archival-storage#buffering-a-remote-source).
 
 ## Enabling the Storage Cache
 

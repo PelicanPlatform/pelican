@@ -19,12 +19,14 @@
 package origin_serve
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/origin_archive"
@@ -92,6 +94,25 @@ func newArchiveExport(export server_utils.OriginExport, be *blobBackend) (*origi
 		return nil, fmt.Errorf("archive settings of export %s: %w", export.FederationPrefix, err)
 	}
 	return origin_archive.NewExport(export.FederationPrefix, backend, export.Archive)
+}
+
+// newBufferedArchiveExport makes the storage cache layer of an
+// origin-buffered export the online tier of its archive, and returns the
+// export for the archive service.  The backend's recalls stop when ctx ends.
+func newBufferedArchiveExport(ctx context.Context, egrp *errgroup.Group, export server_utils.OriginExport, layer *storageCacheFS) (*origin_archive.Export, *cacheOnlineTier, error) {
+	tier := layer.asOnlineTier(export.FederationPrefix)
+	be := origin_archive.NewBufferedBackend(tier, param.Origin_StorageCacheMaxConcurrentFetches.GetInt())
+	ae, err := origin_archive.NewExport(export.FederationPrefix, be, export.Archive)
+	if err != nil {
+		be.Close()
+		return nil, nil, fmt.Errorf("archive settings of export %s: %w", export.FederationPrefix, err)
+	}
+	egrp.Go(func() error {
+		<-ctx.Done()
+		be.Close()
+		return nil
+	})
+	return ae, tier, nil
 }
 
 // newArchiveService returns the archive service over the given exports.
