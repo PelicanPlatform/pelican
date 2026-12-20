@@ -140,41 +140,56 @@ type archiveGroup struct {
 
 // group sorts objects by the origin and namespace that hold them.  A group
 // whose origin has no archival storage has no endpoint.
-func (ac *ArchiveClient) group(ctx context.Context, names []string) ([]*archiveGroup, error) {
+//
+// If skip is not nil, an object that cannot be placed is passed to it, and
+// left out, rather than ending the search.
+func (ac *ArchiveClient) group(ctx context.Context, names []string, skip func(name string, err error)) ([]*archiveGroup, error) {
 	var groups []*archiveGroup
 	byKey := map[string]*archiveGroup{}
 	for _, name := range names {
-		pUrl, err := ParseRemoteAsPUrl(ctx, name)
-		if err != nil {
-			return nil, err
-		}
-		// Queries such as ?directread say how to transfer an object.  This
-		// is not a transfer, and some would make the director refuse.
-		pUrl.RawQuery = ""
-		// The director sends a PROPFIND to an origin, whatever the namespace
-		// allows, where it would send a GET to a cache.
-		dirResp, err := ac.te.directorInfo(ctx, pUrl, "PROPFIND", "", true)
-		if err != nil {
-			return nil, errors.Wrapf(err, "failed to find the origin of %s", name)
-		}
-		if len(dirResp.ObjectServers) == 0 {
-			return nil, errors.Errorf("the director named no origin for %s", name)
-		}
-		origin := url.URL{Scheme: dirResp.ObjectServers[0].Scheme, Host: dirResp.ObjectServers[0].Host}
-		key := origin.String() + dirResp.XPelNsHdr.Namespace
-		g := byKey[key]
-		if g == nil {
-			endpoint, err := ac.discover(ctx, origin)
-			if err != nil {
-				return nil, errors.Wrapf(err, "failed to ask the origin of %s about its archival storage", name)
+		if err := ac.place(ctx, name, byKey, &groups); err != nil {
+			if skip == nil || ctx.Err() != nil {
+				return nil, err
 			}
-			g = &archiveGroup{endpoint: endpoint, dirResp: dirResp}
-			byKey[key] = g
-			groups = append(groups, g)
+			skip(name, err)
 		}
-		g.objects = append(g.objects, archiveObject{name: name, url: pUrl})
 	}
 	return groups, nil
+}
+
+// place adds an object to the group that its origin and namespace make it
+// part of.
+func (ac *ArchiveClient) place(ctx context.Context, name string, byKey map[string]*archiveGroup, groups *[]*archiveGroup) error {
+	pUrl, err := ParseRemoteAsPUrl(ctx, name)
+	if err != nil {
+		return err
+	}
+	// Queries such as ?directread say how to transfer an object.  This is
+	// not a transfer, and some would make the director refuse.
+	pUrl.RawQuery = ""
+	// The director sends a PROPFIND to an origin, whatever the namespace
+	// allows, where it would send a GET to a cache.
+	dirResp, err := ac.te.directorInfo(ctx, pUrl, "PROPFIND", "", true)
+	if err != nil {
+		return errors.Wrapf(err, "failed to find the origin of %s", name)
+	}
+	if len(dirResp.ObjectServers) == 0 {
+		return errors.Errorf("the director named no origin for %s", name)
+	}
+	origin := url.URL{Scheme: dirResp.ObjectServers[0].Scheme, Host: dirResp.ObjectServers[0].Host}
+	key := origin.String() + dirResp.XPelNsHdr.Namespace
+	g := byKey[key]
+	if g == nil {
+		endpoint, err := ac.discover(ctx, origin)
+		if err != nil {
+			return errors.Wrapf(err, "failed to ask the origin of %s about its archival storage", name)
+		}
+		g = &archiveGroup{endpoint: endpoint, dirResp: dirResp}
+		byKey[key] = g
+		*groups = append(*groups, g)
+	}
+	g.objects = append(g.objects, archiveObject{name: name, url: pUrl})
+	return nil
 }
 
 // discover returns an origin's Tape REST endpoint, or nil if it has none.
@@ -231,7 +246,7 @@ func (ac *ArchiveClient) token(g *archiveGroup, operation config.TokenOperation)
 // returns the requests it made, one or more for each origin.  On an error, it
 // also returns those it had made by then.
 func (ac *ArchiveClient) Stage(ctx context.Context, objects []string, opts StageOptions) ([]ArchiveRequest, error) {
-	groups, err := ac.group(ctx, objects)
+	groups, err := ac.group(ctx, objects, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +318,7 @@ func describeObjects(objects []archiveObject) string {
 
 // Info reports where objects' data is, in the order the objects were given.
 func (ac *ArchiveClient) Info(ctx context.Context, objects []string) ([]ArchiveInfo, error) {
-	groups, err := ac.group(ctx, objects)
+	groups, err := ac.group(ctx, objects, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -30,7 +30,6 @@ import (
 
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/archive"
 )
@@ -323,16 +322,28 @@ func (s *eventStream) apply(event, data string) error {
 
 // FollowAll follows several stage requests at once and returns their final
 // statuses, in the same order.  It calls report, if that is not nil, as their
-// combined progress changes, never twice at once.
+// combined progress changes, never twice at once.  It stops following them all
+// when it fails to follow one.
 func (ac *ArchiveClient) FollowAll(ctx context.Context, reqs []ArchiveRequest, report func(StageProgress)) ([]*archive.StageStatus, error) {
-	out := make([]*archive.StageStatus, len(reqs))
+	out, _, err := ac.followAll(ctx, reqs, report, true)
+	return out, err
+}
+
+// followAll is FollowAll, also returning the error of following each request.
+// Unless stopOnError is true, failing to follow one request does not stop the
+// others.  err is the first failure, or the cancellation of ctx.
+func (ac *ArchiveClient) followAll(ctx context.Context, reqs []ArchiveRequest, report func(StageProgress), stopOnError bool) (out []*archive.StageStatus, errs []error, err error) {
+	out = make([]*archive.StageStatus, len(reqs))
+	errs = make([]error, len(reqs))
+	followCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var mu sync.Mutex
 	each := make([]StageProgress, len(reqs))
 	var last StageProgress
-	eg, egCtx := errgroup.WithContext(ctx)
+	var wg sync.WaitGroup
 	for i, req := range reqs {
-		eg.Go(func() error {
-			st, err := ac.Follow(egCtx, req, func(st *archive.StageStatus) {
+		wg.Go(func() {
+			st, ferr := ac.Follow(followCtx, req, func(st *archive.StageStatus) {
 				mu.Lock()
 				defer mu.Unlock()
 				each[i] = StageProgress{}
@@ -349,50 +360,77 @@ func (ac *ArchiveClient) FollowAll(ctx context.Context, reqs []ArchiveRequest, r
 					report(sum)
 				}
 			})
-			out[i] = st
-			return err
+			mu.Lock()
+			defer mu.Unlock()
+			out[i], errs[i] = st, ferr
+			if ferr != nil && err == nil && followCtx.Err() == nil {
+				err = ferr
+				if stopOnError {
+					cancel()
+				}
+			}
 		})
 	}
-	err := eg.Wait()
+	wg.Wait()
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	return out, err
+	return out, errs, err
 }
 
-// StageForDownload stages whichever of some download sources are nearline,
-// with everything beneath them if recursive is true, and waits until they can
-// be read.  It returns the requests that hold them online, which the caller
-// should delete once it has read them.  It returns none if there was nothing
-// to stage.
+// StageForDownload stages whichever of some download sources are nearline and
+// not online, with everything beneath them if recursive is true, and waits
+// until they can be read.  It returns the requests that hold them online,
+// which the caller should delete once it has read them.  It returns none if
+// there was nothing to stage.
 //
-// Objects that cannot be staged are logged and otherwise left for the download
-// to report, so that they do not stop the rest.
+// Staging only spares the download a wait, so whatever stops an object being
+// staged, from failing to find its origin to the origin refusing to stage it,
+// is logged and otherwise left for the download, so that it does not stop the
+// rest.  The only error is the cancellation of ctx, returned with the requests
+// made by then.
 func (ac *ArchiveClient) StageForDownload(ctx context.Context, sources []string, recursive bool, opts StageOptions, report func(StageProgress)) ([]ArchiveRequest, error) {
+	notStaging := func(what string, err error) {
+		log.Warningf("Not bringing %s online first: %v", what, err)
+	}
 	objects := sources
 	if recursive {
-		var err error
-		if objects, err = ac.expand(ctx, sources); err != nil {
-			return nil, err
+		objects = nil
+		for _, source := range sources {
+			found, err := ac.expand(ctx, []string{source})
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			} else if err != nil {
+				notStaging(source, err)
+			}
+			objects = append(objects, found...)
 		}
 	}
-	groups, err := ac.group(ctx, objects)
-	if err != nil {
-		return nil, err
-	}
-	info, err := ac.infoOf(ctx, groups)
+	groups, err := ac.group(ctx, objects, notStaging)
 	if err != nil {
 		return nil, err
 	}
 	var nearline []*archiveGroup
 	for _, g := range groups {
+		if g.endpoint == nil {
+			// Nothing there is archived.
+			continue
+		}
+		info, err := ac.infoOf(ctx, []*archiveGroup{g})
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		} else if err != nil {
+			notStaging(describeObjects(g.objects), err)
+			continue
+		}
 		wanted := *g
 		wanted.objects = nil
 		for _, o := range g.objects {
+			// Objects already online are left alone: staging needs a
+			// permission that reading them does not.
 			if i := info[o.name]; i.Error != "" {
-				log.Debugf("Archival storage: not staging %s: %s", o.name, i.Error)
-			} else if i.Locality.Nearline {
-				// Including those also online, so that they stay so.
+				notStaging(o.name, errors.New(i.Error))
+			} else if i.Locality.Nearline && !i.Locality.Online {
 				wanted.objects = append(wanted.objects, o)
 			}
 		}
@@ -400,18 +438,28 @@ func (ac *ArchiveClient) StageForDownload(ctx context.Context, sources []string,
 			nearline = append(nearline, &wanted)
 		}
 	}
-	if len(nearline) == 0 {
+	var reqs []ArchiveRequest
+	for _, g := range nearline {
+		made, err := ac.stageGroups(ctx, []*archiveGroup{g}, opts)
+		reqs = append(reqs, made...)
+		if ctx.Err() != nil {
+			return reqs, ctx.Err()
+		} else if err != nil {
+			notStaging(describeObjects(g.objects), err)
+		}
+	}
+	if len(reqs) == 0 {
 		return nil, nil
 	}
-	reqs, err := ac.stageGroups(ctx, nearline, opts)
-	if err != nil {
+	statuses, errs, err := ac.followAll(ctx, reqs, report, false)
+	if ctx.Err() != nil {
 		return reqs, err
 	}
-	statuses, err := ac.FollowAll(ctx, reqs, report)
-	if err != nil {
-		return reqs, err
-	}
-	for _, st := range statuses {
+	for i, st := range statuses {
+		if errs[i] != nil {
+			log.Warningf("Stopped waiting for objects to come online: %v", errs[i])
+			continue
+		}
 		for _, f := range st.Files {
 			if f.State != archive.StateCompleted {
 				log.Warningf("%s was not staged: %s", f.Path, stageOutcome(f))

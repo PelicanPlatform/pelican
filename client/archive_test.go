@@ -623,6 +623,7 @@ func TestStageForDownload(t *testing.T) {
 		"/run/sub/cold": archive.LocalityNearline,
 		"/run/lost":     archive.LocalityNearline,
 		"/run/warm":     archive.LocalityOnline,
+		"/run/both":     archive.LocalityOnlineNearline,
 	} {
 		write("/protected"+p, 10)
 		f.backend.put(p, 10, loc)
@@ -638,13 +639,31 @@ func TestStageForDownload(t *testing.T) {
 	require.Len(t, reqs, 1)
 	assert.Equal(t, StageProgress{Total: 3, Online: 2, Failed: 1}, last)
 	assert.False(t, f.backend.asked("/run/warm"))
+	assert.False(t, f.backend.asked("/run/both"), "what is online already is not staged")
 
-	// With nothing nearline, nothing is asked of the archive.
+	// With nothing only nearline, nothing is asked of the archive, so one
+	// who may only read can download what is online.
 	posts := f.posts.Load()
-	reqs, err = f.client(t, "storage.read:/").StageForDownload(ctx, []string{f.url("/protected/run/warm")}, false, StageOptions{}, nil)
+	reader := f.client(t, "storage.read:/")
+	reqs, err = reader.StageForDownload(ctx, []string{f.url("/protected/run/warm"), f.url("/protected/run/both")}, false, StageOptions{}, nil)
 	require.NoError(t, err)
 	assert.Empty(t, reqs)
 	assert.Equal(t, posts, f.posts.Load())
+
+	// Nor is an origin's refusal to stage a reason not to download.
+	f.backend.put("/run/frozen", 10, archive.LocalityNearline)
+	reqs, err = reader.StageForDownload(ctx, []string{f.url("/protected/run/frozen")}, false, StageOptions{}, nil)
+	require.NoError(t, err)
+	assert.Empty(t, reqs)
+	assert.Equal(t, posts+1, f.posts.Load(), "the origin was asked, and refused")
+
+	// Nor is failing to find the origin of one object a reason not to stage
+	// the others.
+	f.backend.finish("/run/frozen")
+	reqs, err = ac.StageForDownload(ctx, []string{"pelican://127.0.0.1:1/protected/a", f.url("/protected/run/frozen")}, false, StageOptions{}, nil)
+	require.NoError(t, err)
+	assert.Len(t, reqs, 1)
+	assert.True(t, f.backend.asked("/run/frozen"))
 }
 
 func TestStageTokens(t *testing.T) {
