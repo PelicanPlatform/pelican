@@ -740,7 +740,7 @@ type User struct {
 	// Identities live in user_identities — all of them, equally. The row
 	// used to carry a "primary" (sub, issuer) inline, which split the
 	// uniqueness invariants across two tables that no constraint could
-	// span; see the 20260824130000_unify_user_identities migration.
+	// span; see the 20261220120000_unify_user_identities migration.
 	Status      UserStatus `gorm:"not null;default:active" json:"status"`
 	LastLoginAt *time.Time `json:"lastLoginAt"`
 	DisplayName string     `gorm:"not null;default:''" json:"displayName"`
