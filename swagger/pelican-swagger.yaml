@@ -3395,9 +3395,14 @@ definitions:
         type: integer
       heldBytes:
         type: integer
-        description: Bytes of files waiting for room under a quota before they are recalled.
+        description: >-
+          Bytes of objects not yet admitted against the quotas: waiting for room under one or,
+          for a moment after they are submitted, for the origin to admit them.
       heldObjects:
         type: integer
+        description: >-
+          Objects not yet admitted against the quotas, each counted once however many of the
+          identity's requests ask for it.
   ArchiveExportLimits:
     type: object
     description: An export's pin quotas; an absent limit is no limit.

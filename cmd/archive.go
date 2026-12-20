@@ -102,7 +102,8 @@ them.  Objects not yet staged are cancelled.`,
 		Short: "Show how much of your staging quota you are using",
 		Long: `Show what your pins cost at the origin that holds a location, on each of its
 exports with archival storage: the objects you have staged or are staging, which
-count against your quotas, and those waiting for room under them.`,
+count against your quotas, and those not yet admitted against them, which are
+waiting for room under a quota or have only just been submitted.`,
 		Example: `  pelican archive usage pelican://example.org/lab/archive`,
 		Args:    cobra.ExactArgs(1),
 	}
@@ -507,7 +508,7 @@ func describeUsage(u *archive.UsageResponse) string {
 		fmt.Fprintf(&b, "  staged or staging: %s in %s%s\n", humanize.IBytes(e.PinnedBytes),
 			plural(e.PinnedObjects, "object"), describeLimits(e.Limits))
 		if e.HeldObjects > 0 {
-			fmt.Fprintf(&b, "  waiting for room under a quota: %s in %s\n", humanize.IBytes(e.HeldBytes), plural(e.HeldObjects, "object"))
+			fmt.Fprintf(&b, "  not yet admitted against the quotas: %s in %s\n", humanize.IBytes(e.HeldBytes), plural(e.HeldObjects, "object"))
 		}
 		if e.Limits.MaxPinnedBytes > 0 {
 			fmt.Fprintf(&b, "  everyone together: %s of %s\n", humanize.IBytes(e.ExportPinnedBytes), humanize.IBytes(e.Limits.MaxPinnedBytes))

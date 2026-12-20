@@ -119,6 +119,22 @@ func TestUsageReadsOnlyTheCallersFiles(t *testing.T) {
 	assert.Equal(t, map[string]pinCharge{"/tape": {Bytes: 20, Objects: 2}}, totals)
 }
 
+// An object held for room is counted once however many of a user's requests
+// ask for it, as a pinned one is.
+func TestUsageCountsAHeldObjectOnce(t *testing.T) {
+	f := quotaFixture(t)
+	alice := f.user(t, "alice")
+	f.submit(t, alice, "/tape/cold")
+	f.submit(t, alice, "/tape/other")
+	f.submit(t, alice, "/tape/other")
+	f.step(t)
+
+	u, err := f.engine.Usage(alice)
+	require.NoError(t, err)
+	assert.Equal(t, archive.Usage{PinnedBytes: 10, PinnedObjects: 1, HeldBytes: 10, HeldObjects: 1}, u.Exports[0].Usage)
+	assert.Equal(t, int64(3), u.FilesWaiting, "the files waiting are still counted as files")
+}
+
 func TestUsageEndsWithTheCharge(t *testing.T) {
 	f := quotaFixture(t)
 	alice := f.user(t, "alice")

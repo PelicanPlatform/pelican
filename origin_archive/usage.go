@@ -108,15 +108,19 @@ func (e *Engine) usage(now time.Time, userID string) (map[string]exportUsage, er
 		Objects int64
 		Bytes   int64
 	}
+	// Held objects are counted once however many of a user's requests ask
+	// for them, as pinned ones are.
 	heldQ := e.db.Model(&stageFile{}).
-		Select("archive_stage_files.export AS export, archive_stage_requests.user_id AS user_id, COUNT(*) AS objects, COALESCE(SUM(archive_stage_files.size), 0) AS bytes").
+		Select("archive_stage_files.export AS export, archive_stage_requests.user_id AS user_id, archive_stage_files.path AS path, MAX(archive_stage_files.size) AS size").
 		Joins("JOIN archive_stage_requests ON archive_stage_requests.id = archive_stage_files.request_id").
 		Where("archive_stage_files.state = ? AND archive_stage_files.admitted = ?", archive.StateSubmitted, false)
 	if userID != "" {
 		heldQ = heldQ.Where("archive_stage_requests.user_id = ?", userID)
 	}
-	if err := heldQ.Group("archive_stage_files.export, archive_stage_requests.user_id").
-		Scan(&held).Error; err != nil {
+	heldQ = heldQ.Group("archive_stage_files.export, archive_stage_requests.user_id, archive_stage_files.path")
+	if err := e.db.Table("(?) AS h", heldQ).
+		Select("export, user_id, COUNT(*) AS objects, COALESCE(SUM(size), 0) AS bytes").
+		Group("export, user_id").Scan(&held).Error; err != nil {
 		return nil, err
 	}
 

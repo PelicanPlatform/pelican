@@ -127,7 +127,7 @@ pelican archive usage pelican://federation.example.org/lab/archive
 pelican archive list --active pelican://federation.example.org/lab/archive
 ```
 
-`usage` reports, for each of the Origin's exports with archival storage, what you have staged or are staging, which counts against your [quotas](#pin-quotas), and what is waiting for room under them.
+`usage` reports, for each of the Origin's exports with archival storage, what you have staged or are staging, which counts against your [quotas](#pin-quotas), and what is not yet admitted against them: waiting for room under a quota, or only just submitted.
 `list` prints the URL of each of your requests, newest first, which the other commands accept.
 
 `pelican object get --stage` stages whatever it is asked to download that is nearline and not already online, waits for it, downloads, and then releases what it staged.
@@ -253,7 +253,7 @@ curl -H "Authorization: Bearer $TOKEN" https://origin.example.org:8443/api/v1.0/
 curl -H "Authorization: Bearer $TOKEN" 'https://origin.example.org:8443/api/v1.0/archive/requests?active=true'
 ```
 
-`usage` gives, for each export with archival storage, your pinned bytes and objects, what is held waiting for room, the export's limits, and what everyone together has pinned.
+`usage` gives, for each export with archival storage, your pinned bytes and objects, what is not yet admitted against the quotas, the export's limits, and what everyone together has pinned.
 `requests` lists your requests newest first, with their files counted by state, up to `limit` at a time (100 by default, at most 1000); when there are more, the answer's `next`, passed as `before`, fetches them.
 
 ## Staging by reading

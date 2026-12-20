@@ -21,16 +21,18 @@ package archive
 // The Pelican extensions to the Tape REST API that report usage and list
 // requests.  Neither is part of the WLCG specification.
 
-// Usage is what one user's pins cost on one export, and what is waiting
-// for room under its quotas.
+// Usage is what one user's pins cost on one export, and what is not yet
+// admitted against its quotas.
 type Usage struct {
 	// PinnedBytes and PinnedObjects are what counts against the quotas:
 	// objects pinned or being recalled.  An object is counted once however
 	// many of the user's requests ask for it.
 	PinnedBytes   uint64 `json:"pinnedBytes"`
 	PinnedObjects int64  `json:"pinnedObjects"`
-	// HeldBytes and HeldObjects are files waiting for room under a quota
-	// before they are recalled.
+	// HeldBytes and HeldObjects are objects not yet admitted against the
+	// quotas: waiting for room under one or, for a moment after they are
+	// submitted, for the origin to admit them.  An object is counted once
+	// however many of the user's requests ask for it.
 	HeldBytes   uint64 `json:"heldBytes"`
 	HeldObjects int64  `json:"heldObjects"`
 }
