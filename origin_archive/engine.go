@@ -116,8 +116,8 @@ type Config struct {
 	MaxBatch int
 	// PollInterval is how often recalls in flight are checked.
 	PollInterval time.Duration
-	// Retention is how long a finished request is kept once no pin of it
-	// holds.
+	// Retention is how long a request is kept once every file of it has
+	// finished and its last pin, and whatever it is charged for, has ended.
 	Retention time.Duration
 	// MaxAttempts bounds how often a recall that stopped without bringing
 	// its object online is submitted.
@@ -1283,13 +1283,18 @@ func completeRequests(tx *gorm.DB, ids []string, now time.Time) error {
 	return nil
 }
 
-// forgetOld deletes requests that finished more than the retention period ago,
-// or that their owners have deleted, once they no longer pin anything or count
-// against quotas.
+// forgetOld deletes requests that their owners have deleted, once they no
+// longer pin anything or count against quotas, and requests whose files all
+// finished, and whose last pin and charge ended, more than the retention period
+// ago.  A file's charge lasts at least as long as its pin (see completeFile and
+// endFile), so the end of the last charge is when the request stops mattering.
 func (e *Engine) forgetOld(now time.Time) error {
+	cutoff := now.Add(-e.cfg.Retention)
 	return e.db.Transaction(func(tx *gorm.DB) error {
 		return purge(tx, now, tx.Where("deleted_at IS NOT NULL").
-			Or("completed_at IS NOT NULL AND completed_at < ?", now.Add(-e.cfg.Retention)))
+			Or("completed_at IS NOT NULL AND completed_at < ? AND NOT EXISTS ("+
+				"SELECT 1 FROM archive_stage_files f WHERE f.request_id = archive_stage_requests.id AND f.charged_until > ?)",
+				cutoff, cutoff))
 	})
 }
 

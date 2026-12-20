@@ -1112,7 +1112,7 @@ components: ["origin"]
 ---
 name: Origin.ArchiveRequestRetention
 description: |+
-  How long the origin keeps a finished stage request, for clients to read its outcome, once no pin of it remains.
+  How long the origin keeps a finished stage request, for clients to read its outcome, once its last pin has ended.
 
   Applies to exports with an `Archive` block.
 type: duration

@@ -733,6 +733,33 @@ func TestFinishedRequestsAreForgotten(t *testing.T) {
 	assert.ErrorIs(t, err, ErrRequestNotFound)
 }
 
+func TestRetentionStartsWhenTheLastPinEnds(t *testing.T) {
+	f := newEngineFixture(t, nil) // retention one hour
+	f.backend.put("/warm", 10, archive.LocalityOnline)
+	f.backend.put("/other", 10, archive.LocalityOnline)
+	alice := f.user(t, "alice")
+
+	pinned := f.submitFor(t, alice, "/tape/warm", 3*time.Hour)
+	released := f.submitFor(t, alice, "/tape/other", 3*time.Hour)
+	f.step(t)
+	require.Equal(t, archive.StateCompleted, f.states(t, pinned.ID)["/tape/warm"])
+	require.NoError(t, f.engine.Release(context.Background(), released.ID, []string{"/tape/other"}))
+
+	// The pin ended half an hour ago, well within the retention period,
+	// although the request finished three and a half hours ago.
+	f.clock.advance(3*time.Hour + 30*time.Minute)
+	f.step(t)
+	_, err := f.engine.Status(pinned.ID)
+	assert.NoError(t, err, "the outcome can be read for the retention period after the pin ends")
+	_, err = f.engine.Status(released.ID)
+	assert.ErrorIs(t, err, ErrRequestNotFound, "a release ends the pin, and so starts the retention period")
+
+	f.clock.advance(time.Hour)
+	f.step(t)
+	_, err = f.engine.Status(pinned.ID)
+	assert.ErrorIs(t, err, ErrRequestNotFound)
+}
+
 func TestLookupReturnsCapabilityHashes(t *testing.T) {
 	f := newEngineFixture(t, nil)
 	f.backend.put("/cold", 10, archive.LocalityNearline)

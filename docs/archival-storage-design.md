@@ -484,7 +484,7 @@ archive_flushes                 (export, path, etag, hints json, state, attempts
 
 - There is no separate pin table. An object is pinned while any `archive_stage_files` row for it is unreleased, not cancelled, and has `pin_expires_at` in the future. The pin and the request file are one row, so they cannot disagree.
 - `seq` on a file row is the request's sequence number at its last change, which is the event ID of §6.3; resuming a stream is a range query.
-- Requests are deleted by `DELETE`, or a retention period (`Origin.ArchiveRequestRetention`, for example 7 days) after `completed_at`, and their capabilities with them. A deleted request whose files still count against quotas (§9.3) is only marked with `deleted_at`, which hides it from every client, and goes once they no longer do.
+- Requests are deleted by `DELETE`, or a retention period (`Origin.ArchiveRequestRetention`, for example 7 days) after both `completed_at` and the end of their last pin and charge (`charged_until`), and their capabilities with them. A deleted request whose files still count against quotas (§9.3) is only marked with `deleted_at`, which hides it from every client, and goes once they no longer do.
 - `archive_recalls.id` tells one recall of an object from a later one, so that a late answer from the backend about the first is not taken for the second.
 - After a restart the origin reloads outstanding recalls and resumes their batches, resubmitting any the backend no longer knows (§7.1).
 
