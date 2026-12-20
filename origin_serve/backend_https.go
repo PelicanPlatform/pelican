@@ -1108,8 +1108,9 @@ func (f *httpsWriteFile) Close() error {
 	}
 	if err := f.abortError(); err != nil {
 		// AbortWrite has failed the pipe and cancelled the request; wait
-		// for the PUT goroutine so it does not outlive the handler.
-		<-f.putErrCh
+		// for the PUT goroutine so it does not outlive the handler. Its
+		// error only reports that cancellation; the abort is the cause.
+		_ = <-f.putErrCh
 		return err
 	}
 	// Signal EOF to the request body and wait for the PUT goroutine to
