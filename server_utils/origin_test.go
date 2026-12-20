@@ -1160,6 +1160,15 @@ Origin:
 		assert.NotNil(t, exports[0].Archive)
 	})
 
+	// Through the storage cache, a nearline object would be neither reported
+	// nor refused.
+	t.Run("refused on s3v2 with the storage cache", func(t *testing.T) {
+		ResetTestState()
+		defer ResetTestState()
+		require.NoError(t, param.Origin_StorageCacheLocation.Set(t.TempDir()))
+		setup(t, fmt.Sprintf(exportsTemplate, "s3v2"), true)
+	})
+
 	// The refusal above must be for the Archive block and nothing else.
 	t.Run("same xrootd s3 config is valid without it", func(t *testing.T) {
 		ResetTestState()

@@ -908,6 +908,14 @@ func validateArchive(e *OriginExport, storageType server_structs.OriginStorageTy
 				e.FederationPrefix, providerScheme(provider))
 		}
 	}
+	// The storage cache answers reads from its own copies and fills them
+	// from the bucket without asking where an object's data is, so through
+	// it a nearline object would be neither reported nor refused.
+	if param.Origin_StorageCacheLocation.GetString() != "" {
+		return errors.Wrapf(ErrInvalidOriginConfig,
+			"export %s has an Archive block, which storage type %q does not yet support together with the origin storage cache; unset Origin.StorageCacheLocation",
+			e.FederationPrefix, storageType)
+	}
 	return nil
 }
 
