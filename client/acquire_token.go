@@ -1031,12 +1031,12 @@ func registerClient(dirResp server_structs.DirectorResponse) (*config.PrefixEntr
 
 // Given a URL and a director Response, attempt to acquire a valid
 // token for that URL.
-// refreshTokenEntry refreshes a single stored token in place using its prefix's
-// OAuth2 client registration and the given issuer's token endpoint. On success
-// it updates the entry's access token, expiration, and (when the issuer rotates
-// it) refresh token. It does NOT persist the change to disk. The OAuth2
-// refresh-token grant is non-interactive.
-func refreshTokenEntry(prefixEntry *config.PrefixEntry, tok *config.TokenEntry, issuer string) error {
+// RefreshTokenEntry refreshes a single stored token in place using the OAuth2
+// client registration that obtained it and the given issuer's token endpoint.
+// On success it updates the entry's access token, expiration, and (when the
+// issuer rotates it) refresh token. It does NOT persist the change to disk. The
+// OAuth2 refresh-token grant is non-interactive.
+func RefreshTokenEntry(reg config.ClientRegistration, tok *config.TokenEntry, issuer string) error {
 	if tok.RefreshToken == "" {
 		return errors.New("token has no refresh token")
 	}
@@ -1045,8 +1045,8 @@ func refreshTokenEntry(prefixEntry *config.PrefixEntry, tok *config.TokenEntry, 
 		return err
 	}
 	upstreamConfig := oauth2_upstream.Config{
-		ClientID:     prefixEntry.ClientID,
-		ClientSecret: prefixEntry.ClientSecret,
+		ClientID:     reg.ClientID,
+		ClientSecret: reg.ClientSecret,
 		Endpoint: oauth2_upstream.Endpoint{
 			AuthURL:  issuerInfo.AuthURL,
 			TokenURL: issuerInfo.TokenURL,
@@ -1177,7 +1177,7 @@ func AcquireToken(destination *url.URL, dirResp server_structs.DirectorResponse,
 
 	if tokenToRefresh != nil {
 		// We have a reasonable token; let's try refreshing it.
-		if err := refreshTokenEntry(prefixEntry, tokenToRefresh, issuer); err != nil {
+		if err := RefreshTokenEntry(prefixEntry.ClientRegistration, tokenToRefresh, issuer); err != nil {
 			// Only report expired token in debug mode. It's very common.
 			// Report it every time as a warning message may scare users.
 			log.Debugln("Failed to renew an expired token:", err)

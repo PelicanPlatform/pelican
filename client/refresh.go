@@ -75,7 +75,7 @@ func RefreshExpiringCredentials(ctx context.Context, within time.Duration) (int,
 				if tok.RefreshToken == "" || time.Unix(tok.Expiration, 0).After(cutoff) {
 					continue
 				}
-				if err := refreshTokenEntry(entry, tok, issuer); err != nil {
+				if err := RefreshTokenEntry(entry.ClientRegistration, tok, issuer); err != nil {
 					log.Debugf("Failed to refresh a token for prefix %q: %v", entry.Prefix, err)
 					continue
 				}
