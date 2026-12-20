@@ -330,6 +330,7 @@ func parsePluginConfigFile(filePath string) (string, bool) {
 // getPluginVariants returns a list of possible plugin filenames for a given base name.
 // XRootD automatically adds the major version to plugin names, so libXrdHttpPelican.so
 // may be libXrdHttpPelican-5.so or libXrdHttpPelican-6.so on disk.
+// The names are in the order XRootD tries them.
 func getPluginVariants(baseName string) []string {
 	variants := []string{}
 
@@ -345,21 +346,19 @@ func getPluginVariants(baseName string) []string {
 		nameWithoutExt = strings.TrimSuffix(nameWithoutExt, ext)
 	}
 
-	// Generate variants with and without version numbers
+	// Versioned names come first: XRootD loads the versioned name, searching
+	// every directory, and only then falls back to the unversioned one.
+	versions := []string{"5", "6"} // common versions, if we can't detect it
+	if version := GetXrootdMajorVersion(); version != "" {
+		versions = []string{version}
+	}
 	for _, ext := range exts {
-		// Base name without version
-		variants = append(variants, nameWithoutExt+ext)
-
-		// Try to get the actual XRootD version
-		version := GetXrootdMajorVersion()
-		if version != "" {
-			// Use the detected version
+		for _, version := range versions {
 			variants = append(variants, nameWithoutExt+"-"+version+ext)
-		} else {
-			// Fallback to common versions if we can't detect
-			variants = append(variants, nameWithoutExt+"-5"+ext)
-			variants = append(variants, nameWithoutExt+"-6"+ext)
 		}
+	}
+	for _, ext := range exts {
+		variants = append(variants, nameWithoutExt+ext)
 	}
 
 	// XRootD will fall back to the base name if no versioned variant is found
@@ -376,8 +375,9 @@ func checkPluginExists(pluginName string, includeClientPaths bool) bool {
 	return found
 }
 
-// findPlugin returns the path of the first file in the library search paths
-// that matches pluginName.
+// findPlugin returns the path of the library XRootD would load for
+// pluginName: the first name, in XRootD's order, found in any of the library
+// search paths.
 func findPlugin(pluginName string, includeClientPaths bool) (string, bool) {
 	searchPaths := getPluginSearchPaths()
 
@@ -388,8 +388,8 @@ func findPlugin(pluginName string, includeClientPaths bool) (string, bool) {
 
 	variants := getPluginVariants(pluginName)
 
-	for _, dir := range searchPaths {
-		for _, name := range variants {
+	for _, name := range variants {
+		for _, dir := range searchPaths {
 			fullPath := filepath.Join(dir, name)
 			if _, err := os.Stat(fullPath); err == nil {
 				return fullPath, true

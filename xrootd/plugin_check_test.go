@@ -667,3 +667,21 @@ func TestValidateRequiredPlugins_GlobusMultiExport(t *testing.T) {
 		})
 	}
 }
+
+// XRootD loads a versioned library from any directory before falling back to
+// an unversioned one, so the check must inspect the same file.
+func TestFindPluginPrefersVersionedName(t *testing.T) {
+	version := GetXrootdMajorVersion()
+	if version == "" {
+		version = "5"
+	}
+	unversionedDir, versionedDir := t.TempDir(), t.TempDir()
+	writeStandInPlugin(t, unversionedDir, "libPelicanTestPlugin.so", "")
+	writeStandInPlugin(t, versionedDir, "libPelicanTestPlugin-"+version+".so", "")
+	searchPluginsFirstIn(t, versionedDir)
+	searchPluginsFirstIn(t, unversionedDir)
+
+	path, found := findPlugin("libPelicanTestPlugin.so", false)
+	require.True(t, found)
+	assert.Equal(t, filepath.Join(versionedDir, "libPelicanTestPlugin-"+version+".so"), path)
+}
