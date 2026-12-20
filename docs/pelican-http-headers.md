@@ -745,7 +745,8 @@ In addition to custom headers, Pelican also uses standard HTTP headers:
 ### Want-Digest / Digest
 
 - **Purpose:** Checksum verification for file transfers
-- **Supported algorithms:** CRC32C, MD5
+- **Supported algorithms:** the client understands `md5`, `crc32c`, `crc32`, `sha` (SHA-1) and `sha-256`, and verifies a transfer against any of them the server reports.
+- **Offered algorithms:** depend on the server's storage; a storage plugin may offer only `sha-256` for some objects.
 - **Used by:** Clients and servers for data integrity verification
 
 ---

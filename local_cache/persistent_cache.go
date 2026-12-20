@@ -107,15 +107,6 @@ func clientChecksumsToCache(result *client.TransferResults) []Checksum {
 		return nil
 	}
 
-	algMap := map[client.ChecksumType]ChecksumType{
-		client.AlgMD5:   ChecksumMD5,
-		client.AlgSHA1:  ChecksumSHA1,
-		client.AlgCRC32: ChecksumCRC32,
-		// CRC32C is supported by the client but not yet used in local cache verification.
-		// Store it anyway so it's available for future use.
-		client.AlgCRC32C: ChecksumCRC32C,
-	}
-
 	// Server-supplied checksums take precedence over client-computed ones for
 	// the same algorithm (they carry OriginVerified), so add them first and
 	// skip any algorithm we've already recorded. This avoids emitting the same
@@ -123,7 +114,9 @@ func clientChecksumsToCache(result *client.TransferResults) []Checksum {
 	var out []Checksum
 	seen := make(map[ChecksumType]struct{})
 	add := func(alg client.ChecksumType, value []byte, originVerified bool) {
-		ct, ok := algMap[alg]
+		// Map through the RFC 3230 name both sides share, so an algorithm
+		// the client learns is picked up here without a second table.
+		ct, ok := ParseChecksumAlgorithm(client.HttpDigestFromChecksum(alg))
 		if !ok {
 			return
 		}
@@ -150,15 +143,9 @@ func statChecksumsToCache(checksums map[string]string) []Checksum {
 	if len(checksums) == 0 {
 		return nil
 	}
-	nameMap := map[string]ChecksumType{
-		"md5":    ChecksumMD5,
-		"sha":    ChecksumSHA1,
-		"crc32":  ChecksumCRC32,
-		"crc32c": ChecksumCRC32C,
-	}
 	var out []Checksum
 	for name, hexVal := range checksums {
-		ct, ok := nameMap[name]
+		ct, ok := ParseChecksumAlgorithm(name)
 		if !ok {
 			continue
 		}

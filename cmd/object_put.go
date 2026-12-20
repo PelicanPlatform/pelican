@@ -23,13 +23,9 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/md5"
-	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"hash"
-	"hash/crc32"
 	"io"
 	"net/url"
 	"os"
@@ -127,18 +123,8 @@ func verifyFileChecksum(filePath, expectedChecksum string, alg client.ChecksumTy
 	}
 	defer file.Close()
 
-	var h hash.Hash
-	switch alg {
-	case client.AlgMD5:
-		h = md5.New()
-	case client.AlgSHA1:
-		h = sha1.New()
-	case client.AlgCRC32:
-		h = crc32.NewIEEE()
-	case client.AlgCRC32C:
-		crc32cTable := crc32.MakeTable(crc32.Castagnoli)
-		h = crc32.New(crc32cTable)
-	default:
+	h := client.NewChecksumHash(alg)
+	if h == nil {
 		return errors.Errorf("unsupported checksum algorithm: %v", alg)
 	}
 

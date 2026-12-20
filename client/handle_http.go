@@ -23,6 +23,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -545,6 +546,7 @@ const (
 	AlgCRC32C                      // Checksum is using the CRC32C algorithm
 	AlgCRC32                       // Checksum is using the CRC32 algorithm
 	AlgSHA1                        // Checksum is using the SHA-1 algorithm
+	AlgSHA256                      // Checksum is using the SHA-256 algorithm
 	AlgUnknown                     // Unknown checksum algorithm.  Always a "trailer" indicating the last known algorithm.
 
 	AlgDefault = AlgCRC32C // Default checksum algorithm is CRC32C if the client doesn't specify one.
@@ -579,8 +581,12 @@ var (
 	ErrServerChecksumMissing = errors.New("no checksum information was returned by server but checksums were required by the client")
 )
 
+// ChecksumFromHttpDigest maps an RFC 3230 digest algorithm name (as used in
+// the Want-Digest and Digest headers) onto a checksum type.  Algorithm names
+// are case-insensitive (RFC 3230 section 4.1.1), and the IANA registry spells
+// some in upper case ("SHA-256"), so match without regard to case.
 func ChecksumFromHttpDigest(httpDigest string) ChecksumType {
-	switch httpDigest {
+	switch strings.ToLower(httpDigest) {
 	case "md5":
 		return AlgMD5
 	case "crc32c":
@@ -589,6 +595,8 @@ func ChecksumFromHttpDigest(httpDigest string) ChecksumType {
 		return AlgCRC32
 	case "sha":
 		return AlgSHA1
+	case "sha-256":
+		return AlgSHA256
 	}
 	return AlgUnknown
 }
@@ -622,6 +630,8 @@ func HttpDigestFromChecksum(checksumType ChecksumType) string {
 		return "md5"
 	case AlgSHA1:
 		return "sha"
+	case AlgSHA256:
+		return "sha-256"
 	}
 	return ""
 }
@@ -650,40 +660,167 @@ func checksumValueToHttpDigest(checksumType ChecksumType, checksumValue []byte) 
 		fallthrough
 	case AlgCRC32C:
 		return hex.EncodeToString(checksumValue)
-	case AlgMD5:
-		fallthrough
-	case AlgSHA1:
+	case AlgMD5, AlgSHA1, AlgSHA256:
 		return base64.StdEncoding.EncodeToString(checksumValue)
 	}
 	return "(unknown checksum type)"
 }
 
-// createAllChecksumHashes creates hash writers for all known checksum types.
-// Computing all algorithms during transfer allows the client to verify against
-// whatever algorithm the server actually supports, even if it differs from
-// what was originally requested.
-func createAllChecksumHashes() (writers []io.Writer, types []ChecksumType) {
+// NewChecksumHash returns a hash that computes the given checksum type.  Its
+// Sum is the raw checksum value as the client stores it: the digest bytes for
+// MD5 and the SHA family, and the 32-bit value in network (big-endian) order
+// for CRC32 and CRC32C.  It returns nil for a type the client does not know.
+func NewChecksumHash(checksumType ChecksumType) hash.Hash {
+	switch checksumType {
+	case AlgCRC32:
+		return crc32.NewIEEE()
+	case AlgCRC32C:
+		return crc32.New(crc32cTable)
+	case AlgMD5:
+		return md5.New()
+	case AlgSHA1:
+		return sha1.New()
+	case AlgSHA256:
+		return sha256.New()
+	}
+	return nil
+}
+
+// isOnDemandChecksumType reports whether a checksum type costs too much to
+// compute on every transfer.  The client computes such a type while the data
+// streams only when there is reason to expect it is needed (see
+// streamedChecksumTypes); otherwise it reads a local copy back afterwards if
+// the server turns out to offer nothing else (see fillOnDemandChecksums).
+func isOnDemandChecksumType(checksumType ChecksumType) bool {
+	return checksumType == AlgSHA256
+}
+
+// streamedChecksumTypes returns the checksum types to compute while a
+// transfer streams.  That is every known type except the on-demand ones, which
+// are added only when the caller asked for them or when one of the hosts the
+// transfer may use last reported an on-demand type and none of the others.
+// Computing many algorithms lets the client verify against whatever the
+// server supports, even if it differs from what was requested.
+func streamedChecksumTypes(requested []ChecksumType, hosts []string) []ChecksumType {
 	known := KnownChecksumTypes()
-	writers = make([]io.Writer, 0, len(known))
-	types = make([]ChecksumType, 0, len(known))
+	types := make([]ChecksumType, 0, len(known))
 	for _, t := range known {
-		var w io.Writer
-		switch t {
-		case AlgCRC32:
-			w = crc32.NewIEEE()
-		case AlgCRC32C:
-			w = crc32.New(crc32cTable)
-		case AlgMD5:
-			w = md5.New()
-		case AlgSHA1:
-			w = sha1.New()
-		default:
+		if !isOnDemandChecksumType(t) {
+			types = append(types, t)
+		}
+	}
+	wanted := map[ChecksumType]bool{}
+	for _, t := range requested {
+		if isOnDemandChecksumType(t) {
+			wanted[t] = true
+		}
+	}
+	for _, host := range hosts {
+		v, ok := serviceDigests.Load(host)
+		if !ok {
 			continue
 		}
-		writers = append(writers, w)
+		reported, _ := v.([]ChecksumType)
+		if slices.ContainsFunc(reported, func(t ChecksumType) bool { return slices.Contains(types, t) }) {
+			continue
+		}
+		for _, t := range reported {
+			if isOnDemandChecksumType(t) {
+				wanted[t] = true
+			}
+		}
+	}
+	for _, t := range known {
+		if wanted[t] {
+			types = append(types, t)
+		}
+	}
+	return types
+}
+
+// createChecksumHashes creates a hash writer for each of the given types,
+// skipping any the client does not know.  The returned types match the
+// writers index for index.
+func createChecksumHashes(want []ChecksumType) (writers []io.Writer, types []ChecksumType) {
+	writers = make([]io.Writer, 0, len(want))
+	types = make([]ChecksumType, 0, len(want))
+	for _, t := range want {
+		h := NewChecksumHash(t)
+		if h == nil {
+			continue
+		}
+		writers = append(writers, h)
 		types = append(types, t)
 	}
 	return
+}
+
+// attemptHosts lists the hosts of a transfer's attempts, for looking up what
+// each service is known to offer.
+func attemptHosts(attempts []transferAttemptDetails) []string {
+	hosts := make([]string, 0, len(attempts))
+	for _, a := range attempts {
+		if a.Url != nil {
+			hosts = append(hosts, a.Url.Host)
+		}
+	}
+	return hosts
+}
+
+// fillOnDemandChecksums handles a server that reports only checksum types the
+// client did not compute while streaming (such as sha-256, which a storage
+// plugin may be the only one to have).  If the transferred data exists as the
+// regular file at localPath, it is read back once to compute those types and
+// the results are added to computed, so the caller verifies them as usual.
+// Otherwise nothing is added, and verification proceeds as for a server
+// offering nothing the client understands.  localPath is "" when the data was
+// streamed somewhere other than a file the client can read back.
+func fillOnDemandChecksums(computed, server map[ChecksumType][]byte, localPath string, fields log.Fields) {
+	var missing []ChecksumType
+	for t := range server {
+		if _, ok := computed[t]; ok {
+			// There is already something to verify against.
+			return
+		}
+		if NewChecksumHash(t) != nil {
+			missing = append(missing, t)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	slices.Sort(missing)
+	names := make([]string, len(missing))
+	for i, t := range missing {
+		names[i] = HttpDigestFromChecksum(t)
+	}
+	offered := strings.Join(names, ", ")
+
+	if localPath == "" || localPath == os.DevNull {
+		log.WithFields(fields).Infof("Server offered only %s, which the client does not compute while"+
+			" streaming, and the data is not in a local file to read back; it cannot be verified", offered)
+		return
+	}
+	file, err := os.Open(localPath)
+	if err != nil {
+		log.WithFields(fields).Warnf("Server offered only %s; failed to open %s to compute it: %v", offered, localPath, err)
+		return
+	}
+	defer file.Close()
+	if fi, err := file.Stat(); err != nil || !fi.Mode().IsRegular() {
+		log.WithFields(fields).Infof("Server offered only %s, which the client does not compute while"+
+			" streaming, and %s is not a regular file to read back; it cannot be verified", offered, localPath)
+		return
+	}
+	log.WithFields(fields).Debugf("Server offered only %s; reading %s back to compute it", offered, localPath)
+	writers, types := createChecksumHashes(missing)
+	if _, err := io.Copy(io.MultiWriter(writers...), file); err != nil {
+		log.WithFields(fields).Warnf("Failed to read %s back to compute %s: %v", localPath, offered, err)
+		return
+	}
+	for i, t := range types {
+		computed[t] = writers[i].(hash.Hash).Sum(nil)
+	}
 }
 
 // checksumFallbacksSeen tracks which user-requested checksum types have
@@ -3823,10 +3960,12 @@ func downloadObject(transfer *transferFile) (transferResults TransferResults, er
 		}
 	}
 
-	// Create hash instances for all known checksum types so we can verify against
-	// whatever algorithm the server actually supports. This handles cases like a multiuser
-	// origin returning MD5 when CRC32C was requested.
-	allHashes, allHashTypes := createAllChecksumHashes()
+	// Create hash instances for the checksum types computed while streaming so
+	// we can verify against whatever algorithm the server actually supports.
+	// This handles cases like a multiuser origin returning MD5 when CRC32C was
+	// requested.
+	allHashes, allHashTypes := createChecksumHashes(
+		streamedChecksumTypes(transfer.requestedChecksums, attemptHosts(transfer.attempts)))
 	hashesWriter := io.MultiWriter(allHashes...)
 
 	// Prepare the local path for transfer; create the directory (as necessary) and remove
@@ -4340,7 +4479,7 @@ func downloadObject(transfer *transferFile) (transferResults TransferResults, er
 
 			// Build map of all computed checksums for verification
 			allClientComputed := make(map[ChecksumType][]byte, len(allHashTypes))
-			for idx, t := range KnownChecksumTypes() {
+			for idx, t := range allHashTypes {
 				allClientComputed[t] = allHashes[idx].(hash.Hash).Sum(nil)
 			}
 
@@ -4349,6 +4488,17 @@ func downloadObject(transfer *transferFile) (transferResults TransferResults, er
 			for _, serverChecksumInfo := range transferResults.ServerChecksums {
 				allServerProvided[serverChecksumInfo.Algorithm] = serverChecksumInfo.Value
 			}
+
+			// A server offering only a type not computed while streaming is
+			// verified by reading the downloaded file back, if there is one.
+			readBackPath := ""
+			if transfer.writer == nil && transfer.packOption == "" {
+				readBackPath = writeDestination
+			}
+			fillOnDemandChecksums(allClientComputed, allServerProvided, readBackPath, log.Fields{
+				"url": transfer.remoteURL.String(),
+				"job": transfer.job.ID(),
+			})
 
 			// requestedTypes holds only what the user asked for; it drives verification
 			// and the warnings about types that cannot be verified.
@@ -4516,8 +4666,10 @@ func parseDigestHeader(header http.Header, fields log.Fields) (result []Checksum
 				continue
 			}
 			buf := make([]byte, 32)
-			switch info[0] {
-			case "crc32c":
+			// Decode by algorithm rather than by the name as spelled, since
+			// names are case-insensitive.
+			switch checksumInfo.Algorithm {
+			case AlgCRC32C:
 				// XRootD has a bug where crc32c is base64 encoded instead (per the spec)
 				// hex encoded.  Accept this case.  We've reported this as a bug so ideally
 				// future versions use hex instead.  Note: 0x3d is the = character.
@@ -4532,7 +4684,7 @@ func parseDigestHeader(header http.Header, fields log.Fields) (result []Checksum
 					}
 				}
 				fallthrough
-			case "crc32":
+			case AlgCRC32:
 				// CRC32/CRC32C values are 32 bits, which is at most 8 hex characters.
 				// If the value is longer, the origin likely returned a different algorithm
 				// (e.g., MD5) mislabeled as crc32/crc32c. This can happen with the XRootD
@@ -4558,17 +4710,14 @@ func parseDigestHeader(header http.Header, fields log.Fields) (result []Checksum
 					log.WithFields(fields).Errorf("Failed to parse %s checksum value (%s): %s", info[0], info[1], err)
 					continue
 				}
-			case "md5":
-				fallthrough
-			case "sha":
-				decoder := base64.NewDecoder(base64.StdEncoding, bytes.NewReader([]byte(info[1])))
-				if count, err := decoder.Read(buf); err != nil {
+			case AlgMD5, AlgSHA1, AlgSHA256:
+				// The IANA registry specifies base64 for these algorithms.
+				value, err := base64.StdEncoding.DecodeString(info[1])
+				if err != nil {
 					log.WithFields(fields).Errorf("Failed to parse %s checksum value (%s): %s", info[0], info[1], err)
 					continue
-				} else {
-					buf = buf[:count]
 				}
-				checksumInfo.Value = buf
+				checksumInfo.Value = value
 			default:
 				log.WithFields(fields).Warningf("Unknown checksum algorithm: %s", info[0])
 				continue
@@ -5557,9 +5706,11 @@ func uploadObject(transfer *transferFile) (transferResult TransferResults, err e
 		}()
 	}
 
-	// Create hash instances for all known checksum types so we can verify against
-	// whatever algorithm the server actually supports after upload.
-	allHashes, allHashTypes := createAllChecksumHashes()
+	// Create hash instances for the checksum types computed while streaming so
+	// we can verify against whatever algorithm the server actually supports
+	// after upload.
+	allHashes, allHashTypes := createChecksumHashes(
+		streamedChecksumTypes(transfer.requestedChecksums, attemptHosts(transfer.attempts)))
 	hashesWriter := io.MultiWriter(allHashes...)
 
 	var attempt TransferResult
@@ -6009,6 +6160,17 @@ Loop:
 		for _, serverChecksumInfo := range transferResult.ServerChecksums {
 			allServerProvided[serverChecksumInfo.Algorithm] = serverChecksumInfo.Value
 		}
+
+		// A server offering only a type not computed while streaming is
+		// verified by reading the source file back, if there is one.
+		readBackPath := ""
+		if transfer.reader == nil && pack == "" {
+			readBackPath = transfer.localPath
+		}
+		fillOnDemandChecksums(allClientComputed, allServerProvided, readBackPath, log.Fields{
+			"url": transfer.remoteURL.String(),
+			"job": transfer.job.ID(),
+		})
 
 		// Populate ClientChecksums with the originally-requested types for backward
 		// compatibility, or with the default type if the user requested none.
