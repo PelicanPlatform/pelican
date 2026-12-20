@@ -21,6 +21,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/param"
 )
 
@@ -64,6 +66,31 @@ func TestLoggingFilterMacaroon(t *testing.T) {
 	assert.NotContains(t, result.String(), "MDAxY2xvY2F0aW9u")
 	assert.Contains(t, result.String(), "obj?authz=REDACTED")
 	assert.Contains(t, result.String(), "authz=REDACTED&x=1")
+}
+
+// TestLoggingFilterStageCapability: a stage request's capability is a bearer
+// credential for the request, so it is censored like a token wherever it is
+// logged.
+func TestLoggingFilterStageCapability(t *testing.T) {
+	manage, err := archive.NewManageCapability()
+	require.NoError(t, err)
+	status, err := archive.StatusCapability(manage)
+	require.NoError(t, err)
+
+	logger := log.New()
+	logger.SetFormatter(&log.TextFormatter{DisableColors: true})
+	entry := log.NewEntry(logger)
+	entry.Message = "Authorization: Bearer " + manage + " and " + status
+	entry.Data = log.Fields{"url": "https://origin.example.org/api/v1.0/archive/stage/x?capability=" + status}
+	transform := globalTransform
+	result := &bytes.Buffer{}
+	testHook := &writer.Hook{Writer: &syncWriter{writer: result}}
+	transform.hook.Store(testHook)
+	assert.NoError(t, transform.Fire(entry))
+	assert.NotContains(t, result.String(), strings.TrimPrefix(manage, archive.ManageCapabilityPrefix))
+	assert.NotContains(t, result.String(), strings.TrimPrefix(status, archive.StatusCapabilityPrefix))
+	assert.Contains(t, result.String(), "Bearer pelican-stage-v1.manage.REDACTED and pelican-stage-v1.status.REDACTED")
+	assert.Contains(t, result.String(), "capability=pelican-stage-v1.status.REDACTED")
 }
 
 // TestSetLoggingRevertWithGlobalFilters verifies that calling SetLogging to lower
