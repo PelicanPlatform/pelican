@@ -441,6 +441,7 @@ Origin:
   Every other object is nearline, and a read of it is refused with `409 Conflict`, as for any archive.
   Reading never copies an object into the cache; only staging does.
 - A staged object is copied into the storage cache and kept there, whatever else the cache needs room for, until no request pins it.
+  This holds even when the source marks the object `private` or `no-store`.
   It then becomes ordinary cached data, which stays online until the cache needs the room.
 - `Origin.StorageCacheLocation`, `Origin.StorageCacheSize` and the export's `MaxPinnedBytes` are required, and the `MaxPinnedBytes` of all such exports together may not exceed `Origin.StorageCacheSize`, so that pinned objects always fit.
   Leave room beyond that for objects that are no longer pinned.

@@ -197,6 +197,38 @@ func TestOnlineTierStatHoldsAnOnlineCopy(t *testing.T) {
 	assert.False(t, cache.store.Held(ih), "until it is released")
 }
 
+// TestOnlineTierKeepsACopyTheSourceWouldNotCache checks that a copy made by a
+// recall stays online, and is served, even when the source marks the object
+// private or no-store, which would keep a plain cache from storing it.
+func TestOnlineTierKeepsACopyTheSourceWouldNotCache(t *testing.T) {
+	for _, cc := range []string{"private", "no-store"} {
+		t.Run(cc, func(t *testing.T) {
+			upstream := newFakeUpstream()
+			upstream.putCC("/cold", "cold data", `"v1"`, cc)
+			engine, cache, tier := newOnlineTierEngine(t, upstream, time.Hour)
+			release, err := tier.Fill(t.Context(), "/cold")
+			require.NoError(t, err)
+			defer release()
+
+			_, err = tier.layer.Stat(t.Context(), "/cold")
+			require.NoError(t, err)
+			assert.Equal(t, "online, nearline", propfindLocality(t, engine, "/archive/cold"))
+			info, held, err := tier.Stat(t.Context(), "/cold")
+			require.NoError(t, err)
+			assert.Equal(t, archive.LocalityOnlineNearline, info.Locality, "a Stat must not drop the copy")
+			if held != nil {
+				held()
+			}
+			rec := serveArchiveRequest(engine, http.MethodGet, "/archive/cold", nil, nil)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			assert.Equal(t, "cold data", rec.Body.String())
+			_, meta, err := cache.store.Lookup(tier.layer.key("/cold"))
+			require.NoError(t, err)
+			assert.NotNil(t, meta)
+		})
+	}
+}
+
 // TestOnlineTierCopyOfAChangedObject checks that once the source changes an
 // object, the tier's copy of the old version is no longer served: the
 // object is nearline until it is recalled again.

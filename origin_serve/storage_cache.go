@@ -578,7 +578,11 @@ func (l *storageCacheFS) stat(ctx context.Context, name string) (os.FileInfo, er
 	cacheControl := upstreamCacheControl(info)
 	if !cache_control.Parse(cacheControl).ShouldStore() {
 		// no-store / private now: the copy, if any, must not be renewed.
-		l.forgetUnstorable(p)
+		// An online tier's copy was asked for by a stage request, which
+		// keeps it whatever the source says of caching it.
+		if l.tier == nil {
+			l.forgetUnstorable(p)
+		}
 	} else if etag, ok := sourceETag(info); ok {
 		if ih, meta, err := l.cache.store.Lookup(l.key(p)); err == nil && meta != nil && meta.ETag == etag && meta.ContentLength == info.Size() {
 			if err := l.cache.store.Revalidated(ih, cacheControl, statSent); err != nil {
