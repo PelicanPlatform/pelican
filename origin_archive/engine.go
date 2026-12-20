@@ -233,6 +233,11 @@ type Engine struct {
 	// since anyone who may read can make them.
 	infoSlots chan struct{}
 
+	// dueMu guards due, the exports whose backends have said that their
+	// recalls have made progress, which are checked at once.
+	dueMu sync.Mutex
+	due   map[string]bool
+
 	watchers watchers
 }
 
@@ -275,7 +280,7 @@ func NewEngine(db *gorm.DB, exports []*Export, cfg Config) *Engine {
 	sort.Slice(sorted, func(i, j int) bool {
 		return len(sorted[i].FederationPrefix) > len(sorted[j].FederationPrefix)
 	})
-	return &Engine{
+	e := &Engine{
 		db:       db,
 		exports:  sorted,
 		cfg:      cfg,
@@ -285,7 +290,32 @@ func NewEngine(db *gorm.DB, exports []*Export, cfg Config) *Engine {
 
 		infoSlots: make(chan struct{}, 2*statConcurrency),
 		watchers:  watchers{limits: defaultWatchLimits},
+		due:       map[string]bool{},
 	}
+	for _, ex := range sorted {
+		if pn, ok := ex.Backend.(ProgressNotifier); ok {
+			prefix := ex.FederationPrefix
+			pn.SetProgressNotifier(func() { e.pollSoon(prefix) })
+		}
+	}
+	return e
+}
+
+// pollSoon has Run check an export's recalls at once.
+func (e *Engine) pollSoon(prefix string) {
+	e.dueMu.Lock()
+	e.due[prefix] = true
+	e.dueMu.Unlock()
+	e.kick()
+}
+
+// takeDue reports whether an export's recalls are to be checked at once.
+func (e *Engine) takeDue(prefix string) bool {
+	e.dueMu.Lock()
+	defer e.dueMu.Unlock()
+	due := e.due[prefix]
+	delete(e.due, prefix)
+	return due
 }
 
 func (e *Engine) now() time.Time { return e.cfg.Now().UTC() }
@@ -822,7 +852,8 @@ func (e *Engine) step(ctx context.Context) error {
 			e.backOff(key, err)
 		}
 		now := e.now()
-		if last, ok := e.lastPoll[ex.FederationPrefix]; !ok || now.Sub(last) >= e.cfg.PollInterval {
+		due := e.takeDue(ex.FederationPrefix)
+		if last, ok := e.lastPoll[ex.FederationPrefix]; due || !ok || now.Sub(last) >= e.cfg.PollInterval {
 			e.lastPoll[ex.FederationPrefix] = now
 			if err := e.poll(ctx, ex); err != nil {
 				errs = append(errs, fmt.Errorf("checking recalls for %s: %w", ex.FederationPrefix, err))
