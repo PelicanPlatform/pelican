@@ -306,7 +306,7 @@ Authenticated (`pelican.transfer` scope, via `TransferAuthMiddleware`):
 
 - `Origin.EnableTransferAPI` (default `false`) — enable the embedded transfer API on an origin.
 - `Transfer.EnableOAuth2Clients` (default `false`) — allow OAuth client registration/management.
-- `Transfer.EnabledGroups` (default empty) — restrict cookie/web-UI access to these `wlcg.groups`.
+- `Transfer.EnabledGroups` (default empty) — the local issuer grants `pelican.transfer` only to members of these groups (or to users and groups granted the scope in the web UI); empty means no one is granted it by group. Cookie/web-UI sessions are re-checked against the list when it is set.
 - `Transfer.MaxConcurrentJobs` (default `5`) — transfer-manager concurrency.
 - `Transfer.CredentialIdleTimeout` (default `168h`) — idle credential cleanup threshold.
 

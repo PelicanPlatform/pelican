@@ -6606,11 +6606,9 @@ components: ["director", "registry"]
 ##############################
 name: Transfer.EnabledGroups
 description: |+
-  A list of group names whose members are permitted to use the transfer API.
-  When the transfer API is served by an origin, users with valid tokens
-  containing one of these groups will be granted access.
-  If empty, all authenticated users with a valid token bearing the
-  pelican.transfer scope are allowed.
+  A list of group names whose members may log in to the transfer API through the server's own issuer.
+  If empty, no one can log in by group membership; an administrator can still grant the `pelican.transfer` scope to individual users or groups in the web interface.
+  Tokens with the `pelican.transfer` scope from the federation's issuer, or from the origin's issuer, are accepted whatever this list holds.
 type: stringSlice
 default: []
 components: ["origin", "transfer"]
