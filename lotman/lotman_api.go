@@ -595,7 +595,7 @@ func reclaimLot(ctx *gin.Context) {
 		return
 	}
 	status := ReclaimStatusReclaimed
-	if rows == 0 {
+	if rows == lotmanReclaimAlreadyDone {
 		status = ReclaimStatusAlreadyReclaimed
 	}
 	ctx.JSON(http.StatusOK, ReclaimLotResponse{

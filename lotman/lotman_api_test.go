@@ -474,8 +474,14 @@ func TestLotsAPI_AdminCookie_Reclaim(t *testing.T) {
 	assert.Equal(t, "test-2", resp.LotName)
 	assert.NotZero(t, resp.ReclaimedAtMs)
 	assert.Equal(t, "unit test", resp.Reason)
-	// Status enum is one of the documented values.
-	assert.Contains(t, []ReclaimStatus{ReclaimStatusReclaimed, ReclaimStatusAlreadyReclaimed}, resp.Status)
+	assert.Equal(t, ReclaimStatusReclaimed, resp.Status, "the first reclaim records a reclamation")
+
+	// Reclaiming again records nothing new.
+	rec = doRequest(t, eng, http.MethodPost, "/api/v1.0/lots/test-2/reclaim", cookie, body)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	resp = ReclaimLotResponse{}
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+	assert.Equal(t, ReclaimStatusAlreadyReclaimed, resp.Status)
 }
 
 // TestLotsAPI_Reclaim_IgnoresClientTimestamp verifies that a client-supplied
