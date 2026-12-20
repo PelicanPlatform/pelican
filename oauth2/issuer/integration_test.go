@@ -1657,6 +1657,27 @@ func TestEnsurePublicClientReconcilesRedirectURIs(t *testing.T) {
 		"re-running with existing URIs should not create duplicates")
 }
 
+// TestEnsurePublicClientReconcilesScopes covers a public client seeded before
+// storage.stage:/ was a scope the issuer registers: it must gain the scope,
+// and keep the ones it has, or its users can never stage.
+func TestEnsurePublicClientReconcilesScopes(t *testing.T) {
+	const publicClientID = "pelican-public-client"
+	const redirect = "https://localhost/viewer/callback"
+
+	provider, _ := setupIntegration(t)
+	ctx := context.Background()
+	require.NoError(t, provider.EnsurePublicClient(ctx, publicClientID, []string{redirect}))
+	old := []string{"openid", "wlcg", "storage.read:/", "storage.modify:/", "storage.create:/", "custom"}
+	_, err := provider.Storage().UpdateClient(ctx, publicClientID, ClientUpdate{Scopes: &old})
+	require.NoError(t, err)
+
+	require.NoError(t, provider.EnsurePublicClient(ctx, publicClientID, []string{redirect}))
+	client, err := provider.Storage().GetClient(ctx, publicClientID)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, append(old, "storage.stage:/"), client.GetScopes())
+	assert.Equal(t, []string{redirect}, client.GetRedirectURIs())
+}
+
 // TestPerNamespaceAuthzRules verifies that two namespaces can have independent
 // authorization templates.  A user with group /collab/analysis should receive
 // storage.read:/data/analysis from namespace /ns/alpha (which grants read for

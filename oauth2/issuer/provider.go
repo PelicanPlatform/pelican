@@ -537,19 +537,24 @@ func RegisterLocalProvider(ctx context.Context, egrp *errgroup.Group, registry *
 // external web URL changes — instead of silently breaking browser (PKCE) logins
 // against a stale redirect list persisted by an earlier run.
 func (p *OIDCProvider) EnsurePublicClient(ctx context.Context, clientID string, redirectURIs []string) error {
+	scopes := append([]string{"openid", "wlcg"}, storageScopes...)
 	existing, err := p.storage.GetClient(ctx, clientID)
 	if err == nil {
-		merged := existing.GetRedirectURIs()
-		added := false
-		for _, uri := range redirectURIs {
-			if !slices.Contains(merged, uri) {
-				merged = append(merged, uri)
-				added = true
-			}
-		}
-		if added {
+		// A client seeded by an earlier version lacks what has been added
+		// since, such as storage.stage:/.  Add it, keeping what is there;
+		// what a user is granted still depends on the authorization
+		// templates.
+		var update ClientUpdate
+		if merged, added := mergeMissing(existing.GetRedirectURIs(), redirectURIs); added {
 			log.Infof("Reconciling redirect URIs for public OIDC client %q: %v", clientID, merged)
-			if _, err := p.storage.UpdateClient(ctx, clientID, ClientUpdate{RedirectURIs: &merged}); err != nil {
+			update.RedirectURIs = &merged
+		}
+		if merged, added := mergeMissing(existing.GetScopes(), scopes); added {
+			log.Infof("Reconciling scopes for public OIDC client %q: %v", clientID, merged)
+			update.Scopes = &merged
+		}
+		if update.RedirectURIs != nil || update.Scopes != nil {
+			if _, err := p.storage.UpdateClient(ctx, clientID, update); err != nil {
 				return err
 			}
 		}
@@ -564,13 +569,25 @@ func (p *OIDCProvider) EnsurePublicClient(ctx context.Context, clientID string, 
 		RedirectURIs:  redirectURIs,
 		GrantTypes:    fosite.Arguments{"authorization_code", "urn:ietf:params:oauth:grant-type:device_code"},
 		ResponseTypes: fosite.Arguments{"code"},
-		Scopes:        append(fosite.Arguments{"openid", "wlcg"}, storageScopes...),
+		Scopes:        scopes,
 		Audience:      fosite.Arguments{WLCGAudienceAny},
 		Public:        true,
 	}
 
 	log.Infof("Registering public OIDC client: %s", clientID)
 	return p.storage.CreateClient(ctx, client)
+}
+
+// mergeMissing returns have with whatever of want it lacks appended, and
+// whether there was any.
+func mergeMissing(have, want []string) ([]string, bool) {
+	merged := slices.Clone(have)
+	for _, v := range want {
+		if !slices.Contains(merged, v) {
+			merged = append(merged, v)
+		}
+	}
+	return merged, len(merged) > len(have)
 }
 
 // getOrCreateSigningKey retrieves the Pelican server's private signing key.
