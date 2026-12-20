@@ -19,6 +19,7 @@
 package storage_plugin
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -27,6 +28,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,6 +82,10 @@ type tapeServer struct {
 	recalls map[string]*tapeRecall
 	// pins are the files holding each object online, by name.
 	pins map[string]map[*tapeFile]struct{}
+	// admitting counts, by name, the files whose objects are being looked
+	// at by admit.  They count as pinned, so that an object found online
+	// is not evicted before its pin is in place.
+	admitting map[string]int
 }
 
 type tapeRequest struct {
@@ -136,6 +142,7 @@ func newTapeServer(ctx context.Context, fs webdav.FileSystem, a Archiver) *tapeS
 		requests:  map[string]*tapeRequest{},
 		recalls:   map[string]*tapeRecall{},
 		pins:      map[string]map[*tapeFile]struct{}{},
+		admitting: map[string]int{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+archive.TapeRESTDiscoveryPath, s.discovery)
@@ -308,6 +315,21 @@ func (s *tapeServer) stage(w http.ResponseWriter, r *http.Request) {
 // cannot be staged or is online already, or a recall, which it shares with
 // any other file waiting for the same object.
 func (s *tapeServer) admit(req *tapeRequest) {
+	s.mu.Lock()
+	for _, f := range req.files {
+		s.admitting[f.path]++
+	}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		for _, f := range req.files {
+			if s.admitting[f.path]--; s.admitting[f.path] == 0 {
+				delete(s.admitting, f.path)
+			}
+		}
+		s.mu.Unlock()
+	}()
+
 	type verdict struct {
 		file  *tapeFile
 		fail  string
@@ -488,7 +510,12 @@ func (s *tapeServer) unpinLocked(f *tapeFile, now time.Time) (string, bool) {
 }
 
 // pinnedLocked reports whether a stage request holds name online at now.
+// An object being recalled, or being looked at for a new request, counts:
+// once online, it is about to be pinned.
 func (s *tapeServer) pinnedLocked(name string, now time.Time) bool {
+	if s.recalls[name] != nil || s.admitting[name] > 0 {
+		return true
+	}
 	for f := range s.pins[name] {
 		if now.Before(f.pinUntil) {
 			return true
@@ -787,7 +814,7 @@ func (s *tapeServer) events(w http.ResponseWriter, r *http.Request) {
 				files = append(files, f)
 			}
 		}
-		sortBySeq(files)
+		slices.SortFunc(files, func(a, b *tapeFile) int { return cmp.Compare(a.seq, b.seq) })
 		statuses := make([]archive.StageFileStatus, len(files))
 		seqs := make([]int64, len(files))
 		for i, f := range files {
@@ -827,15 +854,6 @@ func (s *tapeServer) events(w http.ResponseWriter, r *http.Request) {
 		}
 		st, seq, changed = statusLocked(req, since), req.seq, req.changed
 		s.mu.Unlock()
-	}
-}
-
-// sortBySeq orders files by their sequence numbers, which are distinct.
-func sortBySeq(files []*tapeFile) {
-	for i := 1; i < len(files); i++ {
-		for j := i; j > 0 && files[j].seq < files[j-1].seq; j-- {
-			files[j], files[j-1] = files[j-1], files[j]
-		}
 	}
 }
 
