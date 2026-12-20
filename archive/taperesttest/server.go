@@ -153,6 +153,17 @@ func (s *Server) Evict(path string) bool {
 	return true
 }
 
+// Unpin drops every pin on an object, as a tape system does when it caps pin
+// lifetimes or an administrator unpins the object, without telling the
+// requests that hold them.
+func (s *Server) Unpin(path string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if o := s.objects[path]; o != nil {
+		o.pins = 0
+	}
+}
+
 // Fail makes every API call answer with status, or stops doing so if status
 // is zero.
 func (s *Server) Fail(status int) {

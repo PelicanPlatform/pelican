@@ -255,8 +255,9 @@ func TestTapeRESTBackendArchiveInfoPairing(t *testing.T) {
 	}
 }
 
-// A read trusts a remembered "online" only while the origin's own upstream
-// pin holds the object; the upstream may have evicted it since.
+// A read trusts a remembered locality for no longer than LocalityTTL, even
+// of an object the origin believes it pins upstream: the upstream may have
+// shortened or dropped the pin without saying so.
 func TestTapeRESTBackendLocalityForRead(t *testing.T) {
 	f := newTapeFixture(t, nil)
 	ctx := context.Background()
@@ -268,30 +269,34 @@ func TestTapeRESTBackendLocalityForRead(t *testing.T) {
 		require.NoError(t, err)
 	}
 	assert.Equal(t, 2, f.count("POST archiveinfo"))
-
-	loc, err := f.backend.LocalityForRead(ctx, "/cold")
-	require.NoError(t, err)
-	assert.Equal(t, archive.LocalityNearline, loc)
-	assert.Equal(t, 2, f.count("POST archiveinfo"), "a remembered nearline is safe to trust")
+	for p, want := range map[string]archive.Locality{"/warm": archive.LocalityOnlineNearline, "/cold": archive.LocalityNearline} {
+		loc, err := f.backend.LocalityForRead(ctx, p)
+		require.NoError(t, err)
+		assert.Equal(t, want, loc, p)
+	}
+	assert.Equal(t, 2, f.count("POST archiveinfo"), "a remembered locality serves reads for a while")
 
 	require.True(t, f.fake.Evict(upstreamPrefix+"/warm"))
-	loc, err = f.backend.LocalityForRead(ctx, "/warm")
+	f.clock.advance(defaultLocalityTTL)
+	loc, err := f.backend.LocalityForRead(ctx, "/warm")
 	require.NoError(t, err)
-	assert.Equal(t, archive.LocalityNearline, loc, "a remembered online is checked")
+	assert.Equal(t, archive.LocalityNearline, loc, "a stale locality is checked")
 	assert.Equal(t, 3, f.count("POST archiveinfo"))
 
-	// Once the origin holds a pin, the object is online without asking.
-	ref, _, err := f.backend.SubmitRecalls(ctx, []RecallSpec{{Path: "/cold", PinLifetimeSeconds: 600}})
+	// The origin stages /cold, and so believes it pinned for an hour and
+	// more; the upstream drops the pin and evicts it.
+	ref, _, err := f.backend.SubmitRecalls(ctx, []RecallSpec{{Path: "/cold", PinLifetimeSeconds: 3600}})
 	require.NoError(t, err)
 	f.fake.Finish(upstreamPrefix + "/cold")
 	statuses, err := f.backend.RecallStatus(ctx, ref, []string{"/cold"})
 	require.NoError(t, err)
 	require.Equal(t, RecallOnline, statuses[0].Progress)
-	before := f.count("POST archiveinfo")
+	f.fake.Unpin(upstreamPrefix + "/cold")
+	require.True(t, f.fake.Evict(upstreamPrefix+"/cold"))
+	f.clock.advance(defaultLocalityTTL)
 	loc, err = f.backend.LocalityForRead(ctx, "/cold")
 	require.NoError(t, err)
-	assert.True(t, loc.Online)
-	assert.Equal(t, before, f.count("POST archiveinfo"))
+	assert.Equal(t, archive.LocalityNearline, loc, "the origin's own pin is no reason not to ask")
 }
 
 func TestTapeRESTBackendRecalls(t *testing.T) {
