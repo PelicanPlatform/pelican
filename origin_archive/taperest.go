@@ -151,6 +151,8 @@ type upstreamRequest struct {
 	paths []string
 	// lifetime is the diskLifetime asked for each path.
 	lifetime map[string]time.Duration
+	// cancelled are the paths the origin has cancelled.
+	cancelled map[string]bool
 	// waitingSeen is when each path was last known not to be online, which
 	// bounds when the upstream's pin of it began.
 	waitingSeen map[string]time.Time
@@ -189,7 +191,11 @@ func NewTapeRESTBackend(opts TapeRESTBackendOptions) *TapeRESTBackend {
 
 // Close stops following the upstream's event streams.
 func (b *TapeRESTBackend) Close() {
+	// follow starts a follower under b.mu once it has checked b.ctx, so
+	// cancelling under b.mu leaves no wg.Add to race the Wait.
+	b.mu.Lock()
 	b.cancel()
+	b.mu.Unlock()
 	b.wg.Wait()
 }
 
@@ -555,6 +561,11 @@ func (b *TapeRESTBackend) observe(id string, st *archive.StageStatus, live bool)
 	now := b.now()
 	b.mu.Lock()
 	r := b.requests[id]
+	if r == nil && live {
+		// Forgotten while its events were followed.
+		b.mu.Unlock()
+		return st, false
+	}
 	if r == nil {
 		r = &upstreamRequest{lifetime: map[string]time.Duration{}, waitingSeen: map[string]time.Time{}}
 		b.requests[id] = r
@@ -797,13 +808,50 @@ func (b *TapeRESTBackend) CancelRecalls(ctx context.Context, ref string, paths [
 		if err := c.Release(ctx, id, mine); err != nil {
 			log.Debugf("Archive: releasing cancelled files of upstream request %s: %v", id, err)
 		}
-		b.mu.Lock()
-		for _, up := range mine {
-			delete(b.pins[up], id)
+		if b.cancelled(id, mine) {
+			// Nothing polls a request whose recalls are all cancelled, so
+			// it is deleted now.
+			if err := c.Delete(ctx, id); err != nil {
+				log.Debugf("Archive: deleting cancelled upstream request %s: %v", id, err)
+			}
 		}
-		b.mu.Unlock()
 	}
 	return errors.Join(errs...)
+}
+
+// cancelled records that the origin cancelled some paths of an upstream
+// request, dropping their pins.  When the origin wants nothing more of the
+// request, it forgets it and reports true.
+func (b *TapeRESTBackend) cancelled(id string, ups []string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, up := range ups {
+		delete(b.pins[up], id)
+		if len(b.pins[up]) == 0 {
+			delete(b.pins, up)
+		}
+	}
+	r := b.requests[id]
+	if r == nil || len(r.paths) == 0 {
+		// Made before a restart: what else it holds is unknown.
+		return false
+	}
+	if r.cancelled == nil {
+		r.cancelled = map[string]bool{}
+	}
+	for _, up := range ups {
+		r.cancelled[up] = true
+	}
+	for _, up := range r.paths {
+		if !r.cancelled[up] {
+			return false
+		}
+	}
+	if b.pinsHeldBy(id) {
+		return false
+	}
+	delete(b.requests, id)
+	return true
 }
 
 // pathsOf returns the paths among want that an upstream request holds,

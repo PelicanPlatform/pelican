@@ -442,6 +442,30 @@ func TestTapeRESTBackendCancels(t *testing.T) {
 	assert.Equal(t, archive.StateCancelled, f.fake.Requests()[0].Files[0].State)
 }
 
+// Once the origin has cancelled everything an upstream request holds, the
+// request is deleted upstream and forgotten, although nothing polls it again.
+func TestTapeRESTBackendForgetsCancelled(t *testing.T) {
+	for _, events := range []bool{false, true} {
+		t.Run(fmt.Sprintf("events=%v", events), func(t *testing.T) {
+			f := newTapeFixture(t, func(fake *taperesttest.Server, _ *TapeRESTBackendOptions) { fake.Events = events })
+			ctx := context.Background()
+			f.put("/a", 10, archive.LocalityNearline)
+			f.put("/b", 10, archive.LocalityNearline)
+			ref, _, err := f.backend.SubmitRecalls(ctx, []RecallSpec{{Path: "/a"}, {Path: "/b"}})
+			require.NoError(t, err)
+			require.NoError(t, f.backend.CancelRecalls(ctx, ref, []string{"/a"}))
+			assert.False(t, f.fake.Requests()[0].Deleted, "/b is still wanted")
+			require.NoError(t, f.backend.CancelRecalls(ctx, ref, []string{"/b"}))
+			assert.True(t, f.fake.Requests()[0].Deleted)
+			require.Eventually(t, func() bool {
+				f.backend.mu.Lock()
+				defer f.backend.mu.Unlock()
+				return len(f.backend.requests) == 0 && f.backend.following == 0
+			}, 10*time.Second, 5*time.Millisecond, "the backend forgets the request")
+		})
+	}
+}
+
 // An upstream with event streams tells the service as recalls progress, and
 // is not polled.
 func TestTapeRESTBackendFollowsEvents(t *testing.T) {
