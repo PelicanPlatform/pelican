@@ -608,19 +608,23 @@ func (e *Engine) checkCouldFit(rows []stageFile) error {
 	return nil
 }
 
-// fits reports whether adding a charge keeps its user and the export within
-// quota.
-func fits(s Settings, user, total, add pinCharge) bool {
-	if s.MaxPinnedBytesPerUser > 0 && user.Bytes+add.Bytes > s.MaxPinnedBytesPerUser {
+// fits reports whether a user charged for user, on an export charged for
+// total, is within quota.
+func fits(s Settings, user, total pinCharge) bool {
+	if s.MaxPinnedBytesPerUser > 0 && user.Bytes > s.MaxPinnedBytesPerUser {
 		return false
 	}
-	if s.MaxPinnedObjectsPerUser > 0 && user.Objects+add.Objects > s.MaxPinnedObjectsPerUser {
+	if s.MaxPinnedObjectsPerUser > 0 && user.Objects > s.MaxPinnedObjectsPerUser {
 		return false
 	}
-	if s.MaxPinnedBytes > 0 && total.Bytes+add.Bytes > s.MaxPinnedBytes {
+	if s.MaxPinnedBytes > 0 && total.Bytes > s.MaxPinnedBytes {
 		return false
 	}
 	return true
+}
+
+func (c pinCharge) plus(o pinCharge) pinCharge {
+	return pinCharge{Bytes: c.Bytes + o.Bytes, Objects: c.Objects + o.Objects}
 }
 
 // step does one round of work: admits what quotas allow, submits batches
@@ -745,19 +749,18 @@ func admitExport(tx *gorm.DB, ex *Export, now time.Time, touched map[string]bool
 		return err
 	}
 	usage := map[string]pinCharge{}
-	var total pinCharge
 	for user := range charges {
-		u := charges.of(user)
-		usage[user] = u
-		total.Bytes += u.Bytes
-		total.Objects += u.Objects
+		usage[user] = charges.of(user)
 	}
+	// The export's total counts each object once, however many users
+	// are charged for it, since it is recalled and kept online once.
+	total := charges.total()
 	held := map[string]bool{}
 	for i := range pending {
 		p := &pending[i]
 		owner := owners[p.RequestID]
 		add := pinCharge{Bytes: uint64(p.Size), Objects: 1}
-		if !fits(ex.Settings, pinCharge{}, pinCharge{}, add) {
+		if !fits(ex.Settings, add, add) {
 			// The quota has been lowered since it was submitted.
 			touched[p.RequestID] = true
 			if err := failFile(tx, p, "the object is larger than the export's pin quota", now); err != nil {
@@ -768,17 +771,20 @@ func admitExport(tx *gorm.DB, ex *Export, now time.Time, touched map[string]bool
 		if held[owner] {
 			continue
 		}
+		addTotal := add
+		if charges.anyHas(p.Path) {
+			addTotal = pinCharge{}
+		}
 		if charges.has(owner, p.Path) {
 			add = pinCharge{}
 		}
-		u := usage[owner]
-		if !fits(ex.Settings, u, total, add) {
+		u := usage[owner].plus(add)
+		t := total.plus(addTotal)
+		if !fits(ex.Settings, u, t) {
 			held[owner] = true
 			continue
 		}
-		usage[owner] = pinCharge{Bytes: u.Bytes + add.Bytes, Objects: u.Objects + add.Objects}
-		total.Bytes += add.Bytes
-		total.Objects += add.Objects
+		usage[owner], total = u, t
 		charges.add(owner, p.Path, p.Size)
 
 		if err := tx.Model(&stageFile{}).

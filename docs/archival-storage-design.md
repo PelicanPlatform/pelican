@@ -507,7 +507,7 @@ Pins are what an archive's online tier, or an S3 restore bill, is made of, so th
 - An object's size is known at submission from its metadata, which is online even when the object is not.
 - **Quotas delay; they do not fail.** A request is admitted whole, and files beyond the submitter's headroom stay `SUBMITTED`, recalled in submission order as earlier pins of the same user are released, cancelled or expire.
 - A request that could never fit, because it alone exceeds a per-user limit, is rejected with `507 Insufficient Storage` and a problem document naming the limit.
-- An object pinned by several users is charged to each, since each would keep it online by itself. Several requests of one user for the same object are charged once.
+- An object pinned by several users is charged to each, since each would keep it online by itself, but counts once toward `MaxPinnedBytes`, since it is recalled and kept online once. Several requests of one user for the same object are charged once.
 - Where a recall cannot be stopped and its copy cannot be evicted early, as with S3, cancelling, releasing or deleting does not refund it: the charge (`charged_until`) lasts until the copy expires. Otherwise a user could restore without limit by submitting and cancelling.
 - Recall-on-read requests (§6.5) count like any other. Capabilities charge nothing new, because they cannot add files or extend pins.
 - For S3 and Versity, pinned bytes are restored bytes, so the quota bounds the restore bill as well as the space.

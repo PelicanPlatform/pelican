@@ -170,6 +170,33 @@ func (c userCharges) has(user, path string) bool {
 	return ok
 }
 
+// anyHas reports whether any user is charged for an object.
+func (c userCharges) anyHas(path string) bool {
+	for _, paths := range c {
+		if _, ok := paths[path]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// total sums the charges over distinct objects, counting an object that
+// several users are charged for once.
+func (c userCharges) total() pinCharge {
+	sizes := map[string]int64{}
+	for _, paths := range c {
+		for p, size := range paths {
+			sizes[p] = max(sizes[p], size)
+		}
+	}
+	var sum pinCharge
+	for _, size := range sizes {
+		sum.Bytes += uint64(size)
+		sum.Objects++
+	}
+	return sum
+}
+
 // of sums a user's charges.
 func (c userCharges) of(user string) pinCharge {
 	var sum pinCharge

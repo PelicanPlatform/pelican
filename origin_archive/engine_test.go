@@ -699,6 +699,21 @@ func TestExpiredPinsFreeQuota(t *testing.T) {
 	assert.Equal(t, archive.StateCompleted, f.states(t, waiting.ID)["/tape/b"])
 }
 
+func TestExportQuotaCountsSharedObjectsOnce(t *testing.T) {
+	f := newEngineFixture(t, func(s *Settings, _ *Config) { s.MaxPinnedBytes = 15 })
+	f.backend.put("/shared", 10, archive.LocalityNearline)
+	f.backend.put("/other", 10, archive.LocalityNearline)
+	alice, bob, carol := f.user(t, "alice"), f.user(t, "bob"), f.user(t, "carol")
+
+	a := f.submit(t, alice, "/tape/shared")
+	b := f.submit(t, bob, "/tape/shared")
+	c := f.submit(t, carol, "/tape/other")
+	f.settle(t)
+	assert.Equal(t, archive.StateStarted, f.states(t, a.ID)["/tape/shared"])
+	assert.Equal(t, archive.StateStarted, f.states(t, b.ID)["/tape/shared"], "one recall of /shared is all that bob adds")
+	assert.Equal(t, archive.StateSubmitted, f.states(t, c.ID)["/tape/other"], "a second object would exceed the export's quota")
+}
+
 func TestRequestThatCanNeverFitIsRefused(t *testing.T) {
 	f := newEngineFixture(t, func(s *Settings, _ *Config) { s.MaxPinnedBytesPerUser = 15 })
 	f.backend.put("/a", 10, archive.LocalityNearline)

@@ -102,7 +102,8 @@ type (
 		MaxPinnedBytesPerUser ByteSize `json:"maxPinnedBytesPerUser,omitempty" mapstructure:"maxpinnedbytesperuser" yaml:"MaxPinnedBytesPerUser"`
 		// MaxPinnedObjectsPerUser is the same limit, in objects.
 		MaxPinnedObjectsPerUser int64 `json:"maxPinnedObjectsPerUser,omitempty" mapstructure:"maxpinnedobjectsperuser" yaml:"MaxPinnedObjectsPerUser"`
-		// MaxPinnedBytes caps the bytes pinned by all users together.
+		// MaxPinnedBytes caps the bytes pinned by all users together,
+		// counting an object several users pin once.
 		MaxPinnedBytes ByteSize `json:"maxPinnedBytes,omitempty" mapstructure:"maxpinnedbytes" yaml:"MaxPinnedBytes"`
 		// Hints are passed to the backend with every recall, beneath any
 		// the request supplies.
