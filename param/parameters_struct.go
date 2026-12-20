@@ -463,6 +463,9 @@ type Config struct {
 		StorageCacheMaxConcurrentFetches int `mapstructure:"storagecachemaxconcurrentfetches" yaml:"StorageCacheMaxConcurrentFetches"`
 		StorageCacheRevalidationJitter int `mapstructure:"storagecacherevalidationjitter" yaml:"StorageCacheRevalidationJitter"`
 		StorageCacheSize string `mapstructure:"storagecachesize" yaml:"StorageCacheSize"`
+		StoragePluginCommand []string `mapstructure:"storageplugincommand" yaml:"StoragePluginCommand"`
+		StoragePluginEnv []string `mapstructure:"storagepluginenv" yaml:"StoragePluginEnv"`
+		StoragePluginSocket string `mapstructure:"storagepluginsocket" yaml:"StoragePluginSocket"`
 		StoragePrefix string `mapstructure:"storageprefix" yaml:"StoragePrefix"`
 		StorageType string `mapstructure:"storagetype" yaml:"StorageType"`
 		SupportedChecksumTypes []string `mapstructure:"supportedchecksumtypes" yaml:"SupportedChecksumTypes"`
@@ -1073,6 +1076,9 @@ type configWithType struct {
 		StorageCacheMaxConcurrentFetches struct { Type string; Value int }
 		StorageCacheRevalidationJitter struct { Type string; Value int }
 		StorageCacheSize struct { Type string; Value string }
+		StoragePluginCommand struct { Type string; Value []string }
+		StoragePluginEnv struct { Type string; Value []string }
+		StoragePluginSocket struct { Type string; Value string }
 		StoragePrefix struct { Type string; Value string }
 		StorageType struct { Type string; Value string }
 		SupportedChecksumTypes struct { Type string; Value []string }

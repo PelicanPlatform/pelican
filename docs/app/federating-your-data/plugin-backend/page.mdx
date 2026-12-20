@@ -1,0 +1,107 @@
+import { Callout } from 'nextra/components'
+
+# Storage Plugin Backend
+
+## What is a Storage Plugin?
+
+A storage plugin lets an origin serve data from a storage system that Pelican has no built-in backend for.
+The plugin is a separate program, written for that storage system, that runs alongside the origin.
+The origin still does everything it does for any other backend: it authorizes each request, registers the namespace with the federation, and serves clients over TLS.
+The plugin only reads and writes the data.
+
+This is useful when:
+- Your data lives in a storage service with its own API, such as a custom HTTPS service.
+- The storage system is used by only one or a few sites, or may not be needed for long.
+- You want to support a new storage system without waiting for a Pelican release.
+
+<Callout type="info">
+Pelican does not ship plugins.
+A plugin comes from whoever supports the storage system, or you write one yourself.
+The [storage plugin design document](https://github.com/PelicanPlatform/pelican/blob/main/docs/storage-plugin-design.md) describes how to write one.
+</Callout>
+
+## Configuring the Origin
+
+Set [Origin.StorageType](/parameters#Origin-StorageType) to `plugin`, then tell the origin how to reach the plugin in one of two ways.
+
+### Letting the Origin Run the Plugin
+
+Set [Origin.StoragePluginCommand](/parameters#Origin-StoragePluginCommand) to the plugin's program and its arguments:
+
+```yaml filename="pelican.yaml" copy
+Origin:
+  StorageType: plugin
+  StoragePluginCommand: ["/usr/libexec/pelican/my-storage-plugin", "--config", "/etc/my-storage.yaml"]
+  Exports:
+    - FederationPrefix: /my/namespace
+      StoragePrefix: /data
+      Capabilities: ["PublicReads", "Listings", "DirectReads"]
+```
+
+This is the recommended setup.
+The origin starts the plugin when it starts, and stops it when it shuts down.
+If the plugin exits, the origin restarts it, waiting longer between attempts if it keeps exiting, up to 30 seconds.
+While the plugin is not running, clients get a `503` error instead of waiting.
+
+If the origin starts as root and [Server.DropPrivileges](/parameters#Server-DropPrivileges) is set, the plugin runs as [Server.UnprivilegedUser](/parameters#Server-UnprivilegedUser).
+Otherwise it runs as the same user as the origin.
+Make sure that user can read any configuration or credential files the plugin needs.
+
+Anything the plugin prints goes into the origin's log, tagged `storage_plugin=stdout` or `storage_plugin=stderr`.
+
+#### The Plugin's Environment
+
+The plugin does not inherit the origin's environment, which can hold the origin's own secrets.
+It gets only `PATH`, `TZ`, `TMPDIR`, `LANG`, the `LC_*` locale variables, `SSL_CERT_FILE` and `SSL_CERT_DIR`, plus `HOME`, `USER` and `LOGNAME` for the user it runs as.
+If the plugin needs other variables, list them in [Origin.StoragePluginEnv](/parameters#Origin-StoragePluginEnv).
+A bare name passes that variable through from the origin's environment, and `NAME=VALUE` sets it:
+
+```yaml filename="pelican.yaml" copy
+Origin:
+  StoragePluginEnv:
+    - HTTPS_PROXY
+    - MY_STORAGE_REGION=us-west
+```
+
+Variables whose names start with `PELICAN_` hold the origin's configuration and cannot be passed.
+For secrets, such as keys for the storage service, prefer a file that only the plugin's user can read, if the plugin supports one.
+
+### Connecting to a Plugin You Run Yourself
+
+If something else starts the plugin, such as systemd or a container sidecar, set [Origin.StoragePluginSocket](/parameters#Origin-StoragePluginSocket) to the Unix socket the plugin listens on:
+
+```yaml filename="pelican.yaml" copy
+Origin:
+  StorageType: plugin
+  StoragePluginSocket: /run/my-storage-plugin/plugin.sock
+  Exports:
+    - FederationPrefix: /my/namespace
+      StoragePrefix: /data
+      Capabilities: ["PublicReads", "Listings", "DirectReads"]
+```
+
+In this setup, keeping the plugin running is up to you.
+
+<Callout type="warning">
+The origin checks every request before it reaches the plugin, but the plugin does no checking of its own.
+Anyone who can connect to the plugin's socket can read and write the plugin's storage.
+Make the socket and its directory accessible only to the user the origin runs as.
+</Callout>
+
+Set exactly one of `Origin.StoragePluginCommand` and `Origin.StoragePluginSocket`.
+
+## Exports
+
+Every export on the origin is served by the same plugin.
+An export's `StoragePrefix` names a directory in the plugin's storage and must begin with `/`.
+For example, with the export above, the object `/my/namespace/run7/file` is the plugin's `/data/run7/file`.
+What those paths mean is up to the plugin; see its documentation.
+
+Which of an export's `Capabilities` work depends on the plugin.
+A plugin that does not support writes or listings rejects those requests even if the export allows them.
+Set only the capabilities the plugin supports, so clients and the federation get an accurate picture of the namespace.
+
+## Platform Support
+
+Linux and macOS support both setups.
+On Windows the origin cannot run the plugin, so `Origin.StoragePluginCommand` is rejected there; use `Origin.StoragePluginSocket` instead.

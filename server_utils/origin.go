@@ -677,6 +677,8 @@ func GetOriginExports() ([]OriginExport, error) {
 		origin = &Globusv2Origin{}
 	case server_structs.OriginStoragePStore:
 		origin = &PStoreOrigin{}
+	case server_structs.OriginStoragePlugin:
+		origin = &PluginOrigin{}
 	case server_structs.OriginStorageXRoot:
 		origin = &XRootOrigin{}
 	default:

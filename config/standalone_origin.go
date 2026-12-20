@@ -49,11 +49,11 @@ func validateStandaloneOrigin(currentServers server_structs.ServerType) error {
 	// federation metadata and expect a director to test them.
 	storageType := server_structs.OriginStorageType(param.Origin_StorageType.GetString())
 	if storageType.UsesXRootD() {
-		return errors.Errorf("%s is only supported with the native storage backends (%q, %q, %q, %q, %q), but %s is %q; "+
+		return errors.Errorf("%s is only supported with the native storage backends (%q, %q, %q, %q, %q, %q), but %s is %q; "+
 			"either switch to a native backend or disable %s",
 			standaloneName,
 			server_structs.OriginStoragePosixv2, server_structs.OriginStorageS3v2, server_structs.OriginStorageHTTPSv2,
-			server_structs.OriginStorageGlobusv2, server_structs.OriginStorageSSH,
+			server_structs.OriginStorageGlobusv2, server_structs.OriginStorageSSH, server_structs.OriginStoragePlugin,
 			param.Origin_StorageType.GetName(), storageType, standaloneName)
 	}
 
