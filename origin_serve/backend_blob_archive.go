@@ -33,6 +33,7 @@ import (
 
 	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/blobstore"
+	"github.com/pelicanplatform/pelican/server_utils"
 )
 
 // Objects in an archive storage class -- S3 GLACIER and DEEP_ARCHIVE, or a
@@ -258,4 +259,35 @@ func forbidPatches(patches []webdav.Proppatch) []webdav.Propstat {
 		}
 	}
 	return []webdav.Propstat{pstat}
+}
+
+// refuseNearlineMove fails with archive.ErrNearline if name is an object
+// whose data is nearline.
+//
+// webdav's MOVE deletes an existing destination before it renames, and a blob
+// rename is a copy, which an archived source fails: the destination would be
+// lost for nothing.  Only the object at name is looked at; a directory whose
+// descendants are nearline can still be left moved in part.  A source that
+// cannot be looked up is left for the MOVE itself to report.
+func (fs *blobFileSystem) refuseNearlineMove(ctx context.Context, name string) error {
+	attrs, err := fs.bucket.Attributes(ctx, blobKey(name))
+	if err != nil {
+		return nil
+	}
+	if loc := blobstore.AttributesLocality(attrs); loc.Known() && !loc.Readable() {
+		return fmt.Errorf("%s: %w", name, archive.ErrNearline)
+	}
+	return nil
+}
+
+// blobFileSystemOf returns the blob filesystem under backend, through the
+// storage cache if it is layered over one, or nil.
+func blobFileSystemOf(backend server_utils.OriginBackend) *blobFileSystem {
+	switch b := backend.(type) {
+	case *blobBackend:
+		return b.fs
+	case *cachedBackend:
+		return blobFileSystemOf(b.inner)
+	}
+	return nil
 }

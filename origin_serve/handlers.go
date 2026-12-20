@@ -1418,6 +1418,20 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 			// COPY and MOVE name their target in a header the WebDAV
 			// handler neither cleans nor authorizes, so both have to
 			// happen here.
+			// A MOVE replaces its destination before it reads the source;
+			// see refuseNearlineMove.  The answer says no more about the
+			// source, which the request is authorized for, than a HEAD
+			// would.
+			if c.Request.Method == "MOVE" {
+				if fs := blobFileSystemOf(backend); fs != nil {
+					src := strings.TrimPrefix(modifiedReq.URL.Path, handler.Prefix)
+					if err := fs.refuseNearlineMove(modifiedReq.Context(), src); err != nil {
+						log.Debugf("Refusing MOVE of %s: %v", src, err)
+						writeNearlineProblem(c.Writer)
+						return
+					}
+				}
+			}
 			if c.Request.Method == "COPY" || c.Request.Method == "MOVE" {
 				if !checkCopyMoveDestination(c, routePrefix, federationPrefix) {
 					return
@@ -1619,6 +1633,10 @@ func serveWebDAVMethod(c *gin.Context, handler *webdav.Handler, req *http.Reques
 		dw := &deferredHeaderWriter{ResponseWriter: c.Writer}
 		serveWebDAV(dw, handler, req, false)
 		dw.Flush()
+	case http.MethodPost:
+		// webdav serves a POST as it does a GET, so it is refused a
+		// nearline object the same way.
+		serveObjectGet(c.Writer, handler, req)
 	default:
 		handler.ServeHTTP(c.Writer, req)
 	}

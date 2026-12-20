@@ -23,10 +23,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -313,6 +315,7 @@ func newArchiveTestEngine(t *testing.T) (*gin.Engine, *fakeGlacier) {
 		group.Any("/*path", handle)
 		group.Handle("PROPFIND", "/*path", handle)
 		group.Handle("PROPPATCH", "/*path", handle)
+		group.Handle("MOVE", "/*path", handle)
 	}
 	return engine, fake
 }
@@ -547,11 +550,43 @@ func TestArchiveCopyOfNearlineLeavesDestinationAlone(t *testing.T) {
 	assert.False(t, ok, "a refused COPY must not create its destination")
 }
 
+// TestArchiveMoveOfNearlineLeavesDestinationAlone: webdav's MOVE deletes an
+// existing destination before it renames, and the rename -- a copy -- of an
+// archived object fails, so the MOVE must be refused before it starts.
+func TestArchiveMoveOfNearlineLeavesDestinationAlone(t *testing.T) {
+	engine, fake := newArchiveTestEngine(t)
+	for _, src := range []string{"/archive/cold", "/plain/staging"} {
+		rec := serveArchiveRequest(engine, "MOVE", src, nil, map[string]string{
+			"Destination": "http://example.com" + path.Dir(src) + "/warm",
+			"Overwrite":   "T",
+		})
+		assert.Equal(t, http.StatusConflict, rec.Code, src)
+		assert.Equal(t, "nearline", rec.Header().Get(archive.LocalityHeader), src)
+	}
+	o, ok := fake.get("warm")
+	require.True(t, ok, "a refused MOVE must not delete its destination")
+	assert.Equal(t, "warm data", string(o.body))
+	_, ok = fake.get("cold")
+	assert.True(t, ok, "a refused MOVE must not touch its source")
+}
+
+func TestRefuseNearlineMove(t *testing.T) {
+	_, srv := newSeededFakeGlacier(t)
+	fs := newArchiveBlobBackend(t, srv.URL, false).fs
+	for name, nearline := range map[string]bool{
+		"/cold": true, "/staging": true, "/thawed": false, "/warm": false, "/missing": false,
+	} {
+		err := fs.refuseNearlineMove(t.Context(), name)
+		assert.Equal(t, nearline, errors.Is(err, archive.ErrNearline), name)
+	}
+}
+
 // TestArchivePostOfNearlineIsNotServed: webdav serves POST like GET, so a POST
 // must not get a nearline handle either; it sent a 200 promising a length and
 // then no body.
 func TestArchivePostOfNearlineIsNotServed(t *testing.T) {
 	engine, _ := newArchiveTestEngine(t)
 	rec := serveArchiveRequest(engine, http.MethodPost, "/archive/cold", nil, nil)
-	assert.GreaterOrEqual(t, rec.Code, http.StatusBadRequest, rec.Body.String())
+	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Equal(t, "nearline", rec.Header().Get(archive.LocalityHeader))
 }
