@@ -113,6 +113,26 @@ type (
 		Hints map[string]string `json:"hints,omitempty" mapstructure:"hints" yaml:"Hints"`
 		// S3 holds settings for exports whose storage type is s3v2.
 		S3 OriginExportArchiveS3 `json:"s3,omitempty" mapstructure:"s3" yaml:"S3"`
+		// TapeREST, when set on an httpsv2 export, recalls objects through
+		// the upstream server's own WLCG Tape REST API, so that the
+		// upstream's online tier holds staged objects.  Without it, an
+		// httpsv2 export's archive is origin-buffered.
+		TapeREST *OriginExportArchiveTapeREST `json:"tapeREST,omitempty" mapstructure:"taperest" yaml:"TapeREST"`
+	}
+
+	// OriginExportArchiveTapeREST configures recalls through an upstream
+	// tape system's WLCG Tape REST API, such as dCache's, EOS+CTA's or
+	// StoRM's.
+	OriginExportArchiveTapeREST struct {
+		// DiscoveryUrl is the URL of the upstream's Tape REST discovery
+		// document.  By default it is /.well-known/wlcg-tape-rest-api on the
+		// host of Origin.HttpServiceUrl.
+		DiscoveryUrl string `json:"discoveryUrl,omitempty" mapstructure:"discoveryurl" yaml:"DiscoveryUrl"`
+		// PathPrefix is the path by which the upstream's Tape REST API knows
+		// the export's StoragePrefix.  By default it is the path of the
+		// export's objects in their URLs: the path of
+		// Origin.HttpServiceUrl followed by the StoragePrefix.
+		PathPrefix string `json:"pathPrefix,omitempty" mapstructure:"pathprefix" yaml:"PathPrefix"`
 	}
 
 	// OriginExportArchiveS3 configures recalls from S3 archive storage
@@ -944,12 +964,54 @@ var archiveStorageTypes = []server_structs.OriginStorageType{
 }
 
 // ArchiveIsOriginBuffered reports whether an export of the storage type with
-// an Archive block keeps its online copies itself, in the origin's storage
-// cache, rather than relying on its storage's own online tier.  Such a
-// source can always produce an object's bytes, but slowly, distantly or at a
-// cost, so the origin copies an object only when it is staged.
-func ArchiveIsOriginBuffered(storageType server_structs.OriginStorageType) bool {
+// the given Archive block keeps its online copies itself, in the origin's
+// storage cache, rather than relying on its storage's own online tier.  Such
+// a source can always produce an object's bytes, but slowly, distantly or at
+// a cost, so the origin copies an object only when it is staged.  An httpsv2
+// export whose archive is reached through the upstream's Tape REST API is
+// not: the upstream's own online tier holds what it stages.
+func ArchiveIsOriginBuffered(storageType server_structs.OriginStorageType, a *OriginExportArchive) bool {
+	if a == nil || a.TapeREST != nil {
+		return false
+	}
 	return storageType == server_structs.OriginStorageHTTPSv2 || storageType == server_structs.OriginStorageGlobusv2
+}
+
+// ArchiveUsesTapeREST reports whether an export of the storage type with the
+// given Archive block recalls objects through its upstream's Tape REST API.
+func ArchiveUsesTapeREST(storageType server_structs.OriginStorageType, a *OriginExportArchive) bool {
+	return a != nil && a.TapeREST != nil && storageType == server_structs.OriginStorageHTTPSv2
+}
+
+// TapeRESTDiscoveryURL returns the URL of the Tape REST discovery document of
+// an httpsv2 export's upstream: the configured one, or else the well-known
+// one on the host of Origin.HttpServiceUrl.
+func TapeRESTDiscoveryURL(t *OriginExportArchiveTapeREST) (string, error) {
+	if t != nil && t.DiscoveryUrl != "" {
+		u, err := url.Parse(t.DiscoveryUrl)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return "", errors.Errorf("Archive.TapeREST.DiscoveryUrl %q is not an http or https URL", t.DiscoveryUrl)
+		}
+		return u.String(), nil
+	}
+	u, err := url.Parse(param.Origin_HttpServiceUrl.GetString())
+	if err != nil || u.Host == "" {
+		return "", errors.Errorf("Origin.HttpServiceUrl %q is not a URL, so it names no host to find the Tape REST API on", param.Origin_HttpServiceUrl.GetString())
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: "/.well-known/wlcg-tape-rest-api"}).String(), nil
+}
+
+// TapeRESTPathPrefix returns the path by which an httpsv2 export's upstream
+// knows its StoragePrefix; see OriginExportArchiveTapeREST.PathPrefix.
+func TapeRESTPathPrefix(e *OriginExport) string {
+	if e.Archive != nil && e.Archive.TapeREST != nil && e.Archive.TapeREST.PathPrefix != "" {
+		return path.Clean("/" + e.Archive.TapeREST.PathPrefix)
+	}
+	base := ""
+	if u, err := url.Parse(param.Origin_HttpServiceUrl.GetString()); err == nil {
+		base = u.Path
+	}
+	return path.Join("/", base, e.StoragePrefix)
 }
 
 // validateArchive rejects an Archive block on an export whose storage cannot
@@ -965,7 +1027,10 @@ func validateArchive(e *OriginExport, storageType server_structs.OriginStorageTy
 			"export %s has an Archive block, but storage type %q does not support archival storage (supported: %v)",
 			e.FederationPrefix, storageType, archiveStorageTypes)
 	}
-	if ArchiveIsOriginBuffered(storageType) {
+	if e.Archive.TapeREST != nil {
+		return validateArchiveTapeREST(e, storageType)
+	}
+	if ArchiveIsOriginBuffered(storageType, e.Archive) {
 		// The storage cache is the online tier, and it must have room for
 		// everything pinned.
 		// The size's default, 0, sizes the cache to its filesystem, which
@@ -1003,6 +1068,31 @@ func validateArchive(e *OriginExport, storageType server_structs.OriginStorageTy
 		return errors.Wrapf(ErrInvalidOriginConfig,
 			"export %s has an Archive block, which storage type %q does not yet support together with the origin storage cache; unset Origin.StorageCacheLocation",
 			e.FederationPrefix, storageType)
+	}
+	return nil
+}
+
+// validateArchiveTapeREST checks an export whose archive is reached through
+// its upstream's Tape REST API.  The origin stages with its own credential,
+// never a client's, so it must have one.
+func validateArchiveTapeREST(e *OriginExport, storageType server_structs.OriginStorageType) error {
+	if storageType != server_structs.OriginStorageHTTPSv2 {
+		return errors.Wrapf(ErrInvalidOriginConfig,
+			"export %s has an Archive.TapeREST block, which only the httpsv2 storage type supports, not %q",
+			e.FederationPrefix, storageType)
+	}
+	if param.Origin_HttpAuthTokenPassthrough.GetBool() {
+		return errors.Wrapf(ErrInvalidOriginConfig,
+			"export %s has an Archive.TapeREST block, which stages with the origin's own credential, but Origin.HttpAuthTokenPassthrough sends clients' tokens instead; use Origin.HttpAuthTokenFile or an OAuth2 client",
+			e.FederationPrefix)
+	}
+	if param.Origin_HttpAuthTokenFile.GetString() == "" && param.Origin_HttpAuthOAuth2ClientID.GetString() == "" {
+		return errors.Wrapf(ErrInvalidOriginConfig,
+			"export %s has an Archive.TapeREST block, which needs the origin's own credential for the upstream, with the storage.stage scope; set Origin.HttpAuthTokenFile or Origin.HttpAuthOAuth2ClientID",
+			e.FederationPrefix)
+	}
+	if _, err := TapeRESTDiscoveryURL(e.Archive.TapeREST); err != nil {
+		return errors.Wrapf(ErrInvalidOriginConfig, "export %s: %v", e.FederationPrefix, err)
 	}
 	return nil
 }
