@@ -49,8 +49,9 @@ import (
 //
 //   - A read of an object that is not online fails with archive.ErrNearline,
 //     which the handlers answer with 409, without the upstream seeing it.
-//   - HEAD and PROPFIND report the object's locality, and never read it: not
-//     even to guess its content type.
+//   - HEAD and PROPFIND report the object's locality, and never read it: a
+//     metadata request gets a handle that cannot read, never the upstream
+//     object's reader, so not even a guess at its content type reaches it.
 //   - A listing learns the localities of all its entries in one call.
 //
 // The HTTPS backend opens an object for reading lazily -- opening it asks the
@@ -85,34 +86,36 @@ func (fs *tapeRESTFileSystem) OpenFile(ctx context.Context, name string, flag in
 	if info.IsDir() {
 		return &tapeRESTDir{File: f, fs: fs, ctx: ctx, name: name}, nil
 	}
-	metadataOnly := wantsMetadataOnly(ctx)
-	lookup := fs.archive.LocalityForRead
-	if metadataOnly {
-		lookup = fs.archive.Locality
-	}
-	loc, lerr := lookup(ctx, name)
-	switch {
-	case lerr != nil && !metadataOnly:
+	if wantsMetadataOnly(ctx) {
+		// Never hand a metadata request a reader of the upstream object,
+		// whatever the locality: nothing it does can then read the data.
 		_ = f.Close()
-		return nil, fmt.Errorf("%s: %w", name, lerr)
-	case lerr == nil && loc.Readable():
+		loc, err := fs.archive.Locality(ctx, name)
+		if err != nil {
+			// Report what is known: that the object is there.
+			loc = archive.Locality{}
+		}
+		fi := tierFileInfo{contentTypedInfo{info}}
 		recordObjectLocality(ctx, loc)
-		return &tapeRESTFile{File: f, locality: loc}, nil
+		if h := objectHeaders(ctx); h != nil && h.Get("Content-Type") == "" {
+			// http.ServeContent would otherwise read the object to guess
+			// one, which the handle below refuses in any case.
+			ct, _ := fi.ContentType(ctx)
+			h.Set("Content-Type", ct)
+		}
+		return &nearlineFile{name: name, info: fi, locality: loc}, nil
 	}
-	// Not online, or not known to be: a handle that can be stat'd but
-	// not read, for a request that wants only metadata.
-	_ = f.Close()
-	if !metadataOnly {
+	loc, err := fs.archive.LocalityForRead(ctx, name)
+	switch {
+	case err != nil:
+		_ = f.Close()
+		return nil, fmt.Errorf("%s: %w", name, err)
+	case !loc.Readable():
+		_ = f.Close()
 		return nil, fmt.Errorf("%s: %w", name, archive.ErrNearline)
 	}
-	fi := tierFileInfo{contentTypedInfo{info}}
 	recordObjectLocality(ctx, loc)
-	if h := objectHeaders(ctx); h != nil && h.Get("Content-Type") == "" {
-		// http.ServeContent would otherwise read the object to guess one.
-		ct, _ := fi.ContentType(ctx)
-		h.Set("Content-Type", ct)
-	}
-	return &nearlineFile{name: name, info: fi, locality: loc}, nil
+	return &tapeRESTFile{File: f, locality: loc}, nil
 }
 
 // tapeRESTFile is an online object of a tape system.
