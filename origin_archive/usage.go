@@ -235,8 +235,8 @@ func lookupUsers(tx *gorm.DB, ids []string) (userMap, error) {
 type ListOptions struct {
 	// UserID limits the list to one user's requests; "" lists everyone's.
 	UserID string
-	// Active, if set, limits the list to requests that have (true) or have
-	// not (false) finished.
+	// Active, if set, limits the list to requests that have not (true) or
+	// have (false) finished.
 	Active *bool
 	// Before continues a list from a previous page's Next.
 	Before string

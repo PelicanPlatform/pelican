@@ -436,7 +436,7 @@ func (ac *ArchiveClient) Usage(ctx context.Context, location string) (*archive.U
 
 // ListOptions selects requests for ListRequests.
 type ListOptions struct {
-	// Active, if set, lists only requests that have (true) or have not
+	// Active, if set, lists only requests that have not (true) or have
 	// (false) finished.
 	Active *bool
 	// Limit is the most requests to list; zero lists all.
