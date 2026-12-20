@@ -46,7 +46,9 @@ import (
 // The layout of OnlineDirectory.  The namespace is the records tree: one JSON
 // record per object, in directories that mirror the namespace's, so that a
 // nearline object, whose data has been evicted, still lists with its size and
-// time.  The data tree holds the online copies.
+// time.  The data tree holds the online copies, each named after its object
+// and the version (ETag) it is a copy of, so that the record alone says
+// which data file is current and the two can never be mismatched.
 const (
 	dataSubdir   = "data"
 	recordSubdir = "records"
@@ -79,10 +81,15 @@ type entry struct {
 	rec       record
 	online    bool
 	archiving bool
-	recalling bool
+	// recalling is closed when the object's running recall ends; it is
+	// nil while none runs.
+	recalling chan struct{}
 	readers   int
 	lastUsed  time.Time
 }
+
+// recallCancel stops one recall of an object.
+type recallCancel struct{ cancel context.CancelFunc }
 
 // Plugin is the script archive: a webdav.FileSystem over its online tier and
 // records, and a storage_plugin.Archiver over its scripts.  Call Start before
@@ -100,12 +107,19 @@ type Plugin struct {
 	// let go kicks the evictor again.
 	starved bool
 
-	ctx context.Context
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	// runMu guards stopping, which Stop sets so that no script starts
+	// after it has begun waiting for running ones.
+	runMu    sync.Mutex
+	stopping bool
+	running  sync.WaitGroup
 
 	mu      sync.Mutex
 	entries map[string]*entry
 	queued  map[string]bool
-	cancels map[string]context.CancelFunc
+	cancels map[string]map[*recallCancel]bool
 	pinned  func(name string) bool
 }
 
@@ -139,7 +153,7 @@ func New(cfg *Config) (*Plugin, error) {
 		ctx:          context.Background(),
 		entries:      map[string]*entry{},
 		queued:       map[string]bool{},
-		cancels:      map[string]context.CancelFunc{},
+		cancels:      map[string]map[*recallCancel]bool{},
 		pinned:       func(string) bool { return false },
 	}
 	for _, d := range []string{s.dir, p.dataDir, p.recordDir} {
@@ -180,7 +194,7 @@ func (p *Plugin) loadIndex() error {
 		rel, _ := filepath.Rel(p.recordDir, file)
 		name := "/" + filepath.ToSlash(rel)
 		e := &entry{rec: rec}
-		if info, err := os.Stat(p.dataPath(name)); err == nil && info.Mode().IsRegular() && info.Size() == rec.Size {
+		if info, err := os.Stat(p.dataPath(name, rec.ETag)); err == nil && info.Mode().IsRegular() && info.Size() == rec.Size {
 			e.online = true
 			e.lastUsed = info.ModTime()
 		}
@@ -190,23 +204,26 @@ func (p *Plugin) loadIndex() error {
 	if err != nil {
 		return fmt.Errorf("indexing %s: %w", p.recordDir, err)
 	}
+	current := map[string]bool{}
+	for name, e := range p.entries {
+		if e.online {
+			current[p.dataPath(name, e.rec.ETag)] = true
+		}
+	}
 	return filepath.WalkDir(p.dataDir, func(file string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil || d.IsDir() || current[file] {
 			return err
 		}
-		rel, _ := filepath.Rel(p.dataDir, file)
-		if e := p.entries["/"+filepath.ToSlash(rel)]; e == nil || !e.online {
-			return os.Remove(file)
-		}
-		return nil
+		return os.Remove(file)
 	})
 }
 
-// Start runs the plugin's background work until ctx ends: archiving, the
-// retry of failed archiving, and eviction.
+// Start runs the plugin's background work until ctx ends or Stop is called:
+// archiving, the retry of failed archiving, and eviction.
 func (p *Plugin) Start(ctx context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
 	p.mu.Lock()
-	p.ctx = ctx
+	p.ctx, p.cancel = ctx, cancel
 	p.mu.Unlock()
 	for i := 0; i < p.s.max; i++ {
 		go p.archiveWorker(ctx)
@@ -253,9 +270,49 @@ func (p *Plugin) kickEvictor() {
 	}
 }
 
-// dataPath and recordPath locate an object's online copy and record.  name
-// is a cleaned, slash-separated path starting with "/".
-func (p *Plugin) dataPath(name string) string {
+// Stop ends the plugin's background work and kills every script it is
+// running, with anything each started, and returns once they have exited.
+// Call it before the process exits: a script left running would go on
+// recalling or archiving for a plugin that no longer exists.
+func (p *Plugin) Stop() {
+	p.mu.Lock()
+	cancel := p.cancel
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	p.runMu.Lock()
+	p.stopping = true
+	p.runMu.Unlock()
+	p.running.Wait()
+}
+
+// errStopping refuses to start a script once Stop has been called.
+var errStopping = errors.New("the plugin is stopping")
+
+// tracked runs fn, which runs a script, unless the plugin is stopping; Stop
+// waits for it.
+func (p *Plugin) tracked(fn func() error) error {
+	p.runMu.Lock()
+	if p.stopping {
+		p.runMu.Unlock()
+		return errStopping
+	}
+	p.running.Add(1)
+	p.runMu.Unlock()
+	defer p.running.Done()
+	return fn()
+}
+
+// dataPath locates the online copy of the version etag of an object;
+// dataDirPath locates the directory of online copies of a directory; and
+// recordPath locates the record of an object or the records of a directory.
+// name is what cleanName returns.
+func (p *Plugin) dataPath(name, etag string) string {
+	return p.dataDirPath(name) + "#" + etag
+}
+
+func (p *Plugin) dataDirPath(name string) string {
 	return filepath.Join(p.dataDir, filepath.FromSlash(name))
 }
 
@@ -263,8 +320,26 @@ func (p *Plugin) recordPath(name string) string {
 	return filepath.Join(p.recordDir, filepath.FromSlash(name))
 }
 
-func cleanName(name string) string {
-	return path.Clean("/" + name)
+// windowsPaths is whether the operating system reads a backslash or a colon
+// in a name as a separator or a drive.
+const windowsPaths = filepath.Separator == '\\'
+
+// cleanName turns a request's name into one in the plugin's namespace.
+func cleanName(name string) (string, error) {
+	return resolveName(name, windowsPaths)
+}
+
+// resolveName turns a name into a cleaned, slash-separated path starting
+// with "/", which cannot reach outside the online directory: ".." stops at
+// the root, and every name is relative to it.  Like webdav.Dir, it refuses a
+// name with a NUL or, where the operating system would read them as
+// separators, a backslash; there it also refuses a colon, which names a
+// drive or an alternate data stream.
+func resolveName(name string, windows bool) (string, error) {
+	if strings.ContainsRune(name, 0) || (windows && strings.ContainsAny(name, `\:`)) {
+		return "", fmt.Errorf("%q is not a valid name: %w", name, os.ErrNotExist)
+	}
+	return path.Clean("/" + name), nil
 }
 
 func newETag() string {
@@ -303,7 +378,10 @@ func (p *Plugin) writeRecordLocked(name string, rec record) error {
 
 // Mkdir implements webdav.FileSystem.
 func (p *Plugin) Mkdir(_ context.Context, name string, perm os.FileMode) error {
-	name = cleanName(name)
+	name, err := cleanName(name)
+	if err != nil {
+		return err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.entries[name] != nil {
@@ -314,7 +392,10 @@ func (p *Plugin) Mkdir(_ context.Context, name string, perm os.FileMode) error {
 
 // Stat implements webdav.FileSystem.
 func (p *Plugin) Stat(_ context.Context, name string) (os.FileInfo, error) {
-	name = cleanName(name)
+	name, err := cleanName(name)
+	if err != nil {
+		return nil, err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.statLocked(name)
@@ -337,7 +418,10 @@ func (p *Plugin) statLocked(name string) (os.FileInfo, error) {
 
 // OpenFile implements webdav.FileSystem.
 func (p *Plugin) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode) (webdav.File, error) {
-	name = cleanName(name)
+	name, err := cleanName(name)
+	if err != nil {
+		return nil, err
+	}
 	if flag&(os.O_WRONLY|os.O_CREATE|os.O_TRUNC) != 0 {
 		return p.create(ctx, name)
 	}
@@ -354,7 +438,7 @@ func (p *Plugin) OpenFile(ctx context.Context, name string, flag int, _ os.FileM
 	if !e.online {
 		return &nearlineFile{name: name, info: objectInfo(name, e.rec)}, nil
 	}
-	f, err := os.Open(p.dataPath(name))
+	f, err := os.Open(p.dataPath(name, e.rec.ETag))
 	if err != nil {
 		return nil, err
 	}
@@ -366,14 +450,17 @@ func (p *Plugin) OpenFile(ctx context.Context, name string, flag int, _ os.FileM
 // ReadFD implements storage_plugin.FDReader, handing the origin the online
 // copy itself.
 func (p *Plugin) ReadFD(_ context.Context, name string, _ int64) (*storage_plugin.FDRead, error) {
-	name = cleanName(name)
+	name, err := cleanName(name)
+	if err != nil {
+		return nil, err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e := p.entries[name]
 	if e == nil || !e.online {
 		return nil, nil
 	}
-	f, err := os.Open(p.dataPath(name))
+	f, err := os.Open(p.dataPath(name, e.rec.ETag))
 	if err != nil {
 		return nil, nil
 	}
@@ -400,36 +487,46 @@ func (p *Plugin) create(ctx context.Context, name string) (webdav.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	hints := storage_plugin.ArchiveHints(ctx)
+	if _, err := hintEnv(hints); err != nil {
+		return nil, fmt.Errorf("%s: %w: %w", name, os.ErrInvalid, err)
+	}
 	tmp, err := os.CreateTemp(p.tmpDir, "write-")
 	if err != nil {
 		return nil, err
 	}
-	return &writeFile{File: tmp, p: p, name: name, hints: storage_plugin.ArchiveHints(ctx)}, nil
+	return &writeFile{File: tmp, p: p, ctx: ctx, name: name, hints: hints}, nil
 }
 
-// commit makes a finished write the object's current version, and queues it
-// for archiving.
-func (p *Plugin) commit(name, tmp string, hints map[string]string) error {
-	info, err := os.Stat(tmp)
-	if err != nil {
-		return err
-	}
+// commit makes a finished write of size bytes the object's current version,
+// and queues it for archiving.  The new version's data is in place before
+// its record replaces the old one, which is what makes it current; until
+// then, and if writing the record fails, the old version stands whole.
+func (p *Plugin) commit(name, tmp string, size int64, hints map[string]string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err := os.MkdirAll(filepath.Dir(p.dataPath(name)), 0o750); err != nil {
+	rec := record{Size: size, ModTime: p.now().UTC(), ETag: newETag(), Hints: hints}
+	data := p.dataPath(name, rec.ETag)
+	if err := os.MkdirAll(filepath.Dir(data), 0o750); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, p.dataPath(name)); err != nil {
+	if err := os.Rename(tmp, data); err != nil {
 		return err
 	}
-	rec := record{Size: info.Size(), ModTime: p.now().UTC(), ETag: newETag(), Hints: hints}
 	if err := p.writeRecordLocked(name, rec); err != nil {
+		_ = os.Remove(data)
 		return err
 	}
 	old := p.entries[name]
 	p.entries[name] = &entry{rec: rec, online: true, lastUsed: p.now()}
-	if old != nil && old.rec.ArchiveID != "" {
-		p.removeArchived(name, old.rec.ArchiveID)
+	if old != nil {
+		if old.online {
+			// A reader of the old version keeps its open copy.
+			_ = removeIfExists(p.dataPath(name, old.rec.ETag))
+		}
+		if old.rec.ArchiveID != "" {
+			p.removeArchived(name, old.rec.ArchiveID)
+		}
 	}
 	if rec.Size > 0 {
 		go p.queueArchive(name)
@@ -440,7 +537,10 @@ func (p *Plugin) commit(name, tmp string, hints map[string]string) error {
 
 // RemoveAll implements webdav.FileSystem.
 func (p *Plugin) RemoveAll(_ context.Context, name string) error {
-	name = cleanName(name)
+	name, err := cleanName(name)
+	if err != nil {
+		return err
+	}
 	if name == "/" {
 		return os.ErrPermission
 	}
@@ -451,7 +551,7 @@ func (p *Plugin) RemoveAll(_ context.Context, name string) error {
 		if e.rec.ArchiveID != "" {
 			p.removeArchived(name, e.rec.ArchiveID)
 		}
-		return errors.Join(removeIfExists(p.recordPath(name)), removeIfExists(p.dataPath(name)))
+		return errors.Join(removeIfExists(p.recordPath(name)), removeIfExists(p.dataPath(name, e.rec.ETag)))
 	}
 	prefix := name + "/"
 	for n, e := range p.entries {
@@ -462,7 +562,7 @@ func (p *Plugin) RemoveAll(_ context.Context, name string) error {
 			}
 		}
 	}
-	return errors.Join(os.RemoveAll(p.recordPath(name)), os.RemoveAll(p.dataPath(name)))
+	return errors.Join(os.RemoveAll(p.recordPath(name)), os.RemoveAll(p.dataDirPath(name)))
 }
 
 func removeIfExists(file string) error {
@@ -475,7 +575,14 @@ func removeIfExists(file string) error {
 // Rename implements webdav.FileSystem.  The archive copy keeps its archive
 // ID, so a later recall finds it under the new name.
 func (p *Plugin) Rename(_ context.Context, oldName, newName string) error {
-	oldName, newName = cleanName(oldName), cleanName(newName)
+	oldName, err := cleanName(oldName)
+	if err != nil {
+		return err
+	}
+	newName, err = cleanName(newName)
+	if err != nil {
+		return err
+	}
 	if oldName == "/" || newName == "/" {
 		return os.ErrPermission
 	}
@@ -484,21 +591,42 @@ func (p *Plugin) Rename(_ context.Context, oldName, newName string) error {
 	if parent, err := os.Stat(p.recordPath(path.Dir(newName))); err != nil || !parent.IsDir() {
 		return os.ErrNotExist
 	}
-	if err := os.Rename(p.recordPath(oldName), p.recordPath(newName)); err != nil {
-		return err
-	}
-	if _, err := os.Stat(p.dataPath(oldName)); err == nil {
-		if err := os.MkdirAll(filepath.Dir(p.dataPath(newName)), 0o750); err != nil {
-			return err
-		}
-		if err := os.Rename(p.dataPath(oldName), p.dataPath(newName)); err != nil {
-			return err
-		}
-	}
 	if e := p.entries[oldName]; e != nil {
+		// The online copy is linked under its new name before the record
+		// moves, and unlinked from the old one after, so that a crash
+		// at any point leaves the record with its data.
+		oldData, newData := p.dataPath(oldName, e.rec.ETag), p.dataPath(newName, e.rec.ETag)
+		if e.online {
+			if err := os.MkdirAll(filepath.Dir(newData), 0o750); err != nil {
+				return err
+			}
+			if err := os.Link(oldData, newData); err != nil {
+				return err
+			}
+		}
+		if err := os.Rename(p.recordPath(oldName), p.recordPath(newName)); err != nil {
+			if e.online {
+				_ = os.Remove(newData)
+			}
+			return err
+		}
+		if e.online {
+			_ = removeIfExists(oldData)
+		}
 		delete(p.entries, oldName)
 		p.entries[newName] = e
 		return nil
+	}
+	if err := os.Rename(p.recordPath(oldName), p.recordPath(newName)); err != nil {
+		return err
+	}
+	if _, err := os.Stat(p.dataDirPath(oldName)); err == nil {
+		if err := os.MkdirAll(filepath.Dir(p.dataDirPath(newName)), 0o750); err != nil {
+			return err
+		}
+		if err := os.Rename(p.dataDirPath(oldName), p.dataDirPath(newName)); err != nil {
+			return err
+		}
 	}
 	prefix := oldName + "/"
 	for n, e := range p.entries {
@@ -662,6 +790,7 @@ func (f *dirFile) Readdir(count int) ([]os.FileInfo, error) {
 type writeFile struct {
 	*os.File
 	p      *Plugin
+	ctx    context.Context
 	name   string
 	hints  map[string]string
 	closed bool
@@ -682,10 +811,22 @@ func (f *writeFile) Close() error {
 		return nil
 	}
 	f.closed = true
-	err := f.File.Sync()
+	var size int64
+	info, err := f.File.Stat()
+	if err == nil {
+		size = info.Size()
+		err = f.File.Sync()
+	}
 	err = errors.Join(err, f.File.Close())
 	if err == nil {
-		err = f.p.commit(f.name, f.File.Name(), f.hints)
+		// The WebDAV handler closes the file whether or not the
+		// upload arrived; only a whole one replaces the object.
+		if n, ok := storage_plugin.UploadComplete(f.ctx); !ok || n != size {
+			err = fmt.Errorf("%s: the upload did not arrive whole, so the object is unchanged", f.name)
+		}
+	}
+	if err == nil {
+		err = f.p.commit(f.name, f.File.Name(), size, f.hints)
 	}
 	if err != nil {
 		_ = os.Remove(f.File.Name())
@@ -711,7 +852,10 @@ func (p *Plugin) ArchiveCapabilities() storage_plugin.ArchiveCapabilities {
 
 // Locality implements storage_plugin.Archiver.
 func (p *Plugin) Locality(_ context.Context, name string) (archive.Locality, error) {
-	name = cleanName(name)
+	name, err := cleanName(name)
+	if err != nil {
+		return archive.Locality{}, err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e := p.entries[name]
@@ -756,8 +900,8 @@ func (p *Plugin) CancelRecall(names []string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, name := range names {
-		if cancel := p.cancels[name]; cancel != nil {
-			cancel()
+		for rc := range p.cancels[name] {
+			rc.cancel()
 		}
 	}
 }
@@ -798,7 +942,7 @@ func (p *Plugin) evict() {
 	}
 	var candidates []string
 	for name, e := range p.entries {
-		if e.online && e.rec.ArchiveID != "" && !e.archiving && !e.recalling && e.readers == 0 && !p.pinned(name) {
+		if e.online && e.rec.ArchiveID != "" && !e.archiving && e.recalling == nil && e.readers == 0 && !p.pinned(name) {
 			candidates = append(candidates, name)
 		}
 	}
@@ -810,7 +954,7 @@ func (p *Plugin) evict() {
 			break
 		}
 		e := p.entries[name]
-		if err := os.Remove(p.dataPath(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(p.dataPath(name, e.rec.ETag)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Warnf("Script archive: evicting %s: %v", name, err)
 			continue
 		}

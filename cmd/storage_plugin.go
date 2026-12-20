@@ -108,6 +108,9 @@ func runScriptArchive(ctx context.Context, configFile, socket string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	p.Start(ctx)
+	// Runs first: no script outlives the plugin.  An origin waits longer
+	// for its plugin to exit than this takes.
+	defer p.Stop()
 	if socket == "" {
 		return storage_plugin.Serve(ctx, p)
 	}

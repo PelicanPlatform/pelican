@@ -153,6 +153,21 @@ func (c *Config) check() (*settings, error) {
 	if s.scripts.Archive == "" || s.scripts.Recall == "" {
 		return nil, errors.New("Scripts.Archive and Scripts.Recall must both be set")
 	}
+	for _, sc := range []struct{ key, path string }{
+		{"Scripts.Archive", s.scripts.Archive},
+		{"Scripts.Recall", s.scripts.Recall},
+		{"Scripts.Remove", s.scripts.Remove},
+	} {
+		if sc.path == "" {
+			continue
+		}
+		if !filepath.IsAbs(sc.path) {
+			return nil, fmt.Errorf("%s must be an absolute path, got %q", sc.key, sc.path)
+		}
+		if err := checkScript(sc.path); err != nil {
+			return nil, fmt.Errorf("%s: %w", sc.key, err)
+		}
+	}
 	switch s.mode {
 	case "":
 		s.mode = RecallPerFile

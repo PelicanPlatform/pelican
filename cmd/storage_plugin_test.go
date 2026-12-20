@@ -49,12 +49,14 @@ func TestScriptArchiveCommandOnSocket(t *testing.T) {
 	socket := filepath.Join(sockDir, "p.sock")
 
 	dir := t.TempDir()
+	script := filepath.Join(dir, "fail.sh")
+	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0o755))
 	cfgFile := filepath.Join(dir, "script-archive.yaml")
 	require.NoError(t, os.WriteFile(cfgFile, []byte(`OnlineDirectory: `+filepath.Join(dir, "online")+`
 OnlineHighWater: 1GB
 Scripts:
-  Archive: /bin/false
-  Recall: /bin/false
+  Archive: `+script+`
+  Recall: `+script+`
 `), 0o600))
 
 	ctx, cancel := context.WithCancel(context.Background())

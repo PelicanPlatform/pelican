@@ -21,6 +21,8 @@
 package script_archive
 
 import (
+	"fmt"
+	"os"
 	"os/exec"
 	"syscall"
 
@@ -50,4 +52,19 @@ func inOwnProcessGroup(cmd *exec.Cmd) {
 	cmd.Cancel = func() error {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
+}
+
+// checkScript makes sure a script exists and the plugin may run it.
+func checkScript(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	if err := unix.Access(path, unix.X_OK); err != nil {
+		return fmt.Errorf("%s is not executable: %w", path, err)
+	}
+	return nil
 }
