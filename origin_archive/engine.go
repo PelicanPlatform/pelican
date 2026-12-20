@@ -433,7 +433,12 @@ func (e *Engine) Submit(ctx context.Context, userID string, files []SubmitFile) 
 			case msg != "":
 				e.failRow(row, msg, now)
 			case info.Locality.Condition == archive.ConditionUnavailable:
-				e.failRow(row, "the object is temporarily unavailable", now)
+				// The archive answers, but cannot reach the object's data
+				// just now.  As checkOnline does for a file already
+				// admitted, look again once it is admitted, and keep
+				// looking until GiveUpAfter.
+				row.Size = info.Size
+				row.NeedsRecall = false
 			default:
 				row.Size = info.Size
 				row.NeedsRecall = !info.onlineFor(now, row.pinLifetime())

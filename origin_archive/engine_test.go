@@ -357,17 +357,16 @@ func TestSubmitRefusesMalformedRequests(t *testing.T) {
 func TestSubmitFailsFilesThatCannotBeStaged(t *testing.T) {
 	f := newEngineFixture(t, nil)
 	f.backend.put("/lost", 10, archive.Locality{Condition: archive.ConditionLost})
-	f.backend.put("/unavailable", 10, archive.Locality{Condition: archive.ConditionUnavailable})
 	f.backend.put("/empty", 0, archive.LocalityEmpty)
 	f.backend.mu.Lock()
 	f.backend.objects["/dir"] = ObjectInfo{IsDir: true}
 	f.backend.mu.Unlock()
 	alice := f.user(t, "alice")
 
-	s := f.submit(t, alice, "/tape/lost", "/tape/unavailable", "/tape/empty", "/tape/dir", "/tape/missing", "/elsewhere/x")
+	s := f.submit(t, alice, "/tape/lost", "/tape/empty", "/tape/dir", "/tape/missing", "/elsewhere/x")
 	st, err := f.engine.Status(s.ID)
 	require.NoError(t, err)
-	require.Len(t, st.Files, 6)
+	require.Len(t, st.Files, 5)
 	for _, file := range st.Files {
 		assert.Equal(t, archive.StateFailed, file.State, file.Path)
 		assert.NotEmpty(t, file.Error, file.Path)
@@ -375,6 +374,36 @@ func TestSubmitFailsFilesThatCannotBeStaged(t *testing.T) {
 	}
 	assert.NotNil(t, st.CompletedAt, "a request with nothing to do is complete at once")
 	assert.Empty(t, f.backend.submitted())
+}
+
+func TestObjectUnavailableAtSubmissionWaits(t *testing.T) {
+	f := newEngineFixture(t, func(_ *Settings, c *Config) { c.GiveUpAfter = 5 * time.Hour })
+	f.backend.put("/later", 10, archive.LocalityUnavailable)
+	f.backend.put("/never", 10, archive.LocalityUnavailable)
+	alice := f.user(t, "alice")
+
+	s := f.submit(t, alice, "/tape/later", "/tape/never")
+	assert.Equal(t, map[string]archive.FileState{
+		"/tape/later": archive.StateSubmitted,
+		"/tape/never": archive.StateSubmitted,
+	}, f.states(t, s.ID), "an object that is only temporarily unavailable is waited for")
+
+	require.ErrorIs(t, f.engine.step(context.Background()), ErrUnavailable)
+	f.backend.put("/later", 10, archive.LocalityNearline)
+	for range 2 {
+		f.clock.advance(time.Hour)
+		// Each step still reports that /never cannot be looked up.
+		_ = f.engine.step(context.Background())
+	}
+	assert.Equal(t, archive.StateStarted, f.states(t, s.ID)["/tape/later"], "it is recalled once the archive can reach it")
+	assert.Equal(t, archive.StateSubmitted, f.states(t, s.ID)["/tape/never"])
+
+	f.clock.advance(4 * time.Hour)
+	_ = f.engine.step(context.Background())
+	st, err := f.engine.Status(s.ID)
+	require.NoError(t, err)
+	assert.Equal(t, archive.StateFailed, st.Files[1].State, "but not without end")
+	assert.Equal(t, msgGaveUp, st.Files[1].Error)
 }
 
 func TestOnlineObjectCompletesWithoutARecall(t *testing.T) {

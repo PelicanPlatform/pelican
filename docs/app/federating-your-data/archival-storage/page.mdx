@@ -124,7 +124,9 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 Each file moves through `SUBMITTED`, `STARTED`, and then `COMPLETED`, `FAILED` or `CANCELLED`.
 A file whose object cannot be staged -- it does not exist, is a directory, is empty, or lies outside every export with an `Archive` block -- fails at once with an explanation.
-If the archive itself is unavailable, the file waits and the Origin keeps trying for three days before failing it.
+If the Origin cannot reach the archive when a request is submitted, it refuses the whole request with `503 Service Unavailable`; submit it again later.
+Once a request is accepted, a file whose object the archive cannot reach for the moment waits, and the Origin keeps trying for three days before failing it.
+A file also fails if the archive repeatedly stops recalling its object without bringing it online.
 Once a file is `COMPLETED`, its object can be read until its pin lifetime ends.
 
 ### Cancelling, releasing and deleting
