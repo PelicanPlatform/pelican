@@ -248,10 +248,18 @@ func TestFillEndIsCountedOnPanic(t *testing.T) {
 	started := counterDelta(cacheFillsStartedTotal)
 	failed := counterDelta(cacheFillsEndedTotal.WithLabelValues(string(fillFailed)))
 	ended := counterDelta(allFillEnds()...)
-	// A fetcher with no storage panics as the fetch starts.
-	bf := &BlockFetcherV2{meta: &CacheMetadata{ContentLength: BlockDataSize},
-		activeFetches: make(map[fetchKey]*fetchOperation)}
-	assert.Panics(t, func() { _ = bf.Fill(t.Context(), 0, 0) })
+	// A store whose fence table was never made panics as the fetch joins
+	// the object's fence.  That is a panic the Go runtime raises, not the
+	// hardware fault a nil store would cause, which on Windows goes through
+	// the system's exception handling: this test is about the count, and a
+	// Windows run once ended silently, the process gone, while it used a
+	// nil store.
+	bf := &BlockFetcherV2{
+		storage:       &StorageManager{fences: &instanceFences{}},
+		meta:          &CacheMetadata{ContentLength: BlockDataSize},
+		activeFetches: make(map[fetchKey]*fetchOperation),
+	}
+	assert.PanicsWithError(t, "assignment to entry in nil map", func() { _ = bf.Fill(t.Context(), 0, 0) })
 	assert.Equal(t, 1.0, started())
 	assert.Equal(t, 1.0, failed(), "a fill that panicked ends as failed")
 	assert.Equal(t, 1.0, ended(), "a fill that panicked is counted as ended once")
