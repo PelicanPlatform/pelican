@@ -222,3 +222,20 @@ func ClientIPAddr(c *gin.Context) netip.Addr {
 	ip, _ := netip.ParseAddr(ipStr)
 	return ip
 }
+
+// SetUntrustedContentHeaders marks a response as carrying bytes the server
+// did not author, such as a stored object, so that a browser cannot run them
+// as part of the server's own site. Origins and caches serve objects on the
+// same host and port as the web UI, and they type a ".html" or ".svg" object,
+// or anything HTML-shaped, as a document. Without these headers such a
+// document would run with the web UI's origin, and so with a signed-in
+// administrator's cookie.
+//
+// "Content-Security-Policy: sandbox" renders any document in an opaque origin
+// with scripts, forms and plugins disabled; plain data and downloads are
+// unaffected. "X-Content-Type-Options: nosniff" stops the browser re-guessing
+// a declared type. Call it before the response is written.
+func SetUntrustedContentHeaders(h http.Header) {
+	h.Set("Content-Security-Policy", "sandbox")
+	h.Set("X-Content-Type-Options", "nosniff")
+}
