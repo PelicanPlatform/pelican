@@ -279,11 +279,17 @@ func TestPluginFDStreamCancelled(t *testing.T) {
 	}
 }
 
+// openFDCount counts this process's open descriptors by name only.  os.ReadDir
+// would also stat each entry, and on macOS that fails with EBADF when any of
+// them is closed between the listing and the stat, as they constantly are here.
 func openFDCount(t *testing.T) int {
 	t.Helper()
-	entries, err := os.ReadDir("/dev/fd")
+	dir, err := os.Open("/dev/fd")
 	require.NoError(t, err)
-	return len(entries)
+	defer dir.Close()
+	names, err := dir.Readdirnames(-1)
+	require.NoError(t, err)
+	return len(names)
 }
 
 // TestPluginFDNoLeaks reads repeatedly through every kind of descriptor and
