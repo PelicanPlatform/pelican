@@ -515,7 +515,7 @@ Pins are what an archive's online tier, or an S3 restore bill, is made of, so th
 
 ### 9.4 Other limits and metrics
 
-- Per user: maximum files per request, and maximum files waiting, which is ten times that.
+- Per export: maximum files per request. Per user: maximum files waiting, which is ten times the largest per-request maximum of any export.
 - A recall that the archive does not accept, or stops answering about, is given up after three days.
 - Per origin: maximum concurrent backend recalls and flushes.
 - Metrics: requests by state, recalls in flight, recall latency, pinned bytes and objects per export, flush backlog (bytes and oldest age), recall failures by reason, and waiting recall-on-read `GET`s.

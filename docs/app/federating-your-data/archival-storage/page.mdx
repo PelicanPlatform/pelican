@@ -5,11 +5,11 @@ import { Callout } from 'nextra/components'
 Some buckets hold objects that cannot be read until they are brought back from archival storage: objects in the S3 Glacier Flexible Retrieval or Deep Archive storage classes, objects that S3 Intelligent-Tiering has moved to an archive tier, or objects behind a Versity gateway whose data is only on tape.
 An Origin can serve such a bucket and let clients ask for objects to be brought online, or *staged*, before they read them.
 
-To turn this on, add an `Archive` block to the export.
+An Origin with the `s3v2` storage type refuses a read of an object whose data is in archival storage with `409 Conflict`, rather than failing in a way the client cannot interpret, whether or not the export has an `Archive` block.
+To do more, add an `Archive` block to the export.
 The Origin then:
 
 - reports where each object's data is, so clients can tell an object they can read now from one they must stage first;
-- refuses a read of an object that is not online with `409 Conflict`, rather than failing in a way the client cannot interpret;
 - offers a staging API that follows the [WLCG Tape REST API](https://github.com/wlcg-storage/wlcg-tape-rest-api), so tools such as FTS can use it unchanged.
 
 ## Requirements
@@ -53,11 +53,10 @@ Every setting is optional; `Archive: {}` enables archive support with the defaul
 | `MaxPinnedBytesPerUser`       | none    | Bytes one user may have online or waiting to come online.                                                   |
 | `MaxPinnedObjectsPerUser`     | none    | The same limit, in objects.                                                                                 |
 | `MaxPinnedBytes`              | none    | Bytes all users together may have online or waiting to come online.                                         |
-| `Hints`                       | none    | Hints sent with every recall from this export; see [Hints](#hints).                                         |
+| `Hints`                       | none    | Hints for every recall from this export; see [Hints](#hints).                                               |
 | `S3.RestoreTier`              | `Bulk`  | The S3 restore tier used when a request names none: `Bulk`, `Standard` or `Expedited`.                      |
 | `S3.AllowedRestoreTiers`      | none    | Further tiers a request may ask for. Faster tiers cost more, so by default only `RestoreTier` is allowed. |
 
-Sizes accept suffixes such as `GB` and `TB`.
 Two settings apply to the whole Origin: [`Origin.ArchiveBatchWindow`](/parameters#Origin-ArchiveBatchWindow) and [`Origin.ArchiveRequestRetention`](/parameters#Origin-ArchiveRequestRetention).
 
 ## Where an object's data is
@@ -123,7 +122,8 @@ curl -H "Authorization: Bearer $TOKEN" \
   https://origin.example.org:8443/api/v1.0/archive/stage/5f0c8a4e-…
 ```
 
-Each file moves through `SUBMITTED`, `STARTED`, and then `COMPLETED`, `FAILED` or `CANCELLED`.
+Each file starts as `SUBMITTED`, moves to `STARTED` while its object is being brought online, and ends as `COMPLETED`, `FAILED` or `CANCELLED`.
+A file whose object is already online goes straight from `SUBMITTED` to `COMPLETED`.
 A file whose object cannot be staged -- it does not exist, is a directory, is empty, or lies outside every export with an `Archive` block -- fails at once with an explanation.
 If the Origin cannot reach the archive when a request is submitted, it refuses the whole request with `503 Service Unavailable`; submit it again later.
 Once a request is accepted, a file whose object the archive cannot reach for the moment waits, and the Origin keeps trying for three days before failing it.
@@ -212,6 +212,7 @@ Pelican currently defines one:
 | `pelican.restoreTier` | The S3 restore tier for this file. It must be the default tier or one of the allowed tiers. |
 
 The names of hints in the `Hints` setting reach the archive in lower case, except for those Pelican defines.
+The S3 backend acts only on `pelican.restoreTier` and passes no other hint to S3, so on an S3 export other hints, such as the `project` hint in the example above, have no effect.
 
 ## S3 specifics
 

@@ -66,7 +66,7 @@ type Capabilities struct {
 type RecallSpec struct {
 	// Path is the object's path within its export.
 	Path string
-	// PinLifetime is how long the online copy is needed, in seconds.
+	// PinLifetimeSeconds is how long the online copy is needed.
 	PinLifetimeSeconds int64
 	// Hints are opaque to the service; keys beginning "pelican." are
 	// Pelican's own.

@@ -3348,8 +3348,12 @@ definitions:
         description: Seconds since the epoch.
       startedAt:
         type: integer
+        description: >-
+          Seconds since the epoch. Absent until a file starts or completes, which departs
+          from Tape REST, where it is always present.
       completedAt:
         type: integer
+        description: Seconds since the epoch; absent until every file is in a final state.
       files:
         type: array
         items:
@@ -3364,8 +3368,10 @@ definitions:
               type: string
             startedAt:
               type: integer
+              description: Seconds since the epoch; absent until the file starts or completes.
             finishedAt:
               type: integer
+              description: Seconds since the epoch; absent until the file is in a final state.
   ArchivePaths:
     type: object
     required: [paths]
@@ -3423,7 +3429,8 @@ tags:
   - name: archive
     description: >-
       The origin's staging API for exports with an `Archive` block, following the WLCG
-      Tape REST API v1. The origin publishes it at `/.well-known/wlcg-tape-rest-api`.
+      Tape REST API v1. The origin publishes it at `/.well-known/wlcg-tape-rest-api`, a
+      discovery document outside this API's base path, which is not described here.
       Errors are RFC 7807 problem documents. A request's `capability`, or the status
       capability derived from it, may be presented as a bearer token in place of the
       submitter's own for the operations on that request.
@@ -10418,8 +10425,8 @@ paths:
             $ref: "#/definitions/ArchiveProblem"
         "429":
           description: >-
-            The submitter has too many files waiting to be staged; `Retry-After` says when
-            to try again
+            The submitter has too many files waiting to be staged; `Retry-After` suggests a
+            time, currently always 60 seconds, after which to try again
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "503":
@@ -10451,7 +10458,7 @@ paths:
           schema:
             $ref: "#/definitions/ArchiveStageStatus"
         "401":
-          description: No credential
+          description: No credential, or a token or capability that is not valid at this origin
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "403":
@@ -10475,7 +10482,7 @@ paths:
         "200":
           description: Deleted
         "401":
-          description: No credential
+          description: No credential, or a token or capability that is not valid at this origin
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "403":
@@ -10510,11 +10517,13 @@ paths:
         "200":
           description: Cancelled
         "400":
-          description: A path is not part of the request
+          description: >-
+            Malformed request: invalid JSON, no paths, an invalid path, or a path that is
+            not part of the request
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "401":
-          description: No credential
+          description: No credential, or a token or capability that is not valid at this origin
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "403":
@@ -10550,11 +10559,13 @@ paths:
         "200":
           description: Released
         "400":
-          description: A path is not part of the request
+          description: >-
+            Malformed request: invalid JSON, no paths, an invalid path, or a path that is
+            not part of the request
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "401":
-          description: No credential
+          description: No credential, or a token or capability that is not valid at this origin
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "403":

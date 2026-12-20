@@ -55,9 +55,11 @@ CREATE INDEX idx_archive_files_state ON archive_stage_files(state);
 CREATE INDEX idx_archive_files_pin_expiry ON archive_stage_files(pin_expires_at) WHERE released_at IS NULL;
 
 -- Recalls in flight: one per object, shared by every request waiting on it.
--- A row exists from the moment an admitted file needs its object recalled
--- until the object is online or the recall has failed.  id tells a recall from
--- later ones of the same object.
+-- A row exists from the moment a file waiting for the object is admitted
+-- until the object is online or the recall has failed.  For an object that
+-- was online when the file was submitted, the row starts in the 'unchecked'
+-- state, and becomes a recall only if the object is found to need one.  id
+-- tells a recall from later ones of the same object.
 CREATE TABLE archive_recalls (
     id           TEXT     NOT NULL UNIQUE,
     export       TEXT     NOT NULL,

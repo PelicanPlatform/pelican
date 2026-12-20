@@ -88,7 +88,7 @@ type (
 	// OriginExportArchive configures an export backed by archival storage.
 	// Its presence turns on locality reporting and the staging API; see
 	// docs/archival-storage-design.md.  Zero values take the defaults the
-	// archive service documents; a zero limit means no limit.
+	// archive service documents; a zero MaxPinned* quota means no limit.
 	OriginExportArchive struct {
 		// DefaultPinLifetime is how long a staged object stays pinned
 		// online when the request does not say.
@@ -106,7 +106,8 @@ type (
 		// counting an object several users pin once.
 		MaxPinnedBytes ByteSize `json:"maxPinnedBytes,omitempty" mapstructure:"maxpinnedbytes" yaml:"MaxPinnedBytes"`
 		// Hints are passed to the backend with every recall, beneath any
-		// the request supplies.
+		// the request supplies.  The S3 backend acts only on
+		// pelican.restoreTier and ignores the rest.
 		Hints map[string]string `json:"hints,omitempty" mapstructure:"hints" yaml:"Hints"`
 		// S3 holds settings for exports whose storage type is s3v2.
 		S3 OriginExportArchiveS3 `json:"s3,omitempty" mapstructure:"s3" yaml:"S3"`

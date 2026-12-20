@@ -170,8 +170,9 @@ func badRequest(format string, args ...any) error {
 // ErrRequestNotFound reports an unknown stage request ID.
 var ErrRequestNotFound = &RequestError{Status: http.StatusNotFound, Title: "No such stage request"}
 
-// Engine runs stage requests.  Its state is in the database; the engine
-// itself holds only a lock that serializes changes to it.
+// Engine runs stage requests.  Their state is in the database; what the
+// engine holds in memory -- backoff, poll times and the like -- only paces its
+// work, and is lost harmlessly on a restart.
 type Engine struct {
 	db      *gorm.DB
 	exports []*Export // longest federation prefix first
@@ -765,7 +766,10 @@ func (e *Engine) reconcile(now time.Time) error {
 
 // admit lets waiting files in, in submission order per user, as far as
 // quotas allow.  A file that does not fit holds back its user's later
-// files, so that a large file is not starved by small ones submitted after it.
+// files, so that a large file is not starved by its own user's small ones
+// submitted after it.  Other users' files are not held back, so when the
+// export-wide MaxPinnedBytes is what stops it, their smaller files may still
+// go ahead of it.
 func (e *Engine) admit(now time.Time) error {
 	return e.update(now, func(tx *gorm.DB, touched map[string]bool) error {
 		for _, ex := range e.exports {

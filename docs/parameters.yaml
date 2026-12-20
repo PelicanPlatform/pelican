@@ -1207,6 +1207,7 @@ description: |+
       or a Versity gateway in front of tape. The origin then reports whether each object can be read now and lets
       clients stage objects through the WLCG Tape REST API. `Archive: {}` enables it with defaults; see
       [Serving Archival Storage](/federating-your-data/archival-storage) for its settings.
+      Reads of objects that must be staged fail with `409 Conflict` whether or not this is set.
       Archive storage is supported only for S3; an `Origin.ObjectProviderURL` of another kind is refused.
       An export with this block cannot yet be served through the origin storage cache (`Origin.StorageCacheLocation`).
 

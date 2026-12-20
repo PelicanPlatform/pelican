@@ -375,7 +375,6 @@ func (ac *authConfig) SetTokenHintHeaders(hdr http.Header, resource string) {
 	server_structs.SetXTokenGenHeader(hdr, *nsAd)
 }
 
-// Given a token, calculate the corresponding access control list
 // getAcls returns what a token grants on this origin's exports.  verified is
 // true when the token's signature and claims were checked, which is so for
 // every non-empty token once exports are configured.
