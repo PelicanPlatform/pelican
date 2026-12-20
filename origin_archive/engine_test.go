@@ -1270,6 +1270,8 @@ func TestTooManyWaitingFiles(t *testing.T) {
 	_, err := f.engine.Submit(context.Background(), alice, []SubmitFile{{Path: "/tape/cold0"}})
 	assert.Equal(t, http.StatusTooManyRequests, requestStatus(t, err))
 	f.submit(t, bob, "/tape/cold0")
+	failed := f.submit(t, alice, "/tape/missing")
+	assert.Equal(t, archive.StateFailed, f.states(t, failed.ID)["/tape/missing"], "a file that fails at once does not wait")
 }
 
 func TestSharedRecallTakesTheFirstRequestsHints(t *testing.T) {

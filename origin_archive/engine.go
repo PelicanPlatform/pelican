@@ -469,13 +469,17 @@ func (e *Engine) Submit(ctx context.Context, userID string, files []SubmitFile) 
 		ManageCapHash: archive.HashCapability(manage),
 		StatusCapHash: archive.HashCapability(status),
 	}
+	waits := 0
 	for i := range rows {
 		rows[i].RequestID = req.ID
+		if rows[i].State != archive.StateFailed {
+			waits++
+		}
 	}
 
 	err = e.update(now, func(tx *gorm.DB, touched map[string]bool) error {
 		touched[req.ID] = true
-		if err := e.checkWaiting(tx, userID, len(rows)); err != nil {
+		if err := e.checkWaiting(tx, userID, waits); err != nil {
 			return err
 		}
 		if err := tx.Create(&req).Error; err != nil {
@@ -490,8 +494,17 @@ func (e *Engine) Submit(ctx context.Context, userID string, files []SubmitFile) 
 	return &Submitted{ID: req.ID, ManageCapability: manage}, nil
 }
 
-// checkWaiting refuses a user's n more files if too many already wait.
+// checkWaiting refuses n more waiting files of a user if, with those that
+// already wait, they would be too many.  Files that failed at submission do
+// not wait, so they do not count.
 func (e *Engine) checkWaiting(tx *gorm.DB, userID string, n int) error {
+	if n == 0 {
+		return nil
+	}
+	limit := maxWaitingRequests * e.maxFiles()
+	if n > limit {
+		return badRequest("%d files would wait to be staged, and the limit is %d", n, limit)
+	}
 	var waiting int64
 	err := tx.Model(&stageFile{}).
 		Joins("JOIN archive_stage_requests ON archive_stage_requests.id = archive_stage_files.request_id").
@@ -501,7 +514,7 @@ func (e *Engine) checkWaiting(tx *gorm.DB, userID string, n int) error {
 	if err != nil {
 		return err
 	}
-	if limit := maxWaitingRequests * e.maxFiles(); waiting > 0 && int(waiting)+n > limit {
+	if int(waiting)+n > limit {
 		return &RequestError{
 			Status: http.StatusTooManyRequests,
 			Title:  "Too many files are waiting to be staged",
