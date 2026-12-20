@@ -30,6 +30,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/pelicanplatform/pelican/archive"
+	"github.com/pelicanplatform/pelican/metrics"
 )
 
 // stageEvents streams a request's progress as server-sent events: a snapshot
@@ -48,7 +49,7 @@ func (s *Service) stageEvents(c *gin.Context) {
 		charge = req.UserID
 	}
 	// Watch before reading, so that no change falls between the two.
-	changed, stop, err := s.engine.Watch(req.ID, charge)
+	changed, stop, err := s.engine.Watch(req.ID, charge, metrics.ArchiveWatcherEvents)
 	if err != nil {
 		fail(c, err)
 		return

@@ -3383,6 +3383,118 @@ definitions:
         enum: [DISK, TAPE, DISK_AND_TAPE, LOST, NONE, UNAVAILABLE]
       error:
         type: string
+  ArchiveUsage:
+    type: object
+    properties:
+      pinnedBytes:
+        type: integer
+        description: >-
+          Bytes of objects pinned or being recalled, which count against the pin quotas.
+          An object counts once however many of the user's requests ask for it.
+      pinnedObjects:
+        type: integer
+      heldBytes:
+        type: integer
+        description: Bytes of files waiting for room under a quota before they are recalled.
+      heldObjects:
+        type: integer
+  ArchiveExportLimits:
+    type: object
+    description: An export's pin quotas; an absent limit is no limit.
+    properties:
+      maxPinnedBytesPerUser:
+        type: integer
+      maxPinnedObjectsPerUser:
+        type: integer
+      maxPinnedBytes:
+        type: integer
+  ArchiveUsageResponse:
+    type: object
+    properties:
+      exports:
+        type: array
+        items:
+          allOf:
+            - $ref: "#/definitions/ArchiveUsage"
+            - type: object
+              properties:
+                path:
+                  type: string
+                  description: The export's federation prefix.
+                limits:
+                  $ref: "#/definitions/ArchiveExportLimits"
+                exportPinnedBytes:
+                  type: integer
+                  description: What all users together count against maxPinnedBytes.
+      filesWaiting:
+        type: integer
+        description: >-
+          The caller's files, on every export, that are not yet online, failed or
+          cancelled. A stage request that would take this past maxFilesWaiting gets 429.
+      maxFilesWaiting:
+        type: integer
+  ArchiveUser:
+    type: object
+    description: >-
+      A Pelican account. An account may have several identities (an issuer and
+      subject each), all equal, so it is named by its ID and username.
+    properties:
+      userId:
+        type: string
+      username:
+        type: string
+  ArchiveAdminUsageResponse:
+    type: object
+    properties:
+      exports:
+        type: array
+        items:
+          allOf:
+            - $ref: "#/definitions/ArchiveUsage"
+            - type: object
+              properties:
+                path:
+                  type: string
+                limits:
+                  $ref: "#/definitions/ArchiveExportLimits"
+                users:
+                  type: array
+                  description: Every user using the export, the heaviest first.
+                  items:
+                    allOf:
+                      - $ref: "#/definitions/ArchiveUser"
+                      - $ref: "#/definitions/ArchiveUsage"
+  ArchiveRequestList:
+    type: object
+    properties:
+      requests:
+        type: array
+        description: Newest first. Deleted requests are not listed.
+        items:
+          type: object
+          properties:
+            id:
+              type: string
+            createdAt:
+              type: integer
+              description: Seconds since the epoch.
+            startedAt:
+              type: integer
+            completedAt:
+              type: integer
+            onRead:
+              type: boolean
+              description: Set for a request that a read with X-Pelican-Recall made.
+            files:
+              type: object
+              description: The request's files counted by state.
+              additionalProperties:
+                type: integer
+            owner:
+              $ref: "#/definitions/ArchiveUser"
+      next:
+        type: string
+        description: When present, the value of `before` that fetches the following page.
 
 tags:
   - name: auth
@@ -10868,5 +10980,247 @@ paths:
               $ref: "#/definitions/ArchiveInfoEntry"
         "400":
           description: Malformed request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /archive/usage:
+    get:
+      tags:
+        - archive
+      summary: Report what the caller's pins cost
+      description: >-
+        `Authentication Required`. A Pelican extension to the Tape REST API. Needs a
+        token that names the caller; a capability is refused. A user that has never
+        staged anything here has used nothing.
+      security:
+        - Bearer: []
+      responses:
+        "200":
+          description: The caller's usage of every export with archival storage
+          schema:
+            $ref: "#/definitions/ArchiveUsageResponse"
+        "401":
+          description: No token, or one this origin does not accept
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /archive/requests:
+    get:
+      tags:
+        - archive
+      summary: List the caller's stage requests
+      description: >-
+        `Authentication Required`. A Pelican extension to the Tape REST API. Needs a
+        token that names the caller; a capability is refused.
+      security:
+        - Bearer: []
+      parameters:
+        - in: query
+          name: active
+          type: boolean
+          description: List only requests that have (false) or have not (true) finished.
+        - in: query
+          name: limit
+          type: integer
+          description: The most requests to return; at most 1000, and 100 if absent.
+        - in: query
+          name: before
+          type: string
+          description: The `next` of the previous page.
+      responses:
+        "200":
+          description: A page of the caller's requests
+          schema:
+            $ref: "#/definitions/ArchiveRequestList"
+        "400":
+          description: Malformed query
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "401":
+          description: No token, or one this origin does not accept
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /origin_ui/archive/usage:
+    get:
+      tags:
+        - origin_ui
+      summary: Report every user's usage of archival storage
+      description: >-
+        `Admin privilege Required`. Present only on an origin with an export that has an
+        `Archive` block.
+      responses:
+        "200":
+          description: Usage of every export with archival storage, by user
+          schema:
+            $ref: "#/definitions/ArchiveAdminUsageResponse"
+        "401":
+          description: Not logged in
+        "403":
+          description: Not an administrator
+  /origin_ui/archive/requests:
+    get:
+      tags:
+        - origin_ui
+      summary: List everyone's stage requests
+      description: >-
+        `Admin privilege Required`. Each request names its owner.
+      parameters:
+        - in: query
+          name: active
+          type: boolean
+          description: List only requests that have (false) or have not (true) finished.
+        - in: query
+          name: limit
+          type: integer
+          description: The most requests to return; at most 1000, and 100 if absent.
+        - in: query
+          name: before
+          type: string
+          description: The `next` of the previous page.
+        - in: query
+          name: user
+          type: string
+          description: List only this user's requests, by the userId that usage reports.
+      responses:
+        "200":
+          description: A page of requests
+          schema:
+            $ref: "#/definitions/ArchiveRequestList"
+        "400":
+          description: Malformed query
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "401":
+          description: Not logged in
+        "403":
+          description: Not an administrator
+  /origin_ui/archive/requests/{id}:
+    parameters:
+      - in: path
+        name: id
+        type: string
+        required: true
+    get:
+      tags:
+        - origin_ui
+      summary: Read any stage request
+      description: >-
+        `Admin privilege Required`. The same as `GET /archive/stage/{id}`, for any request.
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: "#/definitions/ArchiveStageStatus"
+        "401":
+          description: Not logged in
+        "403":
+          description: Not an administrator
+        "404":
+          description: No such request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+    delete:
+      tags:
+        - origin_ui
+      summary: Cancel any stage request and forget it
+      description: >-
+        `Admin privilege Required`. The same as `DELETE /archive/stage/{id}`, for any request.
+      responses:
+        "200":
+          description: Deleted
+        "401":
+          description: Not logged in
+        "403":
+          description: Not an administrator
+        "404":
+          description: No such request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /origin_ui/archive/requests/{id}/events:
+    parameters:
+      - in: path
+        name: id
+        type: string
+        required: true
+    get:
+      tags:
+        - origin_ui
+      summary: Follow any stage request
+      description: >-
+        `Admin privilege Required`. The same event stream as
+        `GET /archive/stage/{id}/events`, for any request.
+      produces:
+        - text/event-stream
+      responses:
+        "200":
+          description: The event stream
+        "204":
+          description: The request had finished, and the client had seen its end
+        "401":
+          description: Not logged in
+        "403":
+          description: Not an administrator
+        "404":
+          description: No such request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "429":
+          description: The request has as many event streams and waiting reads as it may
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /origin_ui/archive/requests/{id}/cancel:
+    parameters:
+      - in: path
+        name: id
+        type: string
+        required: true
+    post:
+      tags:
+        - origin_ui
+      summary: Cancel files of any stage request
+      description: >-
+        `Admin privilege Required`. The same as `POST /archive/stage/{id}/cancel`, for any request.
+      parameters:
+        - in: body
+          name: body
+          required: true
+          schema:
+            $ref: "#/definitions/ArchivePaths"
+      responses:
+        "200":
+          description: OK
+        "401":
+          description: Not logged in
+        "403":
+          description: Not an administrator
+        "404":
+          description: No such request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /origin_ui/archive/requests/{id}/release:
+    parameters:
+      - in: path
+        name: id
+        type: string
+        required: true
+    post:
+      tags:
+        - origin_ui
+      summary: Release files of any stage request
+      description: >-
+        `Admin privilege Required`. The same as `POST /archive/release/{id}`, for any request.
+      parameters:
+        - in: body
+          name: body
+          required: true
+          schema:
+            $ref: "#/definitions/ArchivePaths"
+      responses:
+        "200":
+          description: OK
+        "401":
+          description: Not logged in
+        "403":
+          description: Not an administrator
+        "404":
+          description: No such request
           schema:
             $ref: "#/definitions/ArchiveProblem"

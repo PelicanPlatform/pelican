@@ -1,0 +1,426 @@
+/***************************************************************
+ *
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you
+ * may not use this file except in compliance with the License.  You may
+ * obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ ***************************************************************/
+
+package origin_archive
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+
+	"github.com/pelicanplatform/pelican/archive"
+	"github.com/pelicanplatform/pelican/metrics"
+)
+
+// quotaFixture is an engine whose per-user quota fits one 10-byte object
+// of the fixture's.
+func quotaFixture(t *testing.T) *engineFixture {
+	f := newEngineFixture(t, func(s *Settings, _ *Config) {
+		s.MaxPinnedBytesPerUser = 15
+		s.MaxPinnedBytes = 100
+	})
+	f.backend.put("/cold", 10, archive.LocalityNearline)
+	f.backend.put("/other", 10, archive.LocalityNearline)
+	return f
+}
+
+func TestUsageCountsWhatQuotasCount(t *testing.T) {
+	f := quotaFixture(t)
+	alice, bob := f.user(t, "alice"), f.user(t, "bob")
+
+	f.submit(t, alice, "/tape/cold")
+	f.submit(t, alice, "/tape/other")
+	f.submit(t, bob, "/tape/cold")
+	f.step(t)
+
+	u, err := f.engine.Usage(alice)
+	require.NoError(t, err)
+	require.Len(t, u.Exports, 1)
+	e := u.Exports[0]
+	assert.Equal(t, "/tape", e.Path)
+	assert.Equal(t, archive.ExportLimits{MaxPinnedBytesPerUser: 15, MaxPinnedBytes: 100}, e.Limits)
+	assert.Equal(t, archive.Usage{PinnedBytes: 10, PinnedObjects: 1, HeldBytes: 10, HeldObjects: 1}, e.Usage,
+		"one object fits the quota; the other waits for room")
+	assert.Equal(t, uint64(20), e.ExportPinnedBytes, "alice's and bob's copies of /tape/cold each count")
+	assert.Equal(t, int64(2), u.FilesWaiting)
+	assert.Equal(t, int64(maxWaitingRequests*100), u.MaxFilesWaiting)
+
+	// Someone with no account here has used nothing.
+	u, err = f.engine.Usage("")
+	require.NoError(t, err)
+	assert.Equal(t, archive.Usage{}, u.Exports[0].Usage)
+	assert.Equal(t, uint64(20), u.Exports[0].ExportPinnedBytes)
+	assert.Zero(t, u.FilesWaiting)
+
+	admin, err := f.engine.AdminUsage()
+	require.NoError(t, err)
+	require.Len(t, admin.Exports, 1)
+	ae := admin.Exports[0]
+	assert.Equal(t, archive.Usage{PinnedBytes: 20, PinnedObjects: 2, HeldBytes: 10, HeldObjects: 1}, ae.Usage)
+	require.Len(t, ae.Users, 2)
+	assert.Equal(t, archive.User{UserID: alice, Username: "alice"}, ae.Users[0].User,
+		"heaviest first: alice pins as much as bob, and has more waiting")
+	assert.Equal(t, archive.Usage{PinnedBytes: 10, PinnedObjects: 1}, ae.Users[1].Usage)
+	assert.Equal(t, "bob", ae.Users[1].Username)
+}
+
+func TestUsageEndsWithTheCharge(t *testing.T) {
+	f := quotaFixture(t)
+	alice := f.user(t, "alice")
+	a := f.submit(t, alice, "/tape/cold")
+	b := f.submit(t, alice, "/tape/other")
+	f.step(t)
+	require.NoError(t, f.engine.Cancel(context.Background(), a.ID, []string{"/tape/cold"}))
+	require.NoError(t, f.engine.Cancel(context.Background(), b.ID, []string{"/tape/other"}))
+
+	u, err := f.engine.Usage(alice)
+	require.NoError(t, err)
+	assert.Equal(t, archive.Usage{}, u.Exports[0].Usage, "nothing is charged for a recall the archive can stop")
+	assert.Zero(t, u.FilesWaiting)
+}
+
+// adminFixture adds the administrative API to an API fixture, behind
+// middleware that lets in requests carrying X-Test-Admin.
+func adminFixture(t *testing.T) *apiFixture {
+	f := newAPIFixture(t)
+	f.service.RegisterAdminRoutes(f.router.Group("/api/v1.0/origin_ui"), func(c *gin.Context) {
+		if c.GetHeader("X-Test-Admin") == "" {
+			c.AbortWithStatus(http.StatusForbidden)
+		}
+	})
+	return f
+}
+
+const adminAPI = "/api/v1.0/origin_ui" + AdminPath
+
+// request builds a request as do would send it.
+func (f *apiFixture) request(t *testing.T, method, target, token string, body any) *http.Request {
+	t.Helper()
+	var r *http.Request
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		require.NoError(t, err)
+		r = httptest.NewRequest(method, target, bytes.NewReader(encoded))
+		r.Header.Set("Content-Type", "application/json")
+	} else {
+		r = httptest.NewRequest(method, target, nil)
+	}
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	return r
+}
+
+func (f *apiFixture) asAdmin(t *testing.T, method, target string, body any) *http.Request {
+	t.Helper()
+	r := f.request(t, method, target, "", body)
+	r.Header.Set("X-Test-Admin", "yes")
+	return r
+}
+
+func decode[T any](t *testing.T, code int, body []byte) T {
+	t.Helper()
+	require.Equal(t, http.StatusOK, code, string(body))
+	var v T
+	require.NoError(t, json.Unmarshal(body, &v))
+	return v
+}
+
+func TestUsageAPI(t *testing.T) {
+	f := newAPIFixture(t)
+	f.stage(t, "/tape/cold")
+	f.settle(t)
+
+	rec := f.do(t, http.MethodGet, APIPath+"/usage", "alice-jwt", nil)
+	u := decode[archive.UsageResponse](t, rec.Code, rec.Body.Bytes())
+	require.Len(t, u.Exports, 1)
+	assert.Equal(t, archive.Usage{PinnedBytes: 10, PinnedObjects: 1}, u.Exports[0].Usage)
+	assert.Equal(t, int64(1), u.FilesWaiting)
+
+	rec = f.do(t, http.MethodGet, APIPath+"/usage", "reader-jwt", nil)
+	u = decode[archive.UsageResponse](t, rec.Code, rec.Body.Bytes())
+	assert.Equal(t, archive.Usage{}, u.Exports[0].Usage, "a user that never staged has used nothing")
+
+	assert.Equal(t, http.StatusUnauthorized, f.do(t, http.MethodGet, APIPath+"/usage", "", nil).Code)
+	assert.Equal(t, http.StatusUnauthorized, f.do(t, http.MethodGet, APIPath+"/usage", "unknown-jwt", nil).Code)
+	resp := f.stage(t, "/tape/other")
+	assert.Equal(t, http.StatusUnauthorized, f.do(t, http.MethodGet, APIPath+"/usage", resp.Capability, nil).Code,
+		"a capability names a request, not a person")
+}
+
+func TestListRequests(t *testing.T) {
+	f := newAPIFixture(t)
+	first := f.stage(t, "/tape/cold")
+	f.clock.advance(time.Second)
+	second := f.stage(t, "/tape/cold", "/tape/other")
+	f.clock.advance(time.Second)
+	third := f.stage(t, "/tape/other")
+	f.clock.advance(time.Second)
+	rec := f.do(t, http.MethodPost, APIPath+"/stage", "bob-jwt",
+		archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape/cold"}}})
+	require.Equal(t, http.StatusCreated, rec.Code)
+	var bobs archive.StageResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &bobs))
+	f.settle(t)
+
+	list := func(token, query string) archive.RequestList {
+		t.Helper()
+		rec := f.do(t, http.MethodGet, APIPath+"/requests"+query, token, nil)
+		return decode[archive.RequestList](t, rec.Code, rec.Body.Bytes())
+	}
+	ids := func(l archive.RequestList) []string {
+		var out []string
+		for _, r := range l.Requests {
+			out = append(out, r.ID)
+		}
+		return out
+	}
+
+	all := list("alice-jwt", "")
+	assert.Equal(t, []string{third.RequestID, second.RequestID, first.RequestID}, ids(all), "alice's, newest first")
+	assert.Empty(t, all.Next)
+	assert.Equal(t, int64(2), all.Requests[1].Files[archive.StateStarted])
+	assert.Nil(t, all.Requests[0].Owner, "owners are named only to administrators")
+
+	page := list("alice-jwt", "?limit=2")
+	assert.Equal(t, []string{third.RequestID, second.RequestID}, ids(page))
+	require.Equal(t, second.RequestID, page.Next)
+	page = list("alice-jwt", "?limit=2&before="+page.Next)
+	assert.Equal(t, []string{first.RequestID}, ids(page))
+	assert.Empty(t, page.Next)
+
+	require.Equal(t, http.StatusOK, f.do(t, http.MethodDelete, APIPath+"/stage/"+third.RequestID, third.Capability, nil).Code)
+	require.Equal(t, http.StatusOK, f.do(t, http.MethodPost, APIPath+"/stage/"+first.RequestID+"/cancel", first.Capability,
+		archive.PathsRequest{Paths: []string{"/tape/cold"}}).Code)
+	assert.Equal(t, []string{second.RequestID, first.RequestID}, ids(list("alice-jwt", "")), "deleted requests are not listed")
+	assert.Equal(t, []string{second.RequestID}, ids(list("alice-jwt", "?active=true")))
+	assert.Equal(t, []string{first.RequestID}, ids(list("alice-jwt", "?active=false")))
+
+	assert.Empty(t, list("reader-jwt", "").Requests, "an identity with no account has no requests, and sees no one else's")
+
+	for _, q := range []string{"?limit=0", "?limit=x", "?active=maybe", "?before=nonesuch", "?before=" + bobs.RequestID} {
+		assert.Equal(t, http.StatusBadRequest, f.do(t, http.MethodGet, APIPath+"/requests"+q, "alice-jwt", nil).Code, q)
+	}
+	assert.Equal(t, http.StatusUnauthorized, f.do(t, http.MethodGet, APIPath+"/requests", second.Capability, nil).Code)
+}
+
+func TestAdministratorsManageEveryRequest(t *testing.T) {
+	f := adminFixture(t)
+	alice := f.stage(t, "/tape/cold", "/tape/other")
+	f.clock.advance(time.Second)
+	rec := f.do(t, http.MethodPost, APIPath+"/stage", "bob-jwt",
+		archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape/cold"}}})
+	require.Equal(t, http.StatusCreated, rec.Code)
+	f.settle(t)
+
+	serve := func(r *http.Request) (int, []byte) {
+		rec := httptest.NewRecorder()
+		f.router.ServeHTTP(rec, r)
+		return rec.Code, rec.Body.Bytes()
+	}
+
+	code, body := serve(f.asAdmin(t, http.MethodGet, adminAPI+"/requests", nil))
+	list := decode[archive.RequestList](t, code, body)
+	require.Len(t, list.Requests, 2)
+	require.NotNil(t, list.Requests[0].Owner)
+	assert.Equal(t, "bob", list.Requests[0].Owner.Username)
+	assert.Equal(t, "alice", list.Requests[1].Owner.Username)
+
+	code, body = serve(f.asAdmin(t, http.MethodGet, adminAPI+"/requests?user="+list.Requests[1].Owner.UserID, nil))
+	assert.Len(t, decode[archive.RequestList](t, code, body).Requests, 1)
+
+	code, body = serve(f.asAdmin(t, http.MethodGet, adminAPI+"/usage", nil))
+	usage := decode[archive.AdminUsageResponse](t, code, body)
+	require.Len(t, usage.Exports, 1)
+	assert.Len(t, usage.Exports[0].Users, 2)
+
+	code, body = serve(f.asAdmin(t, http.MethodGet, adminAPI+"/requests/"+alice.RequestID, nil))
+	st := decode[archive.StageStatus](t, code, body)
+	assert.Len(t, st.Files, 2)
+
+	code, _ = serve(f.asAdmin(t, http.MethodPost, adminAPI+"/requests/"+alice.RequestID+"/cancel",
+		archive.PathsRequest{Paths: []string{"/tape/other"}}))
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, archive.StateCancelled, f.states(t, alice.RequestID)["/tape/other"])
+	code, _ = serve(f.asAdmin(t, http.MethodPost, adminAPI+"/requests/"+alice.RequestID+"/release",
+		archive.PathsRequest{Paths: []string{"/tape/cold"}}))
+	assert.Equal(t, http.StatusOK, code)
+	code, _ = serve(f.asAdmin(t, http.MethodDelete, adminAPI+"/requests/"+alice.RequestID, nil))
+	assert.Equal(t, http.StatusOK, code)
+	code, _ = serve(f.asAdmin(t, http.MethodGet, adminAPI+"/requests/"+alice.RequestID, nil))
+	assert.Equal(t, http.StatusNotFound, code)
+
+	// Without the middleware's say-so, nothing; and the mark it leaves is
+	// honoured only on the administrative routes.
+	for _, target := range []string{adminAPI + "/usage", adminAPI + "/requests", adminAPI + "/requests/" + list.Requests[0].ID} {
+		code, _ = serve(f.request(t, http.MethodGet, target, "alice-jwt", nil))
+		assert.Equal(t, http.StatusForbidden, code, target)
+	}
+	r := f.asAdmin(t, http.MethodGet, APIPath+"/stage/"+list.Requests[0].ID, nil)
+	r.Header.Set("Authorization", "Bearer alice-jwt")
+	code, _ = serve(r)
+	assert.Equal(t, http.StatusNotFound, code, "the Tape REST API does not take administrators' word: alice may not see the request")
+}
+
+func TestAdminRoutesNeedAuthorization(t *testing.T) {
+	f := newAPIFixture(t)
+	f.service.RegisterAdminRoutes(f.router.Group("/api/v1.0/origin_ui"))
+	rec := httptest.NewRecorder()
+	f.router.ServeHTTP(rec, f.request(t, http.MethodGet, adminAPI+"/usage", "", nil))
+	assert.Equal(t, http.StatusNotFound, rec.Code, "with nothing to check who is an administrator, there is no API")
+}
+
+func counter(c prometheus.Collector) float64 { return testutil.ToFloat64(c) }
+
+func TestMetricsCountRecalls(t *testing.T) {
+	f := newEngineFixture(t, nil)
+	f.backend.put("/cold", 10, archive.LocalityNearline)
+	f.backend.put("/failing", 10, archive.LocalityNearline)
+	f.backend.put("/bad", 10, archive.LocalityNearline)
+	f.backend.put("/online", 10, archive.LocalityOnline)
+	f.backend.refuse["/bad"] = "no"
+	alice := f.user(t, "alice")
+
+	completed := metrics.OriginArchiveRecallsCompleted.WithLabelValues("/tape")
+	failed := metrics.OriginArchiveRecallFailures.WithLabelValues("/tape", metrics.ArchiveFailureFailed)
+	refused := metrics.OriginArchiveRecallFailures.WithLabelValues("/tape", metrics.ArchiveFailureRefused)
+	notStageable := metrics.OriginArchiveRecallFailures.WithLabelValues("/tape", metrics.ArchiveFailureNotStageable)
+	submitted := metrics.OriginArchiveFilesSubmitted.WithLabelValues("/tape", metrics.ArchiveSourceAPI)
+	before := map[prometheus.Collector]float64{}
+	for _, c := range []prometheus.Collector{completed, failed, refused, notStageable, submitted} {
+		before[c] = counter(c)
+	}
+	histogram := func() uint64 {
+		var m dto.Metric
+		require.NoError(t, metrics.OriginArchiveRecallSeconds.WithLabelValues("/tape").(prometheus.Metric).Write(&m))
+		return m.GetHistogram().GetSampleCount()
+	}
+	observed := histogram()
+
+	f.submit(t, alice, "/tape/cold", "/tape/failing", "/tape/bad", "/tape/online")
+	f.settle(t)
+	assert.Equal(t, 4.0, counter(submitted)-before[submitted])
+	assert.Equal(t, 1.0, counter(refused)-before[refused])
+
+	f.backend.setProgress("/cold", RecallOnline)
+	f.backend.setProgress("/failing", RecallFailed)
+	f.clock.advance(time.Hour)
+	f.settle(t)
+	assert.Equal(t, 1.0, counter(completed)-before[completed], "the object found online was not recalled")
+	assert.Equal(t, observed+1, histogram())
+	assert.Equal(t, 1.0, counter(failed)-before[failed])
+
+	// An object that vanishes before it is checked cannot be staged.
+	f.backend.put("/online2", 10, archive.LocalityOnline)
+	s := f.submit(t, alice, "/tape/online2")
+	f.backend.set(func() { delete(f.backend.objects, "/online2") })
+	f.settle(t)
+	assert.Equal(t, archive.StateFailed, f.states(t, s.ID)["/tape/online2"])
+	assert.Equal(t, 1.0, counter(notStageable)-before[notStageable])
+}
+
+func TestMetricsCountOnlyWhatIsCommitted(t *testing.T) {
+	f := newEngineFixture(t, nil)
+	ran := false
+	err := f.engine.update(f.clock.Now(), func(*gorm.DB, map[string]bool) error {
+		f.engine.onCommit(func() { ran = true })
+		return errors.New("rolled back")
+	})
+	require.Error(t, err)
+	assert.False(t, ran)
+
+	require.NoError(t, f.engine.update(f.clock.Now(), func(*gorm.DB, map[string]bool) error {
+		f.engine.onCommit(func() { ran = true })
+		return nil
+	}))
+	assert.True(t, ran)
+}
+
+func TestMetricsCountRejections(t *testing.T) {
+	f := quotaFixture(t)
+	f.backend.put("/huge", 20, archive.LocalityNearline)
+	alice := f.user(t, "alice")
+	quota := metrics.OriginArchiveRejections.WithLabelValues(metrics.ArchiveRejectQuota)
+	watchers := metrics.OriginArchiveRejections.WithLabelValues(metrics.ArchiveRejectWatchers)
+	quotaBefore, watchersBefore := counter(quota), counter(watchers)
+
+	_, err := f.engine.Submit(context.Background(), alice, []SubmitFile{{Path: "/tape/huge"}})
+	var re *RequestError
+	require.True(t, errors.As(err, &re))
+	assert.Equal(t, http.StatusInsufficientStorage, re.Status)
+	assert.Equal(t, 1.0, counter(quota)-quotaBefore)
+
+	s := f.submit(t, alice, "/tape/cold")
+	gauge := metrics.OriginArchiveWatchers.WithLabelValues(metrics.ArchiveWatcherEvents)
+	open := counter(gauge)
+	var stops []func()
+	for range maxWatchersPerRequest {
+		_, stop, err := f.engine.Watch(s.ID, alice, metrics.ArchiveWatcherEvents)
+		require.NoError(t, err)
+		stops = append(stops, stop)
+	}
+	assert.Equal(t, open+maxWatchersPerRequest, counter(gauge))
+	_, _, err = f.engine.Watch(s.ID, alice, metrics.ArchiveWatcherEvents)
+	assert.Error(t, err)
+	assert.Equal(t, 1.0, counter(watchers)-watchersBefore)
+	for _, stop := range stops {
+		stop()
+		stop() // a second stop changes nothing
+	}
+	assert.Equal(t, open, counter(gauge))
+}
+
+func TestMetricsGauges(t *testing.T) {
+	f := quotaFixture(t)
+	alice := f.user(t, "alice")
+	f.submit(t, alice, "/tape/cold")
+	f.submit(t, alice, "/tape/other")
+	f.step(t)
+	require.NoError(t, f.engine.publishMetrics(f.clock.Now()))
+
+	gauge := func(v *prometheus.GaugeVec, labels ...string) float64 {
+		return testutil.ToFloat64(v.WithLabelValues(labels...))
+	}
+	assert.Equal(t, 2.0, gauge(metrics.OriginArchiveFiles, "/tape", string(archive.StateSubmitted)),
+		"one waiting for its batch, one held by the quota")
+	assert.Equal(t, 0.0, gauge(metrics.OriginArchiveFiles, "/tape", string(archive.StateStarted)))
+	assert.Equal(t, 0.0, gauge(metrics.OriginArchiveFiles, "/tape", string(archive.StateFailed)))
+	assert.Equal(t, 1.0, gauge(metrics.OriginArchiveRecalls, "/tape", "queued"))
+	assert.Equal(t, 10.0, gauge(metrics.OriginArchivePinnedBytes, "/tape"))
+	assert.Equal(t, 1.0, gauge(metrics.OriginArchivePinnedObjects, "/tape"))
+	assert.Equal(t, 100.0, gauge(metrics.OriginArchivePinnedBytesLimit, "/tape"))
+
+	f.engine.withdrawMetrics()
+	for _, v := range []*prometheus.GaugeVec{metrics.OriginArchiveFiles, metrics.OriginArchiveRecalls,
+		metrics.OriginArchivePinnedBytes, metrics.OriginArchivePinnedObjects, metrics.OriginArchivePinnedBytesLimit} {
+		assert.Zero(t, testutil.CollectAndCount(v), "an engine that stops withdraws its export's gauges")
+	}
+}

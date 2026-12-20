@@ -1,4 +1,5 @@
 export default {
+    "archive": "pelican-server origin archive",
     "collection": "pelican-server origin collection",
     "config": "pelican-server origin config",
     "introspect": "pelican-server origin introspect",

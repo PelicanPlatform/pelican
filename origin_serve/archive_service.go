@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
 
 	"github.com/pelicanplatform/pelican/database"
@@ -107,4 +108,18 @@ func newArchiveService(exports []*origin_archive.Export) (*origin_archive.Servic
 			Retention:   param.Origin_ArchiveRequestRetention.GetDuration(),
 		},
 	}), nil
+}
+
+// RegisterArchiveAdminAPI mounts the administrative API of svc, the archive
+// service InitializeHandlers returned, which is nil when the origin has no
+// export with archival storage; then it mounts nothing.
+//
+// auth must establish that the caller is an administrator: the pair
+// web_ui.AuthHandler and web_ui.AdminAuthHandler, as for every other
+// administrative route.
+func RegisterArchiveAdminAPI(router gin.IRouter, svc *origin_archive.Service, auth ...gin.HandlerFunc) {
+	if svc == nil {
+		return
+	}
+	svc.RegisterAdminRoutes(router, auth...)
 }

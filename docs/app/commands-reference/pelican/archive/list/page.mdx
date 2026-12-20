@@ -1,0 +1,47 @@
+---
+title: pelican archive list
+---
+
+## pelican archive list
+
+List your requests to stage objects
+
+### Synopsis
+
+List your requests to stage objects at the origin that holds a location, newest
+first.  Each is named by a URL that the other archive commands accept.
+
+```
+pelican archive list {location} [flags]
+```
+
+### Examples
+
+```
+  # Requests still under way
+  pelican archive list --active pelican://example.org/lab/archive
+```
+
+### Options
+
+```
+      --active         List only requests still under way
+  -h, --help           help for list
+      --limit int      The most requests to list; 0 lists all (default 100)
+  -t, --token string   Token file to use
+```
+
+### Options inherited from parent commands
+
+```
+      --config string       config file (default is $HOME/.config/pelican/pelican.yaml)
+  -d, --debug               Enable debug log messages
+  -f, --federation string   Pelican federation to utilize
+      --json                output results in JSON format
+  -L, --log string          Specified log output file
+      --version             Print the version and exit
+```
+
+### SEE ALSO
+
+* [pelican archive](/commands-reference/pelican/archive/)	 - Bring objects online from archival storage

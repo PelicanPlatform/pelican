@@ -29,6 +29,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -96,6 +97,26 @@ them.  Objects not yet staged are cancelled.`,
 		Args: cobra.MinimumNArgs(1),
 	}
 
+	archiveUsageCmd = &cobra.Command{
+		Use:   "usage {location}",
+		Short: "Show how much of your staging quota you are using",
+		Long: `Show what your pins cost at the origin that holds a location, on each of its
+exports with archival storage: the objects you have staged or are staging, which
+count against your quotas, and those waiting for room under them.`,
+		Example: `  pelican archive usage pelican://example.org/lab/archive`,
+		Args:    cobra.ExactArgs(1),
+	}
+
+	archiveListCmd = &cobra.Command{
+		Use:   "list {location}",
+		Short: "List your requests to stage objects",
+		Long: `List your requests to stage objects at the origin that holds a location, newest
+first.  Each is named by a URL that the other archive commands accept.`,
+		Example: `  # Requests still under way
+  pelican archive list --active pelican://example.org/lab/archive`,
+		Args: cobra.ExactArgs(1),
+	}
+
 	archiveInfoCmd = &cobra.Command{
 		Use:   "info {object ...}",
 		Short: "Show whether objects are online",
@@ -107,7 +128,7 @@ be staged first, or both if the archive also keeps a copy of an online object.`,
 
 func init() {
 	archiveCmd.CompletionOptions.DisableDefaultCmd = true
-	for _, c := range []*cobra.Command{archiveStageCmd, archiveStatusCmd, archiveCancelCmd, archiveReleaseCmd, archiveInfoCmd} {
+	for _, c := range []*cobra.Command{archiveStageCmd, archiveStatusCmd, archiveCancelCmd, archiveReleaseCmd, archiveInfoCmd, archiveUsageCmd, archiveListCmd} {
 		c.SilenceUsage = true
 		c.Flags().StringP("token", "t", "", "Token file to use")
 		archiveCmd.AddCommand(c)
@@ -127,6 +148,10 @@ func init() {
 		return endArchiveFiles(ctx, ac, args, ac.Release)
 	})
 	archiveInfoCmd.RunE = runArchive(archiveInfoMain)
+	archiveListCmd.Flags().Bool("active", false, "List only requests still under way")
+	archiveListCmd.Flags().Int("limit", 100, "The most requests to list; 0 lists all")
+	archiveUsageCmd.RunE = runArchive(archiveUsageMain)
+	archiveListCmd.RunE = runArchive(archiveListMain)
 	rootCmd.AddCommand(archiveCmd)
 }
 
@@ -460,6 +485,98 @@ func archiveInfoMain(ctx context.Context, ac *client.ArchiveClient, _ *cobra.Com
 		return errors.Errorf("%d objects could not be looked up", bad)
 	}
 	return nil
+}
+
+func archiveUsageMain(ctx context.Context, ac *client.ArchiveClient, _ *cobra.Command, args []string) error {
+	u, err := ac.Usage(ctx, args[0])
+	if err != nil {
+		return err
+	}
+	if outputJSON {
+		return printJSON(os.Stdout, u)
+	}
+	fmt.Print(describeUsage(u))
+	return nil
+}
+
+// describeUsage says what a usage report means.
+func describeUsage(u *archive.UsageResponse) string {
+	var b strings.Builder
+	for _, e := range u.Exports {
+		fmt.Fprintf(&b, "%s:\n", e.Path)
+		fmt.Fprintf(&b, "  staged or staging: %s in %s%s\n", humanize.IBytes(e.PinnedBytes),
+			plural(e.PinnedObjects, "object"), describeLimits(e.Limits))
+		if e.HeldObjects > 0 {
+			fmt.Fprintf(&b, "  waiting for room under a quota: %s in %s\n", humanize.IBytes(e.HeldBytes), plural(e.HeldObjects, "object"))
+		}
+		if e.Limits.MaxPinnedBytes > 0 {
+			fmt.Fprintf(&b, "  everyone together: %s of %s\n", humanize.IBytes(e.ExportPinnedBytes), humanize.IBytes(e.Limits.MaxPinnedBytes))
+		}
+	}
+	fmt.Fprintf(&b, "Objects not yet staged, on every export: %d of at most %d\n", u.FilesWaiting, u.MaxFilesWaiting)
+	return b.String()
+}
+
+func describeLimits(l archive.ExportLimits) string {
+	var parts []string
+	if l.MaxPinnedBytesPerUser > 0 {
+		parts = append(parts, humanize.IBytes(l.MaxPinnedBytesPerUser))
+	}
+	if l.MaxPinnedObjectsPerUser > 0 {
+		parts = append(parts, plural(l.MaxPinnedObjectsPerUser, "object"))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " (your limit: " + strings.Join(parts, " or ") + ")"
+}
+
+func plural(n int64, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return fmt.Sprintf("%d %ss", n, noun)
+}
+
+func archiveListMain(ctx context.Context, ac *client.ArchiveClient, cmd *cobra.Command, args []string) error {
+	opts := client.ListOptions{}
+	opts.Limit, _ = cmd.Flags().GetInt("limit")
+	if active, _ := cmd.Flags().GetBool("active"); active {
+		opts.Active = &active
+	}
+	reqs, err := ac.ListRequests(ctx, args[0], opts)
+	if err != nil {
+		return err
+	}
+	if outputJSON {
+		if reqs == nil {
+			reqs = []client.ArchiveRequestSummary{}
+		}
+		return printJSON(os.Stdout, reqs)
+	}
+	for _, r := range reqs {
+		fmt.Printf("%s\n  %s\n", r.URL, describeRequestSummary(r.RequestSummary))
+	}
+	return nil
+}
+
+// describeRequestSummary says when a request was made, and how its files are.
+func describeRequestSummary(r archive.RequestSummary) string {
+	states := make([]string, 0, len(r.Files))
+	for _, st := range []archive.FileState{archive.StateSubmitted, archive.StateStarted, archive.StateCompleted,
+		archive.StateCancelled, archive.StateFailed} {
+		if n := r.Files[st]; n > 0 {
+			states = append(states, fmt.Sprintf("%d %s", n, strings.ToLower(string(st))))
+		}
+	}
+	desc := "made " + time.Unix(r.CreatedAt, 0).Format(time.DateTime)
+	if r.CompletedAt != nil {
+		desc += ", finished " + time.Unix(*r.CompletedAt, 0).Format(time.DateTime)
+	}
+	if r.OnRead {
+		desc += ", by a read"
+	}
+	return desc + ": " + strings.Join(states, ", ")
 }
 
 func printJSON(w io.Writer, v any) error {

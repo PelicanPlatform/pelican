@@ -372,6 +372,11 @@ func OriginServeFinish(ctx context.Context, egrp *errgroup.Group, engine *gin.En
 		origin_serve.RegisterStorageAPI(engine.Group("/api/v1.0"),
 			web_ui.AuthHandler, web_ui.AdminAuthHandler)
 
+		// Administration of archival storage, beside the rest of the
+		// origin web UI's API; nothing without an export that has it.
+		origin_serve.RegisterArchiveAdminAPI(engine.Group("/api/v1.0/origin_ui"), archiveSvc,
+			web_ui.AuthHandler, web_ui.AdminAuthHandler)
+
 		// For POSIXv2, the origin serves files directly via the web server, not XRootD.
 		// Update Origin.Url to use the external web URL which is now set to the correct port.
 		externalWebUrl := param.Server_ExternalWebUrl.GetString()

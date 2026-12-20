@@ -39,6 +39,7 @@ import (
 
 	"github.com/pelicanplatform/pelican/archive"
 	dbutils "github.com/pelicanplatform/pelican/database/utils"
+	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/server_utils"
 )
 
@@ -213,6 +214,9 @@ type Engine struct {
 	// so a slow archive never holds up submissions or cancellations.
 	mu   sync.Mutex
 	wake chan struct{}
+	// afterCommit is what update does once its change is committed:
+	// counting what the change did, in metrics.  Guarded by mu.
+	afterCommit []func()
 
 	// The rest is touched only by the Run goroutine.
 
@@ -223,6 +227,8 @@ type Engine struct {
 	// reconciled is set once requests left from an earlier configuration
 	// have been dealt with.
 	reconciled bool
+	// metricsAt is when the gauges were last republished.
+	metricsAt time.Time
 
 	// infoSlots bounds the lookups all archive info requests make at once,
 	// since anyone who may read can make them.
@@ -290,9 +296,17 @@ func (e *Engine) Run(ctx context.Context) {
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	defer e.withdrawMetrics()
 	for {
 		if err := e.step(ctx); err != nil && ctx.Err() == nil {
 			log.Warnf("Archive service: %v", err)
+		}
+		if now := e.now(); now.Sub(e.metricsAt) >= metricsInterval {
+			if err := e.publishMetrics(now); err != nil {
+				log.Warnf("Archive service: updating metrics: %v", err)
+			} else {
+				e.metricsAt = now
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -501,6 +515,7 @@ func (e *Engine) submit(ctx context.Context, owner func() (string, error), files
 		return nil, &RequestError{Status: http.StatusServiceUnavailable, Title: "Archival storage is unavailable", Detail: "Try again later."}
 	}
 	if err := e.checkCouldFit(rows); err != nil {
+		metrics.OriginArchiveRejections.WithLabelValues(metrics.ArchiveRejectQuota).Inc()
 		return nil, err
 	}
 	archived := false
@@ -547,7 +562,25 @@ func (e *Engine) submit(ctx context.Context, owner func() (string, error), files
 		if err := tx.Create(&req).Error; err != nil {
 			return err
 		}
-		return tx.CreateInBatches(rows, sqlChunk).Error
+		if err := tx.CreateInBatches(rows, sqlChunk).Error; err != nil {
+			return err
+		}
+		source := metrics.ArchiveSourceAPI
+		if onRead {
+			source = metrics.ArchiveSourceRead
+		}
+		perExport := map[string]float64{}
+		for i := range rows {
+			if rows[i].Export != "" {
+				perExport[rows[i].Export]++
+			}
+		}
+		e.onCommit(func() {
+			for export, n := range perExport {
+				metrics.OriginArchiveFilesSubmitted.WithLabelValues(export, source).Add(n)
+			}
+		})
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -567,16 +600,12 @@ func (e *Engine) checkWaiting(tx *gorm.DB, userID string, n int) error {
 	if n > limit {
 		return badRequest("%d files would wait to be staged, and the limit is %d", n, limit)
 	}
-	var waiting int64
-	err := tx.Model(&stageFile{}).
-		Joins("JOIN archive_stage_requests ON archive_stage_requests.id = archive_stage_files.request_id").
-		Where("archive_stage_requests.user_id = ? AND archive_stage_files.state IN ?", userID,
-			[]archive.FileState{archive.StateSubmitted, archive.StateStarted}).
-		Count(&waiting).Error
+	waiting, err := e.filesWaiting(tx, userID)
 	if err != nil {
 		return err
 	}
 	if int(waiting)+n > limit {
+		metrics.OriginArchiveRejections.WithLabelValues(metrics.ArchiveRejectWaiting).Inc()
 		return &RequestError{
 			Status: http.StatusTooManyRequests,
 			Title:  "Too many files are waiting to be staged",
@@ -840,7 +869,7 @@ func (e *Engine) reconcile(now time.Time) error {
 func (e *Engine) admit(now time.Time) error {
 	return e.update(now, func(tx *gorm.DB, touched map[string]bool) error {
 		for _, ex := range e.exports {
-			if err := admitExport(tx, ex, now, touched); err != nil {
+			if err := e.admitExport(tx, ex, now, touched); err != nil {
 				return err
 			}
 		}
@@ -848,7 +877,7 @@ func (e *Engine) admit(now time.Time) error {
 	})
 }
 
-func admitExport(tx *gorm.DB, ex *Export, now time.Time, touched map[string]bool) error {
+func (e *Engine) admitExport(tx *gorm.DB, ex *Export, now time.Time, touched map[string]bool) error {
 	var pending []stageFile
 	err := tx.Model(&stageFile{}).
 		Joins("JOIN archive_stage_requests ON archive_stage_requests.id = archive_stage_files.request_id").
@@ -885,6 +914,7 @@ func admitExport(tx *gorm.DB, ex *Export, now time.Time, touched map[string]bool
 			if err := failFile(tx, p, "the object is larger than the export's pin quota", now); err != nil {
 				return err
 			}
+			e.onCommit(func() { metrics.OriginArchiveRejections.WithLabelValues(metrics.ArchiveRejectQuota).Inc() })
 			continue
 		}
 		if held[owner] {
@@ -997,11 +1027,11 @@ func (e *Engine) checkOnline(ctx context.Context, ex *Export) error {
 			msg := cannotStage(info, statErrs[i])
 			switch {
 			case msg != "":
-				err = failObject(tx, rc, msg, now, touched)
+				err = e.failObject(tx, rc, failureReason(msg), msg, now, touched)
 			case statErrs[i] != nil || info.Locality.Condition == archive.ConditionUnavailable:
 				unavailable++
 				if now.Sub(rc.QueuedAt) > e.cfg.GiveUpAfter {
-					err = failObject(tx, rc, msgGaveUp, now, touched)
+					err = e.failObject(tx, rc, metrics.ArchiveFailureUnavailable, msgGaveUp, now, touched)
 				}
 			case info.Locality.Online:
 				err = e.objectOnline(tx, ex, rc, info.OnlineUntil, now, touched)
@@ -1119,7 +1149,7 @@ func (e *Engine) submitBatch(ctx context.Context, ex *Export) error {
 			switch {
 			case notNow && !current:
 			case notNow && now.Sub(rc.QueuedAt) > e.cfg.GiveUpAfter:
-				err = failObject(tx, rc, msgGaveUp, now, touched)
+				err = e.failObject(tx, rc, metrics.ArchiveFailureUnavailable, msgGaveUp, now, touched)
 			case notNow:
 				// Keeps its place in the queue for the next try, which
 				// costs no attempt: the archive never took this one on.
@@ -1130,7 +1160,7 @@ func (e *Engine) submitBatch(ctx context.Context, ex *Export) error {
 				abandoned = append(abandoned, *rc)
 			case !current:
 			case wasDeclined:
-				err = failObject(tx, rc, st.Error, now, touched)
+				err = e.failObject(tx, rc, metrics.ArchiveFailureRefused, st.Error, now, touched)
 			default:
 				err = recallAccepted(tx, rc, ref, now, touched)
 			}
@@ -1230,10 +1260,10 @@ func (e *Engine) applyStatus(tx *gorm.DB, ex *Export, rc *recallRow, st RecallSt
 	case RecallOnline:
 		return e.objectOnline(tx, ex, rc, st.OnlineUntil, now, touched)
 	case RecallFailed:
-		return failObject(tx, rc, st.Error, now, touched)
+		return e.failObject(tx, rc, metrics.ArchiveFailureFailed, st.Error, now, touched)
 	case RecallUnknown:
 		if rc.SubmittedAt != nil && now.Sub(*rc.SubmittedAt) > e.cfg.GiveUpAfter {
-			return failObject(tx, rc, msgGaveUp, now, touched)
+			return e.failObject(tx, rc, metrics.ArchiveFailureUnavailable, msgGaveUp, now, touched)
 		}
 	case RecallStopped:
 		if rc.Attempts < e.cfg.MaxAttempts {
@@ -1243,7 +1273,7 @@ func (e *Engine) applyStatus(tx *gorm.DB, ex *Export, rc *recallRow, st RecallSt
 		if st.Error != "" {
 			msg += ": " + st.Error
 		}
-		return failObject(tx, rc, msg, now, touched)
+		return e.failObject(tx, rc, metrics.ArchiveFailureStopped, msg, now, touched)
 	}
 	return nil
 }
@@ -1268,7 +1298,10 @@ func pinsOn(tx *gorm.DB, export, p string, now time.Time) ([]stageFile, error) {
 }
 
 // failObject ends an object's recall by failing every file waiting for it.
-func failObject(tx *gorm.DB, rc *recallRow, msg string, now time.Time, touched map[string]bool) error {
+// reason classifies the failure for metrics.
+func (e *Engine) failObject(tx *gorm.DB, rc *recallRow, reason, msg string, now time.Time, touched map[string]bool) error {
+	export := rc.Export
+	e.onCommit(func() { metrics.OriginArchiveRecallFailures.WithLabelValues(export, reason).Inc() })
 	waiting, err := waitingFiles(tx, rc.Export, rc.Path)
 	if err != nil {
 		return err
@@ -1294,6 +1327,15 @@ func (e *Engine) objectOnline(tx *gorm.DB, ex *Export, rc *recallRow, until, now
 	waiting, err := waitingFiles(tx, rc.Export, rc.Path)
 	if err != nil {
 		return err
+	}
+	if rc.SubmittedAt != nil {
+		// The archive brought the object online; an object found online
+		// without a recall is not counted.
+		export, took := rc.Export, now.Sub(*rc.SubmittedAt).Seconds()
+		e.onCommit(func() {
+			metrics.OriginArchiveRecallsCompleted.WithLabelValues(export).Inc()
+			metrics.OriginArchiveRecallSeconds.WithLabelValues(export).Observe(took)
+		})
 	}
 	lastTry := rc.Attempts >= e.cfg.MaxAttempts
 	completed, short := 0, 0

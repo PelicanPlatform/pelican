@@ -1,0 +1,38 @@
+---
+title: pelican server origin archive requests
+---
+
+## pelican-server origin archive requests
+
+List requests to stage objects, newest first
+
+```
+pelican-server origin archive requests [flags]
+```
+
+### Options
+
+```
+      --active          List only requests still under way
+      --before string   Continue a list from the next value it ended with
+  -h, --help            help for requests
+      --limit int       The most requests to list (at most 1000) (default 100)
+      --user string     List only this user's requests, by the userId that usage reports
+```
+
+### Options inherited from parent commands
+
+```
+      --config string       config file (default is $HOME/.config/pelican/pelican.yaml)
+  -d, --debug               Enable debug log messages
+  -f, --federation string   Pelican federation to utilize
+      --json                output results in JSON format
+  -L, --log string          Specified log output file
+  -s, --server string       Web URL of the Pelican origin (e.g. https://my-origin.com:8447)
+  -t, --token string        Path to the admin token file
+      --version             Print the version and exit
+```
+
+### SEE ALSO
+
+* [pelican-server origin archive](/commands-reference/pelican-server/origin/archive/)	 - Administer the origin's archival storage

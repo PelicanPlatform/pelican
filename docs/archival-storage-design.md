@@ -190,6 +190,7 @@ Under `uri` it implements `stage`, `stage/{id}`, `stage/{id}/cancel`, `DELETE st
 - **Limits.** A request with more files than the export's limit gets `400`. A request that could never fit the submitter's pin quota gets `507` (§9.3). A user with too many files waiting gets `429` with `Retry-After`, as the cache's prestage API already does. Archive info never fails for asking too much, which the specification forbids; it answers for the first paths, up to the limit.
 - **Deviations.** Two, both deliberate. `startedAt` is absent from a request until one of its files starts, because there is no true value to give before then, although the specification makes it mandatory. A request carrying an unknown `pelican.` hint, or an entry for this site that is not an object, gets `400`, although the specification forbids refusing site-specific metadata (§6.6).
 - **`targetedMetadata`** under the origin's `sitename` is passed to the backend as opaque hints, with the reserved keys of §6.6.
+- **Extensions.** Beside the specified operations, `GET usage` reports the caller's pins against the quotas of §9.3, and `GET requests` lists the caller's requests, newest first, a page at a time. Both need a token that names the caller; a capability names only a request. The specification has neither, and a client finds a lost request ID no other way.
 
 ### 6.2 Request capabilities
 
@@ -207,7 +208,7 @@ Content-Type: application/json
 - A **manage** capability allows `GET`, events, `cancel`, `release` and `DELETE` on its request, and nothing else. It cannot add files, read data, or lengthen pins, so it can only reduce what the request costs.
 - A **status** capability, which allows only `GET` and events, is derived from the manage capability by the holder, offline: `HMAC-SHA256(manage, "status")`, with the `status` prefix. A user can hand a monitor read-only access without asking the server for anything.
 - The origin stores only hashes of both, and both die with the request (`DELETE`, or the retention period of §9.1).
-- The submitting user can still manage the request with an ordinary token, which is all a Tape REST client like FTS needs. Origin administrators will be able to as well; that is not implemented yet.
+- The submitting user can still manage the request with an ordinary token, which is all a Tape REST client like FTS needs. Origin administrators can as well, through the administrative API (§8).
 - Capabilities are redacted from logs like tokens.
 
 The extra `capability` field is the only change to a Tape REST response body; JSON clients ignore fields they do not know.
@@ -236,7 +237,7 @@ data: {"completedAt":…}
 - Event IDs are a per-request sequence number stored with each file's state (§9.1). A client reconnecting with `Last-Event-ID` gets only later changes, in place of the snapshot, so a dropped connection loses nothing and repeats nothing. An ID the request never issued gets a snapshot. The `complete` event's ID is one past the last file event's, so a client that missed only `complete` gets it on reconnecting, and one that saw it gets `204 No Content`, which is what stops an `EventSource` from reconnecting for ever.
 - Each `file` event gives the file's current state, so two changes in quick succession may appear as one event.
 - A `: keepalive` comment is sent every 15 seconds so idle connections are not cut by intermediaries.
-- Authorization is the same as for `GET stage/{id}`: the submitting user, an administrator (once implemented, §8), or a capability.
+- Authorization is the same as for `GET stage/{id}`: the submitting user, a capability, or an administrator through the administrative API (§8).
 
 Events replace polling for Pelican's own clients and for the origin's own use of plugins (§7.5). Plain Tape REST clients keep polling, which still works.
 
@@ -466,7 +467,7 @@ Lustre HSM, GPFS with Spectrum Archive, ScoutFS without the Versity gateway, and
 - A stage request that is not authorized for every path is rejected whole with `403`, without per-file detail, so that a request cannot probe which paths exist. The specification prefers per-file errors for *data* problems, and allows a request-level `403`.
 - Likewise for request IDs: tokens are checked before the request is looked up, and a request the caller may not see is answered `404`, as one that does not exist is.
 - Credentials are taken as for reading data: the `Authorization` header may list several tokens, and the `access_token` and `authz` query parameters may carry more. The first that is authorized for the operation is used.
-- Access for origin administrators is not implemented yet.
+- Origin administrators act through an administrative API beside the rest of the origin web UI's (`/api/v1.0/origin_ui/archive`), behind the same login and administrator check, rather than on the Tape REST endpoints, whose credentials stay tokens and capabilities. There they can read, follow, cancel, release and delete any request, list everyone's requests, and see usage by account. `pelican-server origin archive` is its command line.
 - A token is resolved to the Pelican account it was issued to, by the rule every service that takes tokens shares (see [Tokens and accounts](user-group-design.md#tokens-and-accounts)), and requests, pins and quotas belong to that account. A token that names no account is given one at its first stage request. An inactive account's tokens are refused by the same rule, and so are the capabilities of its requests, which act for it. An FTS service token is one user, and FTS keeps its own per-user bookkeeping, as it does at every tape site.
 - Staging spends drive time or money, so it is never anonymous, and it is bounded by the quotas of §9.3.
 
@@ -519,7 +520,7 @@ Pins are what an archive's online tier, or an S3 restore bill, is made of, so th
 - Where a recall cannot be stopped and its copy cannot be evicted early, as with S3, cancelling, releasing or deleting does not refund it: the charge (`charged_until`) lasts until the copy expires. Otherwise a user could restore without limit by submitting and cancelling.
 - Recall-on-read requests (§6.5) count like any other. Capabilities charge nothing new, because they cannot add files or extend pins.
 - For S3 and Versity, pinned bytes are restored bytes, so the quota bounds the restore bill as well as the space.
-- Usage is visible to each user at `GET <uri>/usage`, and to administrators per user in the web UI and metrics. Per-group quotas, using Pelican's user groups, are future work.
+- Usage is visible to each user at `GET <uri>/usage` (`pelican archive usage`), and to administrators per user through the administrative API of §8 (`pelican-server origin archive usage`). Metrics report each export's totals but not identities, which are unbounded. A web UI page and per-group quotas, using Pelican's user groups, are future work.
 
 ### 9.4 Other limits and metrics
 
@@ -527,7 +528,7 @@ Pins are what an archive's online tier, or an S3 restore bill, is made of, so th
 - A recall that the archive does not accept, or stops answering about, is given up after three days.
 - Per origin: maximum concurrent backend recalls and flushes.
 - Event streams, each of which holds a connection for as long as hours: at most 64 at once on one request, 1,000 that a user opens with their own tokens on their requests, and 10,000 on the origin. Streams opened with a capability count toward the first and the last only, so that those a user hands a capability to cannot keep the user from following. Beyond the first two an event stream gets `429`, and beyond the last `503`. The watchers one change wakes share one read of the request.
-- Metrics: `pelican_origin_archive_nearline_refusals_total` counts the GETs refused because the object is nearline, labelled by export. To come with the operations work: requests by state, recalls in flight, recall latency, pinned bytes and objects per export, flush backlog (bytes and oldest age), and recall failures by reason.
+- Metrics, all labelled by export where that applies: GETs refused because the object is nearline; files by state; recalls in flight by state; pinned bytes and objects, and the `MaxPinnedBytes` limit; files submitted, by source (the API or a read); recalls completed, and their latency from the archive accepting them; recall failures by reason (refused, failed, stopped, unavailable, lost, not stageable); refusals by limit (quota, files waiting, watchers); and open event streams and waiting reads. The gauges read from the database are refreshed by the engine every 30 seconds, never by a scrape, and counters change only once the change they count is committed. The flush backlog comes with origin-buffered exports.
 
 ## 10. Federation integration
 
@@ -547,10 +548,10 @@ Pins are what an archive's online tier, or an S3 restore bill, is made of, so th
 
 ### 10.3 Client
 
-- A new command group, `pelican archive`, with `stage` (`--lifetime`, `--wait`, `--hint`, `--request-file`), `status` (following the event stream), `cancel`, `release` and `info`. It is separate from `pelican object prestage`, which warms caches, so the two are not confused. Objects are named by federation URL; the client finds each object's origin by asking the director for origin routing (a `PROPFIND`, which needs no `DirectReads`), reads its Tape REST discovery document, and makes one request per origin, split at its `maxFilesPerRequest`. A request is named by its URL or by a request file (mode 0600) holding the URL and capability of each request; text output prints only URLs, since the capability is a secret.
+- A new command group, `pelican archive`, with `stage` (`--lifetime`, `--wait`, `--hint`, `--request-file`), `status` (following the event stream), `cancel`, `release`, `info`, `usage` and `list`. It is separate from `pelican object prestage`, which warms caches, so the two are not confused. Objects are named by federation URL; the client finds each object's origin by asking the director for origin routing (a `PROPFIND`, which needs no `DirectReads`), reads its Tape REST discovery document, and makes one request per origin, split at its `maxFilesPerRequest`. A request is named by its URL or by a request file (mode 0600) holding the URL and capability of each request; text output prints only URLs, since the capability is a secret.
 - `pelican object get --stage` looks up the locality of everything it will download, stages the nearline objects in bulk through Tape REST, follows the event streams (falling back to polling), downloads through caches as usual, and deletes the requests after a successful download. This replaces an earlier plan to hold one `GET` per object open with `X-Pelican-Recall`: a bulk request lets the archive order recalls by tape, does not depend on proxies tolerating long-held responses, and leaves the transfer engine unchanged. `X-Pelican-Recall` remains for clients that speak only HTTP. The cost is that downloads start only once everything is online, so pins could expire first if staging spans more than their lifetime; `--stage-lifetime` lengthens them.
 - Tokens: the client asks for `storage.stage` only for a staging operation. A dynamically registered client that lacks the scope is registered again; tokens from the old registration are kept until they expire, but not their refresh tokens, which the issuer would refuse from the new client. The embedded issuer advertises and registers `storage.stage:/`, and `stage` is an action in `AuthorizationTemplates`.
-- Not yet: `pelican archive usage` (no usage endpoint yet), `pelican object put --hint` (the server does not yet take hints on write), and locality in `pelican object stat` and `ls -l` (the WebDAV client exposes no custom properties).
+- Not yet: `pelican object put --hint` (the server does not yet take hints on write), and locality in `pelican object stat` and `ls -l` (the WebDAV client exposes no custom properties).
 
 ### 10.4 Transfer server
 
