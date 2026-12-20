@@ -41,13 +41,10 @@ import (
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
-	"github.com/spf13/viper"
 
 	"github.com/pelicanplatform/pelican/client"
 	"github.com/pelicanplatform/pelican/client_agent"
 	"github.com/pelicanplatform/pelican/config"
-	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/pelican_url"
 )
 
@@ -56,18 +53,11 @@ var (
 		Use:   "put {source ...} {destination}",
 		Short: "Send a file to a Pelican federation",
 		Run:   putMain,
+		PreRun: func(cmd *cobra.Command, args []string) {
+			cobra.CheckErr(bindChecksumAlgorithmFlag(cmd.Flags()))
+		},
 	}
 )
-
-// putMainBindPFlags binds all pflags for putMain
-func putMainBindPFlags(flagSet *pflag.FlagSet) {
-	// Since `--checksum-algorithm` has a client-side config parameter in `pelican.yaml`,
-	// we will need to bind that config param to this pflag
-	err := viper.BindPFlag(param.Client_DefaultChecksumAlgo.GetName(), flagSet.Lookup("checksum-algorithm"))
-	if err != nil {
-		panic(err)
-	}
-}
 
 func init() {
 	flagSet := putCmd.Flags()
@@ -75,9 +65,7 @@ func init() {
 	flagSet.String("dest-token", "", "Token file for the destination (overrides --token for writes)")
 	flagSet.BoolP("recursive", "r", false, "Recursively upload a collection.  Forces methods to only be http to get the freshest collection contents")
 	flagSet.Bool("dry-run", false, "Show what would be uploaded without actually uploading")
-	flagSet.String("checksum-algorithm", "",
-		fmt.Sprintf("Checksum algorithm to use for upload and validation. Available algorithms are: %s",
-			strings.Join(client.KnownChecksumTypesAsHttpDigest(), ", ")))
+	addChecksumAlgorithmFlag(flagSet)
 	flagSet.Bool("require-checksum", false, "Require the server to return a checksum for the uploaded file (uses crc32c algorithm if no specific algorithm is specified)")
 	flagSet.String("checksums", "", "Verify files against a checksums manifest. The format is ALGORITHM:FILENAME")
 	flagSet.String("transfer-stats", "", "File to write transfer stats to")
@@ -88,7 +76,6 @@ func init() {
 	flagSet.String("metadata-body", "", "Path to a file holding an opaque metadata blob (e.g. an XML manifest). When supplied, the upload PUT is sent as multipart/form-data and the blob is forwarded to the origin's metadata-publish endpoint byte-for-byte. May be used alongside --metadata-file.")
 	flagSet.String("metadata-content-type", "", "Override the Content-Type of the metadata blob supplied via --metadata-body. Defaults to a value sniffed from the file extension (.xml ⇒ application/xml, .json ⇒ application/json, .yaml/.yml ⇒ application/yaml, .txt ⇒ text/plain, .csv ⇒ text/csv, otherwise application/octet-stream).")
 	objectCmd.AddCommand(putCmd)
-	putMainBindPFlags(flagSet)
 }
 
 type manifestEntry struct {
@@ -185,24 +172,6 @@ func joinInferredObjectName(destURL *url.URL, name, source string) (string, erro
 	// string, so the stale RawPath has to go or String() would emit it.
 	inferred.RawPath = ""
 	return inferred.String(), nil
-}
-
-// getChecksumOptions add checksum options if requested
-func getChecksumOptions(requireChecksum bool) ([]client.TransferOption, error) {
-	options := make([]client.TransferOption, 0, 10)
-	checksumAlgorithm := param.Client_DefaultChecksumAlgo.GetString()
-	if requireChecksum || checksumAlgorithm != "" {
-		options = append(options, client.WithRequireChecksum())
-	}
-	if checksumAlgorithm != "" {
-		checksumType := client.ChecksumFromHttpDigest(checksumAlgorithm)
-		if checksumType == client.AlgUnknown {
-			return nil, errors.Errorf("Unknown checksum algorithm: %q. Valid algorithms are: %s", checksumAlgorithm,
-				strings.Join(client.KnownChecksumTypesAsHttpDigest(), ", "))
-		}
-		options = append(options, client.WithRequestChecksums([]client.ChecksumType{checksumType}))
-	}
-	return options, nil
 }
 
 func putMain(cmd *cobra.Command, args []string) {

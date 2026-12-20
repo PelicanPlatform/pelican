@@ -4238,7 +4238,10 @@ func downloadObject(transfer *transferFile) (transferResults TransferResults, er
 				if transfer.token != nil {
 					tokenContents, _ = transfer.token.Get()
 				}
-				if checksums, err := fetchChecksum(ctx, KnownChecksumTypes(), url, tokenContents, transfer.project); err == nil {
+				// Ask for the types the user requested first; a server that
+				// returns one digest picks the first type it supports.
+				rankedTypes := rankedChecksumTypes(transfer.requestedChecksums)
+				if checksums, err := fetchChecksum(ctx, rankedTypes, url, tokenContents, transfer.project); err == nil {
 					transferResults.ServerChecksums = checksums
 					gotChecksum = true
 					rememberServiceDigests(url.Host, checksums)

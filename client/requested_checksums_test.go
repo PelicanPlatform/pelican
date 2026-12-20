@@ -651,3 +651,174 @@ func TestUploadAsksForRequestedChecksumFirst(t *testing.T) {
 		})
 	}
 }
+
+// TestDownloadAsksForRequestedChecksumFirst is the download counterpart of
+// TestUploadAsksForRequestedChecksumFirst: it checks the checksum request a
+// download sends after the object is read. The cases and the test server
+// follow the upload test.
+func TestDownloadAsksForRequestedChecksumFirst(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+
+	const body = "test file content"
+
+	// Computed and encoded as in the upload test. CRC32 is left out for the
+	// same reason.
+	md5Sum := md5.Sum([]byte(body))
+	sha1Sum := sha1.Sum([]byte(body))
+	digests := map[ChecksumType]string{
+		AlgMD5:    base64.StdEncoding.EncodeToString(md5Sum[:]),
+		AlgSHA1:   base64.StdEncoding.EncodeToString(sha1Sum[:]),
+		AlgCRC32C: fmt.Sprintf("%08x", crc32.Checksum([]byte(body), crc32.MakeTable(crc32.Castagnoli))),
+	}
+
+	knownDigestNames := KnownChecksumTypesAsHttpDigest()
+
+	testCases := []struct {
+		name string
+		// The types the user requested.
+		requested []ChecksumType
+		// The types the test server can provide.
+		supported []ChecksumType
+
+		// The names the Want-Digest header must start with.
+		wantFirst []string
+		// The type the server is expected to answer with.
+		wantServerType ChecksumType
+		// The types the client must report back to the caller.
+		wantClientTypes []ChecksumType
+	}{
+		{
+			// Before the fix the header always started with md5, so this
+			// server would have answered with md5.
+			name:            "requested type is supported by the server",
+			requested:       []ChecksumType{AlgSHA1},
+			supported:       []ChecksumType{AlgMD5, AlgSHA1},
+			wantFirst:       []string{"sha"},
+			wantServerType:  AlgSHA1,
+			wantClientTypes: []ChecksumType{AlgSHA1},
+		},
+		{
+			name:            "two requested types keep the user's order",
+			requested:       []ChecksumType{AlgCRC32C, AlgSHA1},
+			supported:       []ChecksumType{AlgMD5, AlgSHA1},
+			wantFirst:       []string{"crc32c", "sha"},
+			wantServerType:  AlgSHA1,
+			wantClientTypes: []ChecksumType{AlgCRC32C, AlgSHA1},
+		},
+		{
+			// The server falls back to a type it has, and the download is
+			// still verified with it.
+			name:            "requested type is not supported by the server",
+			requested:       []ChecksumType{AlgCRC32C},
+			supported:       []ChecksumType{AlgMD5},
+			wantFirst:       []string{"crc32c"},
+			wantServerType:  AlgMD5,
+			wantClientTypes: []ChecksumType{AlgCRC32C},
+		},
+		{
+			// With no preference the client reports the default type.
+			name:            "nothing requested",
+			requested:       nil,
+			supported:       []ChecksumType{AlgSHA1},
+			wantFirst:       []string{},
+			wantServerType:  AlgSHA1,
+			wantClientTypes: []ChecksumType{AlgDefault},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			test_utils.InitClient(t, map[param.Param]any{
+				param.Logging_Level: "debug",
+				param.TLSSkipVerify: true,
+			})
+
+			var mu sync.Mutex
+			var wantDigestHeaders []string
+
+			svr := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodGet:
+					w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+					w.WriteHeader(http.StatusOK)
+					_, err := w.Write([]byte(body))
+					assert.NoError(t, err)
+				case http.MethodHead:
+					wantDigest := r.Header.Get("Want-Digest")
+					mu.Lock()
+					wantDigestHeaders = append(wantDigestHeaders, wantDigest)
+					mu.Unlock()
+
+					// Answer with the first requested type this server supports.
+					for _, name := range strings.Split(wantDigest, ",") {
+						checksumType := ChecksumFromHttpDigest(strings.TrimSpace(name))
+						if slices.Contains(tc.supported, checksumType) {
+							w.Header().Set("Digest", name+"="+digests[checksumType])
+							break
+						}
+					}
+					w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+					w.WriteHeader(http.StatusOK)
+				default:
+					t.Errorf("unexpected method %s", r.Method)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			defer svr.Close()
+			svrURL, err := url.Parse(svr.URL)
+			require.NoError(t, err)
+
+			transfer := &transferFile{
+				xferType: transferTypeDownload,
+				ctx:      context.Background(),
+				job: &TransferJob{
+					remoteURL: &pelican_url.PelicanURL{
+						Scheme: "pelican://",
+						Host:   svrURL.Host,
+						Path:   svrURL.Path + "/testfile.txt",
+					},
+				},
+				localPath:          filepath.Join(t.TempDir(), "testfile.txt"),
+				remoteURL:          svrURL,
+				attempts:           []transferAttemptDetails{{Url: svrURL}},
+				requestedChecksums: tc.requested,
+				requireChecksum:    true,
+			}
+
+			transferResult, err := downloadObject(transfer)
+			require.NoError(t, err)
+			require.NoError(t, transferResult.Error, "the download must be verified with the type the server answered with")
+
+			// What the client asked for.
+			mu.Lock()
+			headers := slices.Clone(wantDigestHeaders)
+			mu.Unlock()
+			require.Len(t, headers, 1, "the download should ask for checksums exactly once")
+			asked := strings.Split(headers[0], ",")
+			require.GreaterOrEqual(t, len(asked), len(tc.wantFirst))
+			assert.Equal(t, tc.wantFirst, asked[:len(tc.wantFirst)],
+				"the requested types must come first in Want-Digest (%q), in the user's order", headers[0])
+			assert.ElementsMatch(t, knownDigestNames, asked,
+				"Want-Digest (%q) must list every known type exactly once so the server can fall back", headers[0])
+
+			// What the server answered with.
+			require.Len(t, transferResult.ServerChecksums, 1)
+			serverChecksum := transferResult.ServerChecksums[0]
+			assert.Equal(t, HttpDigestFromChecksum(tc.wantServerType), HttpDigestFromChecksum(serverChecksum.Algorithm),
+				"the server should answer with the first type in Want-Digest (%q) that it supports", headers[0])
+			assert.Equal(t, digests[serverChecksum.Algorithm],
+				checksumValueToHttpDigest(serverChecksum.Algorithm, serverChecksum.Value))
+
+			// What the client reports back to the caller.
+			clientTypes := make([]ChecksumType, 0, len(transferResult.ClientChecksums))
+			for _, clientChecksum := range transferResult.ClientChecksums {
+				clientTypes = append(clientTypes, clientChecksum.Algorithm)
+				assert.Equal(t, digests[clientChecksum.Algorithm],
+					checksumValueToHttpDigest(clientChecksum.Algorithm, clientChecksum.Value),
+					"the client's %s value must be the digest of the downloaded bytes",
+					HttpDigestFromChecksum(clientChecksum.Algorithm))
+			}
+			assert.Equal(t, digestNames(tc.wantClientTypes), digestNames(clientTypes))
+		})
+	}
+}

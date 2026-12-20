@@ -22,14 +22,18 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pelicanplatform/pelican/client"
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
@@ -264,4 +268,126 @@ func TestEvictTokenIssuerIsNotTheWebAPIIssuer(t *testing.T) {
 	assert.NotEqual(t, webAPI, evict,
 		"the web API and namespace-ACL paths require different issuers; if these have become "+
 			"equal, one of the two verifiers has changed and cache evict or the web API is about to break")
+}
+
+// TestAddChecksumAlgorithmFlag checks the flag that addChecksumAlgorithmFlag
+// defines: its name, type, default and help text.
+func TestAddChecksumAlgorithmFlag(t *testing.T) {
+	const wantUsage = "Checksum algorithm to request from the server (overrides Client.DefaultChecksumAlgo)." +
+		" Available algorithms are: md5, crc32c, crc32, sha"
+
+	flagSet := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	addChecksumAlgorithmFlag(flagSet)
+
+	flag := flagSet.Lookup("checksum-algorithm")
+	require.NotNil(t, flag)
+	assert.Equal(t, "string", flag.Value.Type())
+	assert.Equal(t, "", flag.DefValue)
+	assert.Equal(t, wantUsage, flag.Usage)
+}
+
+// TestBindChecksumAlgorithmFlag checks that, once bound, the flag overrides
+// the value Client.DefaultChecksumAlgo has in the config file, and that the
+// config file's value is used when the flag is not given.
+func TestBindChecksumAlgorithmFlag(t *testing.T) {
+	const (
+		configAlgo = "md5"
+		flagAlgo   = "crc32c"
+		configYaml = "Client:\n  DefaultChecksumAlgo: " + configAlgo + "\n"
+	)
+
+	testCases := []struct {
+		name     string
+		inConfig bool // the config file sets configAlgo
+		inFlag   bool // the flag is given with flagAlgo
+		want     string
+	}{
+		{name: "config only", inConfig: true, want: configAlgo},
+		{name: "flag only", inFlag: true, want: flagAlgo},
+		{name: "flag overrides config", inConfig: true, inFlag: true, want: flagAlgo},
+		{name: "neither", want: ""},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server_utils.ResetTestState()
+			t.Cleanup(server_utils.ResetTestState)
+
+			flagSet := pflag.NewFlagSet("test", pflag.ContinueOnError)
+			addChecksumAlgorithmFlag(flagSet)
+			require.NoError(t, bindChecksumAlgorithmFlag(flagSet))
+
+			if tc.inConfig {
+				viper.SetConfigType("yaml")
+				require.NoError(t, viper.ReadConfig(strings.NewReader(configYaml)))
+			}
+			if tc.inFlag {
+				require.NoError(t, flagSet.Set(checksumAlgorithmFlag, flagAlgo))
+			}
+
+			_, err := param.Refresh()
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, param.Client_DefaultChecksumAlgo.GetString())
+		})
+	}
+
+	t.Run("flag not defined", func(t *testing.T) {
+		err := bindChecksumAlgorithmFlag(pflag.NewFlagSet("test", pflag.ContinueOnError))
+		require.EqualError(t, err, "the --checksum-algorithm flag is not defined")
+	})
+}
+
+// TestGetChecksumOptions is a table-driven unit test for the function
+// getChecksumOptions(). Note that getChecksumOptions has 2 inputs: one
+// is its parameter requireChecksum, the other is a global variable
+// param.Client_DefaultChecksumAlgo. This test is a well-scoped unit test
+// so it only needs to mint those values instead of caring about how they
+// are populated.
+func TestGetChecksumOptions(t *testing.T) {
+	// Clean up to ensure no global states leak in/out
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
+
+	// The table (three special cases hard-encoded first)
+	type testcase struct {
+		name          string                  // Name of the subtest
+		algoName      string                  // Name of the algo provided in the config yaml file
+		reqChksum     bool                    // Is `--require-checksum` provided or not
+		expectOptions []client.TransferOption // Expected result
+		expectErr     bool                    // Expected error
+	}
+	testcases := []testcase{
+		{"no algo provided", "", false, []client.TransferOption{}, false},
+		{"bogus", "bogus", false, nil, true},
+		{"--require-checksum only", "", true, []client.TransferOption{client.WithRequireChecksum()}, false},
+	}
+
+	// Then fill in the table with all valid checksum algorithms
+	for _, reqChksum := range []bool{true, false} {
+		for _, checksumTypeHttpDigest := range client.KnownChecksumTypesAsHttpDigest() {
+			checksumType := client.ChecksumFromHttpDigest(checksumTypeHttpDigest)
+			tt := testcase{
+				fmt.Sprintf("%s is provided and --require-checksum is %v", checksumTypeHttpDigest, reqChksum),
+				checksumTypeHttpDigest,
+				reqChksum,
+				[]client.TransferOption{client.WithRequireChecksum(), client.WithRequestChecksums([]client.ChecksumType{checksumType})},
+				false,
+			}
+			testcases = append(testcases, tt)
+		}
+	}
+
+	// Run tests in loop
+	for _, testcase := range testcases {
+		t.Run(testcase.name, func(t *testing.T) {
+			require.NoError(t, param.Client_DefaultChecksumAlgo.Set(testcase.algoName))
+			options, err := getChecksumOptions(testcase.reqChksum)
+			if testcase.expectErr {
+				require.ErrorContains(t, err, "Valid algorithms are")
+			} else {
+				require.NoError(t, err)
+			}
+			assert.ElementsMatch(t, testcase.expectOptions, options, "TransferOption slice does not match")
+		})
+	}
 }
