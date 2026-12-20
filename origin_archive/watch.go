@@ -20,7 +20,7 @@ package origin_archive
 
 import (
 	"database/sql"
-	"strconv"
+	"fmt"
 	"sync"
 	"time"
 
@@ -62,23 +62,54 @@ const maxWatchersPerRequest = 64
 // says only that something changed; the watcher reads what.
 type watchers struct {
 	mu    sync.Mutex
-	byReq map[string]map[chan struct{}]struct{}
+	byReq map[string]*requestWatchers
+	// changes counts the changes to watched requests.
+	changes uint64
 	// reads lets the watchers a change wakes together share one read of
 	// the request.
 	reads singleflight.Group
+}
+
+// requestWatchers are the watchers of one request.
+type requestWatchers struct {
+	chans map[chan struct{}]struct{}
+	// change numbers the request's last change, among all that changes
+	// counts.  Reads of the request are shared only by callers that ask
+	// after the same change, so that none is given one begun before the
+	// change it was woken for.
+	change uint64
 }
 
 func (w *watchers) notify(touched map[string]bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for id := range touched {
-		for ch := range w.byReq[id] {
+		rw := w.byReq[id]
+		if rw == nil {
+			continue
+		}
+		w.changes++
+		rw.change = w.changes
+		for ch := range rw.chans {
 			select {
 			case ch <- struct{}{}:
 			default: // already has a signal it has not acted on
 			}
 		}
 	}
+}
+
+// progressKey names a read of a request's progress that callers may share.
+// It returns false if the request is not watched, and there is nothing to
+// share.
+func (w *watchers) progressKey(id string, since int64) (string, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	rw := w.byReq[id]
+	if rw == nil {
+		return "", false
+	}
+	return fmt.Sprintf("%s\x00%d\x00%d", id, since, rw.change), true
 }
 
 // Watch returns a channel that is signalled after each change to a request,
@@ -93,20 +124,24 @@ func (e *Engine) Watch(id string) (changed <-chan struct{}, stop func(), ok bool
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.byReq == nil {
-		w.byReq = map[string]map[chan struct{}]struct{}{}
+		w.byReq = map[string]*requestWatchers{}
 	}
-	if len(w.byReq[id]) >= maxWatchersPerRequest {
+	rw := w.byReq[id]
+	if rw != nil && len(rw.chans) >= maxWatchersPerRequest {
 		return nil, nil, false
 	}
-	if w.byReq[id] == nil {
-		w.byReq[id] = map[chan struct{}]struct{}{}
+	if rw == nil {
+		// A number of its own, which no read begun earlier can have.
+		w.changes++
+		rw = &requestWatchers{chans: map[chan struct{}]struct{}{}, change: w.changes}
+		w.byReq[id] = rw
 	}
-	w.byReq[id][ch] = struct{}{}
+	rw.chans[ch] = struct{}{}
 	return ch, func() {
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		delete(w.byReq[id], ch)
-		if len(w.byReq[id]) == 0 {
+		delete(rw.chans, ch)
+		if len(rw.chans) == 0 {
 			delete(w.byReq, id)
 		}
 	}, true
@@ -129,11 +164,16 @@ type requestProgress struct {
 // since, in the order they changed; or, if since is negative, with every file,
 // in the order they were submitted.
 //
-// Callers asking the same at the same time, such as the watchers one change
-// wakes, share one read.  Each gets its own requestProgress, but its slices
-// are shared and must not be changed.
+// Watchers asking the same at the same time, such as those one change wakes,
+// share one read, which began after the last change to the request.  Each
+// gets its own requestProgress, but its slices are shared and must not be
+// changed.
 func (e *Engine) progress(id string, since int64) (*requestProgress, error) {
-	v, err, _ := e.watchers.reads.Do(id+"\x00"+strconv.FormatInt(since, 10), func() (any, error) {
+	key, ok := e.watchers.progressKey(id, since)
+	if !ok {
+		return e.readProgress(id, since)
+	}
+	v, err, _ := e.watchers.reads.Do(key, func() (any, error) {
 		return e.readProgress(id, since)
 	})
 	if err != nil {

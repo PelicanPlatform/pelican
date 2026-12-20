@@ -277,3 +277,41 @@ func TestEventsAccess(t *testing.T) {
 	assertProblem(t, f.do(t, http.MethodGet, target, "bob-jwt", nil), http.StatusForbidden)
 	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/no-such-request/events", "alice-jwt", nil), http.StatusNotFound)
 }
+
+func TestWatcherWokenByAChangeReadsWhatFollowsIt(t *testing.T) {
+	f := newAPIFixture(t)
+	resp := f.stage(t, "/tape/cold")
+	changed, stop, ok := f.engine.Watch(resp.RequestID)
+	require.True(t, ok)
+	defer stop()
+
+	// Another watcher's read, begun before the change.
+	key, ok := f.engine.watchers.progressKey(resp.RequestID, 0)
+	require.True(t, ok)
+	inFlight, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	go func() {
+		_, _, _ = f.engine.watchers.reads.Do(key, func() (any, error) {
+			close(inFlight)
+			<-release
+			return &requestProgress{Seq: -1}, nil
+		})
+	}()
+	<-inFlight
+
+	f.settle(t)
+	<-changed
+	got := make(chan *requestProgress, 1)
+	go func() {
+		p, err := f.engine.progress(resp.RequestID, 0)
+		assert.NoError(t, err)
+		got <- p
+	}()
+	select {
+	case p := <-got:
+		require.NotNil(t, p)
+		assert.Positive(t, p.Seq, "the read began before the change it was woken for")
+	case <-time.After(20 * time.Second):
+		t.Fatal("the watcher joined a read begun before the change it was woken for")
+	}
+}
