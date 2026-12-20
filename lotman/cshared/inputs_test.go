@@ -21,7 +21,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"log"
+	"os"
 	"slices"
 	"testing"
 )
@@ -238,5 +241,24 @@ func TestContextKeys(t *testing.T) {
 	}
 	if _, err := getContextIntGo("timeout"); err == nil {
 		t.Error("get_context_int of an unknown key succeeded")
+	}
+}
+
+// goose reports each migration through the standard logger, which inside
+// xrootd is the xrootd log. Opening (and so migrating) a lot database must
+// write nothing there.
+func TestMigrationsDoNotLog(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	seedLots(t) // a fresh database: every migration applies
+	resetStateForTest()
+	setContextStrGo("lot_home", t.TempDir())
+	if _, err := listAllLotsGo(); err != nil { // and an up-to-date one
+		t.Fatalf("list_all_lots: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("opening the lot database logged:\n%s", buf.String())
 	}
 }

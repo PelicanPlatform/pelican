@@ -28,6 +28,7 @@ import (
 	"sync"
 
 	"github.com/glebarez/sqlite"
+	"github.com/pressly/goose/v3"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 
@@ -89,6 +90,15 @@ func getContextInt(key string) (int, bool) {
 func caller() string {
 	v, _ := getContextStr(ctxKeyCaller)
 	return v
+}
+
+// goose logs each migration it applies, and "no migrations to run" when there
+// are none, to the standard logger -- which, loaded into xrootd, is the xrootd
+// log, once per database open. Its logger is process-global, and in this
+// library's process the lot database is its only user. A failed migration
+// still reaches the caller as the entry point's error.
+func init() {
+	goose.SetLogger(goose.NopLogger())
 }
 
 // Lazily-opened manager, keyed by the lot_home it was opened against so a
