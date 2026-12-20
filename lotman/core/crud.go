@@ -589,18 +589,25 @@ func (m *Manager) authorizeCreate(tx *gorm.DB, spec LotSpec, caller string) erro
 }
 
 // authorizeModify enforces the modify-time ownership rule: the caller must own
-// the lot or one of its (recursive) ancestors, or be a trusted/system/admin
-// caller.
+// one of the lot's (recursive) ancestors, or be a trusted/system/admin caller.
+// A lot's own owner owns the data in it, not the lot: otherwise it could grow
+// its own reservation or extend its own lifetime. The exception is a lot that
+// is its own parent (a root), whose owner owns the lot too. This matches the
+// C++ library's check_context_for_parents.
 func (m *Manager) authorizeModify(tx *gorm.DB, lot Lot, caller string) error {
 	if caller == "" || m.opts.AdminOverride {
 		return nil
 	}
-	owners, err := m.ownerOfAncestors(tx, lot.LotName)
+	var parents []string
+	if err := tx.Model(&LotParent{}).Where("lot_name = ?", lot.LotName).Pluck("parent", &parents).Error; err != nil {
+		return wrap(err, "loading parents")
+	}
+	owners, err := m.ownerOfAncestors(tx, parents...)
 	if err != nil {
 		return err
 	}
 	if owners[caller] {
 		return nil
 	}
-	return wrapf(ErrNotAuthorized, "caller %q does not own lot %q or an ancestor", caller, lot.LotName)
+	return wrapf(ErrNotAuthorized, "caller %q owns no ancestor of lot %q", caller, lot.LotName)
 }

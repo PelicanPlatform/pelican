@@ -126,6 +126,54 @@ func TestAuthorizeModifyDeniesNonOwner(t *testing.T) {
 	}
 }
 
+// TestAuthorizeModifyDeniesLotOwner pins the rule the C++ library enforced in
+// check_context_for_parents: a lot's own owner owns the data in it, not the
+// lot, so it may not grow its reservation, re-home it, or remove it. Only an
+// owner of one of its ancestors may, and a root's owner may modify the root.
+func TestAuthorizeModifyDeniesLotOwner(t *testing.T) {
+	m := newTestManager(t)
+	if err := m.AddLot(LotSpec{LotName: "root", Owner: "fed", Parents: []string{"root"}, MPA: nonExpiringMPA(100, -1, -1)}, ""); err != nil {
+		t.Fatalf("add root: %v", err)
+	}
+	if err := m.AddLot(LotSpec{LotName: "ns", Owner: "ns-issuer", Parents: []string{"root"},
+		Paths: []PathSpec{{Path: "/ns", Recursive: true}}, MPA: nonExpiringMPA(10, -1, -1)}, ""); err != nil {
+		t.Fatalf("add ns: %v", err)
+	}
+
+	grown := nonExpiringMPA(90, -1, -1)
+	cases := map[string]func(caller string) error{
+		"UpdateLot": func(caller string) error { return m.UpdateLot(LotUpdate{LotName: "ns", MPA: &grown}, caller) },
+		"AddToLot": func(caller string) error {
+			return m.AddToLot(LotAddition{LotName: "ns", Paths: []PathSpec{{Path: "/ns2"}}}, caller)
+		},
+		"RemovePaths": func(caller string) error {
+			return m.RemovePaths(LotPathRemoval{LotName: "ns", Paths: []string{"/ns2"}}, caller)
+		},
+		"UpdateLotUsage": func(caller string) error { return m.UpdateLotUsage(UsageUpdate{LotName: "ns"}, false, caller) },
+		"ReclaimLot": func(caller string) error {
+			_, err := m.ReclaimLot("ns", time.Now().UnixMilli(), "because", caller)
+			return err
+		},
+		"RemoveLot": func(caller string) error { return m.RemoveLot("ns", RemoveOptions{}, caller) },
+	}
+	// Ordered so the destructive calls run last.
+	for _, name := range []string{"UpdateLot", "AddToLot", "RemovePaths", "UpdateLotUsage", "ReclaimLot", "RemoveLot"} {
+		t.Run(name, func(t *testing.T) {
+			if err := cases[name]("ns-issuer"); !errors.Is(err, ErrNotAuthorized) {
+				t.Errorf("%s by the lot's own owner: got %v, want ErrNotAuthorized", name, err)
+			}
+			if err := cases[name]("fed"); err != nil {
+				t.Errorf("%s by the parent's owner: %v", name, err)
+			}
+		})
+	}
+
+	rootMPA := nonExpiringMPA(200, -1, -1)
+	if err := m.UpdateLot(LotUpdate{LotName: "root", MPA: &rootMPA}, "fed"); err != nil {
+		t.Errorf("a root's owner must be able to modify the root: %v", err)
+	}
+}
+
 // TestAddToLotRejectsCycle pins the write-side cycle guard. Swapping a lot's
 // parent is a normal operation (it is how the renewal path re-homes a lot), so
 // nothing stops a caller from naming a descendant. A cycle in lot_parents makes
