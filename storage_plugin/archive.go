@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/webdav"
@@ -288,9 +289,65 @@ func (h *handler) serveArchive(w http.ResponseWriter, r *http.Request) (*http.Re
 			writeUnreadable(w, loc)
 			return r, true
 		}
+		if r.Method == http.MethodGet {
+			// The object may leave the online tier before the WebDAV
+			// handler opens it; localityFS then refuses the open, and
+			// refusingWriter turns that into the same answer.
+			r = r.WithContext(context.WithValue(r.Context(), readCheckKey{}, &readCheck{}))
+		}
 	}
 	return r, false
 }
+
+type readCheckKey struct{}
+
+// readCheck carries, for a GET of an object that was online when the request
+// arrived, whether it was found not to be when the WebDAV handler opened it.
+type readCheck struct {
+	mu      sync.Mutex
+	refused bool
+	loc     archive.Locality
+}
+
+func readCheckFrom(ctx context.Context) *readCheck {
+	rc, _ := ctx.Value(readCheckKey{}).(*readCheck)
+	return rc
+}
+
+// refusingWriter answers a GET whose open readCheck refused as
+// writeUnreadable does, in place of the WebDAV handler's error.  Nothing has
+// been sent by then.
+type refusingWriter struct {
+	http.ResponseWriter
+	check   *readCheck
+	refused bool
+}
+
+func (w *refusingWriter) WriteHeader(code int) {
+	w.check.mu.Lock()
+	refused, loc := w.check.refused, w.check.loc
+	w.check.mu.Unlock()
+	if !refused {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	w.refused = true
+	h := w.ResponseWriter.Header()
+	h.Del("Content-Type")
+	h.Del("Content-Length")
+	h.Set(archive.LocalityHeader, loc.String())
+	writeUnreadable(w.ResponseWriter, loc)
+}
+
+func (w *refusingWriter) Write(p []byte) (int, error) {
+	if w.refused {
+		return len(p), nil
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+// Unwrap lets http.ResponseController reach the connection.
+func (w *refusingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // writeUnreadable refuses to read an object whose data is not online.
 func writeUnreadable(w http.ResponseWriter, loc archive.Locality) {
@@ -324,6 +381,17 @@ func (fs *localityFS) OpenFile(ctx context.Context, name string, flag int, perm 
 	// not set the locality either.
 	if err != nil || flag&(os.O_WRONLY|os.O_CREATE|os.O_TRUNC) != 0 {
 		return f, err
+	}
+	if rc := readCheckFrom(ctx); rc != nil && flag&os.O_RDWR == 0 {
+		// A GET: refuse an object that went nearline since the request
+		// arrived, rather than start a response it cannot finish.
+		if loc, lerr := fs.archiver.Locality(ctx, name); lerr == nil && loc.Known() && !loc.Readable() {
+			_ = f.Close()
+			rc.mu.Lock()
+			rc.refused, rc.loc = true, loc
+			rc.mu.Unlock()
+			return nil, fmt.Errorf("%s: %w", name, archive.ErrNearline)
+		}
 	}
 	return &localityFile{File: f, ctx: ctx, name: name, archiver: fs.archiver}, nil
 }

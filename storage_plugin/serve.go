@@ -104,6 +104,9 @@ func cleanName(p string) string {
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPut {
+		r = watchUpload(r)
+	}
 	if h.archiver != nil {
 		var answered bool
 		if r, answered = h.serveArchive(w, r); answered {
@@ -151,6 +154,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if w.Header().Get("Content-Type") == "" && mime.TypeByExtension(path.Ext(name)) == "" {
 			w.Header().Set("Content-Type", "application/octet-stream")
 		}
+	}
+	if rc := readCheckFrom(r.Context()); rc != nil {
+		w = &refusingWriter{ResponseWriter: w, check: rc}
 	}
 	h.dav.ServeHTTP(w, r)
 }

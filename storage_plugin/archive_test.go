@@ -60,6 +60,9 @@ type fakeArchive struct {
 	cancelled []string
 	putHints  map[string]map[string]string
 	pinned    func(string) bool
+	// then is the locality an object takes once its locality has been
+	// asked for: an eviction just after the handler looked.
+	then map[string]archive.Locality
 
 	recalls chan *recallCall
 }
@@ -71,6 +74,7 @@ func newFakeArchive(t *testing.T) *fakeArchive {
 		caps:       ArchiveCapabilities{Shape: ArchiveBackendBuffered, LocalityOnStat: true, Cancel: true, ReleaseFreesSpace: true},
 		locality:   map[string]archive.Locality{},
 		putHints:   map[string]map[string]string{},
+		then:       map[string]archive.Locality{},
 		recalls:    make(chan *recallCall, 16),
 	}
 }
@@ -87,10 +91,15 @@ func (a *fakeArchive) Locality(ctx context.Context, name string) (archive.Locali
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if loc, ok := a.locality[name]; ok {
-		return loc, nil
+	loc, ok := a.locality[name]
+	if !ok {
+		loc = archive.LocalityOnline
 	}
-	return archive.LocalityOnline, nil
+	if next, ok := a.then[name]; ok {
+		a.locality[name] = next
+		delete(a.then, name)
+	}
+	return loc, nil
 }
 
 func (a *fakeArchive) setLocality(name string, loc archive.Locality) {
@@ -652,3 +661,66 @@ func TestTapeRESTForgetsOldRequests(t *testing.T) {
 	resp.Body.Close()
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 }
+
+// An object evicted between the handler's look at its locality and its open
+// is refused as nearline, not answered with a 200 that cannot be finished.
+func TestArchiveEvictedBeforeOpen(t *testing.T) {
+	s := newArchiveServer(t)
+	putFile(t, s.fake, "/warm", "warm data")
+	s.fake.mu.Lock()
+	s.fake.locality["/warm"] = archive.LocalityOnlineNearline
+	s.fake.then["/warm"] = archive.LocalityNearline
+	s.fake.mu.Unlock()
+
+	resp := s.do(t, http.MethodGet, "/warm", nil, nil)
+	assert.Equal(t, http.StatusConflict, resp.StatusCode)
+	assert.Equal(t, "nearline", resp.Header.Get(archive.LocalityHeader))
+	assert.Equal(t, archive.ProblemNearline, decode[archive.Problem](t, resp).Type)
+
+	// Once it is online, it is read.
+	s.fake.setLocality("/warm", archive.LocalityOnlineNearline)
+	resp = s.do(t, http.MethodGet, "/warm", nil, nil)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "warm data", string(body))
+}
+
+// UploadComplete tells a whole PUT body from one that failed or fell short
+// of its Content-Length, and says nothing for other requests.
+func TestUploadComplete(t *testing.T) {
+	read := func(r *http.Request) (int64, bool) {
+		r = watchUpload(r)
+		_, _ = io.Copy(io.Discard, r.Body)
+		return UploadComplete(r.Context())
+	}
+	n, ok := read(httptest.NewRequest(http.MethodPut, "/x", strings.NewReader("whole")))
+	assert.True(t, ok)
+	assert.EqualValues(t, 5, n)
+
+	short := httptest.NewRequest(http.MethodPut, "/x", strings.NewReader("part"))
+	short.ContentLength = 10
+	_, ok = read(short)
+	assert.False(t, ok, "a body shorter than its Content-Length")
+
+	failed := httptest.NewRequest(http.MethodPut, "/x", io.MultiReader(strings.NewReader("part"), errReader{}))
+	failed.ContentLength = -1
+	_, ok = read(failed)
+	assert.False(t, ok, "a body that failed")
+
+	unread := watchUpload(httptest.NewRequest(http.MethodPut, "/x", strings.NewReader("whole")))
+	_, ok = UploadComplete(unread.Context())
+	assert.False(t, ok, "a body not read to its end")
+
+	empty := httptest.NewRequest(http.MethodPut, "/x", nil)
+	n, ok = UploadComplete(watchUpload(empty).Context())
+	assert.True(t, ok)
+	assert.Zero(t, n)
+
+	_, ok = UploadComplete(context.Background())
+	assert.False(t, ok, "not a PUT")
+}
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
