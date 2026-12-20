@@ -191,12 +191,15 @@ func testRecallOnReadWaits(t *testing.T, proto string) {
 
 	require.GreaterOrEqual(t, len(res.interim), 3)
 	var last archive.RecallStatus
-	for i, h := range res.interim {
-		if i == 0 {
+	named := false // whether an interim response has named the request
+	for _, h := range res.interim {
+		if len(h) == 0 {
+			continue // still alive, with nothing new to say
+		}
+		if !named {
 			assert.Equal(t, archive.CapabilityManage, archive.ClassifyCapability(h.Get(archive.RequestCapabilityHeader)))
 			assert.Len(t, h, 2, "nothing else belongs on an interim response: %v", h)
-		} else if len(h) == 0 {
-			continue // still alive, with nothing new to say
+			named = true
 		} else {
 			assert.Len(t, h, 1, "the capability is sent once: %v", h)
 		}

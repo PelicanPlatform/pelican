@@ -132,7 +132,11 @@ type startLimits struct {
 // Recall has the object recalled.  The result is an ordinary stage request
 // owned by the reader, which the reader's other reads of the object share
 // while it is under way.  The time this takes counts against the read's wait.
-func (r *ReadRecall) Recall(ctx context.Context, opts archive.RecallOptions) error {
+//
+// Starting the recall can take a while.  If the read is to wait at all,
+// Recall calls keepAlive regularly meanwhile, so that the read can show it is
+// still alive before it has anything to report.
+func (r *ReadRecall) Recall(ctx context.Context, opts archive.RecallOptions, keepAlive func()) error {
 	s := r.svc
 	begun := time.Now()
 	settings := r.reader.settings
@@ -166,16 +170,27 @@ func (r *ReadRecall) Recall(ctx context.Context, opts archive.RecallOptions) err
 	})
 	slow := time.NewTimer(max(r.wait, s.readers.limits.minWait))
 	defer slow.Stop()
+	var alive <-chan time.Time
+	if r.wait > 0 {
+		t := time.NewTicker(s.opts.KeepAlive)
+		defer t.Stop()
+		alive = t.C
+	}
 	var res singleflight.Result
-	select {
-	case res = <-started:
-	case <-ctx.Done():
-		return ctx.Err() // the start carries on for any other read
-	case <-s.done:
-		return errShuttingDown
-	case <-slow.C:
-		return &RequestError{Status: http.StatusServiceUnavailable, Title: "Archive is not answering",
-			Detail: "The archive was too slow to answer for the object to be staged; try again later."}
+	for waiting := true; waiting; {
+		select {
+		case res = <-started:
+			waiting = false
+		case <-alive:
+			keepAlive()
+		case <-ctx.Done():
+			return ctx.Err() // the start carries on for any other read
+		case <-s.done:
+			return errShuttingDown
+		case <-slow.C:
+			return &RequestError{Status: http.StatusServiceUnavailable, Title: "Archive is not answering",
+				Detail: "The archive was too slow to answer for the object to be staged; try again later."}
+		}
 	}
 	if res.Err != nil {
 		return res.Err

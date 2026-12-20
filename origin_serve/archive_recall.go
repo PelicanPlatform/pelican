@@ -100,7 +100,9 @@ func (rr *recallOnRead) serve(w http.ResponseWriter, handler *webdav.Handler, re
 		return
 	}
 
-	err := read.Recall(req.Context(), rr.opts)
+	// Until there is a request to report on, interim responses only keep
+	// the connection alive.
+	err := read.Recall(req.Context(), rr.opts, func() { sendInterim(w, req, http.Header{}) })
 	if err == nil {
 		// Clients limit the total size of a response's headers, interim
 		// ones included -- curl, to 300 KB -- so over a wait of hours

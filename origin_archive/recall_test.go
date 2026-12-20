@@ -36,7 +36,7 @@ func (f *apiFixture) startRecall(t *testing.T, token, fedPath string, opts archi
 	reader, err := f.service.AuthorizeReader([]string{token}, fedPath)
 	require.NoError(t, err)
 	r := f.service.BeginRead(reader)
-	require.NoError(t, r.Recall(context.Background(), opts))
+	require.NoError(t, r.Recall(context.Background(), opts, noKeepAlive))
 	return r
 }
 
@@ -55,6 +55,8 @@ func requireProblem(t *testing.T, err error, status int, problemType string) {
 }
 
 func noReport(archive.RecallStatus) {}
+
+func noKeepAlive() {}
 
 func (f *apiFixture) released(t *testing.T, id string) bool {
 	t.Helper()
@@ -101,7 +103,7 @@ func TestReadsShareARecallUnderWay(t *testing.T) {
 	for i := range recalls {
 		wg.Go(func() {
 			r := f.service.BeginRead(reader)
-			if assert.NoError(t, r.Recall(context.Background(), hour)) {
+			if assert.NoError(t, r.Recall(context.Background(), hour, noKeepAlive)) {
 				recalls[i] = r
 			}
 		})
@@ -218,7 +220,7 @@ func TestAwaitRecall(t *testing.T) {
 		f.export.Settings.MaxPinnedBytes = 5
 		reader, err := f.service.AuthorizeReader([]string{"alice-jwt"}, "/tape/cold")
 		require.NoError(t, err)
-		err = f.service.BeginRead(reader).Recall(context.Background(), wait)
+		err = f.service.BeginRead(reader).Recall(context.Background(), wait, noKeepAlive)
 		requireProblem(t, err, http.StatusInsufficientStorage, "")
 	})
 }
@@ -349,15 +351,15 @@ func TestRecallStartIsBounded(t *testing.T) {
 	// A read whose client has gone stops waiting for the start.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := f.beginRead(t, "/tape/cold").Recall(ctx, archive.RecallOptions{Wait: time.Hour})
+	err := f.beginRead(t, "/tape/cold").Recall(ctx, archive.RecallOptions{Wait: time.Hour}, noKeepAlive)
 	assert.ErrorIs(t, err, context.Canceled)
 
 	// A read that will not wait is told the archive is slow.
-	err = f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{})
+	err = f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{}, noKeepAlive)
 	requireProblem(t, err, http.StatusServiceUnavailable, "")
 
 	// And the start itself ends.
-	err = f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{Wait: time.Hour})
+	err = f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{Wait: time.Hour}, noKeepAlive)
 	assert.Error(t, err)
 }
 
@@ -382,7 +384,7 @@ func TestStopEndsRecallStarts(t *testing.T) {
 	f.service.Start(context.Background())
 	r := f.beginRead(t, "/tape/cold")
 	done := make(chan error, 1)
-	go func() { done <- r.Recall(context.Background(), archive.RecallOptions{Wait: time.Hour}) }()
+	go func() { done <- r.Recall(context.Background(), archive.RecallOptions{Wait: time.Hour}, noKeepAlive) }()
 	require.Eventually(t, func() bool { return f.backend.hangingStats() == 1 }, 20*time.Second, time.Millisecond)
 
 	f.service.Stop()
@@ -392,6 +394,33 @@ func TestStopEndsRecallStarts(t *testing.T) {
 	_, ok := r.Status()
 	assert.False(t, ok)
 
-	err := f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{Wait: time.Hour})
+	err := f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{Wait: time.Hour}, noKeepAlive)
+	requireProblem(t, err, http.StatusServiceUnavailable, "")
+}
+
+func TestRecallStartKeepsTheReadAlive(t *testing.T) {
+	f := newAPIFixture(t)
+	f.service.opts.KeepAlive = time.Millisecond
+	f.service.readers.limits = startLimits{timeout: time.Hour, minWait: 50 * time.Millisecond}
+	f.backend.hangStat = true
+	f.service.Start(context.Background())
+	t.Cleanup(f.service.Stop)
+
+	// The timeout, should nothing keep the read alive, fails the test.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	n := 0
+	err := f.beginRead(t, "/tape/cold").Recall(ctx, archive.RecallOptions{Wait: time.Hour}, func() {
+		if n++; n == 3 {
+			cancel()
+		}
+	})
+	assert.ErrorIs(t, err, context.Canceled)
+
+	// A read that will not wait is sent nothing it might take for its
+	// answer.
+	err = f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{}, func() {
+		t.Error("a read that will not wait was kept alive")
+	})
 	requireProblem(t, err, http.StatusServiceUnavailable, "")
 }
