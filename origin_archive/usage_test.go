@@ -23,8 +23,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -90,6 +92,31 @@ func TestUsageCountsWhatQuotasCount(t *testing.T) {
 		"heaviest first: alice pins as much as bob, and has more waiting")
 	assert.Equal(t, archive.Usage{PinnedBytes: 10, PinnedObjects: 1}, ae.Users[1].Usage)
 	assert.Equal(t, "bob", ae.Users[1].Username)
+}
+
+// A user's usage is read from that user's files alone, since anyone with an
+// account may ask for it.
+func TestUsageReadsOnlyTheCallersFiles(t *testing.T) {
+	f := quotaFixture(t)
+	alice, bob := f.user(t, "alice"), f.user(t, "bob")
+	f.submit(t, alice, "/tape/cold")
+	f.submit(t, alice, "/tape/other")
+	f.submit(t, bob, "/tape/cold")
+	f.step(t)
+
+	mine, err := f.engine.usage(f.clock.Now(), alice)
+	require.NoError(t, err)
+	require.Contains(t, mine, "/tape")
+	assert.Equal(t, []string{alice}, slices.Collect(maps.Keys(mine["/tape"])))
+	assert.Equal(t, archive.Usage{PinnedBytes: 10, PinnedObjects: 1, HeldBytes: 10, HeldObjects: 1}, *mine["/tape"][alice])
+
+	all, err := f.engine.usage(f.clock.Now(), "")
+	require.NoError(t, err)
+	assert.Len(t, all["/tape"], 2)
+
+	totals, err := f.engine.exportPinned(f.clock.Now())
+	require.NoError(t, err)
+	assert.Equal(t, map[string]pinCharge{"/tape": {Bytes: 20, Objects: 2}}, totals)
 }
 
 func TestUsageEndsWithTheCharge(t *testing.T) {

@@ -54,12 +54,43 @@ func (u exportUsage) total() archive.Usage {
 	return sum
 }
 
-// usage reports every user's usage of every export, as admission counts it.
-func (e *Engine) usage(now time.Time) (map[string]exportUsage, error) {
-	charged := chargedFiles(e.db, now).
+// chargedObjects selects, by export and user, each object charged against the
+// quotas once, however many of the user's requests ask for it: columns export,
+// user_id, path and size.  With userID, it selects only that user's.
+func (e *Engine) chargedObjects(now time.Time, userID string) *gorm.DB {
+	q := chargedFiles(e.db, now).
 		Select("archive_stage_files.export AS export, archive_stage_requests.user_id AS user_id, archive_stage_files.path AS path, MAX(archive_stage_files.size) AS size").
-		Joins("JOIN archive_stage_requests ON archive_stage_requests.id = archive_stage_files.request_id").
-		Group("archive_stage_files.export, archive_stage_requests.user_id, archive_stage_files.path")
+		Joins("JOIN archive_stage_requests ON archive_stage_requests.id = archive_stage_files.request_id")
+	if userID != "" {
+		q = q.Where("archive_stage_requests.user_id = ?", userID)
+	}
+	return q.Group("archive_stage_files.export, archive_stage_requests.user_id, archive_stage_files.path")
+}
+
+// exportPinned sums, by export, what every user together counts against the
+// quotas.
+func (e *Engine) exportPinned(now time.Time) (map[string]pinCharge, error) {
+	var rows []struct {
+		Export  string
+		Objects int64
+		Bytes   int64
+	}
+	if err := e.db.Table("(?) AS c", e.chargedObjects(now, "")).
+		Select("export, COUNT(*) AS objects, COALESCE(SUM(size), 0) AS bytes").
+		Group("export").Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	totals := map[string]pinCharge{}
+	for _, r := range rows {
+		totals[r.Export] = pinCharge{Bytes: uint64(r.Bytes), Objects: r.Objects}
+	}
+	return totals, nil
+}
+
+// usage reports usage of every export, as admission counts it: with userID,
+// only that user's, and with "", every user's.
+func (e *Engine) usage(now time.Time, userID string) (map[string]exportUsage, error) {
+	charged := e.chargedObjects(now, userID)
 	var pinned []struct {
 		Export  string
 		UserID  string
@@ -77,11 +108,14 @@ func (e *Engine) usage(now time.Time) (map[string]exportUsage, error) {
 		Objects int64
 		Bytes   int64
 	}
-	if err := e.db.Model(&stageFile{}).
+	heldQ := e.db.Model(&stageFile{}).
 		Select("archive_stage_files.export AS export, archive_stage_requests.user_id AS user_id, COUNT(*) AS objects, COALESCE(SUM(archive_stage_files.size), 0) AS bytes").
 		Joins("JOIN archive_stage_requests ON archive_stage_requests.id = archive_stage_files.request_id").
-		Where("archive_stage_files.state = ? AND archive_stage_files.admitted = ?", archive.StateSubmitted, false).
-		Group("archive_stage_files.export, archive_stage_requests.user_id").
+		Where("archive_stage_files.state = ? AND archive_stage_files.admitted = ?", archive.StateSubmitted, false)
+	if userID != "" {
+		heldQ = heldQ.Where("archive_stage_requests.user_id = ?", userID)
+	}
+	if err := heldQ.Group("archive_stage_files.export, archive_stage_requests.user_id").
 		Scan(&held).Error; err != nil {
 		return nil, err
 	}
@@ -120,9 +154,20 @@ func (s Settings) limits() archive.ExportLimits {
 	}
 }
 
-// Usage reports one user's usage of every export.
+// Usage reports one user's usage of every export.  Anyone with an account
+// may ask, so it reads only that user's files, and the exports' totals.
 func (e *Engine) Usage(userID string) (*archive.UsageResponse, error) {
-	all, err := e.usage(e.now())
+	now := e.now()
+	// Someone with no account here has used nothing, and "" would ask
+	// usage for everyone's.
+	mine := map[string]exportUsage{}
+	if userID != "" {
+		var err error
+		if mine, err = e.usage(now, userID); err != nil {
+			return nil, err
+		}
+	}
+	totals, err := e.exportPinned(now)
 	if err != nil {
 		return nil, err
 	}
@@ -136,14 +181,13 @@ func (e *Engine) Usage(userID string) (*archive.UsageResponse, error) {
 		MaxFilesWaiting: int64(maxWaitingRequests * e.maxFiles()),
 	}
 	for _, ex := range e.sortedExports() {
-		u := all[ex.FederationPrefix]
 		eu := archive.ExportUsage{
 			Path:              ex.FederationPrefix,
 			Limits:            ex.Settings.limits(),
-			ExportPinnedBytes: u.total().PinnedBytes,
+			ExportPinnedBytes: totals[ex.FederationPrefix].Bytes,
 		}
-		if mine := u[userID]; mine != nil {
-			eu.Usage = *mine
+		if u := mine[ex.FederationPrefix][userID]; u != nil {
+			eu.Usage = *u
 		}
 		resp.Exports = append(resp.Exports, eu)
 	}
@@ -152,7 +196,7 @@ func (e *Engine) Usage(userID string) (*archive.UsageResponse, error) {
 
 // AdminUsage reports every user's usage of every export.
 func (e *Engine) AdminUsage() (*archive.AdminUsageResponse, error) {
-	all, err := e.usage(e.now())
+	all, err := e.usage(e.now(), "")
 	if err != nil {
 		return nil, err
 	}
@@ -420,7 +464,7 @@ func (e *Engine) publishMetrics(now time.Time) error {
 		Group("export, state").Scan(&recalls).Error; err != nil {
 		return err
 	}
-	usage, err := e.usage(now)
+	pinned, err := e.exportPinned(now)
 	if err != nil {
 		return err
 	}
@@ -447,9 +491,8 @@ func (e *Engine) publishMetrics(now time.Time) error {
 		for _, st := range recallStates {
 			metrics.OriginArchiveRecalls.WithLabelValues(p, st.metricLabel()).Set(float64(recallCounts[p][st]))
 		}
-		total := usage[p].total()
-		metrics.OriginArchivePinnedBytes.WithLabelValues(p).Set(float64(total.PinnedBytes))
-		metrics.OriginArchivePinnedObjects.WithLabelValues(p).Set(float64(total.PinnedObjects))
+		metrics.OriginArchivePinnedBytes.WithLabelValues(p).Set(float64(pinned[p].Bytes))
+		metrics.OriginArchivePinnedObjects.WithLabelValues(p).Set(float64(pinned[p].Objects))
 		if limit := ex.Settings.MaxPinnedBytes; limit > 0 {
 			metrics.OriginArchivePinnedBytesLimit.WithLabelValues(p).Set(float64(limit))
 		} else {
