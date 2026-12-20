@@ -132,7 +132,7 @@ func TestDescribeUsage(t *testing.T) {
 	}
 	assert.Equal(t, `/lab/archive:
   staged or staging: 3.0 GiB in 1 object (your limit: 10 GiB or 1000 objects)
-  waiting for room under a quota: 8.0 GiB in 2 objects
+  not yet admitted against the quotas: 8.0 GiB in 2 objects
   everyone together: 40 GiB of 100 GiB
 /lab/cold:
   staged or staging: 0 B in 0 objects
