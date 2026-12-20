@@ -257,7 +257,8 @@ func (b *TapeRESTBackend) ValidateHints(hints map[string]string) error {
 // Stat implements Backend.  An object that is online but that no upstream
 // pin of the origin's holds may go at any moment, so it is reported as
 // expiring now: the service then stages it upstream, which pins it, before it
-// pins it itself.
+// pins it itself.  An object online with no archive copy is online for good,
+// since there is nothing to evict it to; it cannot be staged either.
 func (b *TapeRESTBackend) Stat(ctx context.Context, p string) (ObjectInfo, error) {
 	fi, err := b.opts.Stat(ctx, p)
 	switch {
@@ -275,7 +276,7 @@ func (b *TapeRESTBackend) Stat(ctx context.Context, p string) (ObjectInfo, error
 		return ObjectInfo{}, err
 	}
 	info := ObjectInfo{Size: fi.Size(), Locality: loc}
-	if loc.Online {
+	if loc.Online && loc.Nearline {
 		info.OnlineUntil = b.now()
 		if until := b.pinnedUntil(b.UpstreamPath(p)); until.After(info.OnlineUntil) {
 			info.OnlineUntil = until

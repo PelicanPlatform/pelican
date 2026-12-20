@@ -170,7 +170,7 @@ func TestTapeRESTOnDisk(t *testing.T) {
 	fake := taperesttest.New()
 	fake.OnDisk = true
 	fake.Put("/a", archive.LocalityNearline)
-	fake.Put("/b", archive.LocalityOnline)
+	fake.Put("/b", archive.LocalityOnlineNearline)
 	tc, _ := fakeClient(t, fake, nil, archive.TapeRESTOptions{})
 	ctx := testContext(t)
 	resp, err := tc.Stage(ctx, archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/a"}, {Path: "/b"}}})
