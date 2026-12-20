@@ -19,10 +19,12 @@
 package origin_archive
 
 import (
+	"context"
 	"errors"
 	"sort"
 	"time"
 
+	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/archive"
@@ -362,6 +364,23 @@ func (e *Engine) ListRequests(opts ListOptions) (*archive.RequestList, error) {
 // metricsInterval is how often the engine republishes the gauges it reads
 // from the database.
 const metricsInterval = 30 * time.Second
+
+// publishMetricsUntil republishes the gauges now and every metricsInterval
+// until ctx ends.
+func (e *Engine) publishMetricsUntil(ctx context.Context) {
+	ticker := time.NewTicker(e.cfg.metricsInterval)
+	defer ticker.Stop()
+	for {
+		if err := e.publishMetrics(e.now()); err != nil && ctx.Err() == nil {
+			log.Warnf("Archive service: updating metrics: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
 
 var (
 	fileStates = []archive.FileState{archive.StateSubmitted, archive.StateStarted,
