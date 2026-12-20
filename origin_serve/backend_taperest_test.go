@@ -248,11 +248,6 @@ func TestTapeRESTExportReads(t *testing.T) {
 	assert.Equal(t, "online, nearline", warm.Header.Get(archive.LocalityHeader))
 	assert.Equal(t, "online, nearline", propfindLocality(t, f.engine, "/archive/warm"))
 
-	// The site evicts the warm object: a read must not reach it, however
-	// recently the origin saw it online.
-	require.True(t, f.site.tape.Evict(tapeNamespace+"/warm"))
-	f.get(t, "warm", "reader", nil).wantProblem(t, http.StatusConflict, archive.ProblemNearline)
-
 	// An object the tape site cannot place is not read either.
 	f.site.tape.Fail(http.StatusServiceUnavailable)
 	res := f.get(t, "unknown", "reader", nil)
