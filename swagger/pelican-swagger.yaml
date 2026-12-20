@@ -11044,8 +11044,8 @@ paths:
         - origin_ui
       summary: Report every user's usage of archival storage
       description: >-
-        `Admin privilege Required`. Present only on an origin with an export that has an
-        `Archive` block.
+        `Admin privilege Required`. On an origin with no export that has an `Archive` block,
+        this and every other `/origin_ui/archive` route answers 404.
       responses:
         "200":
           description: Usage of every export with archival storage, by user
@@ -11134,6 +11134,10 @@ paths:
           description: No such request
           schema:
             $ref: "#/definitions/ArchiveProblem"
+        "405":
+          description: The server is in read-only mode (`Server.WebReadOnly`)
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
   /origin_ui/archive/requests/{id}/events:
     parameters:
       - in: path
@@ -11187,6 +11191,10 @@ paths:
       responses:
         "200":
           description: OK
+        "400":
+          description: A path is not part of the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
         "401":
           description: Not logged in
         "403":
@@ -11195,6 +11203,10 @@ paths:
           description: No such request
           schema:
             $ref: "#/definitions/ArchiveProblem"
+        "405":
+          description: The server is in read-only mode (`Server.WebReadOnly`)
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
   /origin_ui/archive/requests/{id}/release:
     parameters:
       - in: path
@@ -11216,6 +11228,10 @@ paths:
       responses:
         "200":
           description: OK
+        "400":
+          description: A path is not part of the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
         "401":
           description: Not logged in
         "403":
@@ -11224,3 +11240,7 @@ paths:
           description: No such request
           schema:
             $ref: "#/definitions/ArchiveProblem"
+        "405":
+          description: The server is in read-only mode (`Server.WebReadOnly`)
+          schema:
+            $ref: "#/definitions/SimpleApiResp"

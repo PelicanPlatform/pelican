@@ -389,6 +389,7 @@ pelican-server origin archive cancel $ID --server https://origin.example.org:844
 `status`, `cancel`, `release` and `delete` act on any request as its owner could.
 Run on the Origin's host as the user the Origin runs as, these commands make their own administrator's token; elsewhere, pass one with `--token`.
 The same operations are in the Origin's web API, under `/api/v1.0/origin_ui/archive`, for administrators who are logged in; the [API browser](/api-docs) describes them.
+While `Server.WebReadOnly` is set, `cancel`, `release` and `delete` are refused, as is every other change through the web API.
 
 ### Metrics
 

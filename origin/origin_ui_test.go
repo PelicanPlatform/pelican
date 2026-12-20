@@ -176,7 +176,7 @@ func TestCollectionsAPI(t *testing.T) {
 	require.NoError(t, err, "Failed to configure server web API")
 
 	routerGroup := router.Group("/api/v1.0/origin_ui")
-	err = RegisterOriginWebAPI(routerGroup)
+	err = RegisterOriginWebAPI(routerGroup, nil)
 	require.NoError(t, err)
 
 	// set up database

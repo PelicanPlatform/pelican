@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -42,6 +43,7 @@ import (
 	"github.com/pelicanplatform/pelican/oa4mp"
 	issuer "github.com/pelicanplatform/pelican/oauth2/issuer"
 	"github.com/pelicanplatform/pelican/origin"
+	"github.com/pelicanplatform/pelican/origin_archive"
 	"github.com/pelicanplatform/pelican/origin_serve"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
@@ -58,7 +60,10 @@ func originUsesXRootD() bool {
 	return server_structs.OriginStorageType(param.Origin_StorageType.GetString()).UsesXRootD()
 }
 
-func OriginServe(ctx context.Context, engine *gin.Engine, egrp *errgroup.Group, modules server_structs.ServerType) (server_structs.XRootDServer, error) {
+// OriginServe begins starting the origin, which OriginServeFinish completes.
+// archiveSvc receives the archive service once OriginServeFinish has made it;
+// the routes OriginServe mounts that need it read it from there.
+func OriginServe(ctx context.Context, engine *gin.Engine, egrp *errgroup.Group, modules server_structs.ServerType, archiveSvc *atomic.Pointer[origin_archive.Service]) (server_structs.XRootDServer, error) {
 	originExports, err := server_utils.GetOriginExports()
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to initialize origin exports")
@@ -161,8 +166,8 @@ func OriginServe(ctx context.Context, engine *gin.Engine, egrp *errgroup.Group, 
 	}
 
 	// Set up the APIs for the origin UI
-	webUIRouterGroup := baseAPIGroup.Group("/origin_ui", web_ui.ServerHeaderMiddleware, web_ui.ReadOnlyMiddleware)
-	if err = origin.RegisterOriginWebAPI(webUIRouterGroup); err != nil {
+	webUIRouterGroup := origin.WebUIRouterGroup(baseAPIGroup)
+	if err = origin.RegisterOriginWebAPI(webUIRouterGroup, archiveSvc.Load); err != nil {
 		return nil, err
 	}
 
@@ -280,7 +285,7 @@ func OriginServe(ctx context.Context, engine *gin.Engine, egrp *errgroup.Group, 
 
 // Finish configuration of the origin server.  To be invoked after the web UI components
 // have been launched.
-func OriginServeFinish(ctx context.Context, egrp *errgroup.Group, engine *gin.Engine, modules server_structs.ServerType) error {
+func OriginServeFinish(ctx context.Context, egrp *errgroup.Group, engine *gin.Engine, modules server_structs.ServerType, archiveRef *atomic.Pointer[origin_archive.Service]) error {
 	originExports, err := server_utils.GetOriginExports()
 	if err != nil {
 		return err
@@ -325,6 +330,7 @@ func OriginServeFinish(ctx context.Context, egrp *errgroup.Group, engine *gin.En
 		if err != nil {
 			return errors.Wrap(err, "failed to initialize origin_serve handlers")
 		}
+		archiveRef.Store(archiveSvc)
 		if stop := origin_serve.StoragePluginStopper(); stop != nil {
 			// Shut down only once the plugin has exited, or been killed
 			// after its grace period, and its socket is gone.
@@ -370,11 +376,6 @@ func OriginServeFinish(ctx context.Context, egrp *errgroup.Group, engine *gin.En
 		// an empty "User" from the context and 401s every request, so the
 		// routes would exist but be reachable by no one.
 		origin_serve.RegisterStorageAPI(engine.Group("/api/v1.0"),
-			web_ui.AuthHandler, web_ui.AdminAuthHandler)
-
-		// Administration of archival storage, beside the rest of the
-		// origin web UI's API; nothing without an export that has it.
-		origin_serve.RegisterArchiveAdminAPI(engine.Group("/api/v1.0/origin_ui"), archiveSvc,
 			web_ui.AuthHandler, web_ui.AdminAuthHandler)
 
 		// For POSIXv2, the origin serves files directly via the web server, not XRootD.

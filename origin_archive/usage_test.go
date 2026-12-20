@@ -298,6 +298,30 @@ func TestAdminRoutesNeedAuthorization(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, rec.Code, "with nothing to check who is an administrator, there is no API")
 }
 
+// The administrative API can be mounted before its service exists, and finds
+// the service when a request arrives.
+func TestAdminRoutesFindTheServiceLate(t *testing.T) {
+	f := newAPIFixture(t)
+	var current *Service
+	RegisterAdminRoutes(f.router.Group("/api/v1.0/origin_ui"), func() *Service { return current }, func(c *gin.Context) {
+		if c.GetHeader("X-Test-Admin") == "" {
+			c.AbortWithStatus(http.StatusForbidden)
+		}
+	})
+	serve := func(r *http.Request) int {
+		rec := httptest.NewRecorder()
+		f.router.ServeHTTP(rec, r)
+		return rec.Code
+	}
+	assert.Equal(t, http.StatusNotFound, serve(f.request(t, http.MethodGet, adminAPI+"/usage", "", nil)),
+		"with no service, not even authorization runs")
+	assert.Equal(t, http.StatusNotFound, serve(f.asAdmin(t, http.MethodGet, adminAPI+"/usage", nil)))
+
+	current = f.service
+	assert.Equal(t, http.StatusForbidden, serve(f.request(t, http.MethodGet, adminAPI+"/usage", "", nil)))
+	assert.Equal(t, http.StatusOK, serve(f.asAdmin(t, http.MethodGet, adminAPI+"/usage", nil)))
+}
+
 func counter(c prometheus.Collector) float64 { return testutil.ToFloat64(c) }
 
 func TestMetricsCountRecalls(t *testing.T) {

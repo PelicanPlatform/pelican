@@ -21,11 +21,24 @@ package origin
 import (
 	"github.com/gin-gonic/gin"
 
+	"github.com/pelicanplatform/pelican/origin_archive"
 	"github.com/pelicanplatform/pelican/origin_serve"
 	"github.com/pelicanplatform/pelican/web_ui"
 )
 
-func RegisterOriginWebAPI(routerGroup *gin.RouterGroup) error {
+// WebUIRouterGroup is the origin web UI's API group, /origin_ui under api
+// (the /api/v1.0 group), with the middleware every route in it needs:
+// ServerHeaderMiddleware, and ReadOnlyMiddleware, which refuses changes while
+// Server.WebReadOnly is set.  RegisterOriginWebAPI mounts the routes on it.
+func WebUIRouterGroup(api *gin.RouterGroup) *gin.RouterGroup {
+	return api.Group("/origin_ui", web_ui.ServerHeaderMiddleware, web_ui.ReadOnlyMiddleware)
+}
+
+// RegisterOriginWebAPI mounts the origin web UI's API on routerGroup, the
+// group WebUIRouterGroup returns.  Administrative routes belong here, so that
+// they share that group's middleware.  archiveSvc returns the archive service
+// once there is one; it may be nil on an origin that will have none.
+func RegisterOriginWebAPI(routerGroup *gin.RouterGroup, archiveSvc func() *origin_archive.Service) error {
 
 	routerGroup.GET("/exports", web_ui.AuthHandler, web_ui.AdminAuthHandler, handleExports)
 	// Public-info slice of /exports: just the FederationPrefix list,
@@ -56,6 +69,10 @@ func RegisterOriginWebAPI(routerGroup *gin.RouterGroup) error {
 	// V2-origin local object-metadata tracking admin (no-op when
 	// TrackAccess is off for every namespace).
 	origin_serve.RegisterObjectMetadataAdminAPI(routerGroup, web_ui.AuthHandler, web_ui.AdminAuthHandler)
+
+	// Administration of archival storage (answers 404 on an origin with no
+	// export that has it).
+	origin_serve.RegisterArchiveAdminAPI(routerGroup, archiveSvc, web_ui.AuthHandler, web_ui.AdminAuthHandler)
 
 	return nil
 }
