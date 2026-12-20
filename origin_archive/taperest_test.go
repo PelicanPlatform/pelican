@@ -222,6 +222,38 @@ func TestTapeRESTBackendLocalityIsRemembered(t *testing.T) {
 	assert.Equal(t, 3, f.count("POST archiveinfo"))
 }
 
+// Localities are paired with objects by path: dCache answers archiveinfo in
+// an order of its own.  An upstream that writes paths in a form of its own is
+// paired by position.
+func TestTapeRESTBackendArchiveInfoPairing(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		reorder bool
+		form    func(string) string
+	}{
+		{"out of order", true, nil},
+		{"in a form of its own", false, func(p string) string { return "/root" + p }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTapeFixture(t, nil)
+			f.fake.Reorder, f.fake.PathForm = tc.reorder, tc.form
+			f.put("/dir/a", 10, archive.LocalityNearline)
+			f.put("/dir/b", 10, archive.LocalityOnlineNearline)
+			f.put("/dir/c", 10, archive.LocalityOnline)
+			ctx := context.Background()
+			f.backend.PrefetchLocality(ctx, []string{"/dir/a", "/dir/b", "/dir/c"})
+			for p, want := range map[string]archive.Locality{
+				"/dir/a": archive.LocalityNearline, "/dir/b": archive.LocalityOnlineNearline, "/dir/c": archive.LocalityOnline,
+			} {
+				loc, err := f.backend.Locality(ctx, p)
+				require.NoError(t, err)
+				assert.Equal(t, want, loc, p)
+			}
+			assert.Equal(t, 1, f.count("POST archiveinfo"))
+		})
+	}
+}
+
 // A read trusts a remembered "online" only while the origin's own upstream
 // pin holds the object; the upstream may have evicted it since.
 func TestTapeRESTBackendLocalityForRead(t *testing.T) {

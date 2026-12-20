@@ -359,7 +359,8 @@ type lookupResult struct {
 }
 
 // lookup asks the upstream for the localities of upstream paths, a batch at
-// a time.
+// a time.  An upstream may answer for fewer paths than it was asked about,
+// so those it leaves out are asked about again.
 func (b *TapeRESTBackend) lookup(ctx context.Context, ups []string) (map[string]lookupResult, error) {
 	c, ep, err := b.connect(ctx)
 	if err != nil {
@@ -367,23 +368,31 @@ func (b *TapeRESTBackend) lookup(ctx context.Context, ups []string) (map[string]
 	}
 	out := make(map[string]lookupResult, len(ups))
 	for rest := ups; len(rest) > 0; {
-		batch := rest[:min(len(rest), b.batchSize(ep))]
-		entries, err := c.ArchiveInfo(ctx, batch)
+		n := min(len(rest), b.batchSize(ep))
+		batch := rest[:n]
+		entries, err := c.ArchiveInfoByPath(ctx, batch)
 		if err != nil {
 			return nil, unavailable(err)
 		}
-		for i, e := range entries {
+		var again []string
+		for _, up := range batch {
+			e, ok := entries[up]
+			if !ok {
+				again = append(again, up)
+				continue
+			}
 			r := lookupResult{}
 			if e.Error != "" {
 				r.err = fmt.Errorf("%w: the archive cannot say where the object's data is: %s", ErrUnavailable, e.Error)
 			} else if r.loc, err = archive.LocalityFromTapeREST(e.Locality); err != nil {
 				r.err = fmt.Errorf("%w: %w", ErrUnavailable, err)
 			}
-			// The specification has the server answer in order, and
-			// some servers echo paths in their own form.
-			out[batch[i]] = r
+			out[up] = r
 		}
-		rest = rest[len(entries):]
+		if len(again) == len(batch) {
+			return nil, fmt.Errorf("%w: the archive answered for none of %d objects", ErrUnavailable, len(batch))
+		}
+		rest = append(again, rest[n:]...)
 	}
 	return out, nil
 }

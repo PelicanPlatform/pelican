@@ -29,6 +29,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 
@@ -286,6 +287,68 @@ func (c *TapeRESTClient) ArchiveInfo(ctx context.Context, paths []string) ([]Arc
 		return nil, fmt.Errorf("%s gave %d answers about %d objects", hostOf(c.uri), len(entries), len(paths))
 	}
 	return entries, nil
+}
+
+// ArchiveInfoByPath is ArchiveInfo with each answer keyed by the path it
+// answers for, as MatchPaths pairs them.  A path the server did not answer
+// for is missing.
+func (c *TapeRESTClient) ArchiveInfoByPath(ctx context.Context, paths []string) (map[string]ArchiveInfoEntry, error) {
+	entries, err := c.ArchiveInfo(ctx, paths)
+	if err != nil {
+		return nil, err
+	}
+	answered := make([]string, len(entries))
+	for i, e := range entries {
+		answered[i] = e.Path
+	}
+	out := make(map[string]ArchiveInfoEntry, len(entries))
+	for i, at := range MatchPaths(paths, answered) {
+		if at >= 0 {
+			out[paths[at]] = entries[i]
+		}
+	}
+	return out, nil
+}
+
+// MatchPaths pairs the paths in a server's answers with the paths it was
+// asked about.  For each answered path, it returns the index in asked of
+// the path it answers for, or -1 if it answers for none.
+//
+// Servers answer in an order of their own (dCache's comes from a hash map),
+// so answers are paired by their paths, compared once cleaned.  Some servers
+// echo paths in a form of their own, such as below a root of theirs: the
+// answers that name no path asked about are paired, in order, with the
+// paths that no answer names.
+func MatchPaths(asked, answered []string) []int {
+	out := make([]int, len(answered))
+	taken := make([]bool, len(asked))
+	byPath := make(map[string][]int, len(asked))
+	for i, p := range asked {
+		k := path.Clean("/" + p)
+		byPath[k] = append(byPath[k], i)
+	}
+	var strays []int
+	for j, p := range answered {
+		k := path.Clean("/" + p)
+		if at := byPath[k]; len(at) > 0 {
+			out[j], taken[at[0]] = at[0], true
+			byPath[k] = at[1:]
+		} else {
+			out[j] = -1
+			strays = append(strays, j)
+		}
+	}
+	next := 0
+	for _, j := range strays {
+		for next < len(asked) && taken[next] {
+			next++
+		}
+		if next == len(asked) {
+			break
+		}
+		out[j], taken[next] = next, true
+	}
+	return out
 }
 
 // Usage reports what the caller's pins cost, from a Pelican server.

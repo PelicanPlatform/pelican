@@ -933,9 +933,9 @@ func TestStageReregistrationKeepsRefreshWorking(t *testing.T) {
 	assert.False(t, ok, "nothing presents the old client's refresh tokens")
 }
 
-// Answers about objects are matched to them by position, which only holds if
-// the origin answers in order.
-func TestArchiveInfoChecksTheOrder(t *testing.T) {
+// An origin may answer in an order of its own; each answer goes to the path it
+// names.
+func TestArchiveInfoPairsAnswersByPath(t *testing.T) {
 	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, `[{"path":"/ns/b","locality":"TAPE"},{"path":"/ns/a","locality":"DISK"}]`)
@@ -947,8 +947,12 @@ func TestArchiveInfoChecksTheOrder(t *testing.T) {
 	for _, p := range []string{"/ns/a", "/ns/b"} {
 		g.objects = append(g.objects, archiveObject{name: "pelican://fed" + p, url: &pelican_url.PelicanURL{Path: p}})
 	}
-	_, err := ac.infoOf(testContext(t), []*archiveGroup{g})
-	require.ErrorContains(t, err, "answered about /ns/b when asked about /ns/a")
+	info, err := ac.infoOf(testContext(t), []*archiveGroup{g})
+	require.NoError(t, err)
+	assert.True(t, info["pelican://fed/ns/a"].Locality.Online)
+	assert.False(t, info["pelican://fed/ns/a"].Locality.Nearline)
+	assert.True(t, info["pelican://fed/ns/b"].Locality.Nearline)
+	assert.False(t, info["pelican://fed/ns/b"].Locality.Online)
 }
 
 func TestArchiveUsageAndList(t *testing.T) {
