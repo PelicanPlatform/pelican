@@ -77,9 +77,24 @@ type CacheDB struct {
 	// object's latest ETag; see ObserveLatestETag.
 	latestETagObserver func(objectHash ObjectHash, oldETag, newETag string)
 
-	// usageMu protects usageMergeOps for lazy creation of merge operators
+	// usageMu protects usageMergeOps and countMergeOps for lazy creation of
+	// merge operators
 	usageMu       sync.RWMutex
 	usageMergeOps map[StorageUsageKey]*badger.MergeOperator
+	// countMergeOps are the merge operators of the per-bucket object counts
+	// (PrefixObjectCount), kept the same way as the byte counters.
+	countMergeOps map[StorageUsageKey]*badger.MergeOperator
+
+	// objectCounts is whether this store keeps the per-bucket object counts
+	// (PrefixObjectCount).  Only lot tracking reads them, so a store opened
+	// without WithObjectCounts -- a cache without lots, a pstore, a sourced
+	// cache -- spends nothing on them.  Fixed at construction.
+	objectCounts bool
+	// objectCountsSettled is set once a complete metadata scan of this
+	// process has written every count.  Until then the stored counts may be
+	// missing or stale: a previous run, or an older binary, may have changed
+	// records without keeping them.  See ObjectCountsSettled.
+	objectCountsSettled atomic.Bool
 
 	// skipBudget overrides evictionSkipBudget when non-zero.  Set only by
 	// tests, so that budget exhaustion can be exercised without building a
@@ -152,11 +167,22 @@ func cacheDBOptions(dbPath string, dbKey []byte) badger.Options {
 	return opts
 }
 
+// CacheDBOption configures a CacheDB at construction.
+type CacheDBOption func(*CacheDB)
+
+// WithObjectCounts makes the store keep a count of the object records in each
+// (storage, bucket) pair (PrefixObjectCount), which lot tracking reads.  It
+// costs a write per record created, removed or moved, so stores that do not
+// track lots leave it off.
+func WithObjectCounts() CacheDBOption {
+	return func(cdb *CacheDB) { cdb.objectCounts = true }
+}
+
 // NewCacheDB creates and initializes a new cache database.
 //
 // Requires issuer keys to be initialized via config.GetIssuerPublicJWKS() or
 // InitIssuerKeyForTests() before calling this function.
-func NewCacheDB(ctx context.Context, baseDir string) (*CacheDB, error) {
+func NewCacheDB(ctx context.Context, baseDir string, opts ...CacheDBOption) (*CacheDB, error) {
 	dbPath := filepath.Join(baseDir, dbSubDir)
 
 	// Ensure directory exists
@@ -187,6 +213,9 @@ func NewCacheDB(ctx context.Context, baseDir string) (*CacheDB, error) {
 		encMgr:        encMgr,
 		baseDir:       baseDir,
 		usageMergeOps: make(map[StorageUsageKey]*badger.MergeOperator),
+	}
+	for _, opt := range opts {
+		opt(cdb)
 	}
 
 	// Settle the schema version before writing anything else: a database
@@ -220,6 +249,10 @@ func (cdb *CacheDB) Close() error {
 		for key, op := range cdb.usageMergeOps {
 			op.Stop()
 			delete(cdb.usageMergeOps, key)
+		}
+		for key, op := range cdb.countMergeOps {
+			op.Stop()
+			delete(cdb.countMergeOps, key)
 		}
 		cdb.usageMu.Unlock()
 
@@ -793,9 +826,30 @@ func (cdb *CacheDB) SetMetadata(instanceHash InstanceHash, meta *CacheMetadata) 
 		return errors.Wrap(err, "failed to marshal metadata")
 	}
 
-	return cdb.db.Update(func(txn *badger.Txn) error {
+	// The record being replaced, for the object counts, is read in a
+	// transaction of its own so that the write stays blind: reading it in
+	// the writing transaction would make a concurrent merge of the same
+	// record fail this write with a conflict, which it never has.  A record
+	// created or removed in between leaves a count off by one until the
+	// next metadata scan.
+	if !cdb.objectCounts {
+		return cdb.db.Update(func(txn *badger.Txn) error {
+			return txn.Set(MetaKey(instanceHash), data)
+		})
+	}
+	prev, err := cdb.GetMetadata(instanceHash)
+	if err != nil {
+		return err
+	}
+	if err := cdb.db.Update(func(txn *badger.Txn) error {
 		return txn.Set(MetaKey(instanceHash), data)
-	})
+	}); err != nil {
+		return err
+	}
+	deltas := objectCountDeltas{}
+	deltas.move(prev, meta)
+	cdb.applyObjectCountDeltas(deltas)
+	return nil
 }
 
 // MergeMetadata performs an atomic read-modify-update of the metadata for
@@ -871,6 +925,7 @@ func (cdb *CacheDB) updateMetadata(instanceHash InstanceHash, create bool, updat
 	backoff := 100 * time.Microsecond
 	for attempt := 0; ; attempt++ {
 		found = false
+		deltas := objectCountDeltas{}
 		err := cdb.db.Update(func(txn *badger.Txn) error {
 			existing, err := getMetadataInTxn(txn, instanceHash)
 			if err != nil {
@@ -881,9 +936,20 @@ func (cdb *CacheDB) updateMetadata(instanceHash InstanceHash, create bool, updat
 			}
 			found = true
 
+			// The update may set StorageID or NamespaceID, which moves the
+			// record between buckets; it may mutate existing in place, so
+			// keep what the record was before calling it.
+			var before *CacheMetadata
+			if existing != nil && cdb.objectCounts {
+				snapshot := *existing
+				before = &snapshot
+			}
 			merged, err := update(existing)
 			if err != nil {
 				return err
+			}
+			if cdb.objectCounts {
+				deltas.move(before, merged)
 			}
 
 			data, err := msgpack.Marshal(merged)
@@ -893,6 +959,7 @@ func (cdb *CacheDB) updateMetadata(instanceHash InstanceHash, create bool, updat
 			return txn.Set(MetaKey(instanceHash), data)
 		})
 		if err == nil {
+			cdb.applyObjectCountDeltas(deltas)
 			return found, nil
 		}
 		if errors.Is(err, badger.ErrConflict) && attempt < maxRetries-1 {
@@ -1054,9 +1121,25 @@ func (cdb *CacheDB) DeleteMetadata(instanceHash InstanceHash) error {
 	if err := cdb.checkWritable(); err != nil {
 		return err
 	}
-	return cdb.db.Update(func(txn *badger.Txn) error {
+	if !cdb.objectCounts {
+		return cdb.db.Update(func(txn *badger.Txn) error {
+			return txn.Delete(MetaKey(instanceHash))
+		})
+	}
+	var prev *CacheMetadata
+	if err := cdb.db.Update(func(txn *badger.Txn) error {
+		var err error
+		if prev, err = readMetadataInTxn(txn, instanceHash); err != nil {
+			return err
+		}
 		return txn.Delete(MetaKey(instanceHash))
-	})
+	}); err != nil {
+		return err
+	}
+	deltas := objectCountDeltas{}
+	deltas.move(prev, nil)
+	cdb.applyObjectCountDeltas(deltas)
+	return nil
 }
 
 // --- ETag Operations ---
@@ -1923,6 +2006,220 @@ func (cdb *CacheDB) GetDirUsage(storageID StorageID) (map[NamespaceID]int64, err
 	return result, nil
 }
 
+// --- Object Count Operations ---
+//
+// Each (storage, bucket) pair has a count of the object records (m: keys) whose
+// StorageID and NamespaceID name it; the object-cap trim and the lot usage sync
+// read it.  It is kept like the byte counters: every write that creates,
+// removes or moves a record adds its delta through a MergeOperator after the
+// transaction commits, and the periodic metadata scan corrects any drift.
+//
+// The delta cannot be written in the record's own transaction.  A
+// read-modify-write of the counter there would make every ingest and every
+// deletion in a bucket conflict with every other, and BadgerDB offers no
+// blind, mergeable write inside a user transaction (MergeOperator.Add runs its
+// own).  So a crash between the commit and the Add can leave a count off until
+// the next scan, which is why the trim checks a count against the LRU index
+// before acting on it.
+
+// objectCountDeltas accumulates the object-count changes made by one
+// transaction, to be applied once it has committed.
+type objectCountDeltas map[StorageUsageKey]int64
+
+// move records an object record going from before to after; either may be nil
+// (created or removed).  A record that keeps its bucket changes nothing.
+func (d objectCountDeltas) move(before, after *CacheMetadata) {
+	if before != nil && after != nil &&
+		before.StorageID == after.StorageID && before.NamespaceID == after.NamespaceID {
+		return
+	}
+	if before != nil {
+		d[StorageUsageKey{StorageID: before.StorageID, NamespaceID: before.NamespaceID}]--
+	}
+	if after != nil {
+		d[StorageUsageKey{StorageID: after.StorageID, NamespaceID: after.NamespaceID}]++
+	}
+}
+
+// applyObjectCountDeltas adds the accumulated deltas to the stored counts.  A
+// failure is logged rather than returned: the records are already committed,
+// and the metadata scan corrects the count.
+func (cdb *CacheDB) applyObjectCountDeltas(d objectCountDeltas) {
+	if !cdb.objectCounts {
+		return
+	}
+	for key, delta := range d {
+		if delta == 0 {
+			continue
+		}
+		if err := cdb.getObjectCountMergeOp(key.StorageID, key.NamespaceID).Add(encodeUsage(delta)); err != nil {
+			log.Warnf("Failed to adjust the object count for storage %d namespace %d: %v", key.StorageID, key.NamespaceID, err)
+		}
+	}
+}
+
+// getObjectCountMergeOp returns the MergeOperator for the given object-count
+// key, creating one lazily if it does not yet exist.
+func (cdb *CacheDB) getObjectCountMergeOp(storageID StorageID, namespaceID NamespaceID) *badger.MergeOperator {
+	key := StorageUsageKey{StorageID: storageID, NamespaceID: namespaceID}
+
+	cdb.usageMu.RLock()
+	op, ok := cdb.countMergeOps[key]
+	cdb.usageMu.RUnlock()
+	if ok {
+		return op
+	}
+
+	cdb.usageMu.Lock()
+	defer cdb.usageMu.Unlock()
+	if op, ok = cdb.countMergeOps[key]; ok {
+		return op
+	}
+	if cdb.countMergeOps == nil {
+		cdb.countMergeOps = make(map[StorageUsageKey]*badger.MergeOperator)
+	}
+	op = cdb.db.GetMergeOperator(ObjectCountKey(storageID, namespaceID), usageMergeFunc, usageCompactionInterval)
+	cdb.countMergeOps[key] = op
+	return op
+}
+
+// stopObjectCountMergeOps stops the merge operators of the keys that match and
+// forgets them, so that the next write starts from what is stored.
+func (cdb *CacheDB) stopObjectCountMergeOps(match func(StorageUsageKey) bool) {
+	cdb.usageMu.Lock()
+	defer cdb.usageMu.Unlock()
+	for key, op := range cdb.countMergeOps {
+		if match(key) {
+			op.Stop()
+			delete(cdb.countMergeOps, key)
+		}
+	}
+}
+
+// KeepsObjectCounts reports whether the store was opened WithObjectCounts.
+func (cdb *CacheDB) KeepsObjectCounts() bool {
+	return cdb.objectCounts
+}
+
+// ObjectCountsSettled reports whether the stored object counts can be trusted:
+// the store keeps them and a complete metadata scan of this process has
+// written them all.  Before that, a count may be missing (the store ran
+// without counts, or under a binary that never kept them) or stale, so a
+// reader must count the LRU index instead and must not publish the counts.
+func (cdb *CacheDB) ObjectCountsSettled() bool {
+	return cdb.objectCounts && cdb.objectCountsSettled.Load()
+}
+
+// SetObjectCount stores the object count for a (storage, bucket) pair,
+// replacing whatever deltas were pending, as SetUsage does for bytes.  The
+// metadata scan uses it to correct drift.
+func (cdb *CacheDB) SetObjectCount(storageID StorageID, namespaceID NamespaceID, count int64) error {
+	if err := cdb.checkWritable(); err != nil {
+		return err
+	}
+	key := StorageUsageKey{StorageID: storageID, NamespaceID: namespaceID}
+	cdb.stopObjectCountMergeOps(func(k StorageUsageKey) bool { return k == key })
+	if count < 0 {
+		count = 0
+	}
+	return cdb.db.Update(func(txn *badger.Txn) error {
+		return txn.SetEntry(badger.NewEntry(ObjectCountKey(storageID, namespaceID), encodeUsage(count)).WithDiscard())
+	})
+}
+
+// GetObjectCount returns the stored object count for a (storage, bucket) pair
+// (0 if absent).
+func (cdb *CacheDB) GetObjectCount(storageID StorageID, namespaceID NamespaceID) (int64, error) {
+	counts, err := cdb.getObjectCountsByPrefix(ObjectCountKey(storageID, namespaceID))
+	if err != nil {
+		return 0, err
+	}
+	return counts[StorageUsageKey{StorageID: storageID, NamespaceID: namespaceID}], nil
+}
+
+// GetAllObjectCounts returns the object count for every (storage, bucket) pair.
+func (cdb *CacheDB) GetAllObjectCounts() (map[StorageUsageKey]int64, error) {
+	return cdb.getObjectCountsByPrefix([]byte(PrefixObjectCount))
+}
+
+// getObjectCountsByPrefix is getUsageByPrefix for object counts: active
+// MergeOperators first, then a scan for the keys without one.
+func (cdb *CacheDB) getObjectCountsByPrefix(prefix []byte) (map[StorageUsageKey]int64, error) {
+	result := make(map[StorageUsageKey]int64)
+	active := make(map[string]bool)
+
+	cdb.usageMu.RLock()
+	for key, op := range cdb.countMergeOps {
+		dbKey := ObjectCountKey(key.StorageID, key.NamespaceID)
+		if !bytes.HasPrefix(dbKey, prefix) {
+			continue
+		}
+		active[string(dbKey)] = true
+		val, err := op.Get()
+		if err != nil {
+			if errors.Is(err, badger.ErrKeyNotFound) {
+				continue
+			}
+			cdb.usageMu.RUnlock()
+			return nil, errors.Wrap(err, "failed to get object count from merge operator")
+		}
+		result[key] = decodeUsage(val)
+	}
+	cdb.usageMu.RUnlock()
+
+	err := cdb.db.View(func(txn *badger.Txn) error {
+		it := txn.NewIterator(badger.DefaultIteratorOptions)
+		defer it.Close()
+		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+			item := it.Item()
+			if active[string(item.Key())] {
+				continue
+			}
+			sid, nid, perr := parseObjectCountKey(item.Key())
+			if perr != nil {
+				continue
+			}
+			if verr := item.Value(func(val []byte) error {
+				result[StorageUsageKey{StorageID: sid, NamespaceID: nid}] = decodeUsage(val)
+				return nil
+			}); verr != nil {
+				return verr
+			}
+		}
+		return nil
+	})
+	return result, err
+}
+
+// CountLRUEntries counts the objects of a (storage, bucket) pair in the LRU
+// index, which is what eviction can remove from it.  It reads keys only, but
+// it is O(objects in the bucket): the object-cap trim uses it to confirm a
+// count before evicting on it, not to find which lots are over their cap.
+func (cdb *CacheDB) CountLRUEntries(storageID StorageID, namespaceID NamespaceID) (int64, error) {
+	prefix := []byte(fmt.Sprintf("%s%d:%d:", PrefixLRU, storageID, namespaceID))
+	var n int64
+	err := cdb.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+			n++
+		}
+		return nil
+	})
+	return n, err
+}
+
+// parseObjectCountKey extracts the storage and namespace ids from an
+// object-count key (oc:<sid>:<nid>).
+func parseObjectCountKey(key []byte) (StorageID, NamespaceID, error) {
+	var sid StorageID
+	var nid NamespaceID
+	_, err := fmt.Sscanf(string(key), PrefixObjectCount+"%d:%d", &sid, &nid)
+	return sid, nid, err
+}
+
 // getUsageByPrefix returns usage for all keys matching the given prefix.
 // Active MergeOperators are consulted first; dormant keys (no operator)
 // are read via a normal prefix scan.
@@ -2274,10 +2571,14 @@ func (cdb *CacheDB) redirectHeldInTxn(txn *badger.Txn, instanceHash InstanceHash
 // metadata still carries the original chunk layout so the caller can delete
 // every local chunk file and refund each contributing directory's usage.
 //
+// newNamespaceID is the accounting bucket the object belongs to on the target
+// (with lot tracking, the tiered lot owning its path); zero keeps the object's
+// bucket.  The object's LRU entry and object count follow it there.
+//
 // The caller is responsible for moving the object *data* and for adjusting
 // usage counters after the transaction commits (AddUsage cannot run inside
 // a transaction).  Returns the pre-relocation metadata.
-func (cdb *CacheDB) RelocateObject(instanceHash InstanceHash, newStorageID StorageID, remote *TierObjectInfo) (*CacheMetadata, error) {
+func (cdb *CacheDB) RelocateObject(instanceHash InstanceHash, newStorageID StorageID, newNamespaceID NamespaceID, remote *TierObjectInfo) (*CacheMetadata, error) {
 	if err := cdb.checkWritable(); err != nil {
 		return nil, err
 	}
@@ -2299,6 +2600,9 @@ func (cdb *CacheDB) RelocateObject(instanceHash InstanceHash, newStorageID Stora
 		if prev.StorageID == newStorageID {
 			return errors.New("object already resides on the target storage")
 		}
+		if newNamespaceID == 0 {
+			newNamespaceID = prev.NamespaceID
+		}
 
 		// Move the LRU index entry, preserving the access timestamp.  The
 		// LRU is keyed by the object's base StorageID (chunk 0's directory
@@ -2308,7 +2612,7 @@ func (cdb *CacheDB) RelocateObject(instanceHash InstanceHash, newStorageID Stora
 			if err := txn.Delete(oldKey); err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
 				return errors.Wrap(err, "failed to delete old LRU key")
 			}
-			newKey := LRUKey(newStorageID, prev.NamespaceID, prev.LastAccessTime, instanceHash)
+			newKey := LRUKey(newStorageID, newNamespaceID, prev.LastAccessTime, instanceHash)
 			if err := txn.Set(newKey, nil); err != nil {
 				return errors.Wrap(err, "failed to set new LRU key")
 			}
@@ -2316,6 +2620,11 @@ func (cdb *CacheDB) RelocateObject(instanceHash InstanceHash, newStorageID Stora
 
 		updated := prev
 		updated.StorageID = newStorageID
+		updated.NamespaceID = newNamespaceID
+		if prev.LotID != 0 {
+			// With lot tracking the bucket is the lot.
+			updated.LotID = LotID(newNamespaceID)
+		}
 		// Recorded atomically with the move, so metadata that names the
 		// target always says which copy of the object it means.
 		updated.Remote = remote
@@ -2332,6 +2641,9 @@ func (cdb *CacheDB) RelocateObject(instanceHash InstanceHash, newStorageID Stora
 	if err != nil {
 		return nil, err
 	}
+	deltas := objectCountDeltas{}
+	deltas.move(&prev, &CacheMetadata{StorageID: newStorageID, NamespaceID: newNamespaceID})
+	cdb.applyObjectCountDeltas(deltas)
 	return &prev, nil
 }
 
@@ -2359,14 +2671,19 @@ func (cdb *CacheDB) updateWithRetry(retries int, fn func(txn *badger.Txn) error)
 //   - StorageID becomes localID, with dataKey (a fresh, wrapped DEK) as the
 //     key for the local blocks;
 //   - the copy on the cold target is recorded in ColdCopy, and Remote cleared;
-//   - the LRU entry moves to localID, keeping its timestamp; and
+//     the copy stays charged to the bucket the object had there, which is
+//     recorded with it;
+//   - the object moves to bucket localNS (zero keeps its bucket), which with
+//     lot tracking is the local lot owning its path, where the object
+//     counts from now on;
+//   - the LRU entry moves to localID and localNS, keeping its timestamp; and
 //   - an empty block bitmap is stored.  The object stays Completed -- its
 //     content and freshness are unchanged -- so without an explicit bitmap
 //     GetBlockState would report every block present.
 //
-// The caller has already created the local file and charged localID for it.
-// The local blocks are filled from the cold copy as they are read.
-func (cdb *CacheDB) PromoteObject(instanceHash InstanceHash, coldID, localID StorageID, dataKey []byte) (*CacheMetadata, error) {
+// The caller has already created the local file and charged localID for it,
+// to localNS.  The local blocks are filled from the cold copy as they are read.
+func (cdb *CacheDB) PromoteObject(instanceHash InstanceHash, coldID, localID StorageID, localNS NamespaceID, dataKey []byte) (*CacheMetadata, error) {
 	if err := cdb.checkWritable(); err != nil {
 		return nil, err
 	}
@@ -2374,7 +2691,7 @@ func (cdb *CacheDB) PromoteObject(instanceHash InstanceHash, coldID, localID Sto
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to serialize empty block bitmap")
 	}
-	var updated CacheMetadata
+	var before, updated CacheMetadata
 	err = cdb.updateWithRetry(tierPromoteRetries, func(txn *badger.Txn) error {
 		meta, err := readMetadataInTxn(txn, instanceHash)
 		if err != nil {
@@ -2389,11 +2706,15 @@ func (cdb *CacheDB) PromoteObject(instanceHash InstanceHash, coldID, localID Sto
 		if meta.Completed.IsZero() || meta.ContentLength <= 0 {
 			return errors.New("only a completed, non-empty object can be promoted")
 		}
+		ns := localNS
+		if ns == 0 {
+			ns = meta.NamespaceID
+		}
 		if !meta.LastAccessTime.IsZero() {
 			if err := txn.Delete(LRUKey(coldID, meta.NamespaceID, meta.LastAccessTime, instanceHash)); err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
 				return errors.Wrap(err, "failed to delete old LRU key")
 			}
-			if err := txn.Set(LRUKey(localID, meta.NamespaceID, meta.LastAccessTime, instanceHash), nil); err != nil {
+			if err := txn.Set(LRUKey(localID, ns, meta.LastAccessTime, instanceHash), nil); err != nil {
 				return errors.Wrap(err, "failed to set new LRU key")
 			}
 		}
@@ -2401,11 +2722,18 @@ func (cdb *CacheDB) PromoteObject(instanceHash InstanceHash, coldID, localID Sto
 		if meta.Remote != nil {
 			remote = *meta.Remote
 		}
+		before = *meta
 		updated = *meta
 		updated.StorageID = localID
+		updated.NamespaceID = ns
+		if meta.LotID != 0 {
+			// With lot tracking the bucket is the lot.
+			updated.LotID = LotID(ns)
+		}
 		updated.DataKey = dataKey
 		updated.Remote = nil
-		updated.ColdCopy = &ColdCopy{StorageID: coldID, Remote: remote}
+		// The target stays charged for the copy where the upload charged it.
+		updated.ColdCopy = &ColdCopy{StorageID: coldID, Remote: remote, NamespaceID: meta.NamespaceID}
 		updated.ChunkSizeCode = ChunkingDisabled
 		updated.ChunkLocations = nil
 		data, err := msgpack.Marshal(&updated)
@@ -2420,6 +2748,9 @@ func (cdb *CacheDB) PromoteObject(instanceHash InstanceHash, coldID, localID Sto
 	if err != nil {
 		return nil, err
 	}
+	deltas := objectCountDeltas{}
+	deltas.move(&before, &updated)
+	cdb.applyObjectCountDeltas(deltas)
 	return &updated, nil
 }
 
@@ -2782,13 +3113,16 @@ func (cdb *CacheDB) DeleteObject(instanceHash InstanceHash) error {
 		return err
 	}
 	if meta != nil {
+		deltas := objectCountDeltas{}
+		deltas.move(meta, nil)
+		cdb.applyObjectCountDeltas(deltas)
 		// Deduct the on-disk size (content + per-block MAC overhead)
 		// to match what was charged in InitDiskStorage / AllocateChunk.
 		// Inline objects have no MAC overhead.
-		for sid, bytes := range meta.PerDirectoryBytes() {
-			if err := cdb.AddUsage(sid, meta.NamespaceID, -bytes); err != nil {
+		for key, bytes := range meta.UsageByBucket() {
+			if err := cdb.AddUsage(key.StorageID, key.NamespaceID, -bytes); err != nil {
 				log.Warnf("Failed to decrease usage for storage %d namespace %d: %v",
-					sid, meta.NamespaceID, err)
+					key.StorageID, key.NamespaceID, err)
 			}
 		}
 	}
@@ -2900,44 +3234,51 @@ type EvictResult struct {
 
 // demoteToColdCopyInTxn points a promoted object back at the cold copy it
 // kept, the inverse of PromoteObject.  The object becomes resident on the cold
-// target again exactly as it was before it was promoted; its local bytes are
-// left for the caller to release, and the returned metadata is the local
-// layout they had.
-func demoteToColdCopyInTxn(txn *badger.Txn, instanceHash InstanceHash, meta *CacheMetadata) error {
+// target again exactly as it was before it was promoted, in the bucket the
+// copy is charged to there (see ColdCopy.NamespaceID); the object's LRU entry
+// and record move to it.  Its local bytes are left for the caller to release:
+// meta is the local layout they had.  Returns the demoted record.
+func demoteToColdCopyInTxn(txn *badger.Txn, instanceHash InstanceHash, meta *CacheMetadata) (*CacheMetadata, error) {
 	cold := meta.ColdCopy
 	if cold == nil {
-		return errors.New("object has no cold copy to demote to")
+		return nil, errors.New("object has no cold copy to demote to")
 	}
+	bucket := meta.coldCopyBucket()
 	if !meta.LastAccessTime.IsZero() {
 		if err := txn.Delete(LRUKey(meta.StorageID, meta.NamespaceID, meta.LastAccessTime, instanceHash)); err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
-			return errors.Wrap(err, "failed to delete old LRU key")
+			return nil, errors.Wrap(err, "failed to delete old LRU key")
 		}
-		if err := txn.Set(LRUKey(cold.StorageID, meta.NamespaceID, meta.LastAccessTime, instanceHash), nil); err != nil {
-			return errors.Wrap(err, "failed to set new LRU key")
+		if err := txn.Set(LRUKey(cold.StorageID, bucket, meta.LastAccessTime, instanceHash), nil); err != nil {
+			return nil, errors.Wrap(err, "failed to set new LRU key")
 		}
 	}
 	updated := *meta
 	remote := cold.Remote
 	updated.StorageID = cold.StorageID
+	updated.NamespaceID = bucket
+	if meta.LotID != 0 {
+		// With lot tracking the bucket is the lot.
+		updated.LotID = LotID(bucket)
+	}
 	updated.Remote = &remote
 	updated.ColdCopy = nil
 	updated.ChunkSizeCode = ChunkingDisabled
 	updated.ChunkLocations = nil
 	data, err := msgpack.Marshal(&updated)
 	if err != nil {
-		return errors.Wrap(err, "failed to marshal demoted metadata")
+		return nil, errors.Wrap(err, "failed to marshal demoted metadata")
 	}
 	if err := txn.Set(MetaKey(instanceHash), data); err != nil {
-		return err
+		return nil, err
 	}
 	// The local block bitmap described the local copy, which is going; a
 	// partly promoted object has one, and a completed one has none.
 	if err := txn.Delete(StateKey(instanceHash)); err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
-		return err
+		return nil, err
 	}
 	// Nothing is promoting it any more.
 	_ = txn.Delete(TierPromoteKey(instanceHash))
-	return nil
+	return &updated, nil
 }
 
 // evictionSkipBudget bounds how many protected objects the LRU walk (phases 2
@@ -2984,6 +3325,7 @@ func (cdb *CacheDB) EvictByLRU(storageID StorageID, namespaceID NamespaceID, max
 	// counts purge-first skips, which are reported but never end a pass.
 	var lruSkipped, pfSkipped int
 	usageDeltas := make(map[StorageUsageKey]int64)
+	countDeltas := objectCountDeltas{}
 
 	skipBudget := evictionSkipBudget
 	if cdb.skipBudget > 0 {
@@ -3042,7 +3384,7 @@ func (cdb *CacheDB) EvictByLRU(storageID StorageID, namespaceID NamespaceID, max
 					}
 				}
 				if known != nil {
-					demoted, err := cdb.tryDemoteInTxn(txn, storageID, hash, known, opts, &res, usageDeltas)
+					demoted, err := cdb.tryDemoteInTxn(txn, storageID, hash, known, opts, &res, usageDeltas, countDeltas)
 					if err != nil {
 						log.Warnf("Failed to demote object %s during eviction: %v", hash, err)
 						return nil
@@ -3073,6 +3415,7 @@ func (cdb *CacheDB) EvictByLRU(storageID StorageID, namespaceID NamespaceID, max
 			if meta == nil {
 				return nil
 			}
+			countDeltas.move(meta, nil)
 			res.Evicted = append(res.Evicted, evictedObject{
 				instanceHash:   hash,
 				storageID:      meta.StorageID,
@@ -3085,9 +3428,9 @@ func (cdb *CacheDB) EvictByLRU(storageID StorageID, namespaceID NamespaceID, max
 				coldCopy:       meta.ColdCopy,
 			})
 			// Refund every copy the object was charged for: each directory
-			// holding a chunk, and a retained cold copy's target.
-			for sid, bytes := range meta.PerDirectoryBytes() {
-				key := StorageUsageKey{StorageID: sid, NamespaceID: meta.NamespaceID}
+			// holding a chunk, and a retained cold copy's target, each in
+			// the bucket it was charged to.
+			for key, bytes := range meta.UsageByBucket() {
 				usageDeltas[key] -= bytes
 			}
 			if meta.StorageID == StorageIDInline {
@@ -3252,6 +3595,9 @@ func (cdb *CacheDB) EvictByLRU(storageID StorageID, namespaceID NamespaceID, max
 			}
 		}
 	}
+	if err == nil {
+		cdb.applyObjectCountDeltas(countDeltas)
+	}
 
 	res.Skipped = lruSkipped + pfSkipped
 	return res, err
@@ -3265,7 +3611,7 @@ func (cdb *CacheDB) EvictByLRU(storageID StorageID, namespaceID NamespaceID, max
 // by an earlier pass is not demoted again and not deleted either; it reports
 // -1, which frees nothing.
 func (cdb *CacheDB) tryDemoteInTxn(txn *badger.Txn, storageID StorageID, hash InstanceHash, meta *CacheMetadata, opts *EvictOptions,
-	res *EvictResult, usageDeltas map[StorageUsageKey]int64) (int64, error) {
+	res *EvictResult, usageDeltas map[StorageUsageKey]int64, countDeltas objectCountDeltas) (int64, error) {
 	if meta.ColdCopy != nil {
 		if opts.ColdTarget == nil || !opts.ColdTarget(meta.ColdCopy.StorageID) {
 			return 0, nil // the copy's target is not a configured cold target; delete both
@@ -3275,9 +3621,13 @@ func (cdb *CacheDB) tryDemoteInTxn(txn *badger.Txn, storageID StorageID, hash In
 		if opts.Claim != nil {
 			opts.Claim(hash)
 		}
-		if err := demoteToColdCopyInTxn(txn, hash, meta); err != nil {
+		demoted, err := demoteToColdCopyInTxn(txn, hash, meta)
+		if err != nil {
 			return 0, err
 		}
+		// The object now counts where it lives again: on the cold target,
+		// in its copy's bucket.
+		countDeltas.move(meta, demoted)
 		res.Evicted = append(res.Evicted, evictedObject{
 			instanceHash:   hash,
 			storageID:      meta.StorageID,
@@ -3287,8 +3637,8 @@ func (cdb *CacheDB) tryDemoteInTxn(txn *badger.Txn, storageID StorageID, hash In
 			chunkLocations: meta.ChunkLocations,
 			demotedTo:      meta.ColdCopy.StorageID,
 		})
-		// Only the local copy is released; the cold target was charged for
-		// its copy all along.
+		// Only the local copy is released, from the object's local bucket;
+		// the cold target was charged for its copy all along.
 		var freed int64
 		for sid, bytes := range meta.ResidentBytes() {
 			usageDeltas[StorageUsageKey{StorageID: sid, NamespaceID: meta.NamespaceID}] -= bytes
@@ -3611,7 +3961,10 @@ func (cdb *CacheDB) PurgeStorageID(storageID StorageID) error {
 		totalDeleted += len(hashes)
 	}
 
-	// Clean up usage counters, any straggler LRU keys, and the disk mapping.
+	// Clean up usage counters, object counts, any straggler LRU keys, and the
+	// disk mapping.  The object counts' merge operators are stopped first so
+	// that none writes the deleted keys back.
+	cdb.stopObjectCountMergeOps(func(k StorageUsageKey) bool { return k.StorageID == storageID })
 	err := cdb.db.Update(func(txn *badger.Txn) error {
 		opts := badger.DefaultIteratorOptions
 		opts.PrefetchValues = false
@@ -3628,6 +3981,20 @@ func (cdb *CacheDB) PurgeStorageID(storageID StorageID) error {
 		for _, key := range usageKeys {
 			if err := txn.Delete(key); err != nil {
 				log.Warnf("Failed to delete usage key during purge: %v", err)
+			}
+		}
+
+		// Delete the object counts for this storageID.
+		countPrefix := []byte(fmt.Sprintf("%s%d:", PrefixObjectCount, storageID))
+		countIt := txn.NewIterator(opts)
+		defer countIt.Close()
+		var countKeys [][]byte
+		for countIt.Seek(countPrefix); countIt.ValidForPrefix(countPrefix); countIt.Next() {
+			countKeys = append(countKeys, countIt.Item().KeyCopy(nil))
+		}
+		for _, key := range countKeys {
+			if err := txn.Delete(key); err != nil {
+				log.Warnf("Failed to delete object-count key during purge: %v", err)
 			}
 		}
 

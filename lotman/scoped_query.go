@@ -1,5 +1,3 @@
-//go:build linux && !ppc64le
-
 /***************************************************************
 *
 * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
@@ -59,13 +57,15 @@ import (
 	"time"
 
 	"github.com/pkg/errors"
+
+	"github.com/pelicanplatform/pelican/lotman/core"
 )
 
 // getActiveLotsForRenewal returns the union of every lot relevant to the
 // renewal planner across the half-open planning window [nowMs, horizonEndMs).
 // See file header for the multi-step strategy. Replaces listAllLotsFull()
 // for runRenewalTick.
-func getActiveLotsForRenewal(adPaths []string, nowMs, horizonEndMs int64) ([]Lot, error) {
+func getActiveLotsForRenewal(adPaths []string, nowMs, horizonEndMs int64, tier core.Tier) ([]Lot, error) {
 	seen := map[string]struct{}{}
 	out := make([]Lot, 0, 16)
 	addLot := func(l Lot) {
@@ -83,6 +83,12 @@ func getActiveLotsForRenewal(adPaths []string, nowMs, horizonEndMs int64) ([]Lot
 			return nil, errors.Wrapf(err, "failed to enumerate lots for namespace %s", p)
 		}
 		for _, l := range lots {
+			// Each tier is planned on its own; a lot of the other tier on the
+			// same path is neither renewed with this one nor counted against
+			// this tier's root.
+			if lotTier(l) != tier {
+				continue
+			}
 			addLot(l)
 		}
 	}
@@ -116,11 +122,12 @@ func getActiveLotsForRenewal(adPaths []string, nowMs, horizonEndMs int64) ([]Lot
 		}
 	}
 
-	// Step 3: ensure the synthetic "root" lot is in the result so
+	// Step 3: ensure the tier's synthetic root lot is in the result so
 	// rootDedicatedGB() can find it. It is non-expiring and non-path-
 	// owning, so steps 1-2 will not surface it on their own.
-	if _, ok := seen["root"]; !ok {
-		root, err := GetLot("root", false)
+	rootName := core.RootLotFor(tier)
+	if _, ok := seen[rootName]; !ok {
+		root, err := GetLot(rootName, false)
 		if err == nil && root != nil {
 			addLot(*root)
 		}
@@ -151,7 +158,7 @@ func getGcCandidates(nowMs int64, retention time.Duration) ([]string, error) {
 	}
 	out := make([]string, 0, len(names))
 	for _, n := range names {
-		if n == "root" || n == "default" {
+		if isSentinelLot(n) {
 			continue
 		}
 		out = append(out, n)

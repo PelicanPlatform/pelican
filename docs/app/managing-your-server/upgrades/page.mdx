@@ -90,6 +90,27 @@ mv -f pelicanbackup.sqlite /var/lib/pelican/pelican.sqlite
 
 ## Version-Specific Notes
 
+### Version 26.2
+
+**Caches with `Cache.EnableLotman` set**
+
+- **Lots are not carried over:**
+  Lots created before the upgrade are not available afterwards.
+  Lots that Pelican creates for the namespaces the Director advertises come back on their own.
+  Recreate any others from `Lotman.PolicyDefinitions`, with `pelican-server lot create`, or through the lots API.
+
+- **XRootD (V1) caches installed from RPMs need the `pelican-lotman` package:**
+  Download the `pelican-lotman` RPM for your architecture from the [release page](https://github.com/PelicanPlatform/pelican/releases) and install it with `dnf install`; it replaces the `lotman` package.
+  It is built for EL9 on x86_64 and aarch64 only.
+  Upgrade it to the package from the same release every time you upgrade `pelican-server`.
+  Until it is installed, the cache refuses to start and its log names the library it found.
+  The cache also refuses to start with a `pelican-lotman` package from a different feature release (for example, 26.1 with a 26.2 `pelican-server`), and its log names both versions.
+  The two packages cannot be installed from different feature releases, so upgrade both in one `dnf` command.
+  If your repositories offer a newer `pelican-server` but not the matching `pelican-lotman`, `dnf upgrade` fails with an error until you download that `pelican-lotman` (or run it with `--exclude=pelican-server`).
+  To downgrade, replace it with the `lotman` package again (for example, `dnf swap pelican-lotman lotman`) along with the older `pelican-server`.
+
+Pelican's container images and persistent (V2) caches need no action.
+
 ### Version 26.0
 
 <Callout type="warning">

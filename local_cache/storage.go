@@ -2477,7 +2477,7 @@ func (sm *StorageManager) dropColdCopyOnce(instanceHash InstanceHash, sid Storag
 	// The record changed under the object's cached view of it.
 	sm.diskCrypto.Delete(instanceHash)
 	size := CalculateFileSize(meta.ContentLength)
-	if err := sm.db.AddUsage(sid, meta.NamespaceID, -size); err != nil {
+	if err := sm.db.AddUsage(sid, meta.coldCopyBucket(), -size); err != nil {
 		log.Warnf("Failed to refund the cold copy of %s on storage %d: %v", instanceHash, sid, err)
 	}
 	if sm.usageReleased != nil {

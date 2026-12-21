@@ -1,5 +1,3 @@
-//go:build linux && !ppc64le
-
 /***************************************************************
 *
 * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
@@ -48,7 +46,6 @@ import (
 	"net/url"
 	"strings"
 	"time"
-	"unsafe"
 
 	"github.com/gin-gonic/gin"
 	"github.com/lestrrat-go/jwx/v2/jwt"
@@ -56,6 +53,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/lotman/core"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/token"
 	"github.com/pelicanplatform/pelican/token_scopes"
@@ -108,9 +106,10 @@ func verifyTokenSignedByAnyIssuer(strToken string, candidateIssuers []string) (b
 }
 
 // resolveParentsForPath returns the lot names that should serve as parents
-// for a new lot covering the given filesystem path, using lotman's
-// path-derived lookup. Two synthetic rootly lots exist alongside any
-// operator-defined hierarchy:
+// for a new lot of the given tier covering the given filesystem path, using
+// lotman's path-derived lookup among that tier's lots. Two synthetic rootly
+// lots exist alongside any operator-defined hierarchy in each tier (for the
+// tiered tier, "tiered-root" and "tiered-default"):
 //
 //   - "root":    every operator-defined lot ultimately roots here.
 //   - "default": catches paths not aligned with any explicit lot. It is
@@ -123,17 +122,16 @@ func verifyTokenSignedByAnyIssuer(strToken string, candidateIssuers []string) (b
 // budgets. The returned slice always has at least one entry. (Note:
 // capacity endpoints query "default" directly when appropriate, rather
 // than going through this resolver — see getAvailableCapacity.)
-func resolveParentsForPath(path string) ([]string, error) {
-	errMsg := make([]byte, 2048)
-	lots := unsafe.Pointer(nil)
-	ret := LotmanGetLotsFromDir(path, false, time.Now().UnixMilli(), &lots, &errMsg)
-	if ret != 0 {
-		trimBuf(&errMsg)
-		return nil, errors.Errorf("error resolving parent lots for path %s: %s", path, string(errMsg))
+//
+// path is the operator-facing (bare) path; it is qualified here, because the
+// lots it is resolved against are stored qualified.
+func resolveParentsForPath(path string, tier core.Tier) ([]string, error) {
+	goLots, err := getLotsFromDirInTier(qualifyLotPath(path), tier, false, time.Now().UnixMilli())
+	if err != nil {
+		return nil, errors.Wrapf(err, "error resolving parent lots for path %s", path)
 	}
-	goLots := cArrToGoArr(&lots)
-	if len(goLots) == 0 || goLots[0] == "default" {
-		return []string{"root"}, nil
+	if len(goLots) == 0 || goLots[0] == core.DefaultLotFor(tier) {
+		return []string{core.RootLotFor(tier)}, nil
 	}
 	return goLots, nil
 }
@@ -189,31 +187,63 @@ func resolveOwnerForPath(path string) (string, error) {
 }
 
 // authorizedCallersForPath returns the set of issuer URLs whose tokens may
-// authorize an operation against any lot that covers `path`. This is the
-// union of the path-derived parent lots' authorized callers, deduplicated.
+// authorize an operation against any lot that covers `path`: the owners of the
+// lots the path resolves to, and of their ancestors (see creatorsOfChildren).
 func authorizedCallersForPath(path string) ([]string, error) {
-	parents, err := resolveParentsForPath(path)
+	parents, err := resolveParentsForPath(path, core.TierLocal)
+	if err != nil {
+		return nil, err
+	}
+	out, err := creatorsOfChildren(parents)
+	if err != nil {
+		return nil, errors.Wrapf(err, "error fetching authorized callers for path %s", path)
+	}
+	if len(out) == 0 {
+		return nil, errors.Errorf("no authorized callers found for path %s", path)
+	}
+	return out, nil
+}
+
+// creatorsOfChildren returns the issuers that may create a lot below parents:
+// each parent's own owner and the owners of its ancestors, which is the rule
+// the lot engine applies when the lot is created. (Modifying or deleting an
+// existing lot needs more -- an owner of one of *its* parents, see
+// GetAuthorizedCallers -- because a lot's own owner owns the data in it, not
+// the lot.) A namespace's issuer therefore creates lots in its namespace, and
+// below the tier's root, where every Pelican-made lot hangs, the federation's
+// issuer does.
+func creatorsOfChildren(parents []string) ([]string, error) {
+	m, err := requireManager()
 	if err != nil {
 		return nil, err
 	}
 	seen := make(map[string]struct{})
-	out := make([]string, 0, len(parents))
-	for _, parent := range parents {
-		callers, err := GetAuthorizedCallers(parent)
-		if err != nil {
-			log.Debugf("authorizedCallersForPath: GetAuthorizedCallers(%s) failed: %v", parent, err)
-			continue
+	var out []string
+	add := func(issuer string) {
+		if _, ok := seen[issuer]; ok || issuer == "" {
+			return
 		}
-		for _, c := range *callers {
-			if _, ok := seen[c]; ok {
-				continue
-			}
-			seen[c] = struct{}{}
-			out = append(out, c)
-		}
+		seen[issuer] = struct{}{}
+		out = append(out, issuer)
 	}
-	if len(out) == 0 {
-		return nil, errors.Errorf("no authorized callers found for path %s", path)
+	for _, parent := range parents {
+		if parent == core.RootLotName || parent == core.TieredRootLotName {
+			// The root is owned by the federation's issuer; ask for the
+			// current one, so a renamed federation is not locked out until
+			// the root's record catches up.
+			issuer, err := getFederationIssuer()
+			if err != nil {
+				return nil, err
+			}
+			add(issuer)
+		}
+		owners, err := m.GetOwners(parent, true)
+		if err != nil {
+			return nil, errors.Wrapf(err, "error fetching the owners of parent lot %s", parent)
+		}
+		for _, o := range owners {
+			add(o)
+		}
 	}
 	return out, nil
 }
@@ -223,9 +253,9 @@ func authorizedCallersForPath(path string) ([]string, error) {
 // path-derived parent lookup and the namespace-issuer-URL lookup so that
 // CreateLot has a fully-formed record.
 //
-// Returns true iff the token is signed by an authorized caller of one of
-// the lot's parents (or, when the parent is "root", the federation issuer)
-// and contains the lot.create scope.
+// Returns true iff the token is signed by an owner of one of the lot's
+// parents or of their ancestors (see creatorsOfChildren) and contains the
+// lot.create scope.
 func VerifyNewLotToken(lot *Lot, strToken string) (bool, error) {
 	if lot == nil || len(lot.Paths) == 0 {
 		return false, errors.New("lot must include at least one path")
@@ -233,36 +263,19 @@ func VerifyNewLotToken(lot *Lot, strToken string) (bool, error) {
 	path := lot.Paths[0].Path
 	log.Debugf("Attempting to add lot for path: %s", path)
 
-	parents, err := resolveParentsForPath(path)
+	tier, err := core.ParseTier(lot.Tier)
+	if err != nil {
+		return false, err
+	}
+	parents, err := resolveParentsForPath(path, tier)
 	if err != nil {
 		return false, err
 	}
 	lot.Parents = parents
 
-	// Build the set of authorized callers. When the parent is the synthetic
-	// root, only the federation issuer signs; otherwise we union the
-	// authorized callers of each parent lot.
-	var authorizedCallers []string
-	if len(parents) == 1 && parents[0] == "root" {
-		issuerUrl, err := getFederationIssuer()
-		if err != nil {
-			return false, err
-		}
-		authorizedCallers = []string{issuerUrl}
-	} else {
-		seen := make(map[string]struct{})
-		for _, parent := range parents {
-			callers, err := GetAuthorizedCallers(parent)
-			if err != nil {
-				return false, errors.Wrapf(err, "error fetching authorized callers for parent lot %s", parent)
-			}
-			for _, c := range *callers {
-				if _, ok := seen[c]; !ok {
-					seen[c] = struct{}{}
-					authorizedCallers = append(authorizedCallers, c)
-				}
-			}
-		}
+	authorizedCallers, err := creatorsOfChildren(parents)
+	if err != nil {
+		return false, err
 	}
 
 	signed, tok, err := verifyTokenSignedByAnyIssuer(strToken, authorizedCallers)
@@ -299,6 +312,20 @@ func VerifyNewLotToken(lot *Lot, strToken string) (bool, error) {
 type authResult struct {
 	caller  string
 	isAdmin bool
+}
+
+// lotmanCaller returns the caller string to pass to lotman's mutating
+// operations. An admin is a trusted/system actor whose authority overrides lot
+// ownership: the core treats the empty ("system") caller as an ownership
+// bypass, so an admin request maps to it. Non-admin callers pass their verified
+// issuer, so the normal owner/ancestor check applies. (The admin's federation
+// issuer is still used as res.caller elsewhere, e.g. to derive a new lot's
+// owner; only the ownership *check* is overridden here.)
+func (r *authResult) lotmanCaller() string {
+	if r.isAdmin {
+		return ""
+	}
+	return r.caller
 }
 
 // tryAdminCookie returns true (and a non-nil authResult) iff the request
@@ -496,7 +523,15 @@ func requireAuthForCreate(ctx *gin.Context, lot *Lot) (*authResult, bool) {
 		// Admin path: derive Parents and Owner the same way VerifyNewLotToken
 		// would, so that the resulting lot's long-term ACL matches what a
 		// JWT-created lot would have at the same path.
-		parents, err := resolveParentsForPath(path)
+		tier, err := core.ParseTier(lot.Tier)
+		if err != nil {
+			ctx.AbortWithStatusJSON(http.StatusBadRequest, server_structs.SimpleApiResp{
+				Status: server_structs.RespFailed,
+				Msg:    err.Error(),
+			})
+			return nil, false
+		}
+		parents, err := resolveParentsForPath(path, tier)
 		if err != nil {
 			ctx.AbortWithStatusJSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,

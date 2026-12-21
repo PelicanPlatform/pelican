@@ -1,5 +1,3 @@
-//go:build linux && !ppc64le
-
 /***************************************************************
 *
 * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
@@ -35,9 +33,9 @@
 //	                            covered by any lot in the timeline.
 //
 // All time values are Unix milliseconds. The data plane is intentionally
-// pure so it can be unit-tested with synthetic Lot slices. The FFI-side
+// pure so it can be unit-tested with synthetic Lot slices. The lot-store
 // helpers that fetch the actual Lot population from the lotman DB live in
-// scoped_query.go (renewal/GC ticks) so timeline.go has zero FFI surface.
+// scoped_query.go (renewal/GC ticks) so timeline.go touches no lot store.
 
 package lotman
 
@@ -55,16 +53,35 @@ import (
 // or /foo/ interchangeably.
 func lotsForNamespace(nsPath string, all []Lot) []Lot {
 	target := normaliseLotPath(nsPath)
-	out := make([]Lot, 0, 4)
-	for _, l := range all {
-		if l.MPA == nil || l.MPA.CreationTime == nil {
-			continue
-		}
+	owns := func(l Lot) bool {
 		for _, p := range l.Paths {
 			if normaliseLotPath(p.Path) == target {
-				out = append(out, l)
+				return true
+			}
+		}
+		return false
+	}
+	ownsTarget := make(map[string]bool, len(all))
+	for _, l := range all {
+		ownsTarget[l.LotName] = owns(l)
+	}
+	out := make([]Lot, 0, 4)
+	for _, l := range all {
+		if l.MPA == nil || l.MPA.CreationTime == nil || !ownsTarget[l.LotName] {
+			continue
+		}
+		// A lot below one of the namespace's own lots, on the same path, is
+		// one someone created inside that lot, not one of the namespace's
+		// lots: it neither covers the namespace nor parents its sub-namespaces.
+		shadow := false
+		for _, parent := range l.Parents {
+			if parent != l.LotName && ownsTarget[parent] {
+				shadow = true
 				break
 			}
+		}
+		if !shadow {
+			out = append(out, l)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {

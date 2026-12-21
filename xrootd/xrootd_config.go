@@ -95,6 +95,33 @@ enable = true
 `
 )
 
+// minXrootdPurgeInterval and maxXrootdPurgeInterval bound the values XRootD
+// accepts for `pfc.diskusage ... purgeinterval`; it refuses to start on
+// anything outside them.
+const (
+	minXrootdPurgeInterval = 60 * time.Second
+	maxXrootdPurgeInterval = time.Hour
+)
+
+// xrootdPurgeInterval renders Cache.PurgeInterval as the seconds string the
+// pfc purgeinterval directive takes, clamped to the range XRootD accepts.
+// Clamp rather than fail: the cadence is a performance knob, and refusing to
+// boot the cache over it would turn a typo into an outage. Anything under a
+// second would otherwise also round to "0s".
+func xrootdPurgeInterval(interval time.Duration) string {
+	name := param.Cache_PurgeInterval.GetName()
+	if interval < minXrootdPurgeInterval {
+		log.Warningf("%s is %v, below the %v minimum XRootD accepts; using %v instead",
+			name, interval, minXrootdPurgeInterval, minXrootdPurgeInterval)
+		interval = minXrootdPurgeInterval
+	} else if interval > maxXrootdPurgeInterval {
+		log.Warningf("%s is %v, above the %v maximum XRootD accepts; using %v instead",
+			name, interval, maxXrootdPurgeInterval, maxXrootdPurgeInterval)
+		interval = maxXrootdPurgeInterval
+	}
+	return strconv.FormatInt(int64(interval.Seconds()), 10) + "s"
+}
+
 type (
 	OriginConfig struct {
 		Multiuser           bool
@@ -161,6 +188,7 @@ type (
 		FilesBaseSize              string
 		FilesNominalSize           string
 		FilesMaxSize               string
+		PurgeInterval              string
 		ExportLocation             string
 		RunLocation                string
 		DataLocations              []string
@@ -1223,6 +1251,8 @@ func ConfigXrootd(ctx context.Context, isOrigin bool) (string, error) {
 			return "", err
 		}
 		xrdConfig.Cache.PSSOrigin = pssOrigin
+
+		xrdConfig.Cache.PurgeInterval = xrootdPurgeInterval(param.Cache_PurgeInterval.GetDuration())
 
 		// The watermarks and the file-usage sizes may each be given as an integer
 		// percentage of total disk or as an absolute size; normalize the percentage

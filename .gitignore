@@ -1,4 +1,8 @@
 dist/
+# The libLotMan packages the release workflow downloads for GoReleaser to
+# attach. Not under dist/, which `goreleaser --clean` wipes, and ignored so
+# that GoReleaser does not refuse the tree as dirty.
+/dist-lotman/
 README.dev.md
 docs/parameters.json
 docs/error_codes.json
@@ -33,3 +37,19 @@ e2e_fed_tests.test
 # `go build ./cmd/sample_metadata_server`.
 /sample_metadata_server
 /cmd/sample_metadata_server/sample_metadata_server
+
+# `go build ./lotman/cshared` drops its output here, named after the package
+# directory. The shared library is built via `make lotman-shared` instead.
+/lotman/cshared/cshared
+
+# `make lotman-package` builds the RPM in place (rpmbuild --build-in-place),
+# so the library, cgo's header and %check's test program land at the top.
+/libLotMan.so
+/libLotMan.h
+/lotman-abi-check
+/lotman-abi-check.cc
+
+# On-disk queue segments and their lock file, left in the package directory by
+# a test that opens its queue with a relative path.
+/local_cache/*.dque
+/local_cache/lock.lock

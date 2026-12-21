@@ -1,5 +1,3 @@
-//go:build linux && !ppc64le
-
 /***************************************************************
 *
 * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
@@ -28,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pelicanplatform/pelican/lotman/core"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/test_utils"
@@ -134,6 +133,52 @@ func TestInitSurvivesRootContraction(t *testing.T) {
 	require.NoError(t, param.Lotman_MinFillerWidth.Set(0))
 
 	runRenewalTick(func() []server_structs.NamespaceAd { return ads }, time.Second)
+}
+
+// TestInvalidRootUpdateKeepsDescendants pins that only a contraction the
+// descendants do not fit is resolved by removing them. An update to root that
+// is invalid in itself fails whatever is under root, so it must fail without
+// deleting every lot in the cache first.
+func TestInvalidRootUpdateKeepsDescendants(t *testing.T) {
+	m, err := core.New(newAdapterTestDB(t), core.Options{StrictHierarchy: true, Logger: coreLogger{}})
+	require.NoError(t, err)
+	require.NoError(t, m.Migrate())
+	setManager(m)
+	t.Cleanup(func() { setManager(nil) })
+
+	const issuer = "https://fed.example"
+	require.NoError(t, m.AddLot(core.LotSpec{LotName: "root", Owner: issuer, Parents: []string{"root"},
+		Paths: []core.PathSpec{{Path: "/"}}, MPA: core.MPA{DedicatedBytes: 100e9, OpportunisticBytes: -1, MaxNumObjects: -1}}, ""))
+	require.NoError(t, m.AddLot(core.LotSpec{LotName: "ns", Owner: issuer, Parents: []string{"root"},
+		Paths: []core.PathSpec{{Path: "/ns", Recursive: true}}, MPA: core.MPA{DedicatedBytes: 50e9, MaxNumObjects: -1}}, ""))
+
+	rootWith := func(dedGB, oppGB float64) Lot {
+		return Lot{
+			LotName: "root", Owner: issuer, Parents: []string{"root"},
+			Paths: []LotPath{{Path: "/"}},
+			MPA: &MPA{
+				DedicatedGB: &dedGB, OpportunisticGB: &oppGB,
+				MaxNumObjects:  &Int64FromFloat{Value: -1},
+				CreationTime:   &Int64FromFloat{Value: 0},
+				ExpirationTime: &Int64FromFloat{Value: 0},
+				DeletionTime:   &Int64FromFloat{Value: 0},
+			},
+		}
+	}
+
+	// Unbounded dedicated with bounded opportunistic is invalid on its own.
+	_, err = ensureLotExistsOrUpdate("root", []Lot{rootWith(-1, 5)}, issuer, true)
+	require.Error(t, err)
+	exists, err := LotExists("ns")
+	require.NoError(t, err)
+	assert.True(t, exists, "an invalid root update must not remove root's descendants")
+
+	// A contraction below what ns reserves is resolved by removing ns.
+	_, err = ensureLotExistsOrUpdate("root", []Lot{rootWith(10, -1)}, issuer, true)
+	require.NoError(t, err)
+	exists, err = LotExists("ns")
+	require.NoError(t, err)
+	assert.False(t, exists, "a contraction the descendants do not fit removes them")
 }
 
 func filterSentinels(names []string) []string {

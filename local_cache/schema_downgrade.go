@@ -382,14 +382,24 @@ func (d *schemaDowngrader) nextColdCopies(after InstanceHash) ([]InstanceHash, e
 // still there.
 func (d *schemaDowngrader) forgetColdCopies(hashes []InstanceHash) (unlinked map[InstanceHash]*CacheMetadata, err error) {
 	var report SchemaDowngrade
+	var counts objectCountDeltas
 	err = d.cdb.db.Update(func(txn *badger.Txn) error {
 		unlinked = make(map[InstanceHash]*CacheMetadata)
 		report = SchemaDowngrade{}
+		counts = objectCountDeltas{}
 		released := make(map[StorageUsageKey]int64)
-		release := func(meta *CacheMetadata, bytes map[StorageID]int64) {
-			for sid, n := range bytes {
-				released[StorageUsageKey{StorageID: sid, NamespaceID: meta.NamespaceID}] += n
+		release := func(bytes map[StorageUsageKey]int64) {
+			for key, n := range bytes {
+				released[key] += n
 			}
+		}
+		// What the object is charged on its local storage, in its own bucket.
+		resident := func(meta *CacheMetadata) map[StorageUsageKey]int64 {
+			bytes := make(map[StorageUsageKey]int64)
+			for sid, n := range meta.ResidentBytes() {
+				bytes[StorageUsageKey{StorageID: sid, NamespaceID: meta.NamespaceID}] += n
+			}
+			return bytes
 		}
 		for _, hash := range hashes {
 			meta, err := readMetadataInTxn(txn, hash)
@@ -407,10 +417,12 @@ func (d *schemaDowngrader) forgetColdCopies(hashes []InstanceHash) (unlinked map
 			if partial && d.targets[meta.ColdCopy.StorageID] {
 				// Its cold copy is whole, and stays charged to the target,
 				// where the object now lives again.
-				if err := demoteToColdCopyInTxn(txn, hash, meta); err != nil {
+				demoted, err := demoteToColdCopyInTxn(txn, hash, meta)
+				if err != nil {
 					return errors.Wrapf(err, "failed to move object %s back to its cold tiering target", hash)
 				}
-				release(meta, meta.ResidentBytes())
+				counts.move(meta, demoted)
+				release(resident(meta))
 				unlinked[hash] = meta
 				report.ObjectsMovedBack++
 				continue
@@ -420,12 +432,15 @@ func (d *schemaDowngrader) forgetColdCopies(hashes []InstanceHash) (unlinked map
 				if _, err := deleteObjectWithMetaInTxn(txn, d.cdb.Salt(), hash, meta); err != nil {
 					return errors.Wrapf(err, "failed to remove object %s", hash)
 				}
-				release(meta, meta.PerDirectoryBytes())
+				counts.move(meta, nil)
+				release(meta.UsageByBucket())
 				unlinked[hash] = meta
 				report.ObjectsRemoved++
 				continue
 			}
-			release(meta, map[StorageID]int64{meta.ColdCopy.StorageID: CalculateFileSize(meta.ContentLength)})
+			release(map[StorageUsageKey]int64{
+				{StorageID: meta.ColdCopy.StorageID, NamespaceID: meta.coldCopyBucket()}: CalculateFileSize(meta.ContentLength),
+			})
 			updated := *meta
 			updated.ColdCopy = nil
 			data, err := msgpack.Marshal(&updated)
@@ -448,6 +463,10 @@ func (d *schemaDowngrader) forgetColdCopies(hashes []InstanceHash) (unlinked map
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to rewrite object records")
 	}
+	// Object counts are kept apart from the records, as everywhere else (see
+	// applyObjectCountDeltas); one missed here is corrected by the next
+	// metadata scan of a binary that keeps them.
+	d.cdb.applyObjectCountDeltas(counts)
 	d.report.CopiesForgotten += report.CopiesForgotten
 	d.report.ForgottenBytes += report.ForgottenBytes
 	d.report.ObjectsMovedBack += report.ObjectsMovedBack

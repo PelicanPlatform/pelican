@@ -1,5 +1,3 @@
-//go:build linux && !ppc64le
-
 /***************************************************************
 *
 * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
@@ -46,6 +44,22 @@ func TestLotsForNamespace_FiltersAndSorts(t *testing.T) {
 		assert.Equal(t, "u1", got[0].LotName)
 		assert.Equal(t, "u2", got[1].LotName)
 		assert.Equal(t, "u3", got[2].LotName)
+	}
+}
+
+// A lot created inside one of the namespace's lots, on the namespace's own
+// path -- as the namespace's issuer may -- is not one of the namespace's lots.
+func TestLotsForNamespace_SkipsLotsInsideTheNamespacesLot(t *testing.T) {
+	gen := makeLot("gen", "/foo", 100, 200)
+	gen.Parents = []string{"root"}
+	inside := makeLot("-inside", "/foo", 150, 200)
+	inside.Parents = []string{"gen"}
+	insideThat := makeLot("-inside-that", "/foo", 160, 200)
+	insideThat.Parents = []string{"-inside"}
+	root := Lot{LotName: "root", Parents: []string{"root"}, Paths: []LotPath{{Path: "/"}}}
+	got := lotsForNamespace("/foo", []Lot{root, gen, inside, insideThat})
+	if assert.Len(t, got, 1) {
+		assert.Equal(t, "gen", got[0].LotName)
 	}
 }
 

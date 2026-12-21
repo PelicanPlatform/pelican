@@ -88,6 +88,12 @@ const (
 	PrefixLRU = "l:"
 	// PrefixUsage stores total bytes used per storage+namespace: u:<storage_id>:<namespace_id>
 	PrefixUsage = "u:"
+	// PrefixObjectCount stores the object count per storage+bucket:
+	// oc:<storage_id>:<namespace_id> -> int64. Like PrefixUsage it is adjusted
+	// through a MergeOperator whenever an object record is created, removed or
+	// moved, and the periodic metadata scan corrects any drift. This avoids an
+	// O(objects) LRU scan to count a lot's objects.
+	PrefixObjectCount = "oc:"
 	// PrefixDiskMap stores the mapping of disk IDs to directories
 	PrefixDiskMap = "di:"
 	// PrefixPurgeFirst stores instance hashes marked for priority eviction
@@ -530,6 +536,12 @@ type CacheMetadata struct {
 	NamespaceID NamespaceID `msgpack:"ns"` // ID of the namespace prefix
 	// Usage is tracked per (StorageID, NamespaceID) pair for multi-storage fairness
 
+	// LotID identifies the storage lot that owns this object, resolved at ingest
+	// by longest-prefix match over federation-qualified lot paths. It is the
+	// accounting bucket for lot-aware usage and eviction. 0 means no lot (lot
+	// tracking disabled, or no lotman manager configured).
+	LotID LotID `msgpack:"lot,omitempty"`
+
 	// LRU tracking
 	LastAccessTime time.Time `msgpack:"la"` // Last access time for LRU index
 
@@ -556,6 +568,23 @@ type ColdCopy struct {
 	// Remote is the copy as the target reported it at upload; every read of
 	// it is pinned to this record, exactly as for an object resident there.
 	Remote TierObjectInfo `msgpack:"rmt"`
+	// NamespaceID is the accounting bucket the target is charged to for the
+	// copy: the bucket the object had while it lived there, which with lot
+	// tracking is a tiered lot's, while the object's own bucket is now a
+	// local lot's.  Recorded so that releasing the copy refunds the bucket
+	// that was charged, whatever the lots say by then.  Zero, as in a record
+	// written before the bucket was recorded, means the object's own bucket;
+	// see CacheMetadata.coldCopyBucket.  Older binaries ignore the field.
+	NamespaceID NamespaceID `msgpack:"ns,omitempty"`
+}
+
+// coldCopyBucket returns the accounting bucket the object's kept cold copy is
+// charged to (see ColdCopy.NamespaceID).  Only meaningful when ColdCopy is set.
+func (m *CacheMetadata) coldCopyBucket() NamespaceID {
+	if m.ColdCopy != nil && m.ColdCopy.NamespaceID != 0 {
+		return m.ColdCopy.NamespaceID
+	}
+	return m.NamespaceID
 }
 
 // TierCopyOn returns the record of the copy that the tiering target sid holds
@@ -686,17 +715,34 @@ func (m *CacheMetadata) AllStorageIDs() []StorageID {
 }
 
 // PerDirectoryBytes returns a map from StorageID to the number of bytes the
-// object is charged on each storage target -- the single definition of an
-// object's usage, which every charge, refund and usage recount goes through.
-// For non-chunked objects the entire object is attributed to the base
-// StorageID.  For chunked objects the byte count is split according to each
-// chunk's assigned directory.  Unallocated chunks (StorageID 0) are skipped.
-// A retained cold copy (see ColdCopy) is charged to its cold target as well,
-// since it occupies room there.
+// object is charged on each storage target.  For non-chunked objects the
+// entire object is attributed to the base StorageID.  For chunked objects the
+// byte count is split according to each chunk's assigned directory.
+// Unallocated chunks (StorageID 0) are skipped.  A retained cold copy (see
+// ColdCopy) is charged to its cold target as well, since it occupies room
+// there.  UsageByBucket says which bucket each of those bytes is charged to.
 func (m *CacheMetadata) PerDirectoryBytes() map[StorageID]int64 {
 	result := m.ResidentBytes()
 	if m.ColdCopy != nil && m.ContentLength > 0 {
 		result[m.ColdCopy.StorageID] += CalculateFileSize(m.ContentLength)
+	}
+	return result
+}
+
+// UsageByBucket returns the bytes the object is charged, by storage target and
+// accounting bucket -- the single definition of an object's usage, which every
+// charge, refund and usage recount of a whole object goes through.  It is
+// PerDirectoryBytes split by bucket: the object's resident bytes are charged
+// to its own bucket, and a retained cold copy's to the bucket recorded with
+// the copy, which with lot tracking is a different lot's.
+func (m *CacheMetadata) UsageByBucket() map[StorageUsageKey]int64 {
+	resident := m.ResidentBytes()
+	result := make(map[StorageUsageKey]int64, len(resident)+1)
+	for sid, bytes := range resident {
+		result[StorageUsageKey{StorageID: sid, NamespaceID: m.NamespaceID}] += bytes
+	}
+	if m.ColdCopy != nil && m.ContentLength > 0 {
+		result[StorageUsageKey{StorageID: m.ColdCopy.StorageID, NamespaceID: m.coldCopyBucket()}] += CalculateFileSize(m.ContentLength)
 	}
 	return result
 }
@@ -888,8 +934,13 @@ type TierUploadIntent struct {
 	Key string `msgpack:"key"`
 	// Size is the object ContentLength at upload time.
 	Size int64 `msgpack:"sz"`
-	// NamespaceID for usage accounting.
+	// NamespaceID is the object's accounting bucket on local storage, which
+	// the local copy is refunded to.
 	NamespaceID NamespaceID `msgpack:"ns"`
+	// TargetNamespaceID is the bucket charged on the target, which differs
+	// from NamespaceID when lots are tracked per tier.  Zero (an intent
+	// written before it existed) means NamespaceID.
+	TargetNamespaceID NamespaceID `msgpack:"tns,omitempty"`
 	// StartedAt is when the upload began.
 	StartedAt time.Time `msgpack:"st"`
 	// RelocatedAt is set once the relocation transaction has committed, i.e.
@@ -901,6 +952,14 @@ type TierUploadIntent struct {
 	// object, so whatever deleted it has already accounted for them and only
 	// the leftover local copy needs cleaning up.  Zero means "not yet".
 	RelocatedAt time.Time `msgpack:"rat,omitempty"`
+}
+
+// targetNamespace returns the bucket the intent charged on its target.
+func (i *TierUploadIntent) targetNamespace() NamespaceID {
+	if i.TargetNamespaceID != 0 {
+		return i.TargetNamespaceID
+	}
+	return i.NamespaceID
 }
 
 // MasterKeyFile represents the encrypted master key file format
@@ -1109,6 +1168,12 @@ func ParseLRUKey(key []byte) (storageID StorageID, namespaceID NamespaceID, time
 // Format: u:<storage_id>:<namespace_id>
 func UsageKey(storageID StorageID, namespaceID NamespaceID) []byte {
 	return []byte(fmt.Sprintf("%s%d:%d", PrefixUsage, storageID, namespaceID))
+}
+
+// ObjectCountKey returns the BadgerDB key for the object-count counter per
+// storage+bucket. Format: oc:<storage_id>:<namespace_id>
+func ObjectCountKey(storageID StorageID, namespaceID NamespaceID) []byte {
+	return []byte(fmt.Sprintf("%s%d:%d", PrefixObjectCount, storageID, namespaceID))
 }
 
 // ParseUsageKey extracts the storage ID and namespace ID from a usage key

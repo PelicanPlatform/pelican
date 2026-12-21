@@ -2716,11 +2716,21 @@ definitions:
       expirationTimeMs:
         type: integer
         format: int64
-        description: Expiration time in milliseconds since the Unix epoch.
+        description: |
+          Expiration time in milliseconds since the Unix epoch.
+          When omitted on creation, it is Lotman.DefaultLotExpirationLifetime from now,
+          or the latest expiration time the parent lot covers if that is sooner.
+          A parent that is renewed, as every namespace's lot is, covers as far as its scheduled renewals,
+          and the new lot moves onto each renewal before the lot it is under expires.
+          Its quota is reserved on each renewal its lifetime reaches, so it is refused if one of them has no room.
+          An explicit value later than the parent covers is refused.
       deletionTimeMs:
         type: integer
         format: int64
-        description: Deletion time in milliseconds since the Unix epoch.
+        description: |
+          Deletion time in milliseconds since the Unix epoch.
+          When omitted on creation, it is Lotman.DefaultLotDeletionLifetime from now,
+          or the deletion time of the parent lot, or of the renewal of it the new lot expires under, if that is sooner.
   ParentAttributionInput:
     type: object
     description: How much of a parent lot's MPA budget this lot consumes.
@@ -2743,6 +2753,14 @@ definitions:
       lotName:
         type: string
         description: Optional caller-supplied name. If omitted the server mints a UUID-v4 reservation identifier.
+      tier:
+        type: string
+        enum: [local, tiered]
+        default: local
+        description: >-
+          The storage the lot covers.
+          `local` reserves the cache's own storage; `tiered` reserves space on its tiering targets.
+          The lot's parents are found among lots of the same tier, and the tier cannot be changed later.
       paths:
         type: array
         items:
@@ -2796,6 +2814,10 @@ definitions:
         type: array
         items:
           type: string
+      tier:
+        type: string
+        enum: [local, tiered]
+        description: The storage the lot covers.
       paths:
         type: array
         items:
@@ -2805,6 +2827,13 @@ definitions:
       status:
         type: string
         enum: [active, expired, deleted, reclaimed]
+  LotListResponse:
+    type: object
+    properties:
+      lots:
+        type: array
+        items:
+          type: string
   AvailableCapacityResponse:
     type: object
     properties:
@@ -9237,10 +9266,44 @@ paths:
           schema:
             $ref: "#/definitions/ErrorModelV2"
   /api/v1.0/lots:
+    get:
+      tags: ["lots"]
+      summary: List lots
+      description: |
+        `Authentication Required`: an admin login, or a bearer token with the
+        `lot.read` scope from an owner of `root`. Returns the names of the lots
+        under each tier's root lot, roots included: `root` for the local tier and, on a
+        cache with tiering targets, `tiered-root` for the tiered tier.
+      produces: [application/json]
+      parameters:
+        - in: query
+          name: recursive
+          required: false
+          type: boolean
+          default: true
+          description: Include every descendant of the roots, not only their children.
+        - in: query
+          name: owner
+          required: false
+          type: string
+          description: Return only lots whose owner is this issuer URL.
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: "#/definitions/LotListResponse"
+        "400": { description: Bad Request }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden }
+        "500": { description: Internal Server Error }
     post:
       tags: ["lots"]
       summary: Create a new lot reservation
       description: |
+        `Authentication Required`: an admin login, or a bearer token with the
+        `lot.create` scope from the owner of the lot the path currently falls in,
+        or of any lot above it. A namespace's issuer can therefore create lots in
+        its namespace.
         Creates a lot under the parent determined by its first path. Owner is
         derived from the auth context (namespace issuer for bearer tokens,
         federation issuer for admin cookies); Parents are derived from the path.
@@ -9266,6 +9329,10 @@ paths:
     get:
       tags: ["lots"]
       summary: List lot reservations covering a filesystem path
+      description: |
+        `Authentication Required`: an admin login, or a bearer token with the
+        `lot.read` scope from the owner of the lot the path falls in, or of any
+        lot above it.
       produces: [application/json]
       parameters:
         - in: query
@@ -9289,7 +9356,7 @@ paths:
     get:
       tags: ["lots"]
       summary: Get available capacity for a filesystem path
-      description: Public endpoint. Reports remaining capacity for the lot covering `path`.
+      description: Public endpoint. Reports remaining capacity for the local lot covering `path`, the one uploads count toward; a tiered lot on the same path is not consulted.
       produces: [application/json]
       parameters:
         - in: query
@@ -9323,6 +9390,12 @@ paths:
     patch:
       tags: ["lots"]
       summary: Modify a lot's MPA and/or parent attributions
+      description: |-
+        Modify a lot's management policy attributes and/or parent attributions.
+        Authorization depends on the kind of caller: a web-UI session
+        recognized as a Pelican admin (`Admin privilege Required`) acts as the
+        system caller and bypasses the lot-ownership check entirely, while a
+        bearer-token caller must own the lot or one of its ancestors.
       consumes: [application/json]
       produces: [application/json]
       parameters:
@@ -9342,6 +9415,12 @@ paths:
     delete:
       tags: ["lots"]
       summary: Delete a lot reservation
+      description: |-
+        Delete a lot reservation.
+        Authorization depends on the kind of caller: a web-UI session
+        recognized as a Pelican admin (`Admin privilege Required`) acts as the
+        system caller and bypasses the lot-ownership check entirely, while a
+        bearer-token caller must own the lot or one of its ancestors.
       produces: [application/json]
       responses:
         "204": { description: No Content }
@@ -9433,6 +9512,12 @@ paths:
     post:
       tags: ["lots"]
       summary: Reclaim a lot (mark deleted, evict associated objects)
+      description: |-
+        Mark a lot deleted and evict the objects associated with it.
+        Authorization depends on the kind of caller: a web-UI session
+        recognized as a Pelican admin (`Admin privilege Required`) acts as the
+        system caller and bypasses the lot-ownership check entirely, while a
+        bearer-token caller must own the lot or one of its ancestors.
       consumes: [application/json]
       produces: [application/json]
       parameters:

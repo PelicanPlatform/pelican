@@ -1,5 +1,3 @@
-//go:build linux && !ppc64le
-
 /***************************************************************
 *
 * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
@@ -95,5 +93,41 @@ func applyCreateLotDefaults(req *CreateLotRequest, now time.Time) error {
 			*mpa.ExpirationTimeMs, *mpa.DeletionTimeMs)
 	}
 
+	return nil
+}
+
+// fitDefaultedWindowToParents caps the lifetime defaults applied to a new lot
+// at what its parents cover. A lot may not outlive its parent; a parent that
+// is renewed -- every namespace's lot is -- covers as far as the lots already
+// scheduled to renew it, and the new lot is moved onto each of those in turn
+// before the one it is under expires. Timestamps the caller supplied are left
+// alone: the core refuses them if they do not fit.
+func fitDefaultedWindowToParents(lot *Lot, expirationDefaulted, deletionDefaulted bool) error {
+	if lot.MPA == nil || lot.MPA.ExpirationTime == nil || lot.MPA.DeletionTime == nil ||
+		(!expirationDefaulted && !deletionDefaulted) {
+		return nil
+	}
+	m, err := requireManager()
+	if err != nil {
+		return err
+	}
+	for _, name := range lot.Parents {
+		if name == lot.LotName {
+			continue
+		}
+		latestExp, latestDel, bounded, err := m.CoverageLimits(name, lot.MPA.ExpirationTime.Value)
+		if err != nil {
+			return errors.Wrapf(err, "loading parent lot %s", name)
+		}
+		if !bounded {
+			continue
+		}
+		if expirationDefaulted && latestExp < lot.MPA.ExpirationTime.Value {
+			lot.MPA.ExpirationTime = &Int64FromFloat{Value: latestExp}
+		}
+		if deletionDefaulted && latestDel < lot.MPA.DeletionTime.Value {
+			lot.MPA.DeletionTime = &Int64FromFloat{Value: latestDel}
+		}
+	}
 	return nil
 }

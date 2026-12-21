@@ -1,5 +1,3 @@
-//go:build linux && !ppc64le
-
 /***************************************************************
 *
 * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
@@ -100,6 +98,7 @@ func TestRenewalEndToEnd(t *testing.T) {
 	for _, name := range mintedFooBar {
 		lot, err := GetLot(name, false)
 		require.NoError(t, err)
+		assert.True(t, lot.Renewable, "/foo/bar lot %s was made by renewal and must say so", name)
 		require.NotEmpty(t, lot.Parents, "/foo/bar lot %s must have a parent", name)
 		// Parent must be one of the /foo lots (not root/default).
 		parent := lot.Parents[0]
@@ -138,9 +137,11 @@ func TestRenewalEndToEnd(t *testing.T) {
 	runGcTick()
 	allFinal, err := ListAllLots()
 	require.NoError(t, err)
-	// root and default must survive; planner-minted lots should be gone.
+	// root, default, and the monitoring sentinel must survive; planner-minted
+	// lots should be gone.
 	hasRoot := false
 	hasDefault := false
+	hasMonitoring := false
 	plannerLeft := 0
 	for _, n := range allFinal {
 		switch n {
@@ -148,12 +149,15 @@ func TestRenewalEndToEnd(t *testing.T) {
 			hasRoot = true
 		case "default":
 			hasDefault = true
+		case "monitoring":
+			hasMonitoring = true
 		default:
 			plannerLeft++
 		}
 	}
 	assert.True(t, hasRoot, "root lot must survive GC")
 	assert.True(t, hasDefault, "default lot must survive GC")
+	assert.True(t, hasMonitoring, "monitoring lot must survive GC")
 	assert.Zero(t, plannerLeft,
 		"all planner-minted lots should be GC'd once past deletion_time + LotRecordRetention; %d still present (%v)",
 		plannerLeft, allFinal)

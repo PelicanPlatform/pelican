@@ -1,5 +1,3 @@
-//go:build linux && !ppc64le
-
 /***************************************************************
 *
 * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
@@ -31,7 +29,7 @@ package lotman
 //   - All public JSON and form field names are camelCase. The internal
 //     lotman Lot/MPA/LotPath/RestrictiveMPA/LotUsage/AvailableCapacity
 //     types use snake_case keys because that schema is the wire format
-//     used to communicate with the lotman C library; the API boundary
+//     of the historical lotman JSON schema (see lotman/lotjson); the API boundary
 //     translates between the two via the *Input request DTOs and the
 //     project*Response helpers below.
 
@@ -81,10 +79,15 @@ type ParentAttributionInput struct {
 // required: a reservation without an explicit size budget would either be
 // unbounded (dangerous) or zero-sized (useless), so neither is a
 // reasonable default.
+//
+// Tier is optional: "local" (the default) reserves the cache's own storage,
+// "tiered" reserves space on its tiering targets. Parents are found among
+// lots of the same tier.
 type CreateLotRequest struct {
 	// LotName is an optional caller-supplied reservation identifier. If
 	// empty (the recommended usage), the server generates a UUID.
 	LotName               string                            `json:"lotName,omitempty"`
+	Tier                  string                            `json:"tier,omitempty"`
 	Paths                 []LotPathInput                    `json:"paths" binding:"required,min=1"`
 	ManagementPolicyAttrs *MPAInput                         `json:"managementPolicyAttrs" binding:"required"`
 	ParentAttributions    map[string]ParentAttributionInput `json:"parentAttributions,omitempty"`
@@ -158,7 +161,7 @@ type GetLotQuery struct {
 
 // ListLotsQuery binds the query string for GET /api/v1.0/lots.
 type ListLotsQuery struct {
-	// Recursive=true returns the entire descendant tree rooted at "root".
+	// Recursive=true returns the entire descendant tree of each tier's root.
 	Recursive bool `form:"recursive,default=true"`
 	// Owner, when non-empty, restricts the result to lots whose Owner equals
 	// the supplied issuer URL. Useful for namespace owners who want to
@@ -219,7 +222,9 @@ type Reservation struct {
 	// Owner is the namespace issuer URL responsible for this reservation.
 	Owner string `json:"owner,omitempty"`
 	// Parents are the lot names this reservation is attributed to.
-	Parents          []string          `json:"parents,omitempty"`
+	Parents []string `json:"parents,omitempty"`
+	// Tier is the storage the reservation covers: "local" or "tiered".
+	Tier             string            `json:"tier"`
 	Status           ReservationStatus `json:"status"`
 	DedicatedGB      *float64          `json:"dedicatedGB,omitempty"`
 	OpportunisticGB  *float64          `json:"opportunisticGB,omitempty"`

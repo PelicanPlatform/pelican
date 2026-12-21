@@ -628,6 +628,15 @@ func (cc *ConsistencyChecker) RunMetadataScan(ctx context.Context, progressCh ch
 	// scan in reconcileUsage.
 	usageDuringScan := make(map[StorageUsageKey]int64)
 
+	// Accumulate object counts per (StorageID, NamespaceID) in the same pass so
+	// the object-cap trim reads a cheap counter instead of scanning the LRU
+	// index for every capped lot.
+	objectCountDuringScan := make(map[StorageUsageKey]int64)
+	// scanTruncated records that the walk stopped early, so the accumulators
+	// below describe only part of the keyspace and must not be treated as the
+	// authoritative picture.
+	scanTruncated := false
+
 	// Track where to resume DB scan after each transaction restart
 	lastDBKey := InstanceHash("")
 	transactionStartTime := time.Now()
@@ -664,13 +673,22 @@ func (cc *ConsistencyChecker) RunMetadataScan(ctx context.Context, progressCh ch
 			// for disk objects (which accounts for the 16-byte MAC per
 			// 4080-byte block), or ContentLength for inline objects.
 			//
-			// PerDirectoryBytes is the one definition of what an object is
+			// UsageByBucket is the one definition of what an object is
 			// charged where -- the same one every charge and refund uses --
 			// so a chunked object is counted against each directory holding
-			// a chunk, and a retained cold copy against its cold target.
-			for sid, bytes := range meta.PerDirectoryBytes() {
-				usageDuringScan[StorageUsageKey{StorageID: sid, NamespaceID: meta.NamespaceID}] += bytes
+			// a chunk, and a retained cold copy against its cold target, in
+			// the bucket recorded with the copy.
+			for key, bytes := range meta.UsageByBucket() {
+				usageDuringScan[key] += bytes
 			}
+
+			// Every metadata entry is one cached object instance; count it in
+			// its (storage, bucket) regardless of size, for object-cap
+			// enforcement.  Counted before the age check below so the totals
+			// match the real state of the database, as the usage sums do.
+			// An object counts once, where it lives: a copy it keeps on a
+			// cold target is charged there but is not another object.
+			objectCountDuringScan[StorageUsageKey{StorageID: meta.StorageID, NamespaceID: meta.NamespaceID}]++
 
 			// Process all files that are less than current DB entry (orphaned files)
 			for fileOk && currentFile.instanceHash < instanceHash {
@@ -963,6 +981,16 @@ func (cc *ConsistencyChecker) RunMetadataScan(ctx context.Context, progressCh ch
 		if entriesThisTransaction == 0 || err == nil {
 			transactionComplete = true
 		}
+		// Any error but the two restart signals has already returned above
+		// (context cancellation included), so err here asks for a restart:
+		// the scan resumes after lastDBKey, which is not truncation -- every
+		// scan of a cache larger than a few seconds' work restarts.  The scan
+		// is cut short only when a restart request ends the loop instead,
+		// because the transaction that asked for it had counted no entries;
+		// the keyspace after lastDBKey was then never seen.
+		if transactionComplete && err != nil {
+			scanTruncated = true
+		}
 
 		if transactionComplete {
 			break // All DB entries processed
@@ -1004,10 +1032,83 @@ func (cc *ConsistencyChecker) RunMetadataScan(ctx context.Context, progressCh ch
 	// Reconcile the stored usage counters against the running totals
 	// accumulated during the metadata scan above.  This avoids a second
 	// full-table scan of the metadata and block-state tables.
-	if err := cc.reconcileUsage(ctx, sl, usageDuringScan); err != nil {
+	scanComplete := !scanTruncated && !hadWalkError.Load() && ctx.Err() == nil
+	if !scanComplete {
+		sl.Warn("Metadata scan did not cover the whole keyspace; reconciling only what was observed")
+	}
+	if err := cc.reconcileUsage(ctx, sl, usageDuringScan, scanComplete); err != nil {
 		sl.WithError(err).Warn("Usage reconciliation failed")
 	}
 
+	// Reconcile per-bucket object counts from the same scan so the object-cap
+	// trim has fresh counts without its own full scan.
+	if err := cc.reconcileObjectCounts(ctx, sl, objectCountDuringScan, scanComplete); err != nil {
+		sl.WithError(err).Warn("Object-count reconciliation failed")
+	}
+
+	return nil
+}
+
+// reconcileObjectCounts writes the per-(StorageID, NamespaceID) object counts
+// computed during the metadata scan to the stored object-count counters,
+// correcting drift the incremental updates left (a crash between a record's
+// commit and its count's update, for one). The counts are a snapshot taken
+// over the length of the scan and are written as absolute values, so objects
+// created or deleted while the scan ran are lost from the counter until the
+// next scan; the object-cap trim recounts before acting on a count that looks
+// too high, but a count that is too low lets a bucket exceed its cap until
+// then.
+//
+// It clears buckets it did not observe only when the scan covered the whole
+// keyspace: absence of evidence is evidence of absence only for a complete
+// scan, and a truncated one would otherwise zero every bucket it never
+// reached -- silently disabling the object caps that read these counters,
+// cache-wide, until the next successful scan an hour later.
+//
+// A store that keeps no counts (see WithObjectCounts) is left alone.  In one
+// that does, a complete scan settles the counts (CacheDB.ObjectCountsSettled):
+// whatever a previous run left -- nothing, if lots were off then -- has now
+// been replaced by what the records say.
+func (cc *ConsistencyChecker) reconcileObjectCounts(ctx context.Context, sl *log.Entry, actual map[StorageUsageKey]int64, scanComplete bool) error {
+	if !cc.db.KeepsObjectCounts() {
+		return nil
+	}
+	stored, err := cc.db.GetAllObjectCounts()
+	if err != nil {
+		return errors.Wrap(err, "failed to read stored object counts")
+	}
+
+	settled := true
+	for key, count := range actual {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		if stored[key] == count {
+			continue
+		}
+		if err := cc.db.SetObjectCount(key.StorageID, key.NamespaceID, count); err != nil {
+			settled = false
+			sl.WithError(err).WithFields(log.Fields{"storageID": key.StorageID, "namespaceID": key.NamespaceID}).Warn("Failed to set object count")
+		}
+	}
+	// Zero out buckets that no longer have any objects.
+	if !scanComplete {
+		return nil
+	}
+	for key, count := range stored {
+		if _, exists := actual[key]; exists || count == 0 {
+			continue
+		}
+		if err := cc.db.SetObjectCount(key.StorageID, key.NamespaceID, 0); err != nil {
+			settled = false
+			sl.WithError(err).WithFields(log.Fields{"storageID": key.StorageID, "namespaceID": key.NamespaceID}).Warn("Failed to zero object count")
+		}
+	}
+	if settled && !cc.db.objectCountsSettled.Swap(true) {
+		sl.Info("Object counts settled by a complete metadata scan")
+	}
 	return nil
 }
 
@@ -1020,7 +1121,12 @@ func (cc *ConsistencyChecker) RunMetadataScan(ctx context.Context, progressCh ch
 //
 // This catches drift that can accumulate from crash recovery, orphan
 // cleanup, or bugs in the incremental usage tracking.
-func (cc *ConsistencyChecker) reconcileUsage(ctx context.Context, sl *log.Entry, actual map[StorageUsageKey]int64) error {
+// reconcileUsage corrects the stored per-bucket byte counters against what the
+// scan observed. As with reconcileObjectCounts, it may only zero the buckets it
+// did not observe when the scan covered the whole keyspace -- a truncated scan
+// would otherwise report every unreached bucket as empty and drive the cache's
+// idea of its own usage to near zero.
+func (cc *ConsistencyChecker) reconcileUsage(ctx context.Context, sl *log.Entry, actual map[StorageUsageKey]int64, scanComplete bool) error {
 	stored, err := cc.db.GetAllUsage()
 	if err != nil {
 		return errors.Wrap(err, "failed to read stored usage")
@@ -1059,6 +1165,13 @@ func (cc *ConsistencyChecker) reconcileUsage(ctx context.Context, sl *log.Entry,
 	}
 
 	// Check keys that exist in stored but not in actual — they should be 0.
+	// Only a complete scan is entitled to draw that conclusion.
+	if !scanComplete {
+		if corrected > 0 {
+			sl.WithField("corrected", corrected).Info("Usage reconciliation corrected counters (partial scan)")
+		}
+		return nil
+	}
 	for key, storedBytes := range stored {
 		if _, exists := actual[key]; exists {
 			continue // Already handled above.

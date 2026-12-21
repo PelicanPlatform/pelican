@@ -525,6 +525,13 @@ A steady rate of `pelican_cache_download_stops_total{cause="idle"}` means client
 A rising `pelican_cache_objects_condemned_total{reason="version_changed"}` means objects are replaced in place at their origin.
 Any `checksum_mismatch` or `server_reported` condemnation is worth investigating at the origin or the upstream cache.
 
+### `pelican_lotman_carry_over_failures_total`
+
+The number of [storage lots](/operating-a-federation/cache#managing-cache-space-with-storage-lots) that will expire before the time they were created with, because the namespace lot they sit under expires and they could not move onto the lot that renews it.
+Each such lot is counted once, and the cache logs a warning naming it.
+
+> **Note**: This is a counter metric. Any increase means a lot is ending early; the warning in the cache's log says which lot and why.
+
 ## Director
 
 ### `up`

@@ -1,5 +1,3 @@
-//go:build linux && !ppc64le
-
 /***************************************************************
 *
 * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
@@ -35,6 +33,8 @@ import (
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 
+	"github.com/pelicanplatform/pelican/lotman/core"
+	"github.com/pelicanplatform/pelican/lotman/lotjson"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/token_scopes"
 )
@@ -81,7 +81,10 @@ func projectLotPaths(in []LotPath) []LotPathView {
 	}
 	out := make([]LotPathView, len(in))
 	for i, p := range in {
-		out[i] = LotPathView{Path: p.Path, Recursive: p.Recursive, LotName: p.LotName}
+		// Stored paths are federation-qualified; operators speak the bare
+		// namespace path. This is the single exit point for lot paths, so
+		// stripping here covers every handler that returns a Reservation.
+		out[i] = LotPathView{Path: unqualifyLotPath(p.Path), Recursive: p.Recursive, LotName: p.LotName}
 	}
 	return out
 }
@@ -94,6 +97,7 @@ func lotToReservation(lot *Lot, nowMs int64) Reservation {
 		Paths:         projectLotPaths(lot.Paths),
 		Owner:         lot.Owner,
 		Parents:       lot.Parents,
+		Tier:          string(lotTier(*lot)),
 		Status:        computeReservationStatus(lot, nowMs),
 	}
 	if lot.MPA != nil {
@@ -117,7 +121,7 @@ func lotToReservation(lot *Lot, nowMs int64) Reservation {
 }
 
 // mpaInputToInternal converts the camelCase MPAInput accepted on the wire
-// into the snake-cased lotman MPA struct used to talk to the C library.
+// into the snake-cased lotman MPA struct of the lotjson wire schema.
 // Nil-safe; nil in -> nil out.
 func mpaInputToInternal(in *MPAInput) *MPA {
 	if in == nil {
@@ -227,16 +231,16 @@ func projectRestrictiveMPA(in *RestrictiveMPA) LotPolicyResponse {
 }
 
 // listLots handles GET /api/v1.0/lots. It returns the names of all lots
-// reachable from the synthetic root, optionally filtered by Owner.
+// reachable from each tier's root lot, optionally filtered by Owner.
 //
 // @Summary List all lots
-// @Description Returns the names of every lot known to lotman, optionally
-// @Description including only the descendants of the synthetic root. When
-// @Description the `owner` query parameter is set, only lots whose Owner
-// @Description matches are returned.
+// @Description Returns the names of the lots under each tier's root lot
+// @Description ("root" and, on a cache with tiering targets, "tiered-root"),
+// @Description roots included. When the `owner` query parameter is set, only
+// @Description lots whose Owner matches are returned.
 // @Tags lots
 // @Produce json
-// @Param recursive query bool false "Include all descendants of root (default true)"
+// @Param recursive query bool false "Include all descendants of the roots, not only their children (default true)"
 // @Param owner query string false "Restrict to lots whose owner equals this issuer URL"
 // @Success 200 {object} LotListResponse
 // @Failure 401 {object} server_structs.SimpleApiResp
@@ -252,10 +256,20 @@ func listLots(ctx *gin.Context) {
 	if _, ok := requireAuth(ctx, "root", token_scopes.Lot_Read); !ok {
 		return
 	}
-	names, err := GetChildrenNames("root", q.Recursive, true)
-	if err != nil {
-		abortWithErr(ctx, http.StatusInternalServerError, "failed to enumerate lots", err)
-		return
+	// A lot's parents are always in its own tier, so no tier's lots descend
+	// from another tier's root; each root is walked on its own. The tiered
+	// root exists only on a cache with tiering targets.
+	names := []string{}
+	for _, tier := range core.Tiers {
+		tierNames, err := GetChildrenNames(core.RootLotFor(tier), q.Recursive, true)
+		if errors.Is(err, core.ErrLotNotFound) && tier != core.TierLocal {
+			continue
+		}
+		if err != nil {
+			abortWithErr(ctx, http.StatusInternalServerError, "failed to enumerate lots", err)
+			return
+		}
+		names = append(names, tierNames...)
 	}
 	if q.Owner != "" {
 		filtered := make([]string, 0, len(names))
@@ -304,6 +318,11 @@ func createLot(ctx *gin.Context) {
 		abortWithErr(ctx, http.StatusBadRequest, "lot creation with more than one path is not yet supported", nil)
 		return
 	}
+	var expirationDefaulted, deletionDefaulted bool
+	if mpa := req.ManagementPolicyAttrs; mpa != nil {
+		expirationDefaulted = mpa.ExpirationTimeMs == nil || *mpa.ExpirationTimeMs == 0
+		deletionDefaulted = mpa.DeletionTimeMs == nil || *mpa.DeletionTimeMs == 0
+	}
 	if err := applyCreateLotDefaults(&req, time.Now()); err != nil {
 		abortWithErr(ctx, http.StatusBadRequest, "invalid managementPolicyAttrs", err)
 		return
@@ -315,20 +334,39 @@ func createLot(ctx *gin.Context) {
 		req.LotName = uuid.NewString()
 	}
 
+	tier, err := core.ParseTier(req.Tier)
+	if err != nil {
+		abortWithErr(ctx, http.StatusBadRequest, "invalid tier", err)
+		return
+	}
 	lot := Lot{
 		LotName:            req.LotName,
+		Tier:               lotjson.TierToAdapter(tier),
 		Paths:              pathInputsToInternal(req.Paths),
 		MPA:                mpaInputToInternal(req.ManagementPolicyAttrs),
 		ParentAttributions: parentAttributionsInputToInternal(req.ParentAttributions),
 	}
+	// Authorization looks the lot's owner up at the Director, which knows only
+	// bare namespace paths, so it must see the request as submitted; it
+	// qualifies the path itself where it resolves it against stored lots.
 	res, ok := requireAuthForCreate(ctx, &lot)
 	if !ok {
 		return
 	}
-	if err := CreateLot(&lot, res.caller); err != nil {
+	if err := fitDefaultedWindowToParents(&lot, expirationDefaulted, deletionDefaulted); err != nil {
+		abortWithErr(ctx, http.StatusInternalServerError, "failed to resolve the parent lots' lifetimes", err)
+		return
+	}
+	// Now move the path into the stored (federation-qualified) space, so the
+	// lot actually matches the keys the cache resolves objects against.
+	for i := range lot.Paths {
+		lot.Paths[i].Path = qualifyLotPath(lot.Paths[i].Path)
+	}
+	if err := CreateLot(&lot, res.lotmanCaller()); err != nil {
 		abortWithErr(ctx, http.StatusInternalServerError, "failed to create lot", err)
 		return
 	}
+	carryOverChildLots(time.Now().Add(2 * renewalCheckInterval()))
 	// Re-fetch to capture lotman-derived fields like the assigned Owner,
 	// Parents, etc. before projecting onto the public Reservation shape.
 	created, err := GetLot(lot.LotName, false)
@@ -432,10 +470,11 @@ func patchLot(ctx *gin.Context) {
 		MPA:                internalMPA,
 		ParentAttributions: parentAttributionsInputToInternal(req.ParentAttributions),
 	}
-	if err := UpdateLot(&upd, res.caller); err != nil {
+	if err := UpdateLot(&upd, res.lotmanCaller()); err != nil {
 		abortWithErr(ctx, http.StatusInternalServerError, "failed to update lot", err)
 		return
 	}
+	carryOverChildLots(time.Now().Add(2 * renewalCheckInterval()))
 	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
 		Status: server_structs.RespOK,
 		Msg:    "lot updated",
@@ -497,7 +536,7 @@ func deleteLot(ctx *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := DeleteLotsRecursive(lotName, res.caller); err != nil {
+	if err := DeleteLotsRecursive(lotName, res.lotmanCaller()); err != nil {
 		abortWithErr(ctx, http.StatusInternalServerError, "failed to delete lot", err)
 		return
 	}
@@ -552,13 +591,13 @@ func reclaimLot(ctx *gin.Context) {
 	// Allowing the client to backdate or future-date this would let
 	// any caller corrupt the audit trail.
 	reclaimedAt := time.Now().UnixMilli()
-	rows, err := ReclaimLot(lotName, reclaimedAt, req.Reason, res.caller)
+	rows, err := ReclaimLot(lotName, reclaimedAt, req.Reason, res.lotmanCaller())
 	if err != nil {
 		abortWithErr(ctx, http.StatusInternalServerError, "failed to reclaim lot", err)
 		return
 	}
 	status := ReclaimStatusReclaimed
-	if rows == 0 {
+	if rows == lotmanReclaimAlreadyDone {
 		status = ReclaimStatusAlreadyReclaimed
 	}
 	ctx.JSON(http.StatusOK, ReclaimLotResponse{
@@ -730,7 +769,7 @@ func listLotsByPath(ctx *gin.Context) {
 		return
 	}
 	from, to := normalizeWindow(q.FromMs, q.ToMs)
-	lots, err := GetLotsForPath(q.Path, q.Recursive, from, to, q.IncludeReclaimed)
+	lots, err := GetLotsForPath(qualifyLotPath(q.Path), q.Recursive, from, to, q.IncludeReclaimed)
 	if err != nil {
 		abortWithErr(ctx, http.StatusInternalServerError, "failed to enumerate lots for path", err)
 		return
@@ -765,7 +804,7 @@ func normalizeWindow(from, to int64) (int64, int64) {
 // @Summary Get available capacity at a path
 // @Tags lots
 // @Produce json
-// @Param path query string true "Path whose owning lot's children should be queried"
+// @Param path query string true "Path whose owning local lot's children should be queried"
 // @Param fromMs query integer false "Start of the window (ms since epoch); 0 = now"
 // @Param toMs query integer false "End of the window (ms since epoch); 0 = fromMs+1"
 // @Success 200 {object} AvailableCapacityResponse
@@ -781,7 +820,7 @@ func getAvailableCapacity(ctx *gin.Context) {
 	}
 	from, to := normalizeWindow(q.FromMs, q.ToMs)
 	// Resolve path -> owning lot, then ask for its children's headroom.
-	lots, err := GetLotsForPath(q.Path, false, from, to, false)
+	lots, err := GetLotsForPath(qualifyLotPath(q.Path), false, from, to, false)
 	if err != nil {
 		abortWithErr(ctx, http.StatusInternalServerError, "failed to resolve path to owning lot", err)
 		return
@@ -790,10 +829,25 @@ func getAvailableCapacity(ctx *gin.Context) {
 		abortWithErr(ctx, http.StatusNotFound, "no lot covers the supplied path", nil)
 		return
 	}
+	// Uploads land on the local tier, so the capacity that matters is the
+	// local lot's; a tiered lot on the same path says nothing about it.
+	// GetLotsForPath always reports a local lot (the default lot, if no other
+	// covers the path), and lists the local tier's lots first.
+	//
 	// The owning lot may be the synthetic "default" lot, which is itself a
 	// rootly lot (a self-parent alongside "root"). Query its capacity
 	// directly rather than redirecting to "root".
-	parent := lots[0].LotName
+	parent := ""
+	for _, lot := range lots {
+		if isLocalLot(lot) {
+			parent = lot.LotName
+			break
+		}
+	}
+	if parent == "" {
+		abortWithErr(ctx, http.StatusNotFound, "no lot covers the supplied path", nil)
+		return
+	}
 	cap, err := GetAvailableCapacity(parent, from, to)
 	if err != nil {
 		abortWithErr(ctx, http.StatusInternalServerError, "failed to fetch available capacity", err)

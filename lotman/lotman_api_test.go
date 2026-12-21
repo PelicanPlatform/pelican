@@ -1,5 +1,3 @@
-//go:build linux && !ppc64le
-
 /***************************************************************
 *
 * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
@@ -340,6 +338,85 @@ func TestLotsAPI_CreateLot_AdminCookie(t *testing.T) {
 	})
 }
 
+// A tiered lot is created under the tiered tier's root and reports its tier;
+// a lot created without one is local, and an unknown tier is refused.
+func TestLotsAPI_CreateLot_Tier(t *testing.T) {
+	SetTieringTargets([]uint64{100_000_000_000})
+	t.Cleanup(func() { SetTieringTargets(nil) })
+	eng, cookie, teardown := setupLotsAPI(t)
+	defer teardown()
+
+	ded := float64(10)
+	create := func(tier, path string) *httptest.ResponseRecorder {
+		return doRequest(t, eng, http.MethodPost, "/api/v1.0/lots", cookie, CreateLotRequest{
+			Tier:                  tier,
+			Paths:                 []LotPathInput{{Path: path, Recursive: true}},
+			ManagementPolicyAttrs: &MPAInput{DedicatedGB: &ded},
+		})
+	}
+
+	rec := create("tiered", "/test-1/cold")
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var resv Reservation
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resv))
+	assert.Equal(t, "tiered", resv.Tier)
+	assert.Equal(t, []string{"tiered-root"}, resv.Parents)
+
+	rec = create("", "/test-1/warm")
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	resv = Reservation{}
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resv))
+	assert.Equal(t, "local", resv.Tier)
+	assert.NotContains(t, resv.Parents, "tiered-root")
+
+	rec = create("archive", "/test-1/archive")
+	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+}
+
+// With a lot in each tier on the same path, the list covers both tiers, and
+// the capacity endpoint answers for the local lot, which is where uploads land.
+func TestLotsAPI_Tiers_ListAndCapacity(t *testing.T) {
+	SetTieringTargets([]uint64{100_000_000_000})
+	t.Cleanup(func() { SetTieringTargets(nil) })
+	eng, cookie, teardown := setupLotsAPI(t)
+	defer teardown()
+
+	create := func(name, tier string, dedGB float64) {
+		rec := doRequest(t, eng, http.MethodPost, "/api/v1.0/lots", cookie, CreateLotRequest{
+			LotName:               name,
+			Tier:                  tier,
+			Paths:                 []LotPathInput{{Path: "/test-1/same", Recursive: true}},
+			ManagementPolicyAttrs: &MPAInput{DedicatedGB: &dedGB},
+		})
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	}
+	create("warm", "local", 10)
+	create("cold", "tiered", 3)
+
+	rec := doRequest(t, eng, http.MethodGet, "/api/v1.0/lots?recursive=true", cookie, nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var list LotListResponse
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&list))
+	assert.Subset(t, list.Lots, []string{"root", "warm", "tiered-root", "cold"})
+
+	capacityOf := func(lot string) AvailableCapacityResponse {
+		now := time.Now().UnixMilli()
+		c, err := GetAvailableCapacity(lot, now, now+1)
+		require.NoError(t, err)
+		return projectAvailableCapacity(c)
+	}
+	warm, cold := capacityOf("warm"), capacityOf("cold")
+	require.NotEqual(t, warm.AvailableDedicatedGB, cold.AvailableDedicatedGB,
+		"the two lots must be told apart by their capacity")
+	for i := 0; i < 20; i++ {
+		rec := doRequest(t, eng, http.MethodGet, "/api/v1.0/lots/by-path/capacity?path=/test-1/same/f", nil, nil)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var got AvailableCapacityResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&got))
+		require.Equal(t, warm.AvailableDedicatedGB, got.AvailableDedicatedGB, "capacity answered for the tiered lot")
+	}
+}
+
 func TestLotsAPI_AdminCookie_Modify(t *testing.T) {
 	eng, cookie, teardown := setupLotsAPI(t)
 	defer teardown()
@@ -397,8 +474,14 @@ func TestLotsAPI_AdminCookie_Reclaim(t *testing.T) {
 	assert.Equal(t, "test-2", resp.LotName)
 	assert.NotZero(t, resp.ReclaimedAtMs)
 	assert.Equal(t, "unit test", resp.Reason)
-	// Status enum is one of the documented values.
-	assert.Contains(t, []ReclaimStatus{ReclaimStatusReclaimed, ReclaimStatusAlreadyReclaimed}, resp.Status)
+	assert.Equal(t, ReclaimStatusReclaimed, resp.Status, "the first reclaim records a reclamation")
+
+	// Reclaiming again records nothing new.
+	rec = doRequest(t, eng, http.MethodPost, "/api/v1.0/lots/test-2/reclaim", cookie, body)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	resp = ReclaimLotResponse{}
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+	assert.Equal(t, ReclaimStatusAlreadyReclaimed, resp.Status)
 }
 
 // TestLotsAPI_Reclaim_IgnoresClientTimestamp verifies that a client-supplied

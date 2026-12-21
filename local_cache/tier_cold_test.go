@@ -40,6 +40,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/lotman/core"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/pelican_url"
 	"github.com/pelicanplatform/pelican/server_structs"
@@ -502,6 +503,13 @@ func newColdCache(t *testing.T, diskMax uint64) *coldCacheEnv {
 // newColdCacheWith is newColdCache with a chosen Cache.TieringTargets entry.
 func newColdCacheWith(t *testing.T, diskMax uint64, target map[string]interface{}) *coldCacheEnv {
 	t.Helper()
+	return newColdCacheConfigured(t, diskMax, target, nil)
+}
+
+// newColdCacheConfigured is newColdCacheWith with a lot manager, which turns
+// on lot tracking when not nil.
+func newColdCacheConfigured(t *testing.T, diskMax uint64, target map[string]interface{}, lotMgr *core.Manager) *coldCacheEnv {
+	t.Helper()
 	server_utils.ResetTestState()
 	t.Cleanup(server_utils.ResetTestState)
 	InitIssuerKeyForTests(t)
@@ -534,6 +542,7 @@ func newColdCacheWith(t *testing.T, diskMax uint64, target map[string]interface{
 		BaseDir:     tmpDir,
 		StorageDirs: []StorageDirConfig{{Path: tmpDir, MaxSize: diskMax}},
 		DeferConfig: true,
+		LotManager:  lotMgr,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = pc.Close() })
@@ -568,9 +577,11 @@ func (e *coldCacheEnv) putColdObject(t *testing.T, path string, data []byte) Ins
 	objectHash := pc.db.ObjectHash(normalized)
 	etag := "etag-" + path
 	hash := pc.db.InstanceHash(etag, objectHash)
-	storeTestObject(t, e.ctx, pc.storage, hash, data, e.diskID, pc.getNamespaceID(path))
+	ns := pc.getNamespaceID(t.Context(), path)
+	storeTestObject(t, e.ctx, pc.storage, hash, data, e.diskID, ns)
 	meta, err := pc.storage.GetMetadata(hash)
 	require.NoError(t, err)
+	meta.LotID = pc.lotIDOf(ns)
 	meta.ETag = etag
 	meta.SourceURL = normalized
 	meta.LastValidated = time.Now()
@@ -629,7 +640,7 @@ func (e *coldCacheEnv) coldCopy(t *testing.T, hash InstanceHash) TierObjectInfo 
 func (e *coldCacheEnv) demoteToKeptCopy(t *testing.T, path string, hash InstanceHash) {
 	t.Helper()
 	require.NoError(t, e.pc.db.UpdateLRU(hash, 0))
-	evicted, _, _, err := e.pc.storage.EvictByLRU(e.diskID, e.pc.getNamespaceID(path), 0, 0)
+	evicted, _, _, err := e.pc.storage.EvictByLRU(e.diskID, e.pc.getNamespaceID(t.Context(), path), 0, 0)
 	require.NoError(t, err)
 	require.Len(t, evicted, 1)
 	require.Equal(t, hash, evicted[0].instanceHash)
@@ -638,7 +649,7 @@ func (e *coldCacheEnv) demoteToKeptCopy(t *testing.T, path string, hash Instance
 
 func (e *coldCacheEnv) usage(t *testing.T, sid StorageID, path string) int64 {
 	t.Helper()
-	u, err := e.pc.db.GetUsage(sid, e.pc.getNamespaceID(path))
+	u, err := e.pc.db.GetUsage(sid, e.pc.getNamespaceID(t.Context(), path))
 	require.NoError(t, err)
 	return u
 }
@@ -856,7 +867,7 @@ func TestColdTierNoPingPong(t *testing.T) {
 	uploaded := uploads()
 	flips := testutil.ToFloat64(tierDemotionsTotal.WithLabelValues(label, tierDemotedToRetainedCopy))
 	fileSize := CalculateFileSize(int64(len(data)))
-	nsID := env.pc.getNamespaceID(path)
+	nsID := env.pc.getNamespaceID(t.Context(), path)
 
 	for round := 0; round < 2; round++ {
 		status, body := env.get(t, path, "")
@@ -1206,7 +1217,7 @@ func TestColdTierPromoteIntentGoesWithTheLocalLife(t *testing.T) {
 	env.promoteForTest(t, hash)
 	require.NoError(t, env.pc.db.SetTierPromoteIntent(hash))
 	require.NoError(t, env.pc.eviction.RecordAccess(hash))
-	evicted, _, _, err := env.pc.storage.EvictByLRU(env.diskID, env.pc.getNamespaceID(path), 0, 0)
+	evicted, _, _, err := env.pc.storage.EvictByLRU(env.diskID, env.pc.getNamespaceID(t.Context(), path), 0, 0)
 	require.NoError(t, err)
 	require.Len(t, evicted, 1)
 	require.Equal(t, env.tierID, evicted[0].demotedTo)
@@ -1392,7 +1403,7 @@ func TestColdTierQueuedFillAfterDemotionWritesNothing(t *testing.T) {
 	_, err := p.promote(hash, env.target, true)
 	require.NoError(t, err)
 
-	evicted, _, _, err := env.pc.storage.EvictByLRU(env.diskID, env.pc.getNamespaceID(path), 0, 0)
+	evicted, _, _, err := env.pc.storage.EvictByLRU(env.diskID, env.pc.getNamespaceID(t.Context(), path), 0, 0)
 	require.NoError(t, err)
 	require.Len(t, evicted, 1)
 	require.Equal(t, env.tierID, evicted[0].demotedTo)
@@ -1491,7 +1502,7 @@ func TestColdTierPurgeRemovesBothCopies(t *testing.T) {
 	env.waitPromoted(t, hash)
 
 	require.NoError(t, env.pc.eviction.MarkPurgeFirst(hash))
-	evicted, _, _, err := env.pc.storage.EvictByLRU(env.diskID, env.pc.getNamespaceID(path), 0, 0)
+	evicted, _, _, err := env.pc.storage.EvictByLRU(env.diskID, env.pc.getNamespaceID(t.Context(), path), 0, 0)
 	require.NoError(t, err)
 	require.Len(t, evicted, 1)
 	assert.Zero(t, evicted[0].demotedTo, "a purge deletes rather than demotes")
@@ -1889,7 +1900,7 @@ func TestColdTierReleasedCopyFreesItsTarget(t *testing.T) {
 	env.promoteForTest(t, hash)
 	require.Equal(t, empty-size, em.DirFree(env.tierID))
 	require.NoError(t, em.MarkPurgeFirst(hash))
-	_, count, _, _, err := em.evictFromNamespace(log.WithField("test", t.Name()), env.diskID, env.pc.getNamespaceID(purgedPath), 0, 0, true)
+	_, count, _, _, err := em.evictFromNamespace(log.WithField("test", t.Name()), env.diskID, env.pc.getNamespaceID(t.Context(), purgedPath), 0, 0, true)
 	require.NoError(t, err)
 	require.Equal(t, 1, count)
 	assert.Equal(t, empty, em.DirFree(env.tierID), "a purged object's kept copy's room is free again")

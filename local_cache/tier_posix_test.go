@@ -345,7 +345,8 @@ func newPosixTierEnv(t *testing.T, ctx context.Context, cfg TierTargetConfig) *p
 	}
 	require.NoError(t, cfg.validate())
 
-	db, err := NewCacheDB(ctx, tmpDir)
+	// The lot tests built on this environment read the object counts.
+	db, err := NewCacheDB(ctx, tmpDir, WithObjectCounts())
 	require.NoError(t, err)
 	t.Cleanup(func() { db.Close() })
 	egrp, _ := errgroup.WithContext(ctx)

@@ -77,6 +77,11 @@ type tierUploader struct {
 	// when eviction demotes them.
 	cold bool
 
+	// targetBucket returns the accounting bucket an object belongs to once it
+	// is on a tiering target.  Nil keeps the object's own bucket.  Set before
+	// Start.
+	targetBucket func(meta *CacheMetadata) NamespaceID
+
 	queue chan InstanceHash
 	ctx   context.Context
 
@@ -641,14 +646,21 @@ func (u *tierUploader) processObject(ctx context.Context, instanceHash InstanceH
 		return nil
 	}
 
+	// On the target the object counts toward the tiered tier's bucket for
+	// its path, not the local one it had on local storage.
+	targetNS := meta.NamespaceID
+	if u.targetBucket != nil {
+		targetNS = u.targetBucket(meta)
+	}
+
 	// Charge the tiering target up front so concurrent uploads cannot
 	// collectively overrun the bucket; refunded on failure.
-	if err := u.db.AddUsage(target.id, meta.NamespaceID, fileSize); err != nil {
+	if err := u.db.AddUsage(target.id, targetNS, fileSize); err != nil {
 		return errors.Wrap(err, "failed to charge tiering usage")
 	}
 	u.eviction.NoteUsageIncrease(target.id, fileSize)
 	refund := func() {
-		if err := u.db.AddUsage(target.id, meta.NamespaceID, -fileSize); err != nil {
+		if err := u.db.AddUsage(target.id, targetNS, -fileSize); err != nil {
 			log.Warnf("Failed to refund tiering usage for %s: %v", instanceHash, err)
 		}
 		u.eviction.NoteUsageDecrease(target.id, fileSize)
@@ -662,6 +674,7 @@ func (u *tierUploader) processObject(ctx context.Context, instanceHash InstanceH
 		Key:                    target.objectKey(instanceHash),
 		Size:                   meta.ContentLength,
 		NamespaceID:            meta.NamespaceID,
+		TargetNamespaceID:      targetNS,
 		StartedAt:              time.Now(),
 	}
 	if err := u.db.SetTierUploadIntent(instanceHash, intent); err != nil {
@@ -713,7 +726,7 @@ func (u *tierUploader) processObject(ctx context.Context, instanceHash InstanceH
 	// writers (LRU updates, checksum merges).
 	var prev *CacheMetadata
 	for attempt := 0; ; attempt++ {
-		prev, err = u.relocate(instanceHash, target.id, &remote)
+		prev, err = u.relocate(instanceHash, target.id, targetNS, &remote)
 		if err == nil {
 			break
 		}
@@ -824,12 +837,12 @@ func (u *tierUploader) givenUp(hash InstanceHash) bool {
 // checksums it brings, or drop the object if it condemns the bytes just
 // uploaded.  Readers are unaffected: one still working from the local
 // copy keeps it until it lets go (see releaseLocalCopy).
-func (u *tierUploader) relocate(instanceHash InstanceHash, targetID StorageID, remote *TierObjectInfo) (*CacheMetadata, error) {
+func (u *tierUploader) relocate(instanceHash InstanceHash, targetID StorageID, targetNS NamespaceID, remote *TierObjectInfo) (*CacheMetadata, error) {
 	if u.beforeRelocate != nil {
 		u.beforeRelocate(instanceHash)
 	}
 	release := u.storage.fences.excludeForMove(instanceHash)
-	prev, err := u.db.RelocateObject(instanceHash, targetID, remote)
+	prev, err := u.db.RelocateObject(instanceHash, targetID, targetNS, remote)
 	release(err == nil)
 	return prev, err
 }
@@ -1038,7 +1051,7 @@ func (u *tierUploader) recoverIntent(ctx context.Context, hash InstanceHash, int
 		return target.deleteObject(opCtx, hash)
 	}
 	refund := func() {
-		if err := u.db.AddUsage(intent.TargetStorageID, intent.NamespaceID, -CalculateFileSize(intent.Size)); err != nil {
+		if err := u.db.AddUsage(intent.TargetStorageID, intent.targetNamespace(), -CalculateFileSize(intent.Size)); err != nil {
 			log.Warnf("Failed to refund tiering usage for %s during recovery: %v", hash, err)
 		}
 		u.eviction.NoteUsageDecrease(intent.TargetStorageID, CalculateFileSize(intent.Size))

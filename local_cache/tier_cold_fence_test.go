@@ -130,7 +130,7 @@ func TestColdTierPromotionKeepsTheFileOfARefetch(t *testing.T) {
 		}
 		fired = true
 		require.NoError(t, env.pc.storage.Delete(h))
-		_, err := env.pc.storage.InitDiskStorage(env.ctx, h, int64(len(data)), env.diskID, env.pc.getNamespaceID(path))
+		_, err := env.pc.storage.InitDiskStorage(env.ctx, h, int64(len(data)), env.diskID, env.pc.getNamespaceID(t.Context(), path))
 		require.NoError(t, err)
 	}
 	_, err := p.flip(hash, env.target)
@@ -388,7 +388,7 @@ func TestColdTierEvictionToTheKeptCopyFencesAWriter(t *testing.T) {
 	_, err = bw.Write(data[:3*BlockDataSize])
 	require.NoError(t, err)
 
-	evicted, _, _, err := env.pc.storage.EvictByLRU(env.diskID, env.pc.getNamespaceID(path), 0, 0)
+	evicted, _, _, err := env.pc.storage.EvictByLRU(env.diskID, env.pc.getNamespaceID(t.Context(), path), 0, 0)
 	require.NoError(t, err)
 	require.Len(t, evicted, 1)
 	require.Equal(t, env.tierID, evicted[0].demotedTo, "the object went back to its kept copy")

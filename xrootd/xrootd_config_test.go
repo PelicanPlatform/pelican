@@ -341,6 +341,14 @@ func TestXrootDCacheConfig(t *testing.T) {
 		{"TestCacheXrdIncorrectConfig", "Logging.Cache.Xrd", "degub", true, ""},
 		{"TestCacheXrootdCorrectConfig", "Logging.Cache.Xrootd", "debug", false, "xrootd.trace debug"},
 		{"TestCacheXrootdIncorrectConfig", "Logging.Cache.Xrootd", "degub", true, ""},
+		// XRootD refuses a purgeinterval under 60s or over 1h, and anything
+		// under a second would render as "0s" -- configs it will not start on.
+		// An out-of-range value is clamped rather than failing the cache's
+		// startup.
+		{"TestCachePurgeIntervalHonoured", "Cache.PurgeInterval", "10m", false, "purgeinterval 600s"},
+		{"TestCachePurgeIntervalClamped", "Cache.PurgeInterval", "5s", false, "purgeinterval 60s"},
+		{"TestCachePurgeIntervalSubSecondClamped", "Cache.PurgeInterval", "100ms", false, "purgeinterval 60s"},
+		{"TestCachePurgeIntervalClampedHigh", "Cache.PurgeInterval", "2h", false, "purgeinterval 3600s"},
 	}
 
 	for _, tt := range tests {
@@ -1119,5 +1127,28 @@ func TestCacheSizeToXrootd(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, cacheSizeToXrootd(tc.in))
 		})
+	}
+}
+
+// TestXrootdPurgeInterval pins the rendering of Cache.PurgeInterval into the
+// pfc purgeinterval directive, including the clamping to the 60s..1h range
+// XRootD accepts (outside it, XRootD refuses the config and the cache does
+// not start).
+func TestXrootdPurgeInterval(t *testing.T) {
+	for _, tc := range []struct {
+		in   time.Duration
+		want string
+	}{
+		{5 * time.Minute, "300s"},
+		{90500 * time.Millisecond, "90s"},
+		{time.Minute, "60s"},
+		{time.Hour, "3600s"},
+		{5 * time.Second, "60s"},
+		{100 * time.Millisecond, "60s"},
+		{0, "60s"},
+		{time.Hour + time.Second, "3600s"},
+		{48 * time.Hour, "3600s"},
+	} {
+		assert.Equal(t, tc.want, xrootdPurgeInterval(tc.in), "input %v", tc.in)
 	}
 }

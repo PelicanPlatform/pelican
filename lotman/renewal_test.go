@@ -1,5 +1,3 @@
-//go:build linux && !ppc64le
-
 /***************************************************************
 *
 * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
@@ -49,13 +47,14 @@ func defaultRenewalCfg(now int64) renewalConfig {
 	// clamp Horizon up to DefaultLifetime; setting them equal keeps
 	// behaviour predictable.
 	return renewalConfig{
-		NowMs:             now,
-		PeriodMs:          int64(60 * 60 * 1000), // 1h
-		HorizonMs:         int64(60 * 60 * 1000), // 1h
-		DefaultLifetimeMs: int64(60 * 60 * 1000), // 1h
-		DefaultDeletionMs: int64(60 * 60 * 1000),
-		MaxLifetimeMs:     int64(168 * 60 * 60 * 1000), // 168h
-		FederationIssuer:  "https://fed.example/",
+		NowMs:                now,
+		PeriodMs:             int64(60 * 60 * 1000), // 1h
+		HorizonMs:            int64(60 * 60 * 1000), // 1h
+		DefaultLifetimeMs:    int64(60 * 60 * 1000), // 1h
+		DefaultDeletionMs:    int64(60 * 60 * 1000),
+		MaxLifetimeMs:        int64(168 * 60 * 60 * 1000), // 168h
+		FederationIssuer:     "https://fed.example/",
+		AutoCreateOnDiscover: true,
 	}
 }
 
@@ -74,6 +73,7 @@ func TestRenewExpiringLots_NoExistingLots_MintsForEveryNamespace(t *testing.T) {
 		got[l.Paths[0].Path] = true
 		assert.Equal(t, now, l.MPA.CreationTime.Value)
 		assert.Equal(t, now+cfg.DefaultLifetimeMs, l.MPA.ExpirationTime.Value)
+		assert.True(t, l.Renewable, "renewal's lots are generations that later renewals continue")
 	}
 	assert.True(t, got["/a"])
 	assert.True(t, got["/b"])
@@ -120,6 +120,36 @@ func TestRenewExpiringLots_MonitoringPathSkipped(t *testing.T) {
 	prop := renewExpiringLots(cfg, ads, nil)
 	require.Len(t, prop.newLots, 1)
 	assert.Equal(t, "/a", prop.newLots[0].Paths[0].Path)
+}
+
+func TestRenewExpiringLots_AutoCreateOnDiscoverFalse(t *testing.T) {
+	now := int64(1_000_000)
+	cfg := defaultRenewalCfg(now)
+	cfg.AutoCreateOnDiscover = false
+	ads := adsForRenewal("/new", "/existing")
+
+	// "/existing" already has a lot with a gap inside the window; "/new" has
+	// never had one. With auto-create disabled only the existing prefix is
+	// renewed.
+	existing := []Lot{makeLot("u1", "/existing", now-1000, now+int64(30*60*1000))}
+	prop := renewExpiringLots(cfg, ads, existing)
+
+	require.Len(t, prop.newLots, 1)
+	assert.Equal(t, "/existing", prop.newLots[0].Paths[0].Path)
+
+	// A skip is recorded for the never-seen prefix.
+	skipped := false
+	for _, s := range prop.skips {
+		if s.NamespacePath == "/new" {
+			skipped = true
+		}
+	}
+	assert.True(t, skipped, "expected a skip reason for the uncovered prefix")
+
+	// Sanity: with auto-create enabled (the default), both are minted.
+	cfg.AutoCreateOnDiscover = true
+	prop = renewExpiringLots(cfg, ads, existing)
+	require.Len(t, prop.newLots, 2)
 }
 
 func TestRenewExpiringLots_Idempotent(t *testing.T) {
@@ -255,14 +285,15 @@ func TestRenewExpiringLots_SkippedWhenParentWindowGivesNoRoom(t *testing.T) {
 // to the legacy single-fill defaults.
 func horizonRenewalCfg(now int64) renewalConfig {
 	return renewalConfig{
-		NowMs:             now,
-		PeriodMs:          int64(60 * 60 * 1000),       // 1h
-		HorizonMs:         int64(48 * 60 * 60 * 1000),  // 48h
-		MinFillerWidthMs:  int64(15 * 60 * 1000),       // 15m
-		DefaultLifetimeMs: int64(24 * 60 * 60 * 1000),  // 24h
-		DefaultDeletionMs: int64(48 * 60 * 60 * 1000),  // 48h
-		MaxLifetimeMs:     int64(168 * 60 * 60 * 1000), // 168h
-		FederationIssuer:  "https://fed.example/",
+		NowMs:                now,
+		PeriodMs:             int64(60 * 60 * 1000),       // 1h
+		HorizonMs:            int64(48 * 60 * 60 * 1000),  // 48h
+		MinFillerWidthMs:     int64(15 * 60 * 1000),       // 15m
+		DefaultLifetimeMs:    int64(24 * 60 * 60 * 1000),  // 24h
+		DefaultDeletionMs:    int64(48 * 60 * 60 * 1000),  // 48h
+		MaxLifetimeMs:        int64(168 * 60 * 60 * 1000), // 168h
+		FederationIssuer:     "https://fed.example/",
+		AutoCreateOnDiscover: true,
 	}
 }
 
@@ -438,8 +469,8 @@ func TestRootDedicatedGB(t *testing.T) {
 		MPA:     &MPA{DedicatedGB: &v},
 	}
 	other := makeLot("u1", "/x", 0, 1000)
-	assert.Equal(t, 4096.0, rootDedicatedGB([]Lot{other, root}))
-	assert.Equal(t, 0.0, rootDedicatedGB([]Lot{other}))
+	assert.Equal(t, 4096.0, rootDedicatedGB([]Lot{other, root}, "root"))
+	assert.Equal(t, 0.0, rootDedicatedGB([]Lot{other}, "root"))
 }
 
 // makeLotWithDed is a test helper that builds a Lot with explicit
@@ -483,7 +514,7 @@ func TestResolveSuccessorParent_PrefersPlannedParentOverExpiredExisting(t *testi
 		"/a/b": {&childNew},
 	}
 
-	got := resolveSuccessorParent("/a/b", now, existing, planned)
+	got := resolveSuccessorParent("/a/b", now, existing, planned, "root")
 	assert.Equal(t, "uuid-parent-new", got,
 		"child must attach to the freshly-planned parent, not the expired old parent")
 }
@@ -499,14 +530,14 @@ func TestResolveSuccessorParent_FallsBackToExistingCoveringParent(t *testing.T) 
 	childNew := makeLot("uuid-child-new", "/a/b", now, now+hour)
 	planned := map[string][]*Lot{"/a/b": {&childNew}}
 
-	got := resolveSuccessorParent("/a/b", now, existing, planned)
+	got := resolveSuccessorParent("/a/b", now, existing, planned, "root")
 	assert.Equal(t, "uuid-parent", got)
 }
 
 // First-ever lot for a top-level path with no covering ancestor falls
 // back to "root".
 func TestResolveSuccessorParent_RootFallback(t *testing.T) {
-	got := resolveSuccessorParent("/a", 0, nil, nil)
+	got := resolveSuccessorParent("/a", 0, nil, nil, "root")
 	assert.Equal(t, "root", got)
 }
 
@@ -518,7 +549,7 @@ func TestResolveSuccessorParent_PicksDeepestCoveringAncestor(t *testing.T) {
 	a := makeLot("uuid-a", "/a", now-hour, now+10*hour)
 	ab := makeLot("uuid-ab", "/a/b", now-hour, now+10*hour)
 	existing := []Lot{a, ab}
-	got := resolveSuccessorParent("/a/b/c", now, existing, nil)
+	got := resolveSuccessorParent("/a/b/c", now, existing, nil, "root")
 	assert.Equal(t, "uuid-ab", got, "must pick the longest-prefix ancestor")
 }
 

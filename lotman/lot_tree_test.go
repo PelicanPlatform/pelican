@@ -1,5 +1,3 @@
-//go:build linux && !ppc64le
-
 /***************************************************************
 *
 * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
@@ -51,7 +49,7 @@ func makeAds(paths ...string) []server_structs.NamespaceAd {
 // rootSeed builds the synthetic "root" lot used to seed buildLotTree in
 // these unit tests. Quotas mirror what initLots installs in production:
 // dedicated_GB derived from the cache disk total, opportunistic_GB and
-// max_num_objects unbounded (-1 sentinel from lotman PR #46).
+// max_num_objects unbounded (-1 sentinel from PelicanPlatform/lotman PR #46).
 func rootSeed(dedGB float64) Lot {
 	ded := dedGB
 	opp := float64(-1)
@@ -208,6 +206,8 @@ func TestAllocateQuotas_TopLevel(t *testing.T) {
 	bar := childByPath(tree, "/bar")
 	require.NotNil(t, foo)
 	require.NotNil(t, bar)
+	assert.True(t, foo.lot.Renewable && bar.lot.Renewable, "a namespace's first lot is a generation renewal continues")
+	assert.False(t, tree.lot.Renewable, "root is not renewed")
 	assert.InDelta(t, 3.0, *foo.lot.MPA.DedicatedGB, 1e-9)
 	assert.InDelta(t, 3.0, *bar.lot.MPA.DedicatedGB, 1e-9)
 
