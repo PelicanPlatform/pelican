@@ -149,14 +149,11 @@ func TransferAuthMiddleware(db *gorm.DB) gin.HandlerFunc {
 		//
 		// A token this server minted names the account by user_id, and that is
 		// the only thing here that identifies it. Its SUBJECT is a username —
-		// setLoginCookie stamps userRecord.Username, and the embedded issuer
-		// stamps the gin "User" — so (subject, issuer) is not an identity any
-		// account was ever stored under: a local account's identity is
-		// (username, database.InternalIssuer), and a federated account's
-		// subject is whatever its IdP assigned. Asking the identity table for
-		// that pair misses every time, and then enrolling it either collides
-		// with the username it was trying to resolve or opens a second,
-		// parallel account for a person who already has one.
+		// the embedded issuer stamps the signed-in user's name — so
+		// (subject, issuer) is not an identity any account was ever stored
+		// under: a local account's identity is (username,
+		// database.InternalIssuer) and keeps that subject across a rename, and
+		// a federated account's subject is whatever its IdP assigned.
 		//
 		// checkLocalIssuer puts the claim in the context only after verifying
 		// that we signed the token and that its issuer is ours, which is what
@@ -167,19 +164,28 @@ func TransferAuthMiddleware(db *gorm.DB) gin.HandlerFunc {
 		case c.GetString("UserId") != "":
 			userID := c.GetString("UserId")
 			user, err = database.GetUserByID(db, userID)
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				// The account was deleted after the token was issued.
+				c.AbortWithStatusJSON(http.StatusUnauthorized, ErrorResponse{
+					Code:  "UNAUTHORIZED",
+					Error: "The account this token was issued to no longer exists",
+				})
+				return
+			}
 			if err != nil {
 				log.Errorf("Failed to resolve user (user_id=%s): %v", userID, err)
 			}
 
 		case issuer == config.GetLocalIssuerUrl():
-			// Our own token without a user_id: older cookies predate the claim,
-			// and an operator can mint one by hand ("pelican-server origin
-			// token create --subject admin"). The subject is still a local
-			// username, so the account is the one that username names, enrolled
-			// on first sight exactly as the password path would enroll it.
-			// GetOrCreateLocalUser refuses to hand the name over if it belongs
-			// to an account that reached it through an identity provider.
-			user, err = database.GetOrCreateLocalUser(db, subject, database.CreatorSelf())
+			// Our own token without a user_id: one issued before the embedded
+			// issuer stamped the claim (a refresh keeps the original session),
+			// or one an operator minted by hand ("pelican-server origin token
+			// create --subject admin"). Its subject is a username, so it names
+			// whoever holds that username now, as it does for the web UI
+			// (web_ui.extractUserFromBearerToken). Going through the identity
+			// table instead would miss every federated account, and would reach
+			// a renamed local account through the name it used to hold.
+			user, err = resolveLocalUsername(db, subject)
 			if err != nil {
 				log.Errorf("Failed to resolve local user (sub=%s): %v", subject, err)
 			}
@@ -204,6 +210,30 @@ func TransferAuthMiddleware(db *gorm.DB) gin.HandlerFunc {
 		c.Set(ctxKeyOwnerUserID, user.ID)
 		c.Next()
 	}
+}
+
+// resolveLocalUsername returns the live account that holds username, enrolling
+// a local account under it when nobody does.
+//
+// The enrolled account's internal identity, (username, InternalIssuer), may
+// already belong to an account that has since been renamed away from the name.
+// Creation then fails rather than handing the token that account: nothing in
+// the token says it was meant for the person who used to be called this.
+func resolveLocalUsername(db *gorm.DB, username string) (*database.User, error) {
+	user, err := database.GetUserByUsername(db, username)
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return user, err
+	}
+	user, createErr := database.CreateUser(db, username, username, database.InternalIssuer, database.CreatorSelf())
+	if createErr == nil {
+		return user, nil
+	}
+	// A concurrent first request may have enrolled the name between the
+	// lookup and the insert.
+	if user, err := database.GetUserByUsername(db, username); err == nil {
+		return user, nil
+	}
+	return nil, createErr
 }
 
 // extractRawToken retrieves the raw JWT string from the request.

@@ -561,6 +561,7 @@ func handleAuthorize(provider *OIDCProvider) gin.HandlerFunc {
 
 		issuerURL := provider.Issuer()
 		session := DefaultOIDCSession(user, issuerURL, matchedGroups, ar.GetGrantedScopes())
+		session.setUserID(userID)
 
 		response, err := provider.Provider().NewAuthorizeResponse(rCtx, ar, session)
 		if err != nil {
@@ -851,6 +852,7 @@ func handleDeviceVerifySubmit(provider *OIDCProvider) gin.HandlerFunc {
 
 		issuerURL := provider.Issuer()
 		session := DefaultOIDCSession(user, issuerURL, matchedGroups, grantedScopes)
+		session.setUserID(userID)
 		sessionData, _ := json.Marshal(session)
 
 		if err := provider.Storage().ApproveDeviceCodeSession(ctx, userCode, user, grantedScopes, sessionData); err != nil {
