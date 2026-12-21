@@ -80,22 +80,14 @@ func validateStandaloneOrigin(currentServers server_structs.ServerType) error {
 			standaloneName, param.Origin_DisableDirectClients.GetName())
 	}
 
-	// A discovery URL names the federation this origin belongs to; a standalone
-	// origin belongs to none and publishes its own metadata at its own root
-	// (see origin.RegisterStandaloneFederationMetadata).  Honouring both would
-	// leave the process holding two different answers to "what federation is
-	// this?": GetFederation would describe the remote one while every client
-	// reading /.well-known/pelican-configuration here is told otherwise.
-	//
-	// Only an explicitly configured value is an error.  The osdf-flavored binary
-	// defaults this parameter to the OSDF's discovery host, and an operator who
-	// never asked for a federation should not have to unset something they did
-	// not set.
+	// A standalone origin belongs to no federation and stands in its own
+	// external web URL for the discovery endpoint (see discoverFederationImpl),
+	// so a configured discovery URL is never consulted.  Only an operator who
+	// set one is told; the osdf-flavored binary ships a default.
 	if discoveryUrl := param.Federation_DiscoveryUrl.GetString(); discoveryUrl != "" && !isDefaultSource(param.Federation_DiscoveryUrl.GetName()) {
-		return errors.Errorf("%s cannot be combined with %s=%q: a standalone origin belongs to no federation and "+
-			"publishes its own federation metadata; unset %s, or disable %s to join the federation it names",
-			standaloneName, param.Federation_DiscoveryUrl.GetName(), discoveryUrl,
-			param.Federation_DiscoveryUrl.GetName(), standaloneName)
+		log.Warningf("Ignoring %s=%q because %s is true: a standalone origin belongs to no federation and "+
+			"publishes its own federation metadata; disable %s to join the federation it names",
+			param.Federation_DiscoveryUrl.GetName(), discoveryUrl, standaloneName, standaloneName)
 	}
 
 	// Without a director there is no redirect, so every export is mounted at its

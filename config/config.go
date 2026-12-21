@@ -714,12 +714,13 @@ func discoverFederationImpl(ctx context.Context) (fedInfo pelican_url.Federation
 
 	// A standalone origin has no federation to discover, but a populated
 	// discovery endpoint is still required below -- it doubles as the federation
-	// issuer.  Stand in for it with our own external web URL, which makes the
-	// auto-discovery step below a no-op and leaves the director, registry, and
-	// broker endpoints empty.  This is resolved here rather than at InitServer
-	// time because Server.ExternalWebUrl is not final until the web engine has
-	// bound its port (Server.WebPort may be 0).
-	if federationStr == "" && IsStandaloneOrigin() {
+	// issuer.  Stand in for it with our own external web URL, whatever
+	// Federation.DiscoveryUrl says, which makes the auto-discovery step below a
+	// no-op and leaves the director, registry, and broker endpoints empty.  This
+	// is resolved here rather than at InitServer time because
+	// Server.ExternalWebUrl is not final until the web engine has bound its port
+	// (Server.WebPort may be 0).
+	if IsStandaloneOrigin() {
 		log.Debugln("Origin is standalone; using its own external web URL as the federation discovery URL")
 		federationStr = externalUrlStr
 	}
