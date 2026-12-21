@@ -50,8 +50,11 @@ type fakeBackend struct {
 	refuse    map[string]string
 	decline   map[string]bool // declined for now, as if throttled
 	submitErr error
-	statErr   map[string]error
-	until     map[string]time.Time // when recalled copies expire
+	// hang makes lookups, submissions and status checks wait until their
+	// context ends, as calls to an archive that never answers would.
+	hang    bool
+	statErr map[string]error
+	until   map[string]time.Time // when recalled copies expire
 	// Each is called, once, without the lock, while the engine waits for
 	// the answer to the call it is named for.
 	duringSubmit func()
@@ -83,6 +86,18 @@ func (b *fakeBackend) interrupt(hook *func()) {
 	}
 }
 
+// hung waits until ctx ends if the backend hangs, and returns why it ended.
+func (b *fakeBackend) hung(ctx context.Context) error {
+	b.mu.Lock()
+	hang := b.hang
+	b.mu.Unlock()
+	if !hang {
+		return nil
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 // set changes the backend under its lock.
 func (b *fakeBackend) set(f func()) {
 	b.mu.Lock()
@@ -110,7 +125,10 @@ func (b *fakeBackend) submitted() [][]RecallSpec {
 
 func (b *fakeBackend) Capabilities() Capabilities { return b.caps }
 
-func (b *fakeBackend) Stat(_ context.Context, p string) (ObjectInfo, error) {
+func (b *fakeBackend) Stat(ctx context.Context, p string) (ObjectInfo, error) {
+	if err := b.hung(ctx); err != nil {
+		return ObjectInfo{}, err
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.statErr[p]; err != nil {
@@ -130,7 +148,10 @@ func (b *fakeBackend) ValidateHints(hints map[string]string) error {
 	return nil
 }
 
-func (b *fakeBackend) SubmitRecalls(_ context.Context, batch []RecallSpec) (string, []RecallStatus, error) {
+func (b *fakeBackend) SubmitRecalls(ctx context.Context, batch []RecallSpec) (string, []RecallStatus, error) {
+	if err := b.hung(ctx); err != nil {
+		return "", nil, err
+	}
 	b.interrupt(&b.duringSubmit)
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -149,7 +170,10 @@ func (b *fakeBackend) SubmitRecalls(_ context.Context, batch []RecallSpec) (stri
 	return fmt.Sprintf("batch-%d", len(b.batches)), declined, nil
 }
 
-func (b *fakeBackend) RecallStatus(_ context.Context, _ string, paths []string) ([]RecallStatus, error) {
+func (b *fakeBackend) RecallStatus(ctx context.Context, _ string, paths []string) ([]RecallStatus, error) {
+	if err := b.hung(ctx); err != nil {
+		return nil, err
+	}
 	b.mu.Lock()
 	out := make([]RecallStatus, len(paths))
 	for i, p := range paths {
@@ -645,6 +669,56 @@ func TestSubmitFailureLeavesRecallQueued(t *testing.T) {
 	f.step(t)
 	assert.Len(t, f.backend.submitted(), 1)
 	assert.Equal(t, archive.StateStarted, f.states(t, s.ID)["/tape/cold"])
+}
+
+// An archive that never answers fails each call once its time is up, as an
+// unavailable archive would, instead of holding up the engine; nothing it was
+// asked is counted against the recall, and the work goes on once it answers.
+func TestHungArchiveDoesNotHoldUpTheEngine(t *testing.T) {
+	f := newEngineFixture(t, func(_ *Settings, c *Config) { c.BackendTimeout = 50 * time.Millisecond })
+	f.backend.put("/cold", 10, archive.LocalityNearline)
+	alice := f.user(t, "alice")
+	hang := func(h bool) { f.backend.set(func() { f.backend.hang = h }) }
+	attempts := func() int {
+		var rc recallRow
+		require.NoError(t, f.db.Where("path = ?", "/tape/cold").Take(&rc).Error)
+		return rc.Attempts
+	}
+
+	// A lookup that goes unanswered refuses the request for now, rather
+	// than failing its files as if the archive had said they could not be
+	// staged.
+	hang(true)
+	_, err := f.engine.Submit(context.Background(), alice, []SubmitFile{{Path: "/tape/cold"}})
+	assert.Equal(t, http.StatusServiceUnavailable, requestStatus(t, err))
+	hang(false)
+
+	s := f.submit(t, alice, "/tape/cold")
+	f.step(t)
+	f.clock.advance(f.cfg.BatchWindow)
+	hang(true)
+	require.ErrorIs(t, f.engine.step(context.Background()), ErrUnavailable)
+	assert.Empty(t, f.backend.submitted())
+	assert.Equal(t, archive.StateSubmitted, f.states(t, s.ID)["/tape/cold"])
+
+	hang(false)
+	f.clock.advance(f.cfg.PollInterval)
+	f.step(t)
+	require.Len(t, f.backend.submitted(), 1)
+	assert.Equal(t, archive.StateStarted, f.states(t, s.ID)["/tape/cold"])
+	assert.Equal(t, 1, attempts(), "the call that went unanswered cost no attempt")
+
+	// A status check that goes unanswered leaves the recall as it was.
+	f.backend.setProgress("/cold", RecallOnline)
+	hang(true)
+	f.clock.advance(f.cfg.PollInterval)
+	require.ErrorIs(t, f.engine.step(context.Background()), ErrUnavailable)
+	assert.Equal(t, archive.StateStarted, f.states(t, s.ID)["/tape/cold"])
+
+	hang(false)
+	f.clock.advance(f.cfg.PollInterval)
+	f.step(t)
+	assert.Equal(t, archive.StateCompleted, f.states(t, s.ID)["/tape/cold"])
 }
 
 func TestFullBatchIsSubmittedEarly(t *testing.T) {

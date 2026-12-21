@@ -65,6 +65,10 @@ const (
 	// s3Concurrency bounds the requests one batch or status check makes
 	// at once.
 	s3Concurrency = 16
+	// s3RequestTimeout bounds one request, so that a request S3 never
+	// answers costs only its own object, not the batch or status check it
+	// is part of.
+	s3RequestTimeout = time.Minute
 	// restoreSlack is added to a pin's lifetime before it is rounded up
 	// to the days a restore asks for, since the pin starts only when the
 	// service notices the restore has finished.
@@ -86,12 +90,38 @@ func parseTier(name string) (s3types.Tier, error) {
 	return t, nil
 }
 
+// timedS3 gives each request to S3 a time limit.  A request that runs out of
+// time fails as one S3 never answered, which is taken as a failure that may
+// pass.
+type timedS3 struct {
+	S3API
+	timeout time.Duration
+}
+
+func (c timedS3) HeadObject(ctx context.Context, in *s3.HeadObjectInput, opts ...func(*s3.Options)) (*s3.HeadObjectOutput, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	return c.S3API.HeadObject(ctx, in, opts...)
+}
+
+func (c timedS3) RestoreObject(ctx context.Context, in *s3.RestoreObjectInput, opts ...func(*s3.Options)) (*s3.RestoreObjectOutput, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	return c.S3API.RestoreObject(ctx, in, opts...)
+}
+
+func (c timedS3) ListObjectsV2(ctx context.Context, in *s3.ListObjectsV2Input, opts ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	return c.S3API.ListObjectsV2(ctx, in, opts...)
+}
+
 // NewS3Backend returns a backend over bucket, with every path below prefix.
 // The default restore tier is Bulk, the cheapest; only the default may be
 // requested unless cfg allows others.
 func NewS3Backend(client S3API, bucket, prefix string, cfg server_utils.OriginExportArchiveS3) (*S3Backend, error) {
 	b := &S3Backend{
-		client:  client,
+		client:  timedS3{S3API: client, timeout: s3RequestTimeout},
 		bucket:  bucket,
 		prefix:  strings.Trim(prefix, "/"),
 		tier:    s3types.TierBulk,

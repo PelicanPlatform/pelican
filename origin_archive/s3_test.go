@@ -55,6 +55,9 @@ type fakeArchiveS3 struct {
 	denied map[string]string
 	// noRestore answers 501 to RestoreObject.
 	noRestore bool
+	// hung keys are never answered, until the test ends.
+	hung    map[string]bool
+	release chan struct{}
 }
 
 type fakeArchiveObject struct {
@@ -72,9 +75,11 @@ type fakeRestore struct {
 const restoredCopy = `ongoing-request="false", expiry-date="Fri, 25 Dec 2026 00:00:00 GMT"`
 
 func newFakeArchiveS3(t *testing.T) (*fakeArchiveS3, *s3.Client) {
-	f := &fakeArchiveS3{bucket: "tapes", objects: map[string]*fakeArchiveObject{}, broken: map[string]bool{}, denied: map[string]string{}}
+	f := &fakeArchiveS3{bucket: "tapes", objects: map[string]*fakeArchiveObject{}, broken: map[string]bool{}, denied: map[string]string{}, hung: map[string]bool{}, release: make(chan struct{})}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
+	// Runs first, since closing the server waits for every request.
+	t.Cleanup(func() { close(f.release) })
 	client := s3.New(s3.Options{
 		Region:           "us-east-1",
 		BaseEndpoint:     aws.String(srv.URL),
@@ -106,6 +111,17 @@ func s3Error(w http.ResponseWriter, status int, code string) {
 }
 
 func (f *fakeArchiveS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	hung := f.hung[strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/"+f.bucket), "/")]
+	f.mu.Unlock()
+	if hung {
+		select {
+		case <-r.Context().Done():
+		case <-f.release:
+		}
+		return
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rest, ok := strings.CutPrefix(r.URL.Path, "/"+f.bucket)
@@ -331,6 +347,29 @@ func TestS3BackendUnreachable(t *testing.T) {
 	_, declined, err := b.SubmitRecalls(context.Background(), []RecallSpec{{Path: "/cold"}})
 	assert.Error(t, err, "a batch that got nowhere is retried whole")
 	assert.Empty(t, declined, "nothing was refused")
+}
+
+// A request S3 never answers fails once its time is up, as a failure that may
+// pass, and costs only its own object.
+func TestS3BackendHungRequestCostsOnlyItsObject(t *testing.T) {
+	fake, b := newTestS3Backend(t, server_utils.OriginExportArchiveS3{})
+	b.client = timedS3{S3API: b.client.(timedS3).S3API, timeout: 50 * time.Millisecond}
+	fake.put("data/cold", 10, "GLACIER", "")
+	fake.put("data/stuck", 10, "GLACIER", "")
+	fake.hung["data/stuck"] = true
+
+	_, declined, err := b.SubmitRecalls(context.Background(), []RecallSpec{{Path: "/cold"}, {Path: "/stuck"}})
+	require.NoError(t, err)
+	assert.Equal(t, []RecallStatus{{Path: "/stuck", Progress: RecallUnknown}}, declined)
+	one := 1
+	assert.Equal(t, []fakeRestore{{Key: "data/cold", Days: &one, Tier: "Bulk"}}, fake.restoreRequests())
+
+	statuses, err := b.RecallStatus(context.Background(), "s3", []string{"/stuck"})
+	require.NoError(t, err)
+	assert.Equal(t, []RecallStatus{{Path: "/stuck", Progress: RecallUnknown}}, statuses)
+
+	_, err = b.Stat(context.Background(), "/stuck")
+	assert.ErrorIs(t, err, ErrUnavailable)
 }
 
 func TestS3BackendRecallStatus(t *testing.T) {

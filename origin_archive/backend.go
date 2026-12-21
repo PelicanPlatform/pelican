@@ -105,6 +105,11 @@ type RecallStatus struct {
 
 // Backend is an archive system behind an export.  All paths are relative to
 // the export.  Implementations must be safe for concurrent use.
+//
+// Each call has a time limit (see Config.BackendTimeout), and must return
+// soon after its context ends.  A call cut short may have done part of its
+// work before it was, so submitting a recall that was already taken on must
+// be harmless.
 type Backend interface {
 	Capabilities() Capabilities
 	// Stat describes an object without reading it.  Its error is
@@ -122,7 +127,7 @@ type Backend interface {
 	// RecallFailed, and those it could not submit this time but may later,
 	// each with Progress RecallUnknown.  The service fails the first and
 	// submits the second again without counting an attempt.  An error means
-	// nothing was submitted, and the service will try again.
+	// the batch was not taken on, and the service will submit it again.
 	SubmitRecalls(ctx context.Context, batch []RecallSpec) (ref string, declined []RecallStatus, err error)
 	// RecallStatus reports the progress of objects submitted under ref.
 	// Trouble with one object belongs in its status, not in the error, so

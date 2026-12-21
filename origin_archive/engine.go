@@ -126,6 +126,12 @@ type Config struct {
 	// accepted, or to learn how one is going, from an archive that does not
 	// answer.
 	GiveUpAfter time.Duration
+	// BackendTimeout bounds a call to an archive, together with
+	// backendTimePerObject for each object the call names.  A call that
+	// runs out of time fails as one to an unavailable archive would, and is
+	// tried again, so that an archive that never answers does not hold up
+	// the engine's work for every export.
+	BackendTimeout time.Duration
 	// Now replaces the clock, for tests.
 	Now func() time.Time
 }
@@ -137,6 +143,12 @@ const (
 	defaultRetention    = 7 * 24 * time.Hour
 	defaultMaxAttempts  = 3
 	defaultGiveUpAfter  = 72 * time.Hour
+	// defaultBackendTimeout is the base of the time limit on an archive call;
+	// see Config.BackendTimeout.
+	defaultBackendTimeout = 2 * time.Minute
+	// backendTimePerObject is added to the limit for each object a call
+	// names, so that a large batch has time to be submitted.
+	backendTimePerObject = 100 * time.Millisecond
 	// maxRetryDelay caps the wait between tries of an archive that fails.
 	maxRetryDelay = 15 * time.Minute
 	// maxWaitingRequests bounds the files one user may have waiting, as a
@@ -224,6 +236,9 @@ func NewEngine(db *gorm.DB, exports []*Export, cfg Config) *Engine {
 	if cfg.GiveUpAfter <= 0 {
 		cfg.GiveUpAfter = defaultGiveUpAfter
 	}
+	if cfg.BackendTimeout <= 0 {
+		cfg.BackendTimeout = defaultBackendTimeout
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -279,6 +294,24 @@ func (e *Engine) Run(ctx context.Context) {
 		case <-ticker.C:
 		case <-e.wake:
 		}
+	}
+}
+
+// limit bounds a backend call that names n objects; see Config.BackendTimeout.
+// The call is made with the returned context, and its error passed through
+// end, which releases the limit and, if it ran out, reports the archive as
+// unavailable whatever the backend said, so that the call is tried again
+// rather than taken as the archive's answer.
+func (e *Engine) limit(ctx context.Context, n int) (context.Context, func(error) error) {
+	d := e.cfg.BackendTimeout + time.Duration(n)*backendTimePerObject
+	callCtx, cancel := context.WithTimeout(ctx, d)
+	return callCtx, func(err error) error {
+		expired := errors.Is(callCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		cancel()
+		if err != nil && expired && !errors.Is(err, ErrUnavailable) {
+			return fmt.Errorf("%w: no answer within %v: %w", ErrUnavailable, d, err)
+		}
+		return err
 	}
 }
 
@@ -425,7 +458,9 @@ func (e *Engine) Submit(ctx context.Context, userID string, files []SubmitFile) 
 		row.PinLifetimeSeconds = int64(math.Ceil(lifetime.Seconds()))
 
 		eg.Go(func() error {
-			info, err := ex.Backend.Stat(egCtx, rel)
+			callCtx, end := e.limit(egCtx, 1)
+			info, err := ex.Backend.Stat(callCtx, rel)
+			err = end(err)
 			if errors.Is(err, ErrUnavailable) || egCtx.Err() != nil {
 				return errors.Join(err, egCtx.Err())
 			}
@@ -904,7 +939,9 @@ func (e *Engine) checkOnline(ctx context.Context, ex *Export) error {
 	eg.SetLimit(statConcurrency)
 	for i, rc := range rows {
 		eg.Go(func() error {
-			infos[i], statErrs[i] = ex.Backend.Stat(ctx, relPath(ex, rc.Path))
+			callCtx, end := e.limit(ctx, 1)
+			infos[i], statErrs[i] = ex.Backend.Stat(callCtx, relPath(ex, rc.Path))
+			statErrs[i] = end(statErrs[i])
 			return nil
 		})
 	}
@@ -1028,7 +1065,9 @@ func (e *Engine) submitBatch(ctx context.Context, ex *Export) error {
 		return err
 	}
 
-	ref, declinedList, submitErr := ex.Backend.SubmitRecalls(ctx, specs)
+	callCtx, end := e.limit(ctx, len(specs))
+	ref, declinedList, submitErr := ex.Backend.SubmitRecalls(callCtx, specs)
+	submitErr = end(submitErr)
 
 	declined := map[string]RecallStatus{}
 	for _, r := range declinedList {
@@ -1121,7 +1160,9 @@ func (e *Engine) poll(ctx context.Context, ex *Export) error {
 			paths[i] = relPath(ex, recalls[i].Path)
 			byPath[paths[i]] = &recalls[i]
 		}
-		statuses, err := ex.Backend.RecallStatus(ctx, ref, paths)
+		callCtx, end := e.limit(ctx, len(paths))
+		statuses, err := ex.Backend.RecallStatus(callCtx, ref, paths)
+		err = end(err)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -1635,7 +1676,8 @@ func (e *Engine) notifyBackends(ctx context.Context, unwanted orphans) {
 				}
 			}
 			for ref, paths := range byRef {
-				if err := ex.Backend.CancelRecalls(ctx, ref, paths); err != nil {
+				callCtx, end := e.limit(ctx, len(paths))
+				if err := end(ex.Backend.CancelRecalls(callCtx, ref, paths)); err != nil {
 					log.Warnf("Archive service: cancelling %d recalls in %s: %v", len(paths), ex.FederationPrefix, err)
 				}
 			}
@@ -1650,7 +1692,8 @@ func (e *Engine) notifyBackends(ctx context.Context, unwanted orphans) {
 			if len(paths) == 0 {
 				continue
 			}
-			if err := ex.Backend.Release(ctx, paths); err != nil {
+			callCtx, end := e.limit(ctx, len(paths))
+			if err := end(ex.Backend.Release(callCtx, paths)); err != nil {
 				log.Warnf("Archive service: releasing %d objects in %s: %v", len(paths), ex.FederationPrefix, err)
 			}
 		}
@@ -1689,7 +1732,7 @@ func (e *Engine) ArchiveInfo(ctx context.Context, paths []string) []archive.Arch
 		}
 		wg.Go(func() {
 			defer func() { <-e.infoSlots }()
-			entry.Locality, entry.Error = lookupLocality(ctx, ex, rel)
+			entry.Locality, entry.Error = e.lookupLocality(ctx, ex, rel)
 		})
 	}
 	wg.Wait()
@@ -1701,8 +1744,10 @@ func (e *Engine) ArchiveInfo(ctx context.Context, paths []string) []archive.Arch
 	return out
 }
 
-func lookupLocality(ctx context.Context, ex *Export, rel string) (locality, problem string) {
-	info, err := ex.Backend.Stat(ctx, rel)
+func (e *Engine) lookupLocality(ctx context.Context, ex *Export, rel string) (locality, problem string) {
+	callCtx, end := e.limit(ctx, 1)
+	info, err := ex.Backend.Stat(callCtx, rel)
+	err = end(err)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return "", "no such object"
