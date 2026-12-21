@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pelicanplatform/pelican/archive"
+	"github.com/pelicanplatform/pelican/database"
 )
 
 func (f *apiFixture) startRecall(t *testing.T, token, fedPath string, opts archive.RecallOptions) *ReadRecall {
@@ -80,7 +81,9 @@ func TestRecallOnReadNeedsStageScope(t *testing.T) {
 	}
 	reader, err := f.service.AuthorizeReader([]string{"reader-jwt", "alice-jwt"}, "/tape/cold")
 	require.NoError(t, err, "any of the request's tokens may carry the scope")
-	assert.Equal(t, "alice", reader.subject)
+	var alice database.User
+	require.NoError(t, f.db.Where("username = ?", "alice").Take(&alice).Error)
+	assert.Equal(t, alice.ID, reader.userID)
 }
 
 func TestRecallsOnReadFollowsTheExport(t *testing.T) {

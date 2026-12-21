@@ -47,11 +47,21 @@ import (
 )
 
 // stagerAuthorizer gives the token "stager" storage.stage everywhere, and the
-// token "reader" nothing but an identity.
-type stagerAuthorizer struct{}
+// token "reader" nothing but an identity.  Each token's account is in db,
+// under the token as its subject.
+type stagerAuthorizer struct {
+	db *gorm.DB
+}
 
-func (stagerAuthorizer) Identity(token string) (string, string, bool) {
-	return "https://issuer.example", token, token == "stager" || token == "reader"
+func (a stagerAuthorizer) User(token string, create bool) (string, error) {
+	if token != "stager" && token != "reader" {
+		return "", origin_archive.ErrNoIdentity
+	}
+	u, err := database.UserForIdentity(a.db, token, "https://issuer.example", create)
+	if err != nil || u == nil {
+		return "", err
+	}
+	return u.ID, nil
 }
 
 func (stagerAuthorizer) Allowed(token string, scope token_scopes.TokenScope, _ string) bool {
@@ -83,7 +93,7 @@ func newRecallFixture(t *testing.T, http2 bool, cfg server_utils.OriginExportArc
 	require.NoError(t, err)
 	svc := origin_archive.NewService(db, []*origin_archive.Export{export}, origin_archive.ServiceOptions{
 		EndpointURL: "https://origin.example" + origin_archive.APIPath,
-		Authorizer:  stagerAuthorizer{},
+		Authorizer:  stagerAuthorizer{db: db},
 		Config:      origin_archive.Config{BatchWindow: time.Millisecond, PollInterval: time.Millisecond},
 		KeepAlive:   20 * time.Millisecond,
 	})

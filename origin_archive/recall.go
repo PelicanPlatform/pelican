@@ -38,9 +38,9 @@ import (
 
 // Reader is a client allowed to have an object recalled by reading it.
 type Reader struct {
-	issuer, subject string
-	fedPath         string
-	settings        Settings
+	userID   string
+	fedPath  string
+	settings Settings
 }
 
 // RecallsOnRead reports whether a read of a federation path may ask for a
@@ -53,15 +53,23 @@ func (s *Service) RecallsOnRead(fedPath string) bool {
 
 // AuthorizeReader decides whether a read of fedPath, which RecallsOnRead has
 // accepted, may recall it.  That takes a token with storage.stage; permission
-// to read is never enough.
+// to read is never enough.  The token's identity is given an account if it
+// has none, as a stage request's is.
 func (s *Service) AuthorizeReader(tokens []string, fedPath string) (*Reader, error) {
 	ex, _ := s.engine.exportFor(fedPath)
 	for _, token := range tokens {
 		if ex == nil || !s.opts.Authorizer.Allowed(token, token_scopes.Wlcg_Storage_Stage, fedPath) {
 			continue
 		}
-		if issuer, subject, ok := s.opts.Authorizer.Identity(token); ok {
-			return &Reader{issuer: issuer, subject: subject, fedPath: fedPath, settings: ex.Settings}, nil
+		userID, err := s.user(token, true)
+		var re *RequestError
+		switch {
+		case err == nil:
+			return &Reader{userID: userID, fedPath: fedPath, settings: ex.Settings}, nil
+		case errors.As(err, &re) && re.Status == http.StatusUnauthorized:
+			continue // names no one; another token may
+		default:
+			return nil, err
 		}
 	}
 	return nil, &RequestError{
@@ -105,7 +113,7 @@ func (r *ReadRecall) Status() (archive.RecallStatus, bool) {
 // release set off by the last ones is under way waits for it to finish, so
 // that the release cannot undo what this read finds.
 func (s *Service) BeginRead(reader *Reader) *ReadRecall {
-	key := readKey{issuer: reader.issuer, subject: reader.subject, path: reader.fedPath}
+	key := readKey{userID: reader.userID, path: reader.fedPath}
 	s.readers.enter(key)
 	return &ReadRecall{svc: s, reader: reader, key: key, state: archive.StateSubmitted}
 }
@@ -146,7 +154,7 @@ func (r *ReadRecall) Recall(ctx context.Context, opts archive.RecallOptions, kee
 	lifetime := settings.pinLifetime(opts.Lifetime)
 	// Reads that arrive together, such as a client's parallel ranges, must
 	// find each other's request.
-	key := fmt.Sprintf("%s\x00%s\x00%s\x00%d", r.key.issuer, r.key.subject, r.key.path, lifetime)
+	key := fmt.Sprintf("%s\x00%s\x00%d", r.key.userID, r.key.path, lifetime)
 	started := s.readers.starting.DoChan(key, func() (any, error) {
 		// It uses the database, so Stop waits for it.
 		end, ok := s.track()
@@ -160,15 +168,11 @@ func (r *ReadRecall) Recall(ctx context.Context, opts archive.RecallOptions, kee
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.readers.limits.timeout)
 		defer cancel()
 		defer context.AfterFunc(s.life, cancel)()
-		userID, err := s.lookupUser(r.key.issuer, r.key.subject, true)
+		sub, err := s.engine.recallForRead(ctx, r.key.userID, r.key.path, lifetime)
 		if err != nil {
 			return nil, err
 		}
-		sub, err := s.engine.recallForRead(ctx, userID, r.key.path, lifetime)
-		if err != nil {
-			return nil, err
-		}
-		return &startedRecall{userID: userID, sub: sub}, nil
+		return &startedRecall{userID: r.key.userID, sub: sub}, nil
 	})
 	slow := time.NewTimer(max(r.wait, s.readers.limits.minWait))
 	defer slow.Stop()
@@ -335,12 +339,9 @@ func (r *ReadRecall) Done(finished bool) {
 // releaseReadRecalls releases a reader's requests to recall an object for
 // reading.
 func (s *Service) releaseReadRecalls(ctx context.Context, key readKey) error {
-	userID, err := s.lookupUser(key.issuer, key.subject, false)
-	if err != nil || userID == "" {
-		return err
-	}
+	userID := key.userID
 	var ids []string
-	err = s.db.Model(&stageRequest{}).
+	err := s.db.Model(&stageRequest{}).
 		Joins("JOIN archive_stage_files f ON f.request_id = archive_stage_requests.id").
 		Where("archive_stage_requests.user_id = ? AND archive_stage_requests.on_read = ? AND archive_stage_requests.deleted_at IS NULL", userID, true).
 		Where("f.path = ? AND f.state IN ?", key.path,
@@ -359,7 +360,7 @@ func (s *Service) releaseReadRecalls(ctx context.Context, key readKey) error {
 
 // readKey is a reader's reads of one object.
 type readKey struct {
-	issuer, subject, path string
+	userID, path string
 }
 
 // readers counts the reads under way of each object by each reader.  It does
