@@ -72,14 +72,24 @@ func adoptInternalIssuer(db *gorm.DB) error {
 	}
 
 	for issuer := range candidates {
-		// An account that already holds an internal identity would collide on
-		// the one-identity-per-issuer index. That can only happen when the URL
-		// has changed more than once since the upgrade, leaving a stale row
-		// behind; the internal identity it already has is the live one, so the
-		// stale row is reported rather than forced through.
+		// A row is left where it is when moving it would break either unique
+		// index, because one failed row would fail the whole UPDATE, and with
+		// it every later start:
+		//
+		//   - Its account already holds an internal identity (one identity
+		//     per issuer per account). That happens when the URL has changed
+		//     more than once since the upgrade, leaving a stale row behind;
+		//     the internal identity the account already has is the live one.
+		//   - Another account already holds (sub, InternalIssuer). That
+		//     happens when an administrator linked an identity under the
+		//     server's URL whose subject is some local user's name: the local
+		//     user owns that name's internal identity.
+		//
+		// Either way the stale row is reported rather than forced through.
 		res := db.Model(&UserIdentity{}).
 			Where("issuer = ?", issuer).
 			Where("NOT EXISTS (SELECT 1 FROM user_identities other WHERE other.user_id = user_identities.user_id AND other.issuer = ?)", InternalIssuer).
+			Where("NOT EXISTS (SELECT 1 FROM user_identities other WHERE other.sub = user_identities.sub AND other.issuer = ?)", InternalIssuer).
 			Update("issuer", InternalIssuer)
 		if res.Error != nil {
 			return errors.Wrapf(res.Error, "failed to move identities at %q onto the internal issuer", issuer)
@@ -92,7 +102,8 @@ func adoptInternalIssuer(db *gorm.DB) error {
 			return errors.Wrapf(err, "failed to count the identities left at %q", issuer)
 		}
 		if stranded > 0 {
-			log.Warnf("%d identity(ies) remain at %q because their account already holds an internal identity; "+
+			log.Warnf("%d identity(ies) remain at %q because moving them onto the internal issuer would duplicate "+
+				"an internal identity (their own account's, or another account's with the same subject); "+
 				"an administrator can unlink them", stranded, issuer)
 		}
 	}

@@ -88,3 +88,32 @@ func TestAdoptInternalIssuerLeavesCollidingRow(t *testing.T) {
 	assert.Equal(t, InternalIssuer, issuerOf(t, db, "i-live"))
 	assert.Equal(t, currentURL, issuerOf(t, db, "i-stale"), "the stale row stays put for an admin to unlink")
 }
+
+// A row whose (sub, InternalIssuer) another account already holds stays put
+// too: moving it would trip the unique (sub, issuer) index, fail the UPDATE,
+// and so fail every later start. This is what an administrator's link of an
+// identity under the server's URL, with a local user's name as its subject,
+// leaves behind.
+func TestAdoptInternalIssuerLeavesRowWhoseSubjectIsTaken(t *testing.T) {
+	const currentURL = "https://origin.example.test"
+	const idp = "https://idp.example.test"
+
+	db := setupCollectionTestDB(t)
+	setExternalWebURL(t, currentURL)
+
+	require.NoError(t, db.Create(&User{ID: "u-sam", Username: "sam", CreatedBy: CreatorSelfEnrolled}).Error)
+	require.NoError(t, db.Create(&UserIdentity{ID: "i-sam", UserID: "u-sam", Sub: "sam", Issuer: InternalIssuer}).Error)
+	require.NoError(t, db.Create(&User{ID: "u-alice", Username: "alice", CreatedBy: CreatorSelfEnrolled}).Error)
+	require.NoError(t, db.Create(&UserIdentity{ID: "i-alice", UserID: "u-alice", Sub: "alice-oidc", Issuer: idp}).Error)
+	require.NoError(t, db.Create(&UserIdentity{ID: "i-linked", UserID: "u-alice", Sub: "sam", Issuer: currentURL}).Error)
+	// A movable row alongside it still moves.
+	require.NoError(t, db.Create(&User{ID: "u-bob", Username: "bob", CreatedBy: CreatorSelfEnrolled}).Error)
+	require.NoError(t, db.Create(&UserIdentity{ID: "i-bob", UserID: "u-bob", Sub: "bob", Issuer: currentURL}).Error)
+
+	require.NoError(t, adoptInternalIssuer(db), "a collision must not fail startup")
+	assert.Equal(t, currentURL, issuerOf(t, db, "i-linked"), "the linked row stays put for an admin to unlink")
+	assert.Equal(t, InternalIssuer, issuerOf(t, db, "i-sam"))
+	assert.Equal(t, InternalIssuer, issuerOf(t, db, "i-bob"))
+
+	require.NoError(t, adoptInternalIssuer(db), "and the next start succeeds too")
+}
