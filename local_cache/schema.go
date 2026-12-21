@@ -35,6 +35,7 @@ import (
 	"golang.org/x/net/idna"
 
 	"github.com/pkg/errors"
+	"github.com/vmihailenco/msgpack/v5"
 
 	"github.com/pelicanplatform/pelican/cache_control"
 	"github.com/pelicanplatform/pelican/param"
@@ -42,14 +43,151 @@ import (
 )
 
 // ObjectHash is an HMAC-SHA-256 digest that identifies a logical object
-// (URL) regardless of version or ETag.  Using a dedicated type prevents
-// accidental confusion with InstanceHash or arbitrary strings.
-type ObjectHash string
+// (URL) regardless of version or ETag.
+//
+// It is a struct, not a defined string type, so that the only way to hold one
+// is to compute it (ComputeObjectHash): a string cannot be converted into an
+// ObjectHash, so arbitrary input can never be mistaken for one, nor can an
+// ObjectHash be confused with an InstanceHash.  It is comparable and may be
+// used as a map key; the zero value is "no hash".
+type ObjectHash struct {
+	hex string
+}
+
+// String returns the hash as 64 lowercase hex digits -- the form used in
+// database keys.  fmt's %s and %v print the same.
+func (h ObjectHash) String() string { return h.hex }
+
+// IsZero reports whether h is the zero value rather than a computed hash.
+func (h ObjectHash) IsZero() bool { return h.hex == "" }
+
+// MarshalText encodes the hash as its hex text.  It, UnmarshalText,
+// EncodeMsgpack and DecodeMsgpack make an ObjectHash serialize exactly as the
+// string type it replaced: see the matching InstanceHash methods.
+func (h ObjectHash) MarshalText() ([]byte, error) { return []byte(h.hex), nil }
+
+// UnmarshalText decodes hex text, validating it.  Empty is the zero value.
+func (h *ObjectHash) UnmarshalText(text []byte) error {
+	s, err := parseHashHex("object", string(text))
+	if err != nil {
+		return err
+	}
+	*h = ObjectHash{hex: s}
+	return nil
+}
+
+// EncodeMsgpack writes the hash as a msgpack str.
+func (h ObjectHash) EncodeMsgpack(enc *msgpack.Encoder) error { return enc.EncodeString(h.hex) }
+
+// DecodeMsgpack reads a hash written as a msgpack str, validating it.
+func (h *ObjectHash) DecodeMsgpack(dec *msgpack.Decoder) error {
+	s, err := dec.DecodeString()
+	if err != nil {
+		return err
+	}
+	return h.UnmarshalText([]byte(s))
+}
 
 // InstanceHash is an HMAC-SHA-256 digest that identifies a specific
-// version (ETag) of an object.  Using a dedicated type prevents
-// accidental confusion with ObjectHash or arbitrary strings.
-type InstanceHash string
+// version (ETag) of an object.  It names the object's files on disk
+// (GetInstanceStoragePath), its keys on a tiering target, and its records in
+// the database.
+//
+// It is a struct rather than a defined string type so that an InstanceHash
+// cannot be made without validation: a defined string type converts from any
+// string in one token, and an unchecked string that reaches a path or key
+// constructor (a "../" in a request, a stray key in a listing) names the wrong
+// file.  Every non-zero InstanceHash is therefore 64 lowercase hex digits,
+// and comes from one of:
+//
+//   - ComputeInstanceHash / InstanceHashFromSHA256, for a hash the caller
+//     derives itself;
+//   - ParseInstanceHash, for one read from anywhere else -- a request, a
+//     directory listing, a bucket key;
+//   - InstanceHashFromKey, for one read back out of a database key.
+//
+// The hex text is kept rather than the raw digest because every consumer --
+// database keys, paths, logs -- wants the text, and because ordering by the
+// text (Compare) is the order the database keys and the tiering target's
+// listings sort in.
+//
+// It is comparable and may be used as a map key.  The zero value means "no
+// hash"; it sorts before every real hash, so it is also the natural start
+// cursor for a paged scan.
+type InstanceHash struct {
+	hex string
+}
+
+// String returns the hash as 64 lowercase hex digits (or "" for the zero
+// value) -- the encoding used in database keys and on disk.  fmt's %s and %v
+// print the same.
+func (h InstanceHash) String() string { return h.hex }
+
+// IsZero reports whether h is the zero value rather than a real hash.
+func (h InstanceHash) IsZero() bool { return h.hex == "" }
+
+// Compare orders two hashes, returning -1, 0, or +1.  It is the order of the
+// hex text, which is the order database keys and tiering-target listings
+// sort in (the hex digits are ASCII-ordered, so this is also the order of
+// the underlying digests); merge-joins over those depend on it.
+func (h InstanceHash) Compare(other InstanceHash) int {
+	return strings.Compare(h.hex, other.hex)
+}
+
+// MarshalText encodes the hash as its hex text, so an InstanceHash in JSON or
+// a structured log field is the string it always was rather than "{}".
+//
+// Together with EncodeMsgpack this makes a hash field serialize byte for byte
+// as a string field would: a record written with one can be read with the
+// other, so a field may change between the two types without a schema
+// change.
+func (h InstanceHash) MarshalText() ([]byte, error) {
+	return []byte(h.hex), nil
+}
+
+// UnmarshalText decodes hex text, validating it as ParseInstanceHash does.
+// An empty input decodes to the zero value.
+func (h *InstanceHash) UnmarshalText(text []byte) error {
+	s, err := parseHashHex("instance", string(text))
+	if err != nil {
+		return err
+	}
+	*h = InstanceHash{hex: s}
+	return nil
+}
+
+// EncodeMsgpack writes the hash as a msgpack str.  Without it msgpack would
+// use MarshalText and write bin, which a string field does not decode.
+func (h InstanceHash) EncodeMsgpack(enc *msgpack.Encoder) error {
+	return enc.EncodeString(h.hex)
+}
+
+// DecodeMsgpack reads a hash written as a msgpack str (or nil, the zero
+// value), validating it.
+func (h *InstanceHash) DecodeMsgpack(dec *msgpack.Decoder) error {
+	s, err := dec.DecodeString()
+	if err != nil {
+		return err
+	}
+	return h.UnmarshalText([]byte(s))
+}
+
+// parseHashHex validates the text form shared by both hash types: empty (the
+// zero value) or 64 lowercase hex digits.
+func parseHashHex(kind, s string) (string, error) {
+	if s == "" {
+		return "", nil
+	}
+	if len(s) != instanceHashLen {
+		return "", errors.Errorf("invalid %s hash %q: want %d hex digits", kind, s, instanceHashLen)
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return "", errors.Errorf("invalid %s hash %q: want %d hex digits", kind, s, instanceHashLen)
+		}
+	}
+	return s, nil
+}
 
 // instanceHashLen is the length of an instance hash: hex-encoded SHA-256.
 const instanceHashLen = 2 * sha256.Size
@@ -59,15 +197,51 @@ const instanceHashLen = 2 * sha256.Size
 // files and remote objects, so one taken from outside the cache (a request,
 // a directory listing, a bucket key) must go through here.
 func ParseInstanceHash(s string) (InstanceHash, error) {
-	if len(s) != instanceHashLen {
-		return "", errors.Errorf("invalid instance hash %q: want %d hex digits", s, instanceHashLen)
+	if s == "" {
+		return InstanceHash{}, errors.Errorf("invalid instance hash %q: want %d hex digits", s, instanceHashLen)
 	}
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return "", errors.Errorf("invalid instance hash %q: want %d hex digits", s, instanceHashLen)
-		}
+	hexText, err := parseHashHex("instance", s)
+	if err != nil {
+		return InstanceHash{}, err
 	}
-	return InstanceHash(s), nil
+	return InstanceHash{hex: hexText}, nil
+}
+
+// InstanceHashFromKey extracts the instance hash from a database key of the
+// form prefix + hash (MetaKey, StateKey, TierUploadIntentKey, ...).
+//
+// These are keys the cache wrote itself, but the hash is validated anyway,
+// for the same price as ParseInstanceHash (64 byte compares, nothing next to
+// reading the key out of BadgerDB).  The database is shared with pstore and
+// survives across binary versions, and a key that is not what this code
+// expects -- corruption, a bug, a different writer -- would otherwise become
+// a path under a storage directory.  Validating here keeps the type's
+// invariant unconditional: there is no way at all to hold an unchecked
+// InstanceHash, so nothing downstream has to wonder.
+func InstanceHashFromKey(key []byte, prefix string) (InstanceHash, error) {
+	if len(key) < len(prefix) || string(key[:len(prefix)]) != prefix {
+		return InstanceHash{}, errors.Errorf("key %q does not have prefix %q", key, prefix)
+	}
+	return ParseInstanceHash(string(key[len(prefix):]))
+}
+
+// InstanceHashFromSHA256 wraps a SHA-256 (or HMAC-SHA-256) digest the caller
+// computed itself.  The array type guarantees the length, so this cannot
+// fail.  ComputeInstanceHash uses it; pstore, which derives its storage keys
+// from a generation token rather than an ETag, does too.
+func InstanceHashFromSHA256(digest [sha256.Size]byte) InstanceHash {
+	return InstanceHash{hex: hex.EncodeToString(digest[:])}
+}
+
+// sha256 returns the digest h encodes, the inverse of InstanceHashFromSHA256,
+// for callers that keep many hashes and want them at half the size of the hex
+// text.  ok is false only for the zero value: every other InstanceHash is 64
+// hex digits by construction.
+func (h InstanceHash) sha256() (digest [sha256.Size]byte, ok bool) {
+	if n, err := hex.Decode(digest[:], []byte(h.hex)); err != nil || n != len(digest) {
+		return [sha256.Size]byte{}, false
+	}
+	return digest, true
 }
 
 // Key prefixes for BadgerDB.
@@ -261,175 +435,51 @@ type StorageDirConfig struct {
 	LowWaterMarkPercentage int
 }
 
-// ParseStorageDirsConfig reads the LocalCache.StorageDirs setting from Viper
-// and returns parsed StorageDirConfig values.  It accepts two formats for
-// backward compatibility:
+// ParseStorageDirsConfig reads the LocalCache.StorageDirs setting and returns
+// the parsed StorageDirConfig values.  Each entry is either a plain path or
+// an object with per-directory settings:
 //
-//  1. A list of strings (paths only):
-//     LocalCache:
-//     StorageDirs:
-//     - /mnt/cache1
-//     - /mnt/cache2
+//	LocalCache:
+//	  StorageDirs:
+//	    - /mnt/cache1               # path only
+//	    - Path: /mnt/cache2
+//	      MaxSize: 500GB
+//	      HighWaterMarkPercentage: 95
+//	      LowWaterMarkPercentage: 85
 //
-//  2. A list of objects with per-directory configuration:
-//     LocalCache:
-//     StorageDirs:
-//     - Path: /mnt/cache1
-//     MaxSize: 500GB
-//     HighWaterMarkPercentage: 95
-//     LowWaterMarkPercentage: 85
-//     - Path: /mnt/cache2
-//     MaxSize: 2TB
-//
-// Returns nil (not an error) when the key is unset or empty.
+// Keys match case-insensitively; an unknown key is an error.  Returns nil
+// (not an error) when the key is unset or empty.
 func ParseStorageDirsConfig() ([]StorageDirConfig, error) {
-	return ParseStorageDirsValue(param.LocalCache_StorageDirs.GetRaw(), param.LocalCache_StorageDirs.GetName())
+	return DecodeStorageDirs(param.LocalCache_StorageDirs)
 }
 
-// ParseStorageDirsValue parses an already-fetched StorageDirs setting.  It
-// exists so another subsystem configuring the same block store -- the pstore
-// origin backend, via Origin.PStoreStorageDirs -- accepts exactly the same two
-// formats without duplicating the parsing.
-//
-// name identifies the setting in error messages.
-func ParseStorageDirsValue(raw any, name string) ([]StorageDirConfig, error) {
-	if raw == nil {
+// DecodeStorageDirs decodes a StorageDirs-shaped object parameter.  The cache
+// (LocalCache.StorageDirs) and the pstore origin backend
+// (Origin.PStoreStorageDirs) configure the same block store, so they share
+// this one decoder and accept exactly the same spellings.
+func DecodeStorageDirs(p param.ObjectParam) ([]StorageDirConfig, error) {
+	var dirs []StorageDirConfig
+	if err := p.Decode(&dirs, storageDirPathHook, byteSizeHook); err != nil {
+		return nil, err
+	}
+	for i := range dirs {
+		if dirs[i].Path == "" {
+			return nil, fmt.Errorf("%s[%d]: missing or empty Path", p.GetName(), i)
+		}
+	}
+	if len(dirs) == 0 {
 		return nil, nil
 	}
-
-	switch v := raw.(type) {
-	case []interface{}:
-		if len(v) == 0 {
-			return nil, nil
-		}
-		configs := make([]StorageDirConfig, 0, len(v))
-		for i, elem := range v {
-			switch e := elem.(type) {
-			case string:
-				// Plain string path (backward-compat format)
-				if e == "" {
-					return nil, fmt.Errorf("%s[%d]: empty path", name, i)
-				}
-				configs = append(configs, StorageDirConfig{Path: e})
-			case map[string]interface{}:
-				// Structured entry
-				cfg, err := parseStorageDirEntry(name, i, e)
-				if err != nil {
-					return nil, err
-				}
-				configs = append(configs, cfg)
-			case map[interface{}]interface{}:
-				// YAML sometimes produces map[interface{}]interface{}
-				converted := make(map[string]interface{}, len(e))
-				for k, val := range e {
-					converted[fmt.Sprint(k)] = val
-				}
-				cfg, err := parseStorageDirEntry(name, i, converted)
-				if err != nil {
-					return nil, err
-				}
-				configs = append(configs, cfg)
-			default:
-				return nil, fmt.Errorf("%s[%d]: unsupported type %T", name, i, elem)
-			}
-		}
-		return configs, nil
-	case []string:
-		// Viper sometimes resolves stringSlice directly
-		if len(v) == 0 {
-			return nil, nil
-		}
-		configs := make([]StorageDirConfig, len(v))
-		for i, p := range v {
-			if p == "" {
-				return nil, fmt.Errorf("%s[%d]: empty path", name, i)
-			}
-			configs[i] = StorageDirConfig{Path: p}
-		}
-		return configs, nil
-	default:
-		return nil, fmt.Errorf("%s: unsupported type %T; expected list of paths or objects", name, raw)
-	}
+	return dirs, nil
 }
 
-// parseStorageDirEntry converts a map entry into a StorageDirConfig.
-func parseStorageDirEntry(name string, idx int, m map[string]interface{}) (StorageDirConfig, error) {
-	var cfg StorageDirConfig
-
-	// Path (required)
-	switch p := m["Path"].(type) {
-	case string:
-		cfg.Path = p
-	default:
-		// Try lowercase key as fallback
-		if p2, ok := m["path"].(string); ok {
-			cfg.Path = p2
-		}
+// storageDirPathHook lets a StorageDirs entry be written as a bare path,
+// shorthand for an entry with only Path set.
+func storageDirPathHook(from, to reflect.Type, data any) (any, error) {
+	if from.Kind() != reflect.String || to != reflect.TypeOf(StorageDirConfig{}) {
+		return data, nil
 	}
-	if cfg.Path == "" {
-		return cfg, fmt.Errorf("%s[%d]: missing or empty Path", name, idx)
-	}
-
-	// MaxSize (optional, string like "500GB" or number of bytes)
-	if _, ok := m["MaxSize"]; !ok {
-		if v, ok := m["maxsize"]; ok {
-			m["MaxSize"] = v
-		}
-	}
-	if v, ok := m["MaxSize"]; ok && v != nil {
-		switch s := v.(type) {
-		case string:
-			if s != "" && s != "0" {
-				n, err := utils.ParseBytes(s)
-				if err != nil {
-					return cfg, fmt.Errorf("%s[%d].MaxSize: %w", name, idx, err)
-				}
-				cfg.MaxSize = n
-			}
-		case int:
-			cfg.MaxSize = uint64(s)
-		case int64:
-			cfg.MaxSize = uint64(s)
-		case float64:
-			cfg.MaxSize = uint64(s)
-		}
-	}
-
-	// HighWaterMarkPercentage (optional)
-	if _, ok := m["HighWaterMarkPercentage"]; !ok {
-		if v, ok := m["highwatermarkpercentage"]; ok {
-			m["HighWaterMarkPercentage"] = v
-		}
-	}
-	if v, ok := m["HighWaterMarkPercentage"]; ok && v != nil {
-		switch n := v.(type) {
-		case int:
-			cfg.HighWaterMarkPercentage = n
-		case int64:
-			cfg.HighWaterMarkPercentage = int(n)
-		case float64:
-			cfg.HighWaterMarkPercentage = int(n)
-		}
-	}
-
-	// LowWaterMarkPercentage (optional)
-	if _, ok := m["LowWaterMarkPercentage"]; !ok {
-		if v, ok := m["lowwatermarkpercentage"]; ok {
-			m["LowWaterMarkPercentage"] = v
-		}
-	}
-	if v, ok := m["LowWaterMarkPercentage"]; ok && v != nil {
-		switch n := v.(type) {
-		case int:
-			cfg.LowWaterMarkPercentage = n
-		case int64:
-			cfg.LowWaterMarkPercentage = int(n)
-		case float64:
-			cfg.LowWaterMarkPercentage = int(n)
-		}
-	}
-
-	return cfg, nil
+	return StorageDirConfig{Path: data.(string)}, nil
 }
 
 // Block size constants for encryption and storage
@@ -984,7 +1034,7 @@ func ComputeObjectHash(salt []byte, pelicanURL string) ObjectHash {
 	normalized := normalizeURL(pelicanURL)
 	h := hmac.New(sha256.New, salt)
 	h.Write([]byte(normalized))
-	return ObjectHash(hex.EncodeToString(h.Sum(nil)))
+	return ObjectHash{hex: hex.EncodeToString(h.Sum(nil))}
 }
 
 // ComputeInstanceHash computes HMAC-SHA-256(salt, etag + ":" + objectHash).
@@ -994,8 +1044,8 @@ func ComputeInstanceHash(salt []byte, etag string, objectHash ObjectHash) Instan
 	h := hmac.New(sha256.New, salt)
 	h.Write([]byte(etag))
 	h.Write([]byte{':'})
-	h.Write([]byte(objectHash))
-	return InstanceHash(hex.EncodeToString(h.Sum(nil)))
+	h.Write([]byte(objectHash.hex))
+	return InstanceHashFromSHA256([sha256.Size]byte(h.Sum(nil)))
 }
 
 // normalizeURL normalizes a pelican URL for consistent hashing.
@@ -1072,31 +1122,32 @@ func normalizeHost(host string) string {
 // GetInstanceStoragePath returns the 2-level directory path for storing a file
 // Given hash "42561abfe18be...", returns "42/56/1abfe18be..."
 func GetInstanceStoragePath(hash InstanceHash) string {
-	if len(hash) < 4 {
-		return string(hash)
+	h := hash.hex
+	if len(h) < 4 {
+		return h
 	}
-	return fmt.Sprintf("%s/%s/%s", hash[0:2], hash[2:4], hash[4:])
+	return h[0:2] + "/" + h[2:4] + "/" + h[4:]
 }
 
 // MetaKey returns the BadgerDB key for metadata
 func MetaKey(instanceHash InstanceHash) []byte {
-	return []byte(PrefixMeta + string(instanceHash))
+	return []byte(PrefixMeta + instanceHash.hex)
 }
 
 // StateKey returns the BadgerDB key for block state bitmap
 func StateKey(instanceHash InstanceHash) []byte {
-	return []byte(PrefixState + string(instanceHash))
+	return []byte(PrefixState + instanceHash.hex)
 }
 
 // InlineKey returns the BadgerDB key for inline data
 func InlineKey(instanceHash InstanceHash) []byte {
-	return []byte(PrefixInline + string(instanceHash))
+	return []byte(PrefixInline + instanceHash.hex)
 }
 
 // ETagKey returns the BadgerDB key for ETag lookup
 // Maps objectHash -> latest ETag for that object
 func ETagKey(objectHash ObjectHash) []byte {
-	return []byte(PrefixETag + string(objectHash))
+	return []byte(PrefixETag + objectHash.hex)
 }
 
 // NamespaceKey returns the BadgerDB key for a namespace prefix mapping
@@ -1106,7 +1157,7 @@ func NamespaceKey(prefix string) []byte {
 
 // AppendIntentKey returns the BadgerDB key for an in-flight streaming append.
 func AppendIntentKey(instanceHash InstanceHash) []byte {
-	return []byte(PrefixAppendIntent + string(instanceHash))
+	return []byte(PrefixAppendIntent + instanceHash.hex)
 }
 
 // AppendIntent is the record written while an AppendWriter is building an
@@ -1120,7 +1171,7 @@ type AppendIntent struct {
 // LRUKey returns the BadgerDB key for LRU tracking
 // Format: l:<storage_id>:<namespace_id>:<timestamp_ns>:<instance_hash>
 func LRUKey(storageID StorageID, namespaceID NamespaceID, timestamp time.Time, instanceHash InstanceHash) []byte {
-	return []byte(fmt.Sprintf("%s%d:%d:%019d:%s", PrefixLRU, storageID, namespaceID, timestamp.UnixNano(), string(instanceHash)))
+	return []byte(fmt.Sprintf("%s%d:%d:%019d:%s", PrefixLRU, storageID, namespaceID, timestamp.UnixNano(), instanceHash.hex))
 }
 
 // ParseLRUKey parses an LRU key and returns storageID, namespaceID, timestamp, and instanceHash
@@ -1236,25 +1287,25 @@ func ContentOffsetWithinBlock(contentOffset int64) int {
 
 // PurgeFirstKey returns the BadgerDB key for purge first tracking
 func PurgeFirstKey(instanceHash InstanceHash) []byte {
-	return []byte(PrefixPurgeFirst + string(instanceHash))
+	return []byte(PrefixPurgeFirst + instanceHash.hex)
 }
 
 // TierUploadIntentKey returns the BadgerDB key tracking an in-progress upload
 // of an object to a tiering target.
 func TierUploadIntentKey(instanceHash InstanceHash) []byte {
-	return []byte(PrefixTierUpload + string(instanceHash))
+	return []byte(PrefixTierUpload + instanceHash.hex)
 }
 
 // RedirectHoldKey returns the BadgerDB key recording the last time a pre-signed
 // URL was handed out for an object.
 func RedirectHoldKey(instanceHash InstanceHash) []byte {
-	return []byte(PrefixRedirectHold + string(instanceHash))
+	return []byte(PrefixRedirectHold + instanceHash.hex)
 }
 
 // TierPromoteKey returns the BadgerDB key marking an object whose promotion
 // from a cold tiering target is being completed in the background.
 func TierPromoteKey(instanceHash InstanceHash) []byte {
-	return []byte(PrefixTierPromote + string(instanceHash))
+	return []byte(PrefixTierPromote + instanceHash.hex)
 }
 
 // TierTargetConfig describes one remote storage target the cache tiers
@@ -1552,12 +1603,37 @@ func ParseTierTargetsConfig() ([]TierTargetConfig, error) {
 }
 
 // byteSizeHook decodes a size written as a string ("5TB", "512MB") into an
-// unsigned integer field.  TierTargetConfig's only such field is MaxSize.
+// unsigned integer field -- the MaxSize of TierTargetConfig and
+// StorageDirConfig, their only such fields.  An empty string is zero, the
+// same as leaving the key out.
+//
+// A negative size, as a number or a string, is refused: the weakly typed
+// decoder would otherwise wrap -1 around to 16 EiB, and ParseBytes has no
+// defined result for "-1GB".
 func byteSizeHook(from, to reflect.Type, data any) (any, error) {
-	if from.Kind() != reflect.String || to.Kind() != reflect.Uint64 {
+	if to.Kind() != reflect.Uint64 {
 		return data, nil
 	}
-	return utils.ParseBytes(data.(string))
+	switch from.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if reflect.ValueOf(data).Int() < 0 {
+			return nil, errors.Errorf("invalid size %v: a size cannot be negative", data)
+		}
+	case reflect.Float32, reflect.Float64:
+		if reflect.ValueOf(data).Float() < 0 {
+			return nil, errors.Errorf("invalid size %v: a size cannot be negative", data)
+		}
+	case reflect.String:
+		str := strings.TrimSpace(reflect.ValueOf(data).String())
+		if str == "" {
+			return uint64(0), nil
+		}
+		if strings.HasPrefix(str, "-") {
+			return nil, errors.Errorf("invalid size %q: a size cannot be negative", str)
+		}
+		return utils.ParseBytes(str)
+	}
+	return data, nil
 }
 
 // validate checks a decoded entry and fills in defaults.

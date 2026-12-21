@@ -20,7 +20,6 @@ package local_cache
 
 import (
 	"context"
-	"fmt"
 	"testing"
 
 	log "github.com/sirupsen/logrus"
@@ -93,6 +92,7 @@ func TestObjectCountsUnsettledAfterRunningWithoutLots(t *testing.T) {
 	egrp, _ := errgroup.WithContext(context.Background())
 	sm, err := NewStorageManager(cdb, []string{t.TempDir()}, 0, egrp)
 	require.NoError(t, err)
+	t.Cleanup(sm.Close)
 	pc := &PersistentCache{
 		db:           cdb,
 		lotMgr:       m,
@@ -151,7 +151,7 @@ func BenchmarkMetadataCreateDelete(b *testing.B) {
 			defer cdb.Close()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				hash := InstanceHash(fmt.Sprintf("%064x", i))
+				hash := testInstanceHash(i)
 				meta := &CacheMetadata{StorageID: 1, NamespaceID: NamespaceID(1 + i%8), ContentLength: 100}
 				if err := cdb.SetMetadata(hash, meta); err != nil {
 					b.Fatal(err)

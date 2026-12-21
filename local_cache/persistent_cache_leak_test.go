@@ -22,6 +22,7 @@ package local_cache
 
 import (
 	"context"
+	"net/http"
 	"testing"
 	"time"
 
@@ -152,4 +153,18 @@ func TestStorageManagerCloseIsSafeWithoutEvictionLoops(t *testing.T) {
 	require.NoError(t, db.Close())
 	cancel()
 	require.NoError(t, egrp.Wait())
+}
+
+// TestCloseStopsTheEvictionLoop: closing the cache ends its eviction loop,
+// and waits for it, before the storage manager closes its directories.  A
+// pass deletes an object's records before its files; one still running then
+// could no longer remove the files, and would leave them as orphans.
+func TestCloseStopsTheEvictionLoop(t *testing.T) {
+	cache := newStubFedCache(t, http.NotFoundHandler())
+	require.NoError(t, cache.pc.Close())
+	select {
+	case <-cache.pc.eviction.loopDone:
+	default:
+		t.Fatal("Close returned with the eviction loop still running")
+	}
 }

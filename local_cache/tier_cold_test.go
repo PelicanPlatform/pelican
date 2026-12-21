@@ -124,8 +124,8 @@ func TestColdTierDemotesOnEviction(t *testing.T) {
 	env.target.backend = backend
 	nsID := NamespaceID(1)
 
-	small := InstanceHash(fmt.Sprintf("%064d", 1))
-	large := []InstanceHash{InstanceHash(fmt.Sprintf("%064d", 2)), InstanceHash(fmt.Sprintf("%064d", 3)), InstanceHash(fmt.Sprintf("%064d", 4))}
+	small := testInstanceHash(1)
+	large := []InstanceHash{testInstanceHash(2), testInstanceHash(3), testInstanceHash(4)}
 	storeLRUObject(t, ctx, env, small, coldTestData(500), nsID)
 	payloads := make(map[InstanceHash][]byte)
 	for i, h := range large {
@@ -164,7 +164,7 @@ func TestColdTierDemotesOnEviction(t *testing.T) {
 		}
 		assert.Equal(t, env.tierID, meta.StorageID, "object %d should be on the cold target", i)
 		require.NotNil(t, meta.Remote)
-		_, statErr := os.Stat(env.storage.getObjectPathForDir(env.diskID, h))
+		_, statErr := os.Stat(env.storage.chunkFilePath(env.diskID, h, 0))
 		assert.True(t, os.IsNotExist(statErr), "the local copy of a demoted object is released")
 
 		rc, err := env.target.openStream(ctx, h, 0, meta.Remote)
@@ -183,7 +183,7 @@ func TestColdTierDemotesOnEviction(t *testing.T) {
 
 	// With no healthy cold target, eviction deletes rather than wait.
 	env.target.healthy.Store(false)
-	last := InstanceHash(fmt.Sprintf("%064d", 5))
+	last := testInstanceHash(5)
 	storeLRUObject(t, ctx, env, last, coldTestData(40*1024), nsID)
 	env.eviction.recalculateDirUsage()
 	env.eviction.checkAndEvict()
@@ -216,7 +216,7 @@ func TestColdTierWorkersSettleDemotions(t *testing.T) {
 	})
 
 	nsID := NamespaceID(1)
-	hashes := []InstanceHash{InstanceHash(fmt.Sprintf("%064d", 61)), InstanceHash(fmt.Sprintf("%064d", 62)), InstanceHash(fmt.Sprintf("%064d", 63))}
+	hashes := []InstanceHash{testInstanceHash(61), testInstanceHash(62), testInstanceHash(63)}
 	for i, h := range hashes {
 		storeLRUObject(t, ctx, env, h, coldTestData(20*1024+i), nsID)
 	}
@@ -248,8 +248,8 @@ func TestColdTierPassCountsItsOwnQueuedDemotions(t *testing.T) {
 		queued[hash] = true
 		return demoteQueued
 	}
-	earlier := InstanceHash(fmt.Sprintf("%064d", 71))
-	mine := InstanceHash(fmt.Sprintf("%064d", 72))
+	earlier := testInstanceHash(71)
+	mine := testInstanceHash(72)
 	queued[earlier] = true // queued by an earlier pass
 
 	hook := passDemoteHook(offer)
@@ -268,7 +268,7 @@ func TestColdTierDeletesPastTheHardLimit(t *testing.T) {
 	env := newMemTierEnvWith(t, ctx, coldEnvConfig(),
 		EvictionDirConfig{MaxSize: 32 * 1024, HighWaterPercentage: 90, LowWaterPercentage: 50})
 	nsID := NamespaceID(1)
-	hashes := []InstanceHash{InstanceHash(fmt.Sprintf("%064d", 11)), InstanceHash(fmt.Sprintf("%064d", 12))}
+	hashes := []InstanceHash{testInstanceHash(11), testInstanceHash(12)}
 	for _, h := range hashes {
 		storeLRUObject(t, ctx, env, h, coldTestData(20*1024), nsID)
 	}
@@ -288,7 +288,7 @@ func TestColdTierRecoveryDoesNotRequeue(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	env := newMemTierEnvWith(t, ctx, coldEnvConfig(), EvictionDirConfig{MaxSize: 1 << 30})
-	hash := InstanceHash(fmt.Sprintf("%064d", 21))
+	hash := testInstanceHash(21)
 	data := coldTestData(8 * 1024)
 	storeLRUObject(t, ctx, env, hash, data, 1)
 	require.NoError(t, env.db.SetTierUploadIntent(hash, &TierUploadIntent{
@@ -828,7 +828,7 @@ func TestColdTierPromotionResumesAfterRestart(t *testing.T) {
 	_, err := env.pc.promoter.flip(hash, env.target)
 	require.NoError(t, err)
 	require.NoError(t, env.pc.db.SetTierPromoteIntent(hash))
-	ghost := InstanceHash(fmt.Sprintf("%064d", 99))
+	ghost := testInstanceHash(99)
 	require.NoError(t, env.pc.db.SetTierPromoteIntent(ghost))
 	complete, err := env.pc.storage.IsComplete(hash)
 	require.NoError(t, err)
@@ -887,7 +887,7 @@ func TestColdTierNoPingPong(t *testing.T) {
 		assert.Equal(t, env.tierID, meta.StorageID, "eviction points the object back at its cold copy")
 		assert.Equal(t, before.Remote, meta.Remote)
 		assert.Nil(t, meta.ColdCopy)
-		_, statErr := os.Stat(env.pc.storage.getObjectPathForDir(env.diskID, hash))
+		_, statErr := os.Stat(env.pc.storage.chunkFilePath(env.diskID, hash, 0))
 		assert.True(t, os.IsNotExist(statErr), "the local copy is released")
 		assert.Zero(t, env.usage(t, env.diskID, path))
 		assert.Equal(t, fileSize, env.usage(t, env.tierID, path))
@@ -1048,7 +1048,7 @@ func TestColdTierDeclinesPromotionWhileTheOldCopyIsHeld(t *testing.T) {
 	hash := pc.db.InstanceHash("etag-"+path, pc.db.ObjectHash(pc.normalizePath(path)))
 	unpin := pc.storage.PinObject(hash) // a reader of the local copy
 	require.Equal(t, hash, env.putColdObject(t, path, data))
-	oldFile := pc.storage.getObjectPathForDir(env.diskID, hash)
+	oldFile := pc.storage.chunkFilePath(env.diskID, hash, 0)
 	held, err := os.ReadFile(oldFile)
 	require.NoError(t, err, "the old local copy waits for its reader")
 	intent, err := pc.db.GetTierUploadIntent(hash)
@@ -1420,7 +1420,7 @@ func TestColdTierQueuedFillAfterDemotionWritesNothing(t *testing.T) {
 	meta, err := env.pc.storage.GetMetadata(hash)
 	require.NoError(t, err)
 	assert.Equal(t, env.tierID, meta.StorageID)
-	_, statErr := os.Stat(env.pc.storage.getObjectPathForDir(env.diskID, hash))
+	_, statErr := os.Stat(env.pc.storage.chunkFilePath(env.diskID, hash, 0))
 	assert.True(t, os.IsNotExist(statErr), "no local file may be written for an object on the cold target")
 	assert.Zero(t, env.usage(t, env.diskID, path))
 
@@ -1474,7 +1474,7 @@ func TestColdTierPromotionStaysUnderTheMaximum(t *testing.T) {
 
 	// Fill local storage to just under its maximum with objects eviction
 	// cannot touch.
-	filler := InstanceHash(fmt.Sprintf("%064d", 77))
+	filler := testInstanceHash(77)
 	storeTestObject(t, env.ctx, env.pc.storage, filler, coldTestData(3600<<10), env.diskID, NamespaceID(9))
 	env.pc.eviction.recalculateDirUsage()
 
@@ -1774,7 +1774,7 @@ func TestTierStreamRetriesBlips(t *testing.T) {
 	env := newMemTierEnv(t, ctx)
 	backend := newFaultyBackend(env.target.backend)
 	env.target.backend = backend // no background goroutines in this env
-	hash := InstanceHash(fmt.Sprintf("%064d", 51))
+	hash := testInstanceHash(51)
 	data := coldTestData(64 * BlockDataSize)
 	storeTestObject(t, ctx, env.storage, hash, data, env.diskID, 1)
 	require.NoError(t, env.uploader.processObject(ctx, hash))

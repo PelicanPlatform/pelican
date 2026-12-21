@@ -26,8 +26,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -46,47 +44,6 @@ import (
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/utils"
 )
-
-// removeFileWithRetry removes a file, retrying briefly on Windows if the
-// file is still held open by an asynchronous eviction callback (ttlcache
-// fires OnEviction in a goroutine, so the file descriptor may not be
-// closed by the time we attempt the delete).
-func removeFileWithRetry(name string) error {
-	err := os.Remove(name)
-	if err == nil || os.IsNotExist(err) {
-		return nil
-	}
-	if runtime.GOOS != "windows" {
-		return err
-	}
-	// On Windows, retry a few times to allow the async close to finish.
-	for attempt := 0; attempt < 5; attempt++ {
-		time.Sleep(10 * time.Millisecond)
-		err = os.Remove(name)
-		if err == nil || os.IsNotExist(err) {
-			return nil
-		}
-	}
-	return err
-}
-
-// createFile creates a file at the given path. If the parent directory
-// does not exist, it creates the directory (with 0750 permissions) and
-// retries the file creation. This avoids the overhead of a-priori
-// directory existence checks.
-func createFile(name string) (*os.File, error) {
-	fp, err := os.Create(name)
-	if err == nil {
-		return fp, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	if mkdirErr := os.MkdirAll(filepath.Dir(name), 0750); mkdirErr != nil {
-		return nil, mkdirErr
-	}
-	return os.Create(name)
-}
 
 // refCountedFile wraps an *os.File with atomic reference counting.
 // The file is only closed when the last reference is released.
@@ -255,7 +212,7 @@ var writeToOutBufPool = sync.Pool{
 // are uniformly distributed; XOR-ing with the block number produces a
 // collision probability of ~1/2^64 per pair — effectively zero.
 func ptCacheKey(h InstanceHash, block uint32) uint64 {
-	return binary.LittleEndian.Uint64([]byte(h)[:8]) ^ uint64(block)
+	return binary.LittleEndian.Uint64([]byte(h.hex[:8])) ^ uint64(block)
 }
 
 // chunkFileKey identifies a specific chunk file in the FD cache.
@@ -339,6 +296,11 @@ type StorageManager struct {
 	// StorageIDFirstDisk is always present; additional dirs have
 	// sequential IDs.
 	dirs map[StorageID]string
+
+	// roots holds an open *os.Root on each objects directory, through
+	// which every object file is opened, created, statted and removed (see
+	// storage_root.go).  Opened with the manager and closed by Close.
+	roots map[StorageID]storageRoot
 
 	// inlineMaxBytes is the maximum size of objects stored inline in
 	// BadgerDB.  Objects at or below this threshold are stored inline;
@@ -647,9 +609,18 @@ func NewStorageManager(db *CacheDB, dirs []string, inlineMax int, egrp *errgroup
 		return dirIDs[idx]
 	}
 
+	roots, err := openStorageRoots(objDirs, true)
+	if err != nil {
+		if ptCache != nil {
+			ptCache.Close()
+		}
+		return nil, err
+	}
+
 	sm := &StorageManager{
 		db:             db,
 		dirs:           objDirs,
+		roots:          roots,
 		inlineMaxBytes: inlineMax,
 		fdCacheMaxSize: fdCacheSize,
 		ptCache:        ptCache,
@@ -920,6 +891,7 @@ func (sm *StorageManager) Close() {
 	for _, target := range sm.tierTargets {
 		_ = target.Close()
 	}
+	closeStorageRoots(sm.roots)
 }
 
 // NewStorageManagerReadOnly creates a storage manager for read-only introspection.
@@ -946,10 +918,18 @@ func NewStorageManagerReadOnly(baseDir string, db *CacheDB) (*StorageManager, er
 		objDirs[dm.ID] = filepath.Join(dm.Directory, objectsSubDir)
 	}
 
+	// Unmounted directories are tolerated here: operations on them report
+	// why the directory could not be opened.
+	roots, err := openStorageRoots(objDirs, false)
+	if err != nil {
+		return nil, err
+	}
+
 	// Create minimal caches with no goroutine management
 	sm := &StorageManager{
 		db:             db,
 		dirs:           objDirs,
+		roots:          roots,
 		inlineMaxBytes: InlineThreshold,
 		pins:           newPinSet(),
 		blockStates:    newBlockStateCache(db),
@@ -1055,22 +1035,22 @@ func (sm *StorageManager) getFileFor(instanceHash InstanceHash, storageID Storag
 		}
 	}
 
-	objectPath := sm.getObjectPathForDir(storageID, instanceHash)
-	rc, err := sm.openAndCache(instanceHash, key, objectPath, writing)
+	rc, err := sm.openAndCache(instanceHash, key, storageID, writing)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to open object file")
 	}
 	return rc, nil
 }
 
-// openAndCache opens one of an instance's files and, with the descriptor
-// cache on, caches the descriptor; see getFileFor for writing.
-func (sm *StorageManager) openAndCache(instanceHash InstanceHash, key chunkFileKey, path string, writing bool) (*refCountedFile, error) {
+// openAndCache opens one of an instance's files -- chunk key.chunkIndex, in
+// storage directory storageID -- and, with the descriptor cache on, caches
+// the descriptor; see getFileFor for writing.
+func (sm *StorageManager) openAndCache(instanceHash InstanceHash, key chunkFileKey, storageID StorageID, writing bool) (*refCountedFile, error) {
 	var rc *refCountedFile
 	var err error
 	open := func() {
 		var file *os.File
-		if file, err = os.OpenFile(path, os.O_RDWR, 0600); err != nil {
+		if file, err = sm.openChunkFile(storageID, instanceHash, key.chunkIndex, os.O_RDWR); err != nil {
 			return
 		}
 		rc = newRefCountedFile(file)
@@ -1101,47 +1081,35 @@ func (sm *StorageManager) invalidateObjectCaches(instanceHash InstanceHash, chun
 	}
 }
 
-// instanceHashPattern is the form of every instance hash the cache makes:
-// a SHA-256 digest in lowercase hex (see ParseInstanceHash).
-var instanceHashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
-
-// getObjectPathForDir returns the full path for an object in a specific
-// directory, or "" if the instance hash is not a well-formed one.
+// objectIsResolvable reports whether every place an object's data lives is
+// something this manager can actually reach: a configured directory, inline
+// storage, or a registered tiering target.  For a chunked object that means
+// the base storage ID and the storage ID of every allocated chunk.
 //
-// Every instance hash is a digest the cache computed itself, so a malformed
-// one should never reach here; but the hash names the object's file, and a
-// path built from anything else -- a name with a separator or "..", say --
-// could reach outside the storage directory.  So it is checked where every
-// object path is made, and callers treat "" as a path that cannot be used.
-func (sm *StorageManager) getObjectPathForDir(storageID StorageID, instanceHash InstanceHash) string {
-	if !instanceHashPattern.MatchString(string(instanceHash)) {
-		return ""
+// An object for which any of them resolves to nothing must be treated as a
+// miss and fetched again, rather than read.  A directory or bucket that has
+// been removed from the configuration leaves its objects' metadata behind
+// pointing at an ID with no storage -- for a chunked object, possibly only
+// some of its chunks.  File operations refuse such an ID
+// (errStorageDirNotConfigured), so reading the object would fail on every
+// attempt, and the write-back repair cannot recreate a chunk in a directory
+// that is not there; it must not be recreated anywhere else either, since
+// the metadata would not name that place.  Deciding up front keeps the read
+// path from getting that far.
+func (sm *StorageManager) objectIsResolvable(meta *CacheMetadata) bool {
+	if !sm.storageIsResolvable(meta.StorageID) {
+		return false
 	}
-	rel := GetInstanceStoragePath(instanceHash)
-	if strings.Contains(rel, "..") {
-		return ""
-	}
-	dir, ok := sm.dirs[storageID]
-	if !ok {
-		// Fallback to first dir (should not happen in practice)
-		for _, d := range sm.dirs {
-			dir = d
-			break
+	for _, loc := range meta.ChunkLocations {
+		if !sm.storageIsResolvable(loc.StorageID) {
+			return false
 		}
 	}
-	return filepath.Join(dir, rel)
+	return true
 }
 
-// storageIsResolvable reports whether a storage ID names something this manager
-// can actually reach: a configured directory, inline storage, or a registered
-// tiering target.
-//
-// An object whose storage ID resolves to none of those must be treated as a
-// miss rather than looked up on disk.  A bucket that has been removed from the
-// configuration leaves its objects' metadata behind pointing at an ID with no
-// directory, and getObjectPathForDir answers for any unknown ID by falling back
-// to an arbitrary directory -- so a read would silently look for the object in
-// the wrong place, and auto-repair could write it there.
+// storageIsResolvable reports whether one storage ID is inline storage (or an
+// unallocated chunk), a configured directory, or a registered tiering target.
 func (sm *StorageManager) storageIsResolvable(storageID StorageID) bool {
 	if storageID == StorageIDInline {
 		return true
@@ -1151,26 +1119,6 @@ func (sm *StorageManager) storageIsResolvable(storageID StorageID) bool {
 	}
 	_, ok := sm.tierTargets[storageID]
 	return ok
-}
-
-// getObjectPath returns the full filesystem path for an object.
-// For objects already stored, use getObjectPathForDir with their StorageID.
-// This legacy helper uses StorageIDFirstDisk for backward compatibility.
-func (sm *StorageManager) getObjectPath(instanceHash InstanceHash) string {
-	return sm.getObjectPathForDir(StorageIDFirstDisk, instanceHash)
-}
-
-// getChunkPath returns the filesystem path for a specific chunk of an object.
-// For chunk 0, this is the same as getObjectPathForDir.
-// For chunks 1+, a suffix like "-2", "-3" is appended.
-func (sm *StorageManager) getChunkPath(storageID StorageID, instanceHash InstanceHash, chunkIndex int) string {
-	basePath := sm.getObjectPathForDir(storageID, instanceHash)
-	if basePath == "" {
-		// Rejected by containment; suffixing it would turn an unusable path
-		// back into a usable one.
-		return ""
-	}
-	return GetChunkPath(basePath, chunkIndex)
 }
 
 // getChunkFile returns a reference-counted file descriptor for a specific chunk.
@@ -1212,8 +1160,7 @@ func (sm *StorageManager) getChunkFileFor(instanceHash InstanceHash, meta *Cache
 	}
 
 	storageID := meta.GetChunkStorageID(chunkIndex)
-	chunkPath := sm.getChunkPath(storageID, instanceHash, chunkIndex)
-	rc, err := sm.openAndCache(instanceHash, key, chunkPath, writing)
+	rc, err := sm.openAndCache(instanceHash, key, storageID, writing)
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to open chunk %d file", chunkIndex)
 	}
@@ -1382,12 +1329,8 @@ func (sm *StorageManager) initDiskStorage(ctx context.Context, instanceHash Inst
 		DataKey:       encryptedDEK,
 	}
 
-	// Create the file; createFile lazily creates the parent directory
-	objectPath := sm.getObjectPathForDir(storageID, instanceHash)
-	if objectPath == "" {
-		return nil, errors.Errorf("invalid instance hash %q", instanceHash)
-	}
-	file, err := createFile(objectPath)
+	// Create the file; createChunkFile lazily creates the parent directory
+	file, err := sm.createChunkFile(storageID, instanceHash, 0)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create object file")
 	}
@@ -1396,21 +1339,21 @@ func (sm *StorageManager) initDiskStorage(ctx context.Context, instanceHash Inst
 	fileSize := CalculateFileSize(contentLength)
 	if err := file.Truncate(fileSize); err != nil {
 		file.Close()
-		os.Remove(objectPath)
+		_ = sm.removeChunkFile(storageID, instanceHash, 0)
 		return nil, errors.Wrap(err, "failed to pre-allocate file")
 	}
 
 	// Store metadata
 	if err := sm.db.SetMetadata(instanceHash, meta); err != nil {
 		file.Close()
-		os.Remove(objectPath)
+		_ = sm.removeChunkFile(storageID, instanceHash, 0)
 		return nil, errors.Wrap(err, "failed to store metadata")
 	}
 
 	// Initialize block state as empty bitmap
 	if err := sm.db.SetBlockState(instanceHash, roaring.New()); err != nil {
 		file.Close()
-		os.Remove(objectPath)
+		_ = sm.removeChunkFile(storageID, instanceHash, 0)
 		if delErr := sm.db.DeleteMetadata(instanceHash); delErr != nil {
 			log.Warnf("Failed to clean up metadata for %s: %v", instanceHash, delErr)
 		}
@@ -1423,7 +1366,7 @@ func (sm *StorageManager) initDiskStorage(ctx context.Context, instanceHash Inst
 	if contentLength > 0 {
 		if err := sm.db.ChargeUsage(storageID, namespaceID, fileSize); err != nil {
 			file.Close()
-			os.Remove(objectPath)
+			_ = sm.removeChunkFile(storageID, instanceHash, 0)
 			if delErr := sm.db.DeleteMetadata(instanceHash); delErr != nil {
 				log.Warnf("Failed to clean up metadata for %s: %v", instanceHash, delErr)
 			}
@@ -1571,8 +1514,7 @@ func (sm *StorageManager) allocateChunk(
 	storageID := sm.chooseDir()
 
 	// Create the chunk file
-	chunkPath := sm.getChunkPath(storageID, instanceHash, chunkIndex)
-	file, err := createFile(chunkPath)
+	file, err := sm.createChunkFile(storageID, instanceHash, chunkIndex)
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to create chunk %d file", chunkIndex)
 	}
@@ -1583,7 +1525,7 @@ func (sm *StorageManager) allocateChunk(
 
 	if err := file.Truncate(fileSize); err != nil {
 		file.Close()
-		_ = removeFileWithRetry(chunkPath)
+		_ = sm.removeChunkFile(storageID, instanceHash, chunkIndex)
 		return nil, errors.Wrapf(err, "failed to pre-allocate chunk %d file", chunkIndex)
 	}
 
@@ -1592,7 +1534,7 @@ func (sm *StorageManager) allocateChunk(
 	if chunkContentLen > 0 {
 		if err := sm.db.ChargeUsage(storageID, meta.NamespaceID, fileSize); err != nil {
 			file.Close()
-			_ = removeFileWithRetry(chunkPath)
+			_ = sm.removeChunkFile(storageID, instanceHash, chunkIndex)
 			return nil, errors.Wrapf(err, "failed to charge usage for chunk %d", chunkIndex)
 		}
 	}
@@ -1609,7 +1551,7 @@ func (sm *StorageManager) allocateChunk(
 
 	// Persist the updated metadata
 	if err := sm.db.SetMetadata(instanceHash, meta); err != nil {
-		_ = removeFileWithRetry(chunkPath)
+		_ = sm.removeChunkFile(storageID, instanceHash, chunkIndex)
 		return nil, errors.Wrap(err, "failed to update metadata with chunk storage")
 	}
 
@@ -1735,10 +1677,9 @@ func (sm *StorageManager) writeBlocks(instanceHash InstanceHash, meta *CacheMeta
 			// File was removed from disk (e.g. corruption auto-repair).
 			// Recreate it so the write can proceed.
 			storageID := meta.GetChunkStorageID(chunkIdx)
-			chunkPath := sm.getChunkPath(storageID, instanceHash, chunkIdx)
 			chunkContentLen := ChunkContentLength(meta.ContentLength, meta.ChunkSizeCode, chunkIdx)
 			fileSize := CalculateFileSize(chunkContentLen)
-			f, createErr := createFile(chunkPath)
+			f, createErr := sm.createChunkFile(storageID, instanceHash, chunkIdx)
 			if createErr != nil {
 				return nil, errors.Wrapf(createErr, "failed to recreate missing chunk %d file", chunkIdx)
 			}
@@ -2583,9 +2524,9 @@ func (sm *StorageManager) deleteChunkFiles(instanceHash InstanceHash, contentLen
 			continue
 		}
 
-		chunkPath := sm.getChunkPath(storageID, instanceHash, chunkIdx)
-		if err := removeFileWithRetry(chunkPath); err != nil && !os.IsNotExist(err) {
-			log.Warnf("Failed to delete chunk %d file %s: %v", chunkIdx, chunkPath, err)
+		if err := sm.removeChunkFile(storageID, instanceHash, chunkIdx); err != nil {
+			log.Warnf("Failed to delete chunk %d file %s: %v", chunkIdx,
+				sm.chunkFilePath(storageID, instanceHash, chunkIdx), err)
 		}
 	}
 }
@@ -3155,20 +3096,9 @@ func (sm *StorageManager) newBlockWriterIn(fence *writeFence, instanceHash Insta
 	// Open the file for read/write, creating it and its parent directory if
 	// necessary -- through the fence, as this may create the file: once the
 	// instance has been deleted, the writer must not make its file again.
-	objectPath := sm.getObjectPathForDir(meta.StorageID, instanceHash)
-	if objectPath == "" {
-		return nil, errors.Errorf("invalid instance hash %q", instanceHash)
-	}
 	var file *os.File
 	if !fence.write(fencedFile, func() {
-		file, err = os.OpenFile(objectPath, os.O_RDWR|os.O_CREATE, 0600)
-		if errors.Is(err, os.ErrNotExist) {
-			if mkdirErr := os.MkdirAll(filepath.Dir(objectPath), 0750); mkdirErr != nil {
-				err = errors.Wrap(mkdirErr, "failed to create object directory")
-				return
-			}
-			file, err = os.OpenFile(objectPath, os.O_RDWR|os.O_CREATE, 0600)
-		}
+		file, err = sm.openChunkFile(meta.StorageID, instanceHash, 0, os.O_RDWR|os.O_CREATE)
 	}) {
 		return nil, errInstanceDeleted
 	}

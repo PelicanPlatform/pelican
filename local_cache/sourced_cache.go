@@ -274,12 +274,12 @@ func (c *SourcedCache) Lookup(key string) (InstanceHash, *CacheMetadata, error) 
 	objectHash := c.db.ObjectHash(key)
 	etag, found, err := c.db.GetLatestETag(objectHash)
 	if err != nil || !found {
-		return "", nil, err
+		return InstanceHash{}, nil, err
 	}
 	instanceHash := c.db.InstanceHash(etag, objectHash)
 	meta, err := c.storage.GetMetadata(instanceHash)
 	if err != nil || meta == nil {
-		return "", nil, err
+		return InstanceHash{}, nil, err
 	}
 	return instanceHash, meta, nil
 }
@@ -290,7 +290,7 @@ func (c *SourcedCache) Lookup(key string) (InstanceHash, *CacheMetadata, error) 
 func (c *SourcedCache) Init(key string, namespace NamespaceID, obj SourceObject, validatedAt time.Time) (InstanceHash, *CacheMetadata, error) {
 	objectHash := c.db.ObjectHash(key)
 	instanceHash := c.db.InstanceHash(obj.ETag, objectHash)
-	v, err, _ := c.initGroup.Do(string(instanceHash), func() (interface{}, error) {
+	v, err, _ := c.initGroup.Do(instanceHash.String(), func() (interface{}, error) {
 		if meta, err := c.storage.GetMetadata(instanceHash); err != nil || meta != nil {
 			return meta, err
 		}
@@ -322,18 +322,18 @@ func (c *SourcedCache) Init(key string, namespace NamespaceID, obj SourceObject,
 		return meta, nil
 	})
 	if err != nil {
-		return "", nil, err
+		return InstanceHash{}, nil, err
 	}
 	meta := v.(*CacheMetadata)
 	if meta.LastValidated.Before(validatedAt) {
 		// An existing record, from an earlier publication of this version.
 		if err := c.Revalidated(instanceHash, obj.CacheControl, validatedAt); err != nil {
-			return "", nil, err
+			return InstanceHash{}, nil, err
 		}
 		if meta, err = c.storage.GetMetadata(instanceHash); err != nil {
-			return "", nil, err
+			return InstanceHash{}, nil, err
 		} else if meta == nil {
-			return "", nil, errors.Errorf("%s was evicted as it was recorded", key)
+			return InstanceHash{}, nil, errors.Errorf("%s was evicted as it was recorded", key)
 		}
 	}
 	return instanceHash, meta, nil

@@ -313,10 +313,10 @@ func (l *storageCacheFS) lookupFresh(p string) (local_cache.InstanceHash, *local
 	ih, meta, err := l.cache.store.Lookup(l.key(p))
 	if err != nil {
 		log.Warningf("Storage cache: lookup of %s failed: %v", p, err)
-		return "", nil
+		return local_cache.InstanceHash{}, nil
 	}
 	if meta == nil || !l.cache.isFresh(meta) {
-		return "", nil
+		return local_cache.InstanceHash{}, nil
 	}
 	return ih, meta
 }
@@ -656,7 +656,7 @@ func (l *storageCacheFS) OpenFile(ctx context.Context, name string, flag int, pe
 			// was published first; either way this one may be stale.
 			return l.passthrough(ctx, name, flag, perm, "the object changed while it was looked up", nil)
 		}
-		if previous != "" && previous != ih {
+		if !previous.IsZero() && previous != ih {
 			l.cache.store.Discard(previous)
 		}
 	}

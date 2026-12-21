@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -53,7 +54,7 @@ func TestMetadataScanSparesAFileItsObjectMovedTo(t *testing.T) {
 	require.Len(t, ids, 2)
 	from, to := ids[0], ids[1]
 
-	hash := InstanceHash(fmt.Sprintf("%064d", 5))
+	hash := mustInstanceHash(fmt.Sprintf("%064d", 5))
 	require.NoError(t, db.SetMetadata(hash, &CacheMetadata{
 		ContentLength: 100,
 		NamespaceID:   1,
@@ -61,8 +62,8 @@ func TestMetadataScanSparesAFileItsObjectMovedTo(t *testing.T) {
 		Completed:     time.Now().Add(-time.Hour),
 	}))
 	// The file is already where the object is about to be moved.
-	path := storage.getObjectPathForDir(to, hash)
-	f, err := createFile(path)
+	path := storage.chunkFilePath(to, hash, 0)
+	f, err := createFileAndParents(path)
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
@@ -101,10 +102,19 @@ func scanEnv(t *testing.T) (context.Context, *CacheDB, *StorageManager, StorageI
 	return ctx, db, storage, ids[0], ids[1]
 }
 
+// createFileAndParents creates a file, and its parent directories -- the
+// aa/bb fan-out the cache itself creates lazily.
+func createFileAndParents(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
+		return nil, err
+	}
+	return os.Create(path)
+}
+
 // oldFile creates a file last modified two hours ago.
 func oldFile(t *testing.T, path string) {
 	t.Helper()
-	f, err := createFile(path)
+	f, err := createFileAndParents(path)
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 	old := time.Now().Add(-2 * time.Hour)
@@ -118,11 +128,11 @@ func oldFile(t *testing.T, path string) {
 // the last, and a repair completes the object again.
 func TestMetadataScanSparesTheFilesOfAYoungEntry(t *testing.T) {
 	ctx, db, storage, a, _ := scanEnv(t)
-	hash := InstanceHash(strings.Repeat("f", 64)) // the last entry in key order
+	hash := mustInstanceHash(strings.Repeat("f", 64)) // the last entry in key order
 	require.NoError(t, db.SetMetadata(hash, &CacheMetadata{
 		ContentLength: 100, NamespaceID: 1, StorageID: a, Completed: time.Now(),
 	}))
-	path := storage.getObjectPathForDir(a, hash)
+	path := storage.chunkFilePath(a, hash, 0)
 	oldFile(t, path)
 
 	checker := NewConsistencyChecker(db, storage, ConsistencyConfig{MetadataScanActiveMs: 1000, MinAgeForCleanup: time.Minute})
@@ -136,7 +146,7 @@ func TestMetadataScanSparesTheFilesOfAYoungEntry(t *testing.T) {
 // object's record expects in that directory.
 func TestMetadataScanKeepsTheChunksAnEntryExpects(t *testing.T) {
 	ctx, db, storage, a, b := scanEnv(t)
-	hash := InstanceHash(strings.Repeat("3", 64))
+	hash := mustInstanceHash(strings.Repeat("3", 64))
 	require.NoError(t, db.SetMetadata(hash, &CacheMetadata{
 		ContentLength:  3 << 20,
 		NamespaceID:    1,
@@ -145,10 +155,10 @@ func TestMetadataScanKeepsTheChunksAnEntryExpects(t *testing.T) {
 		ChunkLocations: []ChunkLocation{{StorageID: a}}, // chunk 1 lives in A
 		Completed:      time.Now().Add(-time.Hour),
 	}))
-	oldFile(t, storage.getChunkPath(b, hash, 0))
-	stale := storage.getChunkPath(a, hash, 0) // left behind, misplaced
+	oldFile(t, storage.chunkFilePath(b, hash, 0))
+	stale := storage.chunkFilePath(a, hash, 0) // left behind, misplaced
 	oldFile(t, stale)
-	wanted := storage.getChunkPath(a, hash, 1)
+	wanted := storage.chunkFilePath(a, hash, 1)
 	oldFile(t, wanted)
 
 	checker := NewConsistencyChecker(db, storage, ConsistencyConfig{MetadataScanActiveMs: 1000, MinAgeForCleanup: 0})
@@ -167,16 +177,16 @@ func TestMetadataScanRemovesEveryChunkOfAnOrphan(t *testing.T) {
 	ctx, db, storage, a, b := scanEnv(t)
 
 	// No record at all: a base file and chunks 1 and 10 in A, chunk 2 in B.
-	orphan := InstanceHash(strings.Repeat("1", 64))
+	orphan := mustInstanceHash(strings.Repeat("1", 64))
 	orphanFiles := []string{
-		storage.getChunkPath(a, orphan, 0),
-		storage.getChunkPath(a, orphan, 1),
-		storage.getChunkPath(a, orphan, 10),
-		storage.getChunkPath(b, orphan, 2),
+		storage.chunkFilePath(a, orphan, 0),
+		storage.chunkFilePath(a, orphan, 1),
+		storage.chunkFilePath(a, orphan, 10),
+		storage.chunkFilePath(b, orphan, 2),
 	}
 
 	// A record that puts both chunks in B, and a stale copy of both in A.
-	moved := InstanceHash(strings.Repeat("2", 64))
+	moved := mustInstanceHash(strings.Repeat("2", 64))
 	require.NoError(t, db.SetMetadata(moved, &CacheMetadata{
 		ContentLength:  3 << 20,
 		NamespaceID:    1,
@@ -185,8 +195,8 @@ func TestMetadataScanRemovesEveryChunkOfAnOrphan(t *testing.T) {
 		ChunkLocations: []ChunkLocation{{StorageID: b}},
 		Completed:      time.Now().Add(-time.Hour),
 	}))
-	staleFiles := []string{storage.getChunkPath(a, moved, 0), storage.getChunkPath(a, moved, 1)}
-	liveFiles := []string{storage.getChunkPath(b, moved, 0), storage.getChunkPath(b, moved, 1)}
+	staleFiles := []string{storage.chunkFilePath(a, moved, 0), storage.chunkFilePath(a, moved, 1)}
+	liveFiles := []string{storage.chunkFilePath(b, moved, 0), storage.chunkFilePath(b, moved, 1)}
 
 	for _, path := range append(append(append([]string{}, orphanFiles...), staleFiles...), liveFiles...) {
 		oldFile(t, path)
@@ -224,7 +234,7 @@ func TestMetadataScanForgetsTheBlockStateOfAnEntryItDrops(t *testing.T) {
 	meta, err := env.storage.GetMetadata(env.hash)
 	require.NoError(t, err)
 	require.NoError(t, env.storage.MergeMetadata(env.hash, &CacheMetadata{Completed: time.Now().Add(-time.Hour)}))
-	require.NoError(t, os.Remove(env.storage.getObjectPathForDir(meta.StorageID, env.hash)))
+	require.NoError(t, os.Remove(env.storage.chunkFilePath(meta.StorageID, env.hash, 0)))
 
 	checker := NewConsistencyChecker(env.db, env.storage, ConsistencyConfig{MetadataScanActiveMs: 1000, MinAgeForCleanup: 0})
 	require.NoError(t, checker.RunMetadataScan(context.Background(), nil))
