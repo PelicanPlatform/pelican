@@ -22,6 +22,7 @@ This document describes the custom HTTP headers used throughout the Pelican plat
   - [X-Pelican-Metadata-Status](#x-pelican-metadata-status)
   - [X-Pelican-Metadata-Query-Url / X-Pelican-Metadata-Manage-Url](#x-pelican-metadata-query-url--x-pelican-metadata-manage-url)
   - [X-Pelican-File-Target](#x-pelican-file-target)
+  - [X-Pelican-Locality](#x-pelican-locality)
 - [Metadata Webhook Headers (Origin → External Catalog)](#metadata-webhook-headers-origin--external-catalog)
   - [X-Pelican-Idempotency-Key](#x-pelican-idempotency-key)
 - [Storage Plugin Headers (Origin ↔ Storage Plugin)](#storage-plugin-headers-origin--storage-plugin)
@@ -476,6 +477,30 @@ X-Pelican-File-Target: id=0b1e6c1a-4a8e-4d47-9a51-3f3f5b1c2d10&inode=1835012&roo
 
 - A redirect without this header, or whose directory does not match it, is refused, and the client reads nothing.
 - On a filesystem whose clients do not all see the same inode numbers (some FUSE filesystems, CIFS mounted with `noserverino`), the check fails and the object is not read from the filesystem.
+
+---
+
+### X-Pelican-Locality
+
+**Direction:** Origin → Client (on `HEAD` and `GET` responses)
+
+**Purpose:** Says whether an object's data can be read now or is in archival storage.
+
+**Format:** A comma-separated list of the object's copies, `online` and `nearline`, or one of `lost`, `unavailable` or `empty`.
+
+**Description:** `online` means the object can be read now. `nearline` means a copy is in archival storage, such as tape or a cloud archive tier; an object that is only `nearline` must be staged before it can be read. An object that is both can be read now and also has an archive copy. `lost` means no recoverable copy exists, `unavailable` that the data is temporarily unreachable, and `empty` that the object has no data. The same value is available in `PROPFIND` responses as the `locality` property in the `https://pelicanplatform.org/webdav` namespace.
+
+**Example:**
+
+```
+X-Pelican-Locality: online, nearline
+```
+
+**Notes:**
+
+- An origin sends this header only for exports configured with an `Archive` block (see `Origin.Exports`).
+- A `GET` of an object that is only `nearline` is refused with `409 Conflict` and an `application/problem+json` body whose `type` is `https://pelicanplatform.org/errors/object-nearline`. That response always carries `X-Pelican-Locality: nearline`, on any export that can tell a nearline object (today, `s3v2`), so a client can tell it from other conflicts.
+- A `HEAD` of a nearline object succeeds and reports the object's size and other metadata.
 
 ---
 

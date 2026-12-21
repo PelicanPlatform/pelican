@@ -32,6 +32,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/error_codes"
 )
 
@@ -61,6 +62,28 @@ func wrapErrorByStatusCode(code int, err error) error {
 	default:
 		// For other status codes, wrap as Transfer error
 		return error_codes.NewTransferError(err)
+	}
+}
+
+// nearlineErrorFromResponse returns the error for a response that refused to
+// read an object because its data is nearline -- in archival storage, and in
+// need of staging before it can be read -- or nil if the response is not one.
+//
+// An origin says so with a 409 carrying X-Pelican-Locality.  A 409 without it
+// means something else and is left to the generic mapping.
+func nearlineErrorFromResponse(resp *http.Response) error {
+	if resp.StatusCode != http.StatusConflict {
+		return nil
+	}
+	loc, err := archive.ParseLocality(resp.Header.Get(archive.LocalityHeader))
+	if err != nil || loc.Online || !loc.Nearline {
+		return nil
+	}
+	sce := StatusCodeError(resp.StatusCode)
+	return &HttpErrResp{
+		Code: resp.StatusCode,
+		Str:  "request failed (HTTP status 409): the object is nearline; its data must be staged from archival storage before it can be downloaded",
+		Err:  error_codes.NewSpecification_FileNearlineError(&sce),
 	}
 }
 

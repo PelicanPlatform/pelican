@@ -39,6 +39,7 @@ import (
 	"github.com/pelicanplatform/pelican/local_cache"
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/storage_plugin"
+	"github.com/pelicanplatform/pelican/utils"
 )
 
 // ---------------------------------------------------------------------------
@@ -426,8 +427,11 @@ func (fs *httpsFileSystem) ensureParentDirs(ctx context.Context, name string) er
 
 // OpenFile implements webdav.FileSystem.
 func (fs *httpsFileSystem) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
-	// For write operations, return a writer that PUTs on Close.
-	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0 {
+	// A write streams its data to the upstream in a PUT that the first
+	// Write (or Close, for an empty object) starts and Close finishes; see
+	// httpsWriteFile.  O_RDWR alone
+	// is not a write: see utils.OpenReplacesObject.
+	if utils.OpenReplacesObject(flag) {
 		f := newHTTPSWriteFile(ctx, fs, name)
 		// webdav's handlePut closes the file even when the request body
 		// broke off, and a clean Close would end the upstream upload early

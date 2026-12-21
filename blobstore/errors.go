@@ -71,3 +71,24 @@ func isS3NotFound(err error) bool {
 	}
 	return false
 }
+
+// IsArchived reports whether an error from reading an object means the object
+// exists but is in an archive storage class, so its data cannot be read until
+// it is restored.
+//
+// S3 answers a GET of an object in the GLACIER or DEEP_ARCHIVE class (or an
+// Intelligent-Tiering archive tier) that has not been restored with
+// InvalidObjectState, and Versity's gateway does the same for an object whose
+// data ScoutAM has moved to tape.  gocloud classifies that code as Unknown, so
+// without this check the condition is indistinguishable from a failure.
+func IsArchived(err error) bool {
+	if err == nil {
+		return false
+	}
+	var invalidState *s3types.InvalidObjectState
+	if errors.As(err, &invalidState) {
+		return true
+	}
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "InvalidObjectState"
+}

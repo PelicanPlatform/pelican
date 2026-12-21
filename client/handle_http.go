@@ -4890,6 +4890,9 @@ func downloadHTTP(ctx context.Context, te *TransferEngine, callback TransferCall
 				transfer.Url.Host, throttleErr.Reason, throttleErr.RetryAfter)
 			return 0, 0, -1, serverVersion, "", throttleErr
 		}
+		if nearlineErr := nearlineErrorFromResponse(resp); nearlineErr != nil {
+			return 0, 0, -1, serverVersion, "", nearlineErr
+		}
 		sce := StatusCodeError(resp.StatusCode)
 		// Wrap StatusCodeError with appropriate PelicanError based on status code
 		wrappedErr := wrapStatusCodeError(&sce)
