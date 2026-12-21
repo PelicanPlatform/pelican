@@ -453,6 +453,10 @@ type PersistentCacheConfig struct {
 	// true because the director may not be reachable when the cache is
 	// first constructed (e.g. cache starts before director discovery).
 	DeferConfig bool
+
+	// recoveryProbe replaces the operating system's disk-space answers
+	// that restart recovery works from.  Tests set it.
+	recoveryProbe *spaceProbe
 }
 
 // NewPersistentCache creates a new persistent cache instance
@@ -568,6 +572,20 @@ func NewPersistentCache(ctx context.Context, egrp *errgroup.Group, cfg Persisten
 		}
 	}
 
+	// Make room for the database before opening it: on a full filesystem
+	// the open fails or the process is killed.
+	var recovered []InstanceHash
+	probe, canRecover := osSpaceProbe()
+	if cfg.recoveryProbe != nil {
+		probe, canRecover = *cfg.recoveryProbe, true
+	}
+	if canRecover {
+		var err error
+		if recovered, err = recoverFullDisk(cfg.BaseDir, dirPaths, probe); err != nil {
+			return nil, err
+		}
+	}
+
 	// Initialize database.  Only lot tracking reads the per-bucket object
 	// counts, so only a cache that tracks lots pays to keep them.
 	var dbOpts []CacheDBOption
@@ -628,6 +646,23 @@ func NewPersistentCache(ctx context.Context, egrp *errgroup.Group, cfg Persisten
 	tierTargetIDs, err := storage.RegisterTierTargets(ctx, tierTargetConfigs)
 	if err != nil {
 		return failInit(errors.Wrap(err, "failed to register tiering targets"))
+	}
+
+	// The database is a cache's, so mark its storage directories: restart
+	// recovery deletes objects only from marked directories.
+	for _, dir := range dirPaths {
+		if err := writeCacheMarker(dir); err != nil {
+			return failInit(errors.Wrapf(err, "failed to mark storage directory %q as a cache's", dir))
+		}
+	}
+
+	// Restart recovery deleted these objects' files; delete their records
+	// before anything is served.
+	for _, hash := range recovered {
+		if err := storage.Delete(hash); err != nil {
+			log.Warnf("Failed to delete the record of object %s, whose files restart recovery deleted "+
+				"(the consistency check will delete it): %v", hash, err)
+		}
 	}
 
 	// Build eviction dir configs now that we know storageID → path mapping.
