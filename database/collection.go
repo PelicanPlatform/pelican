@@ -2374,6 +2374,33 @@ func CreateLocalUser(db *gorm.DB, username, displayName string, creator Creator)
 
 const builtinAdminUsername = "admin"
 
+// ErrBuiltinAdminProtected means a change would separate the built-in admin
+// from its name or its password. The web layer grants the built-in admin its
+// privileges by username, and the account is reached by password through its
+// internal identity, ("admin", InternalIssuer):
+//
+//   - Renamed, the password signs in to an account without admin rights, and
+//     no start recreates an "admin" row while the renamed one holds the
+//     internal identity.
+//   - Another account renamed to "admin" would receive those privileges.
+//   - Linked to an outside identity, the account becomes reachable through an
+//     identity provider until the next start strips the link.
+//   - With its internal identity unlinked, the password no longer reaches the
+//     account, and the next start retires it as someone who merely enrolled
+//     under the name.
+var ErrBuiltinAdminProtected = errors.New("the built-in admin account is protected")
+
+// isBuiltinAdmin reports whether userID is the built-in admin: the account
+// holding ("admin", InternalIssuer), the identity ensureBuiltinAdmin tells it
+// apart by.
+func isBuiltinAdmin(db *gorm.DB, userID string) (bool, error) {
+	var n int64
+	err := db.Model(&UserIdentity{}).
+		Where("user_id = ? AND sub = ? AND issuer = ?", userID, builtinAdminUsername, InternalIssuer).
+		Count(&n).Error
+	return n > 0, err
+}
+
 // ensureBuiltinAdmin keeps the username "admin" reserved for the built-in
 // account, and keeps that account reachable by password only.
 //
@@ -2410,9 +2437,9 @@ func ensureBuiltinAdmin(db *gorm.DB) error {
 			// whether the row holds any identity at all. If it does, the
 			// identity is somebody else's, a person enrolled under the name,
 			// and the row is theirs to be retired. If it holds none, this is
-			// the built-in admin that lost its identity — an account with a
-			// password is allowed to unlink its last one — and re-linking is
-			// the answer. Deleting it would take the administrator's groups
+			// the built-in admin that lost its identity — DeleteUserIdentity
+			// now refuses that, but an older release allowed it — and
+			// re-linking is the answer. Deleting it would take the administrator's groups
 			// and everything they own along with it.
 			//
 			// Before unification the equivalent test read users.sub, a column
@@ -2488,6 +2515,9 @@ func BootstrapAdminAndBackfillOwners(db *gorm.DB) error {
 // lookup it used to protect, now that an account is resolved by identity and a
 // stored password is resolved by the (globally unique) username.
 //
+// The built-in admin cannot be renamed, and no other account may be renamed to
+// "admin" (ErrBuiltinAdminProtected).
+//
 // Validation, the uniqueness check and the UPDATE happen in one transaction.
 func RenameUser(db *gorm.DB, id, newUsername string) error {
 	if err := ValidateIdentifier(newUsername); err != nil {
@@ -2500,6 +2530,14 @@ func RenameUser(db *gorm.DB, id, newUsername string) error {
 		}
 		if user.Username == newUsername {
 			return nil
+		}
+		if admin, err := isBuiltinAdmin(tx, id); err != nil {
+			return err
+		} else if admin {
+			return fmt.Errorf("%w: it cannot be renamed", ErrBuiltinAdminProtected)
+		}
+		if newUsername == builtinAdminUsername {
+			return fmt.Errorf("%w: no other account may take the name %q", ErrBuiltinAdminProtected, builtinAdminUsername)
 		}
 		// Only the username moves. An identity's `sub` is what the issuer
 		// calls this person and is not ours to rewrite; password login now
@@ -5010,12 +5048,20 @@ var (
 // table, so they hold for every writer rather than only for the ones that
 // remembered to check. The work here is turning a constraint violation into an
 // error message that says which rule was broken.
+//
+// The built-in admin signs in by password only, so linking an identity to it
+// is refused (ErrBuiltinAdminProtected).
 func CreateUserIdentity(db *gorm.DB, userID, sub, issuer string) (*UserIdentity, error) {
 	if userID == "" || sub == "" || issuer == "" {
 		return nil, errors.New("userID, sub, and issuer are required")
 	}
 	if err := db.First(&User{}, "id = ?", userID).Error; err != nil {
 		return nil, err
+	}
+	if admin, err := isBuiltinAdmin(db, userID); err != nil {
+		return nil, err
+	} else if admin {
+		return nil, fmt.Errorf("%w: it signs in by password only and cannot be linked to another identity", ErrBuiltinAdminProtected)
 	}
 
 	slug, err := generateSlug()
@@ -5060,6 +5106,10 @@ func describeIdentityConflict(db *gorm.DB, userID, sub, issuer string) error {
 // refusing to strand it would defeat the purpose. The caller (see the admin
 // handler) is responsible for noticing and cleaning up a source left with no
 // way to sign in.
+//
+// Neither end may be the built-in admin's password path: an identity is not
+// moved onto the built-in admin, nor is its internal identity moved off it
+// (ErrBuiltinAdminProtected).
 func AdoptUserIdentity(db *gorm.DB, targetUserID, sub, issuer string) (*UserIdentity, error) {
 	if targetUserID == "" || sub == "" || issuer == "" {
 		return nil, errors.New("targetUserID, sub, and issuer are required")
@@ -5074,6 +5124,14 @@ func AdoptUserIdentity(db *gorm.DB, targetUserID, sub, issuer string) (*UserIden
 		}
 		if identity.UserID == targetUserID {
 			return nil
+		}
+		if admin, err := isBuiltinAdmin(tx, targetUserID); err != nil {
+			return err
+		} else if admin {
+			return fmt.Errorf("%w: it signs in by password only and cannot be linked to another identity", ErrBuiltinAdminProtected)
+		}
+		if identity.Sub == builtinAdminUsername && identity.Issuer == InternalIssuer {
+			return fmt.Errorf("%w: its internal identity cannot be moved to another account", ErrBuiltinAdminProtected)
 		}
 		res := tx.Model(&UserIdentity{}).Where("id = ?", identity.ID).
 			Update("user_id", targetUserID)
@@ -5107,8 +5165,10 @@ func ListUserIdentities(db *gorm.DB, userID string) ([]UserIdentity, error) {
 // previously the one carried on the user row could not be removed at all, which
 // is what made correcting a mis-enrollment require deleting the whole account.
 //
-// The one guard is that a user must retain some way to authenticate: unlinking
-// the last identity is refused unless the account also has a password.
+// A user must retain some way to authenticate: unlinking the last identity is
+// refused unless the account also has a password. And the built-in admin's
+// internal identity is never unlinked, since its password reaches the account
+// only through it (ErrBuiltinAdminProtected).
 //
 // Returns gorm.ErrRecordNotFound if no row matches (unknown identity, or it
 // belongs to a different user) — same observable behavior either way, so
@@ -5118,6 +5178,9 @@ func DeleteUserIdentity(db *gorm.DB, identityID, userID string) error {
 		var identity UserIdentity
 		if err := tx.Where("id = ? AND user_id = ?", identityID, userID).First(&identity).Error; err != nil {
 			return err
+		}
+		if identity.Sub == builtinAdminUsername && identity.Issuer == InternalIssuer {
+			return fmt.Errorf("%w: its internal identity cannot be unlinked", ErrBuiltinAdminProtected)
 		}
 
 		var remaining int64

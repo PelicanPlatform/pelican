@@ -1527,6 +1527,63 @@ func TestGroupManagementAPI(t *testing.T) {
 
 		require.EqualValues(t, 0, countUserACLs())
 	})
+
+	// The API refuses each change that would separate the built-in admin from
+	// its name or its password, with a 409 rather than a server error.
+	t.Run("built-in-admin-is-protected", func(t *testing.T) {
+		db := database.ServerDatabase
+		require.NoError(t, database.BootstrapAdminAndBackfillOwners(db))
+		admin, err := database.BuiltinAdminUser(db)
+		require.NoError(t, err)
+		require.NotNil(t, admin)
+		// With a password, unlinking the last identity is otherwise allowed,
+		// so a 409 below comes from the admin guard alone.
+		require.NoError(t, database.SetUserPassword(db, admin.ID, "correct horse battery staple"))
+		identities, err := database.ListUserIdentities(db, admin.ID)
+		require.NoError(t, err)
+		require.Len(t, identities, 1)
+		other, err := database.CreateUser(db, "not-the-admin", "not-the-admin-sub", "https://test-issuer.org", database.CreatorSelf())
+		require.NoError(t, err)
+
+		adminToken := generateTestAdminUserToken(t)
+		send := func(method, path string, payload interface{}) *httptest.ResponseRecorder {
+			var body []byte
+			if payload != nil {
+				body, err = json.Marshal(payload)
+				require.NoError(t, err)
+			}
+			req, err := http.NewRequest(method, path, bytes.NewReader(body))
+			require.NoError(t, err)
+			req.AddCookie(&http.Cookie{Name: "login", Value: adminToken})
+			req.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			route.ServeHTTP(recorder, req)
+			return recorder
+		}
+
+		for _, tc := range []struct {
+			name, method, path string
+			payload            interface{}
+		}{
+			{"rename-admin", "PATCH", "/api/v1.0/users/" + admin.ID, map[string]string{"username": "root"}},
+			{"rename-to-admin", "PATCH", "/api/v1.0/users/" + other.ID, map[string]string{"username": "admin"}},
+			{"link-to-admin", "POST", "/api/v1.0/users/" + admin.ID + "/identities",
+				map[string]string{"sub": "someone", "issuer": "https://cilogon.org"}},
+			{"unlink-internal", "DELETE", "/api/v1.0/users/" + admin.ID + "/identities/" + identities[0].ID, nil},
+		} {
+			w := send(tc.method, tc.path, tc.payload)
+			assert.Equal(t, http.StatusConflict, w.Code, "%s: %s", tc.name, w.Body.String())
+			assert.Contains(t, w.Body.String(), "built-in admin", tc.name)
+		}
+
+		still, err := database.BuiltinAdminUser(db)
+		require.NoError(t, err)
+		require.NotNil(t, still)
+		assert.Equal(t, admin.ID, still.ID)
+		after, err := database.ListUserIdentities(db, admin.ID)
+		require.NoError(t, err)
+		assert.Equal(t, identities, after)
+	})
 }
 
 func TestReadOnlyMiddleware(t *testing.T) {

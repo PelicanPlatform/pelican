@@ -382,7 +382,7 @@ func handleUnlinkMyIdentity(ctx *gin.Context) {
 		return
 	}
 	if err := database.DeleteUserIdentity(database.ServerDatabase, identityID, caller); err != nil {
-		if errors.Is(err, database.ErrLastCredential) {
+		if errors.Is(err, database.ErrLastCredential) || errors.Is(err, database.ErrBuiltinAdminProtected) {
 			// Not a server error: the request is well-formed, the outcome would
 			// just leave the account with no way to sign in. The admin handler
 			// maps this the same way.

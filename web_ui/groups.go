@@ -1047,6 +1047,13 @@ func handleUpdateUser(ctx *gin.Context) {
 		// gave them, and password login resolves by username, so there is no
 		// longer an invariant to maintain across the rename.
 		if err := database.RenameUser(database.ServerDatabase, id, *req.Username); err != nil {
+			if errors.Is(err, database.ErrBuiltinAdminProtected) {
+				ctx.JSON(http.StatusConflict, server_structs.SimpleApiResp{
+					Status: server_structs.RespFailed,
+					Msg:    err.Error(),
+				})
+				return
+			}
 			if errors.Is(err, database.ErrInvalidIdentifier) {
 				ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
 					Status: server_structs.RespFailed,
@@ -2105,7 +2112,8 @@ func handleAddUserIdentity(ctx *gin.Context) {
 				Status: server_structs.RespFailed,
 				Msg:    err.Error(),
 			})
-		case errors.Is(err, database.ErrIdentityAlreadyLinked), errors.Is(err, database.ErrIssuerAlreadyLinked):
+		case errors.Is(err, database.ErrIdentityAlreadyLinked), errors.Is(err, database.ErrIssuerAlreadyLinked),
+			errors.Is(err, database.ErrBuiltinAdminProtected):
 			ctx.JSON(http.StatusConflict, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
 				Msg:    err.Error(),
@@ -2158,7 +2166,7 @@ func handleDeleteUserIdentity(ctx *gin.Context) {
 				Status: server_structs.RespFailed,
 				Msg:    "identity not found",
 			})
-		} else if errors.Is(err, database.ErrLastCredential) {
+		} else if errors.Is(err, database.ErrLastCredential) || errors.Is(err, database.ErrBuiltinAdminProtected) {
 			// Not a server error: the request is coherent, the outcome would
 			// just lock the account out.
 			ctx.JSON(http.StatusConflict, server_structs.SimpleApiResp{

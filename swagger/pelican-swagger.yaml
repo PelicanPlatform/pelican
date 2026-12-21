@@ -7702,7 +7702,9 @@ paths:
         "409":
           description: >-
             The account has been observed holding an administrative
-            group, so `groupAdminRuledOut` cannot be recorded for it.
+            group, so `groupAdminRuledOut` cannot be recorded for it; or
+            the rename would rename the built-in admin, or give another
+            account the username `admin`.
           schema:
             $ref: "#/definitions/ErrorModelV2"
         "401":
@@ -8119,8 +8121,9 @@ paths:
             $ref: "#/definitions/ErrorModelV2"
         "409":
           description: >-
-            The identity already belongs to an account, or this user
-            already has an identity at that issuer.
+            The identity already belongs to an account, this user
+            already has an identity at that issuer, or this user is the
+            built-in admin, which signs in by password only.
           schema:
             $ref: "#/definitions/ErrorModelV2"
         "500":
@@ -8164,8 +8167,9 @@ paths:
             $ref: "#/definitions/ErrorModelV2"
         "409":
           description: >-
-            The account's last way to sign in; set a password or link
-            another identity first.
+            The account's last way to sign in (set a password or link
+            another identity first), or the built-in admin's internal
+            identity, which its password reaches the account through.
           schema:
             $ref: "#/definitions/ErrorModelV2"
         "500":
@@ -8571,8 +8575,9 @@ paths:
             $ref: "#/definitions/ErrorModelV2"
         "409":
           description: >-
-            The account's last way to sign in; set a password or link
-            another identity first.
+            The account's last way to sign in (set a password or link
+            another identity first), or the built-in admin's internal
+            identity, which its password reaches the account through.
           schema:
             $ref: "#/definitions/ErrorModelV2"
         "500":

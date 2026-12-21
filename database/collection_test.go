@@ -420,10 +420,11 @@ func externalIdentities(t *testing.T, db *gorm.DB) []UserIdentity {
 	return out
 }
 
-// An administrator with a password may unlink their last identity, which used
-// to leave the built-in admin row with none — and the next startup would retire
-// the account, taking its groups and everything it owns with it. The row is
-// re-linked instead; only a row holding somebody *else's* identity is retired.
+// An older release let an administrator with a password unlink their last
+// identity, which left the built-in admin row with none — and the next startup
+// would retire the account, taking its groups and everything it owns with it.
+// The row is re-linked instead; only a row holding somebody *else's* identity
+// is retired.
 func TestEnsureBuiltinAdminRelinksRatherThanRetires(t *testing.T) {
 	const url = "https://origin.example.test"
 	version, err := globalUniqueUsernameMigrationVersion()
@@ -438,13 +439,14 @@ func TestEnsureBuiltinAdminRelinksRatherThanRetires(t *testing.T) {
 	require.NotNil(t, admin)
 	require.NoError(t, db.Create(&Group{ID: "ops", Name: "ops", CreatedBy: CreatorUnknown, OwnerID: admin.ID}).Error)
 
-	// The admin sets a password and unlinks its identity, which the
-	// last-credential guard permits once a password exists.
+	// The admin sets a password and unlinks its identity. DeleteUserIdentity
+	// refuses that now, so the row an older release left is written directly.
 	require.NoError(t, SetUserPassword(db, admin.ID, "correct horse battery staple"))
 	identities, err := ListUserIdentities(db, admin.ID)
 	require.NoError(t, err)
 	require.Len(t, identities, 1)
-	require.NoError(t, DeleteUserIdentity(db, identities[0].ID, admin.ID))
+	require.ErrorIs(t, DeleteUserIdentity(db, identities[0].ID, admin.ID), ErrBuiltinAdminProtected)
+	require.NoError(t, db.Delete(&UserIdentity{}, "id = ?", identities[0].ID).Error)
 
 	require.NoError(t, ensureBuiltinAdmin(db))
 
