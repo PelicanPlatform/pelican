@@ -385,7 +385,7 @@ func applyOwnerEdits(stored server_structs.Registration, edited server_structs.R
 // PUT /namespaces/:id
 func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 	accessToken := ctx.Query("access_token")
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
+	isAdmin, identity, err := web_ui.CheckAuthenticatedUserAdmin(ctx)
 	if err != nil {
 		log.Error("Failed to get user groups: ", err)
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
@@ -393,16 +393,9 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 			Msg:    "Failed to get user groups"})
 		return
 	}
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
-	isAdmin, _ := web_ui.CheckAdmin(identity)
 
 	id := 0 // namespace ID when doing update, will be populated later
-	if user == "" {
+	if identity.Username == "" {
 		ctx.JSON(http.StatusUnauthorized, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "You need to login to perform this action"})
@@ -443,7 +436,7 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 		return
 	}
 	if !isUpdate { // create
-		ns.AdminMetadata.UserID = userId
+		ns.AdminMetadata.UserID = identity.ID
 	}
 	// Assign ID from path param because the request data doesn't have ID set
 	ns.ID = id
@@ -584,11 +577,11 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 		if isAdmin {
 			err = AddRegistration(&ns)
 		} else {
-			err = AddRegistration(&ns, userId)
+			err = AddRegistration(&ns, identity.ID)
 		}
 		if err != nil {
 			if errors.Is(err, errNotServerOwner) {
-				log.Warningf("User %q may not add %q to the existing server %q: %v", user, ns.Prefix, ns.AdminMetadata.SiteName, err)
+				log.Warningf("User %q may not add %q to the existing server %q: %v", identity.Username, ns.Prefix, ns.AdminMetadata.SiteName, err)
 				ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
 					Status: server_structs.RespFailed,
 					Msg: fmt.Sprintf("A server with the name %q already exists and you do not own all of its registrations. "+
@@ -649,7 +642,7 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 		}
 
 		// Then check if the user has privilege to update
-		belongsTo, ok := resolveRegistrationOwnership(ctx, ns.ID, userId, isAdmin)
+		belongsTo, ok := resolveRegistrationOwnership(ctx, ns.ID, identity.ID, isAdmin)
 		if !ok {
 			return
 		}
@@ -661,7 +654,7 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 				// that corresponds to the public key of the namespace they are trying to access,
 				//  we allow them to do it so that admin can fill out the rest of the registration if the user_id is empty
 				if accessToken == "" {
-					log.Errorf("Access denied from user %s for namespace with id=%d", user, id)
+					log.Errorf("Access denied from user %s for namespace with id=%d", identity.Username, id)
 					ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
 						Status: server_structs.RespFailed,
 						Msg:    "You do not have permissions to access this namespace registration. Check the id or if you own the namespace"})
@@ -670,7 +663,7 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 			}
 			if existingNs.AdminMetadata.Status == server_structs.RegApproved {
 				if !belongsTo {
-					log.Errorf("User '%s' is trying to modify approved namespace registration with id=%d", user, ns.ID)
+					log.Errorf("User '%s' is trying to modify approved namespace registration with id=%d", identity.Username, ns.ID)
 					ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
 						Status: server_structs.RespFailed,
 						Msg:    "You don't have permission to modify an approved registration. Please contact your federation administrator"})
@@ -686,7 +679,7 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 				// Legitimate edit flows are preserved: owner via the belongsTo path,
 				// federation admin via the isAdmin path.
 				if existingNs.AdminMetadata.UserID != "" {
-					log.Errorf("Access denied: user %q attempted to modify namespace %q owned by %q via access token", user, existingNs.Prefix, existingNs.AdminMetadata.UserID)
+					log.Errorf("Access denied: user %q attempted to modify namespace %q owned by %q via access token", identity.Username, existingNs.Prefix, existingNs.AdminMetadata.UserID)
 					ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
 						Status: server_structs.RespFailed,
 						Msg:    "You do not have permission to modify a registration that already belongs to another user"})
@@ -705,7 +698,7 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 
 				scopeValidator := token_scopes.CreateScopeValidator([]token_scopes.TokenScope{token_scopes.Registry_EditRegistration}, false)
 				if _, err := token.VerifyWithKeyset(accessToken, jwks, jwt.WithValidator(scopeValidator)); err != nil {
-					log.Errorf("Failed to verify access token for namespace %q (ID %d) by user %q: %v", existingNs.Prefix, ns.ID, user, err)
+					log.Errorf("Failed to verify access token for namespace %q (ID %d) by user %q: %v", existingNs.Prefix, ns.ID, identity.Username, err)
 					ctx.JSON(http.StatusForbidden,
 						server_structs.SimpleApiResp{
 							Status: server_structs.RespFailed,
@@ -716,7 +709,7 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 
 				// Proof of possession succeeded on an unowned registration: the
 				// key-holder claims it. The request-body user_id is ignored.
-				if userId == "" {
+				if identity.ID == "" {
 					ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
 						Status: server_structs.RespFailed,
 						Msg:    "Claiming a registration requires a session with a Pelican user ID; log in through the web interface"})
@@ -727,16 +720,16 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 				// never writes ownership. Claim-first ordering keeps the failure mode benign: an
 				// owned row with unsaved fields the caller can retry as owner, rather than an
 				// unowned row with request-provided fields.
-				if err := claimRegistration(ns.ID, userId); err != nil {
+				if err := claimRegistration(ns.ID, identity.ID); err != nil {
 					if errors.Is(err, errRegistrationAlreadyOwned) {
 						// Lost a race with a concurrent claim of the same registration
-						log.Errorf("User %q (ID %q) lost a concurrent claim of namespace %q (ID %d)", user, userId, existingNs.Prefix, ns.ID)
+						log.Errorf("User %q (ID %q) lost a concurrent claim of namespace %q (ID %d)", identity.Username, identity.ID, existingNs.Prefix, ns.ID)
 						ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
 							Status: server_structs.RespFailed,
 							Msg:    "You do not have permission to modify a registration that already belongs to another user"})
 						return
 					}
-					log.Errorf("Failed to claim registration %d for user %q (ID %q): %v", ns.ID, user, userId, err)
+					log.Errorf("Failed to claim registration %d for user %q (ID %q): %v", ns.ID, identity.Username, identity.ID, err)
 					ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 						Status: server_structs.RespFailed,
 						Msg:    "Failed to claim the registration"})
@@ -744,7 +737,7 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 				}
 				// In-memory only, so the required-field validation below sees
 				// the owner claimRegistration just recorded.
-				ns.AdminMetadata.UserID = userId
+				ns.AdminMetadata.UserID = identity.ID
 				// The claim advanced the row's UpdatedAt; re-read so the write
 				// below checks against the row as it is now.
 				existingNs, err = getRegistrationById(ns.ID)
@@ -845,7 +838,7 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 //
 // GET /namesapces/:id
 func getNamespace(ctx *gin.Context) {
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
+	isAdmin, identity, err := web_ui.CheckAuthenticatedUserAdmin(ctx)
 	if err != nil {
 		log.Error("Failed to get user groups: ", err)
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
@@ -879,14 +872,7 @@ func getNamespace(ctx *gin.Context) {
 		return
 	}
 
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
-	isAdmin, _ := web_ui.CheckAdmin(identity)
-	belongsTo, ok := resolveRegistrationOwnership(ctx, id, userId, isAdmin)
+	belongsTo, ok := resolveRegistrationOwnership(ctx, id, identity.ID, isAdmin)
 	if !ok {
 		return
 	}
@@ -895,7 +881,7 @@ func getNamespace(ctx *gin.Context) {
 	// token signed by the private key matching the registration's public key,
 	// which lets the key holder fill out the rest of an unowned registration.
 	if !isAdmin && !belongsTo && accessToken == "" {
-		log.Errorf("Access denied from user %s for namespace with id=%d", user, id)
+		log.Errorf("Access denied from user %s for namespace with id=%d", identity.Username, id)
 		ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "You do not have permissions to access this namespace registration. Check the id or if you own the namespace"})
@@ -925,7 +911,7 @@ func getNamespace(ctx *gin.Context) {
 
 		scopeValidator := token_scopes.CreateScopeValidator([]token_scopes.TokenScope{token_scopes.Registry_EditRegistration}, false)
 		if _, err := token.VerifyWithKeyset(accessToken, jwks, jwt.WithValidator(scopeValidator)); err != nil {
-			log.Errorf("Failed to verify access token for namespace %q (ID %d) by user %q: %v", ns.Prefix, ns.ID, user, err)
+			log.Errorf("Failed to verify access token for namespace %q (ID %d) by user %q: %v", ns.Prefix, ns.ID, identity.Username, err)
 			ctx.JSON(http.StatusForbidden,
 				server_structs.SimpleApiResp{
 					Status: server_structs.RespFailed,
@@ -1083,7 +1069,7 @@ const maxOwnershipInviteExpiry = 30 * 24 * time.Hour
 //
 // POST /namespaces/:id/ownership-invites
 func createRegistrationOwnershipInvite(ctx *gin.Context) {
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
+	isAdmin, identity, err := web_ui.CheckAuthenticatedUserAdmin(ctx)
 	if err != nil {
 		log.Error("Failed to get user groups: ", err)
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
@@ -1091,7 +1077,7 @@ func createRegistrationOwnershipInvite(ctx *gin.Context) {
 			Msg:    "Failed to get user groups"})
 		return
 	}
-	if user == "" {
+	if identity.Username == "" {
 		ctx.JSON(http.StatusUnauthorized, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "You need to login to perform this action"})
@@ -1120,14 +1106,7 @@ func createRegistrationOwnershipInvite(ctx *gin.Context) {
 		return
 	}
 
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
-	isAdmin, _ := web_ui.CheckAdmin(identity)
-	belongsTo, ok := resolveRegistrationOwnership(ctx, id, userId, isAdmin)
+	belongsTo, ok := resolveRegistrationOwnership(ctx, id, identity.ID, isAdmin)
 	if !ok {
 		return
 	}
@@ -1166,9 +1145,9 @@ func createRegistrationOwnershipInvite(ctx *gin.Context) {
 	}
 
 	authMethod, authMethodID := web_ui.CaptureAuthMethod(ctx)
-	creator := userId
+	creator := identity.ID
 	if creator == "" {
-		creator = user
+		creator = identity.Username
 	}
 	link, plaintext, err := database.CreateRegistrationOwnershipInviteLink(
 		database.ServerDatabase, id, creator, time.Now().Add(expiry), authMethod, authMethodID,

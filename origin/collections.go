@@ -87,17 +87,11 @@ func RegisterCollectionsAPI(group *gin.RouterGroup) {
 // resolvable identity in the context — handlers should already have
 // short-circuited on that earlier, but the helper stays safe.
 func callerIsCollectionAdmin(ctx *gin.Context) bool {
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
-	if err != nil || user == "" {
+	isAdmin, identity, err := web_ui.CheckAuthenticatedUserAdmin(ctx)
+	if err != nil || identity.Username == "" {
 		return false
 	}
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
-	if isAdmin, _ := web_ui.CheckAdmin(identity); isAdmin {
+	if isAdmin {
 		return true
 	}
 	if isCollAdmin, _ := web_ui.CheckCollectionAdmin(identity); isCollAdmin {
@@ -594,7 +588,7 @@ func handleListCollections(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
+	identity, err := web_ui.IdentityFromContext(ctx)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -602,7 +596,7 @@ func handleListCollections(ctx *gin.Context) {
 		})
 		return
 	}
-	if user == "" {
+	if identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to get user from context",
@@ -614,12 +608,6 @@ func handleListCollections(ctx *gin.Context) {
 	// visibility into every collection on the origin (matches the
 	// management posture on update/delete). Non-admins keep the
 	// existing public-or-ACL-granted scope.
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
 	isAdmin := false
 	if a, _ := web_ui.CheckAdmin(identity); a {
 		isAdmin = true
@@ -627,7 +615,7 @@ func handleListCollections(ctx *gin.Context) {
 		isAdmin = true
 	}
 
-	collections, err := database.ListCollections(database.ServerDatabase, user, userId, groups, isAdmin)
+	collections, err := database.ListCollections(database.ServerDatabase, identity.Username, identity.ID, identity.Groups, isAdmin)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -668,7 +656,7 @@ func handleListCollections(ctx *gin.Context) {
 
 	// One identity resolution for the whole listing — the per-row
 	// canEdit check below is then in-memory.
-	callerSubjects := database.ResolveCallerACLSubjects(database.ServerDatabase, user, userId, groups)
+	callerSubjects := database.ResolveCallerACLSubjects(database.ServerDatabase, identity.Username, identity.ID, identity.Groups)
 
 	res := make([]ListCollectionRes, 0)
 	for _, collection := range collections {
@@ -862,14 +850,14 @@ func handleUpdateCollection(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
+	identity, err := web_ui.IdentityFromContext(ctx)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
 		})
 	}
-	if user == "" {
+	if identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to get user from context",
@@ -877,12 +865,6 @@ func handleUpdateCollection(ctx *gin.Context) {
 		return
 	}
 
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
 	isAdmin, _ := web_ui.CheckCollectionAdmin(identity)
 
 	var visibility database.Visibility
@@ -903,7 +885,7 @@ func handleUpdateCollection(ctx *gin.Context) {
 		visPtr = &visibility
 	}
 
-	err = database.UpdateCollection(database.ServerDatabase, ctx.Param("id"), user, userId, groups, req.Name, req.Description, visPtr, req.OwnerID, req.AdminID, req.EnableSharing, isAdmin)
+	err = database.UpdateCollection(database.ServerDatabase, ctx.Param("id"), identity.Username, identity.ID, identity.Groups, req.Name, req.Description, visPtr, req.OwnerID, req.AdminID, req.EnableSharing, isAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
@@ -1289,14 +1271,14 @@ func handlePutCollectionMetadata(ctx *gin.Context) {
 		value = string(bodyBytes)
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
+	identity, err := web_ui.IdentityFromContext(ctx)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
 		})
 	}
-	if user == "" {
+	if identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to get user from context",
@@ -1304,15 +1286,9 @@ func handlePutCollectionMetadata(ctx *gin.Context) {
 		return
 	}
 
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
 	isAdmin, _ := web_ui.CheckCollectionAdmin(identity)
 
-	err = database.UpsertCollectionMetadata(database.ServerDatabase, ctx.Param("id"), user, userId, groups, key, value, isAdmin)
+	err = database.UpsertCollectionMetadata(database.ServerDatabase, ctx.Param("id"), identity.Username, identity.ID, identity.Groups, key, value, isAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
@@ -1351,14 +1327,14 @@ func handleDeleteCollectionMetadata(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
+	identity, err := web_ui.IdentityFromContext(ctx)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
 		})
 	}
-	if user == "" {
+	if identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to get user from context",
@@ -1366,15 +1342,9 @@ func handleDeleteCollectionMetadata(ctx *gin.Context) {
 		return
 	}
 
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
 	isAdmin, _ := web_ui.CheckCollectionAdmin(identity)
 
-	err = database.DeleteCollectionMetadata(database.ServerDatabase, ctx.Param("id"), user, userId, groups, key, isAdmin)
+	err = database.DeleteCollectionMetadata(database.ServerDatabase, ctx.Param("id"), identity.Username, identity.ID, identity.Groups, key, isAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
@@ -1404,14 +1374,14 @@ func handleGetCollection(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
+	identity, err := web_ui.IdentityFromContext(ctx)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
 		})
 	}
-	if user == "" {
+	if identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to get user from context",
@@ -1422,12 +1392,6 @@ func handleGetCollection(ctx *gin.Context) {
 	// Same admin bypass as list/update/delete: a collection admin can
 	// open any collection's page; non-admins still pass through the
 	// public/ACL filter inside GetCollection.
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
 	isAdmin := false
 	if a, _ := web_ui.CheckAdmin(identity); a {
 		isAdmin = true
@@ -1435,7 +1399,7 @@ func handleGetCollection(ctx *gin.Context) {
 		isAdmin = true
 	}
 
-	coll, err := database.GetCollection(database.ServerDatabase, ctx.Param("id"), user, userId, groups, isAdmin)
+	coll, err := database.GetCollection(database.ServerDatabase, ctx.Param("id"), identity.Username, identity.ID, identity.Groups, isAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{Status: server_structs.RespFailed, Msg: "collection not found"})
@@ -1500,7 +1464,7 @@ func handleGetCollection(ctx *gin.Context) {
 			database.CallerIsCollectionOwnerOrAdmin(
 				database.ServerDatabase,
 				coll,
-				user, userId, groups,
+				identity.Username, identity.ID, identity.Groups,
 			),
 	}
 	ctx.JSON(http.StatusOK, res)
@@ -1517,7 +1481,7 @@ func handleDeleteCollection(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
+	identity, err := web_ui.IdentityFromContext(ctx)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -1526,7 +1490,7 @@ func handleDeleteCollection(ctx *gin.Context) {
 		return
 	}
 
-	if user == "" {
+	if identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to get user from context",
@@ -1535,15 +1499,9 @@ func handleDeleteCollection(ctx *gin.Context) {
 	}
 
 	// we will use this check to determine if we can bypass the collection owner check
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
 	isAdmin, _ := web_ui.CheckCollectionAdmin(identity)
 
-	err = database.DeleteCollection(database.ServerDatabase, ctx.Param("id"), user, userId, groups, isAdmin)
+	err = database.DeleteCollection(database.ServerDatabase, ctx.Param("id"), identity.Username, identity.ID, identity.Groups, isAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
@@ -1601,26 +1559,20 @@ func handleListCollectionCandidateOwners(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
-	if err != nil || user == "" {
+	identity, err := web_ui.IdentityFromContext(ctx)
+	if err != nil || identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to get user from context",
 		})
 		return
 	}
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
 	isCollectionAdmin, _ := web_ui.CheckCollectionAdmin(identity)
 
 	// Reuse GetCollection's authorization (owner / admin / ACL /
 	// admin-bypass / public-visibility) so the candidate list is
 	// only readable by callers who can already see the collection.
-	coll, err := database.GetCollection(database.ServerDatabase, collectionID, user, userId, groups, isCollectionAdmin)
+	coll, err := database.GetCollection(database.ServerDatabase, collectionID, identity.Username, identity.ID, identity.Groups, isCollectionAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
@@ -1675,19 +1627,13 @@ func handleListCollectionShares(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
-	if err != nil || user == "" {
+	identity, err := web_ui.IdentityFromContext(ctx)
+	if err != nil || identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to get user from context",
 		})
 		return
-	}
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
 	}
 	isAdmin := false
 	if a, _ := web_ui.CheckAdmin(identity); a {
@@ -1697,7 +1643,7 @@ func handleListCollectionShares(ctx *gin.Context) {
 	}
 
 	// Authorise on the parent first so a stranger can't enumerate.
-	if _, err := database.GetCollection(database.ServerDatabase, parentID, user, userId, groups, isAdmin); err != nil {
+	if _, err := database.GetCollection(database.ServerDatabase, parentID, identity.Username, identity.ID, identity.Groups, isAdmin); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
@@ -1712,7 +1658,7 @@ func handleListCollectionShares(ctx *gin.Context) {
 		return
 	}
 
-	shares, err := database.ListCollectionShares(database.ServerDatabase, parentID, user, userId, groups, isAdmin)
+	shares, err := database.ListCollectionShares(database.ServerDatabase, parentID, identity.Username, identity.ID, identity.Groups, isAdmin)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -1721,7 +1667,7 @@ func handleListCollectionShares(ctx *gin.Context) {
 		return
 	}
 
-	shareSubjects := database.ResolveCallerACLSubjects(database.ServerDatabase, user, userId, groups)
+	shareSubjects := database.ResolveCallerACLSubjects(database.ServerDatabase, identity.Username, identity.ID, identity.Groups)
 	shareOwnerCards, err := ownerCardsFor(shares)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
@@ -1817,19 +1763,13 @@ func handleCreateCollectionShare(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
-	if err != nil || user == "" {
+	identity, err := web_ui.IdentityFromContext(ctx)
+	if err != nil || identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to get user from context",
 		})
 		return
-	}
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
 	}
 	isAdmin := false
 	if a, _ := web_ui.CheckAdmin(identity); a {
@@ -1842,7 +1782,7 @@ func handleCreateCollectionShare(ctx *gin.Context) {
 	// GetCollection embeds the visibility/ACL check; a stranger
 	// to the parent gets ErrRecordNotFound or ErrForbidden which we
 	// flatten to a single 404 to match the rest of the surface.
-	if _, err := database.GetCollection(database.ServerDatabase, parentID, user, userId, groups, isAdmin); err != nil {
+	if _, err := database.GetCollection(database.ServerDatabase, parentID, identity.Username, identity.ID, identity.Groups, isAdmin); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
@@ -1890,7 +1830,7 @@ func handleCreateCollectionShare(ctx *gin.Context) {
 		Description:        req.Description,
 		Namespace:          req.Namespace,
 		Visibility:         visibility,
-		OwnerID:            userId,
+		OwnerID:            identity.ID,
 	})
 	if err != nil {
 		switch {
@@ -1980,19 +1920,13 @@ func handleCreateCollectionOwnershipInvite(ctx *gin.Context) {
 		expiry = d
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
-	if err != nil || user == "" {
+	identity, err := web_ui.IdentityFromContext(ctx)
+	if err != nil || identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to get user from context",
 		})
 		return
-	}
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
 	}
 	isCollectionAdmin := false
 	if a, _ := web_ui.CheckAdmin(identity); a {
@@ -2003,7 +1937,7 @@ func handleCreateCollectionOwnershipInvite(ctx *gin.Context) {
 	authMethod, authMethodID := web_ui.CaptureAuthMethod(ctx)
 
 	link, plaintext, err := database.CreateCollectionOwnershipInviteLink(
-		database.ServerDatabase, collectionID, user, userId, groups,
+		database.ServerDatabase, collectionID, identity.Username, identity.ID, identity.Groups,
 		time.Now().Add(expiry), isCollectionAdmin, authMethod, authMethodID,
 	)
 	if err != nil {
@@ -2039,14 +1973,14 @@ func handleGetCollectionAcls(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
+	identity, err := web_ui.IdentityFromContext(ctx)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
 		})
 	}
-	if user == "" {
+	if identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to get user from context",
@@ -2059,12 +1993,6 @@ func handleGetCollectionAcls(ctx *gin.Context) {
 	// through. Without this, opening the edit page (or expanding the
 	// listing row) for a collection with no Modify-scope ACL would
 	// return a misleading "collection not found" 404.
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
 	isAdmin := false
 	if a, _ := web_ui.CheckAdmin(identity); a {
 		isAdmin = true
@@ -2072,7 +2000,7 @@ func handleGetCollectionAcls(ctx *gin.Context) {
 		isAdmin = true
 	}
 
-	acls, err := database.GetCollectionAcls(database.ServerDatabase, ctx.Param("id"), user, userId, groups, isAdmin)
+	acls, err := database.GetCollectionAcls(database.ServerDatabase, ctx.Param("id"), identity.Username, identity.ID, identity.Groups, isAdmin)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, database.ErrForbidden) {
 			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
@@ -2138,14 +2066,14 @@ func handleGrantCollectionAcl(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
+	identity, err := web_ui.IdentityFromContext(ctx)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
 		})
 	}
-	if user == "" {
+	if identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to get user from context",
@@ -2153,23 +2081,17 @@ func handleGrantCollectionAcl(ctx *gin.Context) {
 		return
 	}
 
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
 	isAdmin, _ := web_ui.CheckCollectionAdmin(identity)
 
 	// The two spaces have separate entry points, chosen by which fields
 	// the caller populated — never by inspecting the string. `groupId`
 	// is the name space; `subjectType` + `subjectId` is the ID space.
 	if req.SubjectType != "" {
-		err = database.GrantCollectionAclBySubject(database.ServerDatabase, ctx.Param("id"), user, userId, groups,
+		err = database.GrantCollectionAclBySubject(database.ServerDatabase, ctx.Param("id"), identity.Username, identity.ID, identity.Groups,
 			database.ACLSubject{Type: database.ACLSubjectType(req.SubjectType), ID: req.SubjectID},
 			role, expiresAt, isAdmin)
 	} else {
-		err = database.GrantCollectionAcl(database.ServerDatabase, ctx.Param("id"), user, userId, groups,
+		err = database.GrantCollectionAcl(database.ServerDatabase, ctx.Param("id"), identity.Username, identity.ID, identity.Groups,
 			database.ACLSubjectRef(aclTarget), role, expiresAt, isAdmin)
 	}
 	if err != nil {
@@ -2243,14 +2165,14 @@ func handleRevokeCollectionAcl(ctx *gin.Context) {
 		return
 	}
 
-	user, userId, groups, err := web_ui.GetUserGroups(ctx)
+	identity, err := web_ui.IdentityFromContext(ctx)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    fmt.Sprintf("Failed to get user from context: %v", err),
 		})
 	}
-	if user == "" {
+	if identity.Username == "" {
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
 			Msg:    "Failed to get user from context",
@@ -2258,23 +2180,17 @@ func handleRevokeCollectionAcl(ctx *gin.Context) {
 		return
 	}
 
-	identity := web_ui.UserIdentity{
-		Username: user,
-		ID:       userId,
-		Groups:   groups,
-		Sub:      ctx.GetString("OIDCSub"),
-	}
 	isAdmin, _ := web_ui.CheckCollectionAdmin(identity)
 
 	// As on the grant path, the space is chosen by which fields the
 	// caller populated. The ID space is also the escape hatch for
 	// clearing a grant whose group or user row is already gone.
 	if req.SubjectType != "" {
-		err = database.RevokeCollectionAclBySubject(database.ServerDatabase, ctx.Param("id"), user, userId, groups,
+		err = database.RevokeCollectionAclBySubject(database.ServerDatabase, ctx.Param("id"), identity.Username, identity.ID, identity.Groups,
 			database.ACLSubject{Type: database.ACLSubjectType(req.SubjectType), ID: req.SubjectID},
 			role, isAdmin)
 	} else {
-		err = database.RevokeCollectionAcl(database.ServerDatabase, ctx.Param("id"), user, userId, groups,
+		err = database.RevokeCollectionAcl(database.ServerDatabase, ctx.Param("id"), identity.Username, identity.ID, identity.Groups,
 			database.ACLSubjectRef(aclTarget), role, isAdmin)
 	}
 	if err != nil {

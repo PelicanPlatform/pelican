@@ -572,11 +572,12 @@ func TestWhoamiAPI(t *testing.T) {
 }
 
 func TestCheckAdmin(t *testing.T) {
+	// UserIdentity carries no OIDC subject, so an IdP-chosen sub that
+	// happens to equal an admin entry cannot reach the admin check.
 	testCases := []struct {
 		name          string
 		user          string
 		id            string
-		sub           string
 		groups        []string
 		adminUsers    []string
 		adminGroups   []string
@@ -726,15 +727,6 @@ func TestCheckAdmin(t *testing.T) {
 			expectedMsg:   "You don't have permission to perform this action",
 		},
 		{
-			name:          "sub-matches-admin-list-must-not-elevate",
-			user:          "user1",
-			sub:           "http://cilogon.org/serverA/users/12345",
-			adminUsers:    []string{"http://cilogon.org/serverA/users/12345"},
-			adminGroups:   nil,
-			expectedAdmin: false,
-			expectedMsg:   "You don't have permission to perform this action",
-		},
-		{
 			name:          "id-matches-but-username-does-not",
 			user:          "user1",
 			id:            "internal-id-456",
@@ -744,39 +736,27 @@ func TestCheckAdmin(t *testing.T) {
 			expectedMsg:   "You don't have permission to perform this action",
 		},
 		{
-			name:          "sub-matches-but-username-does-not",
-			user:          "user1",
-			sub:           "oidc-sub-789",
-			adminUsers:    []string{"oidc-sub-789"},
-			adminGroups:   nil,
-			expectedAdmin: false,
-			expectedMsg:   "You don't have permission to perform this action",
-		},
-		{
-			name:          "empty-id-and-sub-no-false-positive",
+			name:          "empty-id-no-false-positive",
 			user:          "user1",
 			id:            "",
-			sub:           "",
 			adminUsers:    []string{"admin1"},
 			adminGroups:   nil,
 			expectedAdmin: false,
 			expectedMsg:   "You don't have permission to perform this action",
 		},
 		{
-			name:          "empty-id-sub-dont-match-empty-admin-entry",
+			name:          "empty-id-doesnt-match-empty-admin-entry",
 			user:          "user1",
 			id:            "",
-			sub:           "",
 			adminUsers:    []string{""},
 			adminGroups:   nil,
 			expectedAdmin: false,
 			expectedMsg:   "You don't have permission to perform this action",
 		},
 		{
-			name:          "id-and-sub-present-username-not-in-list",
+			name:          "id-present-username-not-in-list",
 			user:          "display-name",
 			id:            "stable-id",
-			sub:           "oidc-sub",
 			adminUsers:    []string{"some-other-admin"},
 			adminGroups:   nil,
 			expectedAdmin: false,
@@ -793,7 +773,6 @@ func TestCheckAdmin(t *testing.T) {
 			name:          "rename-does-not-preserve-admin-via-id",
 			user:          "new-display-name",
 			id:            "stable-id-001",
-			sub:           "oidc-sub-001",
 			adminUsers:    []string{"stable-id-001"},
 			adminGroups:   nil,
 			expectedAdmin: false,
@@ -823,7 +802,6 @@ func TestCheckAdmin(t *testing.T) {
 			identity := UserIdentity{
 				Username: tc.user,
 				ID:       tc.id,
-				Sub:      tc.sub,
 				Groups:   tc.groups,
 			}
 			isAdmin, msg = CheckAdmin(identity)
