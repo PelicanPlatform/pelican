@@ -175,7 +175,9 @@ func TestUnificationMigrationSkipsDeletedUsers(t *testing.T) {
 	_, err = GetUserByIdentity(db, "gone-sub", "https://idp.example")
 	assert.ErrorIs(t, err, gorm.ErrRecordNotFound, "a tombstone must not hold an identity")
 
-	// The freed identity can be claimed by a new account.
+	// The freed identity can be claimed by a new account. Enrollment is
+	// today's code, which expects the whole schema.
+	finishMigrations(t, sqlDB)
 	fresh, err := LookupOrBootstrapUser(db, "gone-sub", "https://idp.example", "Gone", []string{"gone2"})
 	require.NoError(t, err)
 	assert.NotEqual(t, "u-gone", fresh.ID)

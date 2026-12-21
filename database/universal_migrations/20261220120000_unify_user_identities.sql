@@ -53,6 +53,13 @@ DROP INDEX IF EXISTS idx_user_sub_issuer;
 ALTER TABLE users DROP COLUMN sub;
 ALTER TABLE users DROP COLUMN issuer;
 
+-- Step 3: an email address for each account, so the server can reach a person
+-- (administrator notifications, for one) without an outside directory. Only
+-- the column is added here; nothing writes it yet. Empty means not known. It
+-- is deliberately not unique: several accounts may share an address, such as
+-- a lab's.
+ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT '';
+
 -- +goose StatementEnd
 
 -- +goose Down
@@ -61,6 +68,7 @@ ALTER TABLE users DROP COLUMN issuer;
 -- Lossy by nature: a user may now hold several identities and only one can be
 -- restored to the row. The oldest is chosen, which for accounts that predate
 -- this migration is the identity that used to be the primary one.
+ALTER TABLE users DROP COLUMN email;
 ALTER TABLE users ADD COLUMN sub TEXT NOT NULL DEFAULT '';
 ALTER TABLE users ADD COLUMN issuer TEXT NOT NULL DEFAULT '';
 

@@ -744,6 +744,10 @@ type User struct {
 	Status      UserStatus `gorm:"not null;default:active" json:"status"`
 	LastLoginAt *time.Time `json:"lastLoginAt"`
 	DisplayName string     `gorm:"not null;default:''" json:"displayName"`
+	// Email is an address to reach this person at; empty when not known.
+	// Nothing writes it yet. It stays out of API responses until whatever
+	// fills it in also decides who may see it.
+	Email       string     `gorm:"not null;default:''" json:"-"`
 	AUPVersion  string     `gorm:"not null;default:''" json:"aupVersion"`
 	AUPAgreedAt *time.Time `json:"aupAgreedAt"`
 	// GroupAdminStatus latches what has been established about this
