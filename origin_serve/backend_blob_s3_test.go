@@ -317,7 +317,7 @@ func newFakeS3Engine(t *testing.T) (*fakeS3, *gin.Engine) {
 		Prefix:     "/test",
 	}
 	engine := gin.New()
-	engine.Any("/test/*path", exportRequestHandler(backend, handler, "/test", "/test"))
+	engine.Any("/test/*path", exportRequestHandler(backend, handler, "/test", "/test", nil))
 	return fake, engine
 }
 

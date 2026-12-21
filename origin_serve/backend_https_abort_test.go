@@ -104,7 +104,7 @@ func TestHTTPSAbortedUploadKeepsObject(t *testing.T) {
 			require.NoError(t, backend.CheckAvailability())
 			handler := &webdav.Handler{FileSystem: backend.FileSystem(), LockSystem: webdav.NewMemLS(), Prefix: "/x"}
 			engine := gin.New()
-			engine.Group("/x").Any("/*path", exportRequestHandler(backend, handler, "/x", "/x"))
+			engine.Group("/x").Any("/*path", exportRequestHandler(backend, handler, "/x", "/x", nil))
 
 			req := httptest.NewRequest(http.MethodPut, "/x/data/obj", tc.body)
 			req.ContentLength = -1

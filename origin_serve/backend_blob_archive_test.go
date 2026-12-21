@@ -310,7 +310,7 @@ func newArchiveTestEngine(t *testing.T) (*gin.Engine, *fakeGlacier) {
 			LockSystem: webdav.NewMemLS(),
 			Prefix:     export.prefix,
 		}
-		handle := exportRequestHandler(be, handler, export.prefix, export.prefix)
+		handle := exportRequestHandler(be, handler, export.prefix, export.prefix, nil)
 		group := engine.Group(export.prefix)
 		group.Any("/*path", handle)
 		group.Handle("PROPFIND", "/*path", handle)
