@@ -118,6 +118,19 @@ func TestPoscStagingInvisibleThroughEveryPath(t *testing.T) {
 		})
 	}
 
+	// A hidden path answers exactly as a missing one does, body and all, so
+	// the response does not reveal that something is there.
+	for _, method := range []string{http.MethodGet, "PROPFIND"} {
+		for _, header := range []map[string]string{nil, html} {
+			missing := do(method, "/inner/no-such-object", header)
+			hidden := do(method, "/inner/.pelican-posc/alice/in_progress.2.2", header)
+			assert.Equal(t, missing.Code, hidden.Code, "%s %v status", method, header)
+			assert.Equal(t, missing.Body.String(), hidden.Body.String(), "%s %v body", method, header)
+			assert.Equal(t, missing.Header().Get("Content-Type"), hidden.Header().Get("Content-Type"),
+				"%s %v Content-Type", method, header)
+		}
+	}
+
 	// Listings of the directories holding staging directories omit them.
 	for _, dir := range []string{"/outer/", "/outer/nested/", "/inner/"} {
 		t.Run("listing"+strings.ReplaceAll(dir, "/", "_"), func(t *testing.T) {

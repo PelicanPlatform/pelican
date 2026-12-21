@@ -901,8 +901,10 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 
 	// stagingHidden maps each local export to the paths in it that hold
 	// POSC staging directories -- its own, and any other export's that is
-	// reachable through it. Computed on first use, since only local
-	// exports have host paths to compare.
+	// reachable through it. Computed once, from every export, on the
+	// first local export that enables POSC. Passing every export is
+	// correct only because Origin.StorageType is origin-wide: if one
+	// export is local, they all are, and all have host paths to compare.
 	var stagingHidden map[string][]string
 
 	for _, export := range exports {
@@ -1331,9 +1333,13 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 		}
 
 		// Report a hidden path exactly as a missing one, so its
-		// existence is not disclosed either.
+		// existence is not disclosed either: same status, and the same
+		// body the WebDAV handler writes for a missing path, written the
+		// same way (no Content-Type of our own).
 		if posc.hidesExportPath(newPath) {
-			c.AbortWithStatus(http.StatusNotFound)
+			c.Status(http.StatusNotFound)
+			_, _ = c.Writer.WriteString(http.StatusText(http.StatusNotFound))
+			c.Abort()
 			return
 		}
 

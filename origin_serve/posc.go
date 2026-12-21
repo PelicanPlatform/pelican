@@ -837,6 +837,11 @@ var _ BackendETager = poscDigestFileInfo{}
 // hidingDir wraps a directory handle whose listing would include hidden
 // entries (the POSC directory, or another export's staging directory) and
 // drops them from Readdir.
+//
+// This is defence in depth. The WebDAV handler stats each entry it lists,
+// and Stat already reports hidden paths as missing, so PROPFIND drops them
+// without this filter. Readdir filters too so that hiding does not depend
+// on how a caller uses the listing.
 type hidingDir struct {
 	webdav.File
 	hidden map[string]bool
