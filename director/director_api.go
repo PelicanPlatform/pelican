@@ -173,7 +173,11 @@ func LaunchTTLCache(ctx context.Context, egrp *errgroup.Group) {
 	go directorAds.Start()
 	go registeredNameCache.Start()
 
-	serverAds.OnEviction(func(ctx context.Context, er ttlcache.EvictionReason, i *ttlcache.Item[string, *server_structs.Advertisement]) {
+	// ttlcache runs each eviction handler on a goroutine of its own, outside the
+	// cache's lock, and does not wait for it. The functions OnEviction returns
+	// unregister a handler and wait for any of its calls still running; the
+	// shutdown below uses them so that no handler outlives the director.
+	stopServerAdsEvictions := serverAds.OnEviction(func(ctx context.Context, er ttlcache.EvictionReason, i *ttlcache.Item[string, *server_structs.Advertisement]) {
 		serverAd := i.Value().ServerAd
 		serverUrl := i.Key()
 		log.Debugf("serverAds for %s server %s is evicted. Clean up started.", string(serverAd.Type), serverAd.Name)
@@ -210,8 +214,10 @@ func LaunchTTLCache(ctx context.Context, egrp *errgroup.Group) {
 			// Only call cancel instead of deleting the util to make sure there's no nil ptr reference
 			util.Cancel()
 			if util.ErrGrp != nil {
-				// Wait blocks until all Go function in errgroup return. Ideally, calling util.Cancel() cancels Go function
-				// but deadlock can happen if the serverAd evcited is recording the test result (by acquiring the lock)
+				// Wait for the health-test goroutines to see the cancellation and
+				// exit. This handler runs on its own goroutine, not under the
+				// serverAds lock, so a health test that reads serverAds can still
+				// finish its cycle and return.
 				err := util.ErrGrp.Wait()
 				if err != nil {
 					log.Debugf("healthTestUtils: Errgroup returns error for %s %s %s", string(serverAd.Type), serverAd.Name, err.Error())
@@ -226,7 +232,7 @@ func LaunchTTLCache(ctx context.Context, egrp *errgroup.Group) {
 		}
 	})
 
-	directorAds.OnEviction(func(ctx context.Context, er ttlcache.EvictionReason, i *ttlcache.Item[string, *directorInfo]) {
+	stopDirectorAdsEvictions := directorAds.OnEviction(func(ctx context.Context, er ttlcache.EvictionReason, i *ttlcache.Item[string, *directorInfo]) {
 		info := i.Value()
 		if info.cancel != nil {
 			info.cancel()
@@ -239,6 +245,9 @@ func LaunchTTLCache(ctx context.Context, egrp *errgroup.Group) {
 		log.Info("Gracefully stopping director TTL cache eviction...")
 		serverAds.DeleteAll()
 		serverAds.Stop()
+		// DeleteAll started an eviction handler for every server ad; wait for
+		// them, so their cleanup (and logging) finishes before shutdown does.
+		stopServerAdsEvictions()
 		namespaceKeys.DeleteAll()
 		namespaceKeys.Stop()
 		clientIpRandAssignmentCache.DeleteAll()
@@ -249,6 +258,7 @@ func LaunchTTLCache(ctx context.Context, egrp *errgroup.Group) {
 		directorAds.DeleteAll()
 		directorAds.Stop()
 		directorAdMutex.Unlock()
+		stopDirectorAdsEvictions()
 		registeredNameCache.DeleteAll()
 		registeredNameCache.Stop()
 		log.Info("Director TTL cache eviction has been stopped")
@@ -339,9 +349,9 @@ func hookServerAdsCache() {
 		}
 		statUtilsMutex.Unlock()
 		if ok {
-			// Since the `OnEviction` method is called with a mutex, launch the
-			// statUtils cleanup in a separate goroutine to avoid holding the mutex
-			// for longer than necessary
+			// Run the stat cleanup in the background. (ttlcache already runs
+			// this handler on its own goroutine, outside the cache's lock, so
+			// this is not needed to release a lock.)
 			go func() {
 				// Note we don't call statUtilsEntry.Cancel() here; instead, let any running
 				// query go to completion to prevent disrupting any last-ditch stat's.
