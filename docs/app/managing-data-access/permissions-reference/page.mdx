@@ -177,8 +177,8 @@ A role on a collection maps to capabilities as follows.
 | Role | Capabilities |
 |---|---|
 | `read` | Read the collection, its metadata, and its objects. |
-| `write` | The above, plus edit the collection's descriptive fields, its metadata, and read its ACL list. |
-| Owner or admin-group member | The above, plus grant and revoke ACLs and reassign the admin group. |
+| `write` | The above, plus read its ACL list. A `write` grant covers the collection's data; it does not let the holder change the collection's settings or metadata. |
+| Owner or admin-group member | The above, plus edit the collection's name, description, visibility, and sharing setting, write and delete its metadata, grant and revoke ACLs, and reassign the admin group. |
 | Owner only | The above, plus transfer ownership and delete the collection. |
 
 | Action | System / collection admin | Collection owner | Admin-group member | Group with `write` | Group with `read` | Ordinary user |
@@ -186,9 +186,9 @@ A role on a collection maps to capabilities as follows.
 | Create a collection | yes | — | — | — | — | no (`403`), unless presenting a bearer token whose scope claim carries the bare `collection.create` scope — see below |
 | See a collection in the listing | all | own | yes | yes | yes | public collections only |
 | Read one collection | any | yes | yes | yes | yes | public only |
-| Edit name, description, visibility, sharing | yes | yes | yes | yes | no | no |
+| Edit name, description, visibility, sharing | yes | yes | yes | no | no | no |
 | Read the collection's metadata through its own endpoint | only with a role on the collection — see below | yes | yes | yes | yes | no — but see below |
-| Write or delete metadata | yes | yes | yes | yes | no | no |
+| Write or delete metadata | yes | yes | yes | no | no | no |
 | Read the ACL list | yes | yes | yes | yes | no | no |
 | Grant or revoke an ACL | yes | yes | yes | no | no | no |
 | Reassign the admin group | yes | yes | yes | no | no | no |
@@ -263,6 +263,7 @@ An access token's data-plane scopes are derived from the ACL grants that match t
 | None | nothing |
 
 Management-plane scopes are minted alongside them, keyed by collection ID rather than namespace: `write` yields `collection.read` and `collection.modify`; `read` yields `collection.read`.
+A `collection.modify` scope only lets a token reach the collection's update and metadata endpoints; the origin then applies the rules under [Collection administration](#collection-administration) to the caller, so a holder of `write` is still refused there.
 
 <Callout type="warning">
 Only ACL grants mint data-plane scopes.

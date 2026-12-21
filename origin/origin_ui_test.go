@@ -432,13 +432,11 @@ func TestCollectionsAPI(t *testing.T) {
 	})
 
 	t.Run("write-acl-cannot-transfer-ownership", func(t *testing.T) {
-		// Per the ownership-model rewrite, transferring ownership and
-		// re-assigning the admin group are restricted to existing
-		// owner / admin-group / collection_admin. A holder of a
-		// write ACL — who can normally modify the collection's name
-		// or description — must NOT be able to PATCH ownerId or
-		// adminId. The DB layer re-gates those two fields above the
-		// generic Modify check.
+		// Per the ownership-model rewrite, transferring ownership is
+		// restricted to the existing owner or a collection_admin. A
+		// holder of a write ACL cannot PATCH any field of the
+		// collection (see step 8 of test-collection-acls), and this
+		// test pins the field that matters most: ownerId.
 		colReq := CreateCollectionReq{
 			Name:       "transfer-probe",
 			Namespace:  "/test1",
@@ -1123,19 +1121,78 @@ func TestCollectionsAPI(t *testing.T) {
 		router.ServeHTTP(recorder, req)
 		assert.Equal(t, http.StatusNotFound, recorder.Code, fmt.Sprintf("unexpected status %d on PATCH, body: %s", recorder.Code, recorder.Body.String()))
 
-		// 8. A user in the group (with the modify role) can update the collection
-		updatedDesc = "group update"
-		updateReq = UpdateCollectionReq{Description: &updatedDesc}
-		body, err = json.Marshal(updateReq)
-		require.NoError(t, err)
-		req, err = http.NewRequest("PATCH", "/api/v1.0/origin_ui/collections/"+collectionID, bytes.NewReader(body))
-		require.NoError(t, err)
+		// 8. A user in the group, which now holds the write role, cannot
+		//    change the collection's settings or its metadata. `write`
+		//    covers the collection's data; the collection itself belongs
+		//    to its owner and admin group (issue #4021). The cookie
+		//    carries collection.modify, as a writer's token does, to
+		//    show that the scope alone does not open the PATCH.
 		groupWriteToken := generateToken(t, []token_scopes.TokenScope{token_scopes.WebUi_Access, token_scopes.Collection_Modify}, "group-user-write", groupName)
-		req.AddCookie(&http.Cookie{Name: "login", Value: groupWriteToken})
+		asWriter := func(method, path string, payload any) *httptest.ResponseRecorder {
+			t.Helper()
+			var reqBody io.Reader
+			if payload != nil {
+				b, err := json.Marshal(payload)
+				require.NoError(t, err)
+				reqBody = bytes.NewReader(b)
+			}
+			r, err := http.NewRequest(method, "/api/v1.0/origin_ui/collections/"+collectionID+path, reqBody)
+			require.NoError(t, err)
+			r.AddCookie(&http.Cookie{Name: "login", Value: groupWriteToken})
+			if payload != nil {
+				r.Header.Set("Content-Type", "application/json")
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, r)
+			return rec
+		}
+
+		// The owner records one metadata key for the writer to aim at.
+		body, err = json.Marshal(MetadataValue{Value: "10.1/original"})
+		require.NoError(t, err)
+		req, err = http.NewRequest("PUT", "/api/v1.0/origin_ui/collections/"+collectionID+"/metadata/doi", bytes.NewReader(body))
+		require.NoError(t, err)
+		req.AddCookie(&http.Cookie{Name: "login", Value: createToken})
 		req.Header.Set("Content-Type", "application/json")
 		recorder = httptest.NewRecorder()
 		router.ServeHTTP(recorder, req)
-		assert.Equal(t, http.StatusNoContent, recorder.Code, fmt.Sprintf("unexpected status %d on PATCH, body: %s", recorder.Code, recorder.Body.String()))
+		require.Equal(t, http.StatusNoContent, recorder.Code, fmt.Sprintf("unexpected status %d on owner PUT metadata, body: %s", recorder.Code, recorder.Body.String()))
+
+		writerName, writerDesc, writerVisibility, writerSharing := "renamed by a writer", "group update", "public", true
+		refused := []struct {
+			what, method, path string
+			payload            any
+		}{
+			{"PATCH name", "PATCH", "", UpdateCollectionReq{Name: &writerName}},
+			{"PATCH description", "PATCH", "", UpdateCollectionReq{Description: &writerDesc}},
+			{"PATCH visibility", "PATCH", "", UpdateCollectionReq{Visibility: &writerVisibility}},
+			{"PATCH enableSharing", "PATCH", "", UpdateCollectionReq{EnableSharing: &writerSharing}},
+			{"PUT metadata on an existing key", "PUT", "/metadata/doi", MetadataValue{Value: "10.1/changed"}},
+			{"PUT metadata on a new key", "PUT", "/metadata/license", MetadataValue{Value: "CC0"}},
+			{"DELETE metadata", "DELETE", "/metadata/doi", nil},
+		}
+		for _, tc := range refused {
+			rec := asWriter(tc.method, tc.path, tc.payload)
+			assert.Equal(t, http.StatusNotFound, rec.Code,
+				"a write-ACL holder must be refused on %s (body: %s)", tc.what, rec.Body.String())
+		}
+
+		// What `write` does cover is untouched: the writer still reads
+		// the collection and its ACL list. The GET also shows that the
+		// refused calls changed nothing, and that the API tells the
+		// edit page this caller cannot edit.
+		rec := asWriter("GET", "/acl", nil)
+		assert.Equal(t, http.StatusOK, rec.Code, "a write-ACL holder can still read the ACL list (body: %s)", rec.Body.String())
+		rec = asWriter("GET", "", nil)
+		require.Equal(t, http.StatusOK, rec.Code, "a write-ACL holder can still read the collection (body: %s)", rec.Body.String())
+		var asSeenByWriter GetCollectionRes
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&asSeenByWriter))
+		assert.False(t, asSeenByWriter.CanEdit, "canEdit must be false for a write-ACL holder")
+		assert.Equal(t, "test-private-collection", asSeenByWriter.Name)
+		assert.Empty(t, asSeenByWriter.Description)
+		assert.Equal(t, "private", asSeenByWriter.Visibility)
+		assert.False(t, asSeenByWriter.EnableSharing)
+		assert.Equal(t, map[string]string{"doi": "10.1/original"}, asSeenByWriter.Metadata)
 
 		// 9. Make the group the collection's admin group. With the
 		//    ownership-model rewrite, the AclRoleOwner ACL is gone;
@@ -1154,6 +1211,26 @@ func TestCollectionsAPI(t *testing.T) {
 		recorder = httptest.NewRecorder()
 		router.ServeHTTP(recorder, req)
 		require.Equal(t, http.StatusNoContent, recorder.Code, fmt.Sprintf("unexpected status %d on PATCH adminId, body: %s", recorder.Code, recorder.Body.String()))
+
+		//    The same user, with the same cookie, is now in the admin
+		//    group, so the calls refused in step 8 go through. What
+		//    changed is the user's standing on the row, not the role.
+		rec = asWriter("PATCH", "", UpdateCollectionReq{Description: &writerDesc})
+		assert.Equal(t, http.StatusNoContent, rec.Code,
+			"an admin-group member must be able to PATCH the description (body: %s)", rec.Body.String())
+		rec = asWriter("PUT", "/metadata/license", MetadataValue{Value: "CC0"})
+		assert.Equal(t, http.StatusNoContent, rec.Code,
+			"an admin-group member must be able to write metadata (body: %s)", rec.Body.String())
+		rec = asWriter("DELETE", "/metadata/doi", nil)
+		assert.Equal(t, http.StatusNoContent, rec.Code,
+			"an admin-group member must be able to delete metadata (body: %s)", rec.Body.String())
+		rec = asWriter("GET", "", nil)
+		require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+		var asSeenByAdminGroup GetCollectionRes
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&asSeenByAdminGroup))
+		assert.True(t, asSeenByAdminGroup.CanEdit, "canEdit must be true for an admin-group member")
+		assert.Equal(t, "group update", asSeenByAdminGroup.Description)
+		assert.Equal(t, map[string]string{"license": "CC0"}, asSeenByAdminGroup.Metadata)
 
 		// 10. A user not in the group cannot delete the collection
 		req, err = http.NewRequest("DELETE", "/api/v1.0/origin_ui/collections/"+collectionID, nil)

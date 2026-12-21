@@ -1449,8 +1449,11 @@ func GetCollectionAcls(db *gorm.DB, id, user, userID string, groups []string, is
 }
 
 // loadCollectionForWrite fetches a collection with its ACLs preloaded
-// and authorizes the caller to change it, which every mutating entry
-// point in this file needs to do first and in the same way.
+// and authorizes the caller for an operation that an ACL grant can
+// cover: changing the member list (Collection_Modify, so `write`) or
+// the ACL list (Collection_Delete, so only legacy `owner` rows).
+// Changes to the collection's own settings use loadCollectionForManage
+// instead, which no ACL row satisfies.
 //
 // A system admin skips the ACL check; everyone else must satisfy
 // `scope` on the collection. The read paths deliberately do NOT use
@@ -1466,6 +1469,30 @@ func loadCollectionForWrite(db *gorm.DB, id, user, userID string, groups []strin
 	}
 	if err := validateACL(db, collection, user, userID, groups, scope); err != nil {
 		return nil, err
+	}
+	return collection, nil
+}
+
+// loadCollectionForManage fetches a collection with its ACLs preloaded
+// and authorizes the caller to change its settings: the name,
+// description, visibility, sharing switch, admin group and metadata.
+//
+// Only the owner and members of the admin group pass (plus a system
+// or collection admin, via isAdmin). An ACL row never does: `read`
+// and `write` grant access to the collection's data, not authority
+// over the collection itself. This is the same rule the listing
+// endpoints report as `canEdit`, so keep the two on
+// CallerACLSubjects.IsOwnerOrAdmin.
+func loadCollectionForManage(db *gorm.DB, id, user, userID string, groups []string, isAdmin bool) (*Collection, error) {
+	collection := &Collection{}
+	if result := db.Preload("ACLs").Where("id = ?", id).First(collection); result.Error != nil {
+		return nil, result.Error
+	}
+	if isAdmin {
+		return collection, nil
+	}
+	if !CallerIsCollectionOwnerOrAdmin(db, collection, user, userID, groups) {
+		return nil, ErrForbidden
 	}
 	return collection, nil
 }
@@ -1573,8 +1600,12 @@ func RevokeCollectionAclBySubject(db *gorm.DB, id, user, userID string, groups [
 	return applyCollectionACLRevoke(db, id, subject, role)
 }
 
+// UpsertCollectionMetadata sets one metadata key on a collection.
+// Metadata is part of the collection's settings, so the caller must be
+// the owner, in the admin group, or an admin; a `write` grant is not
+// enough.
 func UpsertCollectionMetadata(db *gorm.DB, id, user, userID string, groups []string, key, value string, isAdmin bool) error {
-	_, err := loadCollectionForWrite(db, id, user, userID, groups, isAdmin, token_scopes.Collection_Modify)
+	_, err := loadCollectionForManage(db, id, user, userID, groups, isAdmin)
 	if err != nil {
 		return err
 	}
@@ -1593,8 +1624,10 @@ func UpsertCollectionMetadata(db *gorm.DB, id, user, userID string, groups []str
 	})
 }
 
+// DeleteCollectionMetadata removes one metadata key. Same gate as
+// UpsertCollectionMetadata.
 func DeleteCollectionMetadata(db *gorm.DB, id, user, userID string, groups []string, key string, isAdmin bool) error {
-	_, err := loadCollectionForWrite(db, id, user, userID, groups, isAdmin, token_scopes.Collection_Modify)
+	_, err := loadCollectionForManage(db, id, user, userID, groups, isAdmin)
 	if err != nil {
 		return err
 	}
@@ -1802,15 +1835,18 @@ func ListCollectionShares(db *gorm.DB, parentID, user, userID string, groups []s
 	return out, nil
 }
 
-// UpdateCollection mutates the high-level fields of a collection.
-// Owner-managed fields (OwnerID, AdminID) live on this same call so
-// the edit-form can patch everything in one round-trip; transferring
-// ownership and (re)assigning the admin group are restricted to
-// callers who pass the existing-owner-or-admin gate (so the current
-// owner can hand the collection to someone else, but a writer can't
-// elevate themselves).
+// UpdateCollection mutates the high-level fields of a collection:
+// name, description, visibility, the sharing switch, the owner and the
+// admin group. All of them live on this one call so the edit form can
+// patch everything in one round-trip.
+//
+// Every field is a setting of the collection, so the caller must be
+// the owner, a member of the admin group, or an admin. A `write` ACL
+// grant covers the collection's data and does NOT pass: a writer who
+// could flip visibility or the sharing switch could hand access to
+// people the owner never approved (issue #4021).
 func UpdateCollection(db *gorm.DB, id, user, userID string, groups []string, name, description *string, visibility *Visibility, ownerID, adminID *string, enableSharing *bool, isAdmin bool) error {
-	collection, err := loadCollectionForWrite(db, id, user, userID, groups, isAdmin, token_scopes.Collection_Modify)
+	collection, err := loadCollectionForManage(db, id, user, userID, groups, isAdmin)
 	if err != nil {
 		return err
 	}
@@ -1826,16 +1862,14 @@ func UpdateCollection(db *gorm.DB, id, user, userID string, groups []string, nam
 		// Admin-group reassignment (adminID) stays available to
 		// admin-group members — they're the people the owner
 		// delegated management to, and changing the admin group is
-		// part of "manage delegation". If that turns out to be too
+		// part of "manage delegation". The gate above already limits
+		// this call to the owner and the admin group, so adminID
+		// needs no check of its own. If that turns out to be too
 		// permissive in practice we can tighten it later, but the
 		// primary security concern (locking the rightful owner
 		// out) is addressed by the ownerID gate.
 		if ownerID != nil &&
 			!CallerIsCollectionOwner(db, collection, user, userID) {
-			return ErrForbidden
-		}
-		if adminID != nil &&
-			!CallerIsCollectionOwnerOrAdmin(db, collection, user, userID, groups) {
 			return ErrForbidden
 		}
 	}
