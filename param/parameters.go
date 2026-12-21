@@ -354,6 +354,8 @@ var runtimeConfigurableMap = map[string]bool{
 	"OIDC.Scopes": false,
 	"OIDC.TokenEndpoint": false,
 	"OIDC.UserInfoEndpoint": false,
+	"Origin.ArchiveBatchWindow": false,
+	"Origin.ArchiveRequestRetention": false,
 	"Origin.CacheControl": false,
 	"Origin.Concurrency": false,
 	"Origin.ConcurrencyDegradedThreshold": false,
@@ -1321,6 +1323,8 @@ var durationAccessors = map[string]func(*Config) time.Duration{
 	"Monitoring.StorageHealthCheckInterval": func(c *Config) time.Duration { return c.Monitoring.StorageHealthCheckInterval },
 	"Monitoring.TokenExpiresIn": func(c *Config) time.Duration { return c.Monitoring.TokenExpiresIn },
 	"Monitoring.TokenRefreshInterval": func(c *Config) time.Duration { return c.Monitoring.TokenRefreshInterval },
+	"Origin.ArchiveBatchWindow": func(c *Config) time.Duration { return c.Origin.ArchiveBatchWindow },
+	"Origin.ArchiveRequestRetention": func(c *Config) time.Duration { return c.Origin.ArchiveRequestRetention },
 	"Origin.DiskUsageCalculationDelay": func(c *Config) time.Duration { return c.Origin.DiskUsageCalculationDelay },
 	"Origin.DiskUsageCalculationInterval": func(c *Config) time.Duration { return c.Origin.DiskUsageCalculationInterval },
 	"Origin.Globusv2TokenRefreshInterval": func(c *Config) time.Duration { return c.Origin.Globusv2TokenRefreshInterval },
@@ -1719,6 +1723,8 @@ var allParameterNames = []string{
 	"OIDC.Scopes",
 	"OIDC.TokenEndpoint",
 	"OIDC.UserInfoEndpoint",
+	"Origin.ArchiveBatchWindow",
+	"Origin.ArchiveRequestRetention",
 	"Origin.CacheControl",
 	"Origin.Concurrency",
 	"Origin.ConcurrencyDegradedThreshold",
@@ -2510,6 +2516,8 @@ var (
 	Monitoring_StorageHealthCheckInterval = DurationParam{"Monitoring.StorageHealthCheckInterval"}
 	Monitoring_TokenExpiresIn = DurationParam{"Monitoring.TokenExpiresIn"}
 	Monitoring_TokenRefreshInterval = DurationParam{"Monitoring.TokenRefreshInterval"}
+	Origin_ArchiveBatchWindow = DurationParam{"Origin.ArchiveBatchWindow"}
+	Origin_ArchiveRequestRetention = DurationParam{"Origin.ArchiveRequestRetention"}
 	Origin_DiskUsageCalculationDelay = DurationParam{"Origin.DiskUsageCalculationDelay"}
 	Origin_DiskUsageCalculationInterval = DurationParam{"Origin.DiskUsageCalculationInterval"}
 	Origin_Globusv2TokenRefreshInterval = DurationParam{"Origin.Globusv2TokenRefreshInterval"}
@@ -3077,6 +3085,8 @@ func init() {
 		"Monitoring.StorageHealthCheckInterval": Monitoring_StorageHealthCheckInterval,
 		"Monitoring.TokenExpiresIn": Monitoring_TokenExpiresIn,
 		"Monitoring.TokenRefreshInterval": Monitoring_TokenRefreshInterval,
+		"Origin.ArchiveBatchWindow": Origin_ArchiveBatchWindow,
+		"Origin.ArchiveRequestRetention": Origin_ArchiveRequestRetention,
 		"Origin.DiskUsageCalculationDelay": Origin_DiskUsageCalculationDelay,
 		"Origin.DiskUsageCalculationInterval": Origin_DiskUsageCalculationInterval,
 		"Origin.Globusv2TokenRefreshInterval": Origin_Globusv2TokenRefreshInterval,

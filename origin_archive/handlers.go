@@ -1,0 +1,475 @@
+/***************************************************************
+ *
+ * Copyright (C) 2026, Pelican Project, Morgridge Institute for Research
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you
+ * may not use this file except in compliance with the License.  You may
+ * obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ ***************************************************************/
+
+package origin_archive
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+
+	"github.com/gin-gonic/gin"
+	log "github.com/sirupsen/logrus"
+	"gorm.io/gorm"
+
+	"github.com/pelicanplatform/pelican/archive"
+	"github.com/pelicanplatform/pelican/database"
+	"github.com/pelicanplatform/pelican/token"
+	"github.com/pelicanplatform/pelican/token_scopes"
+)
+
+// APIPath is where the Tape REST endpoint is served.
+const APIPath = "/api/v1.0/archive"
+
+const (
+	// maxRequestBody bounds the JSON a client may send: enough for the
+	// largest stage request an export allows with long paths and some
+	// metadata.
+	maxRequestBody = 64 << 20
+	// maxInfoBody is the same for archive info, which takes only paths, and
+	// takes them from anyone.
+	maxInfoBody = 16 << 20
+)
+
+// ErrNoIdentity is what Authorizer.User returns for a token this origin does
+// not accept, or that names no one.
+var ErrNoIdentity = errors.New("the token names no identity this origin accepts")
+
+// Authorizer answers the service's questions about bearer tokens, using the
+// origin's own token validation.
+type Authorizer interface {
+	// User returns the ID of the Pelican account that a token's identity
+	// belongs to.  With create, an identity that has no account is given
+	// one; without, the ID is "".  A token this origin does not accept, or
+	// that names no one, gives ErrNoIdentity.
+	User(token string, create bool) (string, error)
+	// Allowed reports whether a token, which may be empty, grants scope on
+	// a federation path.  Public reads count, for storage.read.
+	Allowed(token string, scope token_scopes.TokenScope, fedPath string) bool
+}
+
+// ServiceOptions configures a Service.
+type ServiceOptions struct {
+	// Sitename names the endpoint in discovery, and selects the entry of a
+	// file's targetedMetadata meant for it.
+	Sitename string
+	// EndpointURL is the absolute URL of APIPath, as clients reach it.
+	EndpointURL string
+	Authorizer  Authorizer
+	Config      Config
+}
+
+// Service is the origin's archive service: the engine and the API in front of
+// it.
+type Service struct {
+	engine *Engine
+	db     *gorm.DB
+	opts   ServiceOptions
+
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// NewService returns a service over the given exports, which it does not yet
+// run.
+func NewService(db *gorm.DB, exports []*Export, opts ServiceOptions) *Service {
+	return &Service{
+		engine: NewEngine(db, exports, opts.Config),
+		db:     db,
+		opts:   opts,
+	}
+}
+
+// Start runs the engine until Stop.
+func (s *Service) Start(ctx context.Context) {
+	ctx, s.cancel = context.WithCancel(ctx)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.engine.Run(ctx)
+	}()
+}
+
+// Stop ends the engine and waits for it.
+func (s *Service) Stop() {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.wg.Wait()
+}
+
+// RegisterRoutes adds discovery and the Tape REST API to an engine.
+func (s *Service) RegisterRoutes(r gin.IRouter) {
+	r.GET(archive.TapeRESTDiscoveryPath, s.discovery)
+	g := r.Group(APIPath)
+	g.POST("/stage", s.stage)
+	g.GET("/stage/:id", s.stageStatus)
+	g.POST("/stage/:id/cancel", s.stageCancel)
+	g.DELETE("/stage/:id", s.stageDelete)
+	g.POST("/release/:id", s.release)
+	g.POST("/archiveinfo", s.archiveInfo)
+}
+
+func (s *Service) discovery(c *gin.Context) {
+	maxFiles := s.engine.maxFiles()
+	c.JSON(http.StatusOK, archive.TapeRESTDiscovery{
+		Sitename:    s.opts.Sitename,
+		Description: "Pelican origin archive endpoint",
+		Endpoints: []archive.TapeRESTDiscoveryEndpoint{{
+			URI:     s.opts.EndpointURL,
+			Version: "v1",
+			Metadata: map[string]any{"pelican": map[string]any{
+				"maxFilesPerRequest": maxFiles,
+				"capabilities":       true,
+			}},
+		}},
+	})
+}
+
+func problem(c *gin.Context, status int, title, detail string) {
+	body, _ := json.Marshal(archive.Problem{Title: title, Status: status, Detail: detail})
+	c.Data(status, archive.ProblemContentType, body)
+}
+
+// fail answers with the problem an error describes.
+func fail(c *gin.Context, err error) {
+	var re *RequestError
+	if errors.As(err, &re) {
+		if re.Status == http.StatusTooManyRequests {
+			c.Header("Retry-After", "60")
+		}
+		problem(c, re.Status, re.Title, re.Detail)
+		return
+	}
+	log.Errorf("Archive API: %s %s: %v", c.Request.Method, c.Request.URL.Path, err)
+	problem(c, http.StatusInternalServerError, "Internal error", "")
+}
+
+func bearer(c *gin.Context) string {
+	t, _ := token.CutBearerPrefix(strings.TrimSpace(c.GetHeader("Authorization")))
+	return strings.TrimSpace(t)
+}
+
+func readJSON(c *gin.Context, v any) bool {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxRequestBody)
+	dec := json.NewDecoder(c.Request.Body)
+	if err := dec.Decode(v); err != nil {
+		problem(c, http.StatusBadRequest, "Bad request", "the body is not valid JSON of the expected shape: "+err.Error())
+		return false
+	}
+	return true
+}
+
+// user returns the account a token belongs to, as Authorizer.User does, and
+// refuses a token that names no one, or whose account is inactive or gone.
+func (s *Service) user(token string, create bool) (string, error) {
+	id, err := s.opts.Authorizer.User(token, create)
+	if errors.Is(err, ErrNoIdentity) {
+		return "", &RequestError{Status: http.StatusUnauthorized, Title: "Authentication required", Detail: "the token is not valid at this origin"}
+	}
+	if err != nil || id == "" {
+		return "", err
+	}
+	u := &database.User{}
+	err = s.db.Select("id", "status").Where("id = ?", id).Take(u).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", &RequestError{Status: http.StatusForbidden, Title: "Forbidden", Detail: "the account no longer exists at this origin"}
+	}
+	if err != nil {
+		return "", err
+	}
+	if u.Status == database.UserStatusInactive {
+		return "", &RequestError{Status: http.StatusForbidden, Title: "Forbidden", Detail: "the account is inactive at this origin"}
+	}
+	return id, nil
+}
+
+func (s *Service) stage(c *gin.Context) {
+	token := bearer(c)
+	if token == "" || archive.ClassifyCapability(token) != archive.CapabilityNone {
+		problem(c, http.StatusUnauthorized, "Authentication required", "staging needs a token with the storage.stage scope")
+		return
+	}
+	// Checked before the request is, so that a token that names no one
+	// is told so; the account is made only for a valid request, below.
+	if _, err := s.user(token, false); err != nil {
+		fail(c, err)
+		return
+	}
+
+	var req archive.StageRequest
+	if !readJSON(c, &req) {
+		return
+	}
+	files := make([]SubmitFile, len(req.Files))
+	for i, f := range req.Files {
+		clean, err := CleanFederationPath(f.Path)
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		files[i].Path = clean
+		if f.DiskLifetime != "" {
+			d, err := archive.ParseISO8601Duration(f.DiskLifetime)
+			if err != nil {
+				fail(c, badRequest("%v", err))
+				return
+			}
+			if d <= 0 {
+				// A pin of no time would complete a file whose object
+				// may be gone before anyone reads it.  Rather than guess
+				// what the client meant, refuse it.
+				fail(c, badRequest("the diskLifetime of %q is zero; leave it out to take the export's default", f.Path))
+				return
+			}
+			files[i].PinLifetime = d
+		}
+		hints, err := s.targetedHints(f.TargetedMetadata)
+		if err != nil {
+			fail(c, badRequest("targetedMetadata of %q: %v", f.Path, err))
+			return
+		}
+		files[i].Hints = hints
+	}
+	// Every path or nothing, and without saying which, so that a request
+	// cannot probe what exists.
+	for _, f := range files {
+		if !s.opts.Authorizer.Allowed(token, token_scopes.Wlcg_Storage_Stage, f.Path) {
+			problem(c, http.StatusForbidden, "Forbidden", "the token does not grant storage.stage on every path in the request")
+			return
+		}
+	}
+
+	userID, err := s.user(token, true)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	sub, err := s.engine.Submit(c.Request.Context(), userID, files)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.Header("Location", strings.TrimSuffix(s.opts.EndpointURL, "/")+"/stage/"+sub.ID)
+	c.JSON(http.StatusCreated, archive.StageResponse{RequestID: sub.ID, Capability: sub.ManageCapability})
+}
+
+// targetedHints extracts this endpoint's entry from a file's
+// targetedMetadata: an object whose values become hints.  Strings are taken
+// as they are; other values as their JSON text.
+func (s *Service) targetedHints(md map[string]json.RawMessage) (map[string]string, error) {
+	raw, ok := md[s.opts.Sitename]
+	if !ok || s.opts.Sitename == "" {
+		return nil, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, fmt.Errorf("the entry for %q is not an object", s.opts.Sitename)
+	}
+	hints := make(map[string]string, len(fields))
+	for k, v := range fields {
+		var str string
+		if err := json.Unmarshal(v, &str); err == nil {
+			hints[k] = str
+			continue
+		}
+		hints[k] = string(v)
+	}
+	return hints, nil
+}
+
+// access is what a caller may do to a request.
+type access int
+
+const (
+	accessNone access = iota
+	accessStatus
+	accessManage
+)
+
+// authorizeRequest decides what the caller may do to the request named in the
+// URL, answering for it when the answer is less than need.
+func (s *Service) authorizeRequest(c *gin.Context, need access) (*Request, bool) {
+	token := bearer(c)
+	if token == "" {
+		problem(c, http.StatusUnauthorized, "Authentication required", "")
+		return nil, false
+	}
+	req, err := s.engine.Lookup(c.Param("id"))
+	if err != nil {
+		fail(c, err)
+		return nil, false
+	}
+
+	granted := accessNone
+	switch archive.ClassifyCapability(token) {
+	case archive.CapabilityManage:
+		if hashEqual(archive.HashCapability(token), req.ManageCapHash) {
+			granted = accessManage
+		}
+	case archive.CapabilityStatus:
+		if hashEqual(archive.HashCapability(token), req.StatusCapHash) {
+			granted = accessStatus
+		}
+	default:
+		userID, err := s.user(token, false)
+		if err != nil {
+			fail(c, err)
+			return nil, false
+		}
+		if userID != "" && userID == req.UserID {
+			granted = accessManage
+		}
+	}
+	if granted < need {
+		problem(c, http.StatusForbidden, "Forbidden", "the credential does not allow this on the request")
+		return nil, false
+	}
+	return req, true
+}
+
+func hashEqual(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+func (s *Service) stageStatus(c *gin.Context) {
+	req, ok := s.authorizeRequest(c, accessStatus)
+	if !ok {
+		return
+	}
+	st, err := s.engine.Status(req.ID)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, st)
+}
+
+func (s *Service) endFiles(c *gin.Context, op func(ctx context.Context, id string, paths []string) error) {
+	req, ok := s.authorizeRequest(c, accessManage)
+	if !ok {
+		return
+	}
+	var body archive.PathsRequest
+	if !readJSON(c, &body) {
+		return
+	}
+	if err := op(c.Request.Context(), req.ID, body.Paths); err != nil {
+		fail(c, err)
+		return
+	}
+	c.Status(http.StatusOK)
+}
+
+func (s *Service) stageCancel(c *gin.Context) { s.endFiles(c, s.engine.Cancel) }
+
+func (s *Service) release(c *gin.Context) { s.endFiles(c, s.engine.Release) }
+
+func (s *Service) stageDelete(c *gin.Context) {
+	req, ok := s.authorizeRequest(c, accessManage)
+	if !ok {
+		return
+	}
+	if err := s.engine.Delete(c.Request.Context(), req.ID); err != nil {
+		fail(c, err)
+		return
+	}
+	c.Status(http.StatusOK)
+}
+
+func (s *Service) archiveInfo(c *gin.Context) {
+	paths, err := readPaths(http.MaxBytesReader(c.Writer, c.Request.Body, maxInfoBody), s.engine.maxFiles())
+	if err != nil {
+		fail(c, badRequest("%v", err))
+		return
+	}
+	token := bearer(c)
+	if archive.ClassifyCapability(token) != archive.CapabilityNone {
+		token = ""
+	}
+	var allowed []string
+	denied := map[int]bool{}
+	for i, p := range paths {
+		if clean, err := CleanFederationPath(p); err == nil && !s.opts.Authorizer.Allowed(token, token_scopes.Wlcg_Storage_Read, clean) {
+			denied[i] = true
+			continue
+		}
+		allowed = append(allowed, p)
+	}
+	info := s.engine.ArchiveInfo(c.Request.Context(), allowed)
+	out := make([]archive.ArchiveInfoEntry, len(paths))
+	for i, p := range paths {
+		if denied[i] {
+			out[i] = archive.ArchiveInfoEntry{Path: p, Error: "permission denied"}
+			continue
+		}
+		out[i], info = info[0], info[1:]
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+// readPaths reads a PathsRequest, stopping after limit paths.  The Tape REST
+// specification forbids an error for asking about too many files, and has the
+// server answer for those it can.  Reading no further also means that an
+// oversized request, which needs no authorization, costs little.
+func readPaths(r io.Reader, limit int) ([]string, error) {
+	notPaths := errors.New(`the body is not a JSON object with an array "paths"`)
+	dec := json.NewDecoder(r)
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, notPaths
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return nil, notPaths
+		}
+		if key != "paths" {
+			var ignored json.RawMessage
+			if err := dec.Decode(&ignored); err != nil {
+				return nil, notPaths
+			}
+			continue
+		}
+		if t, err := dec.Token(); err != nil || t != json.Delim('[') {
+			return nil, notPaths
+		}
+		paths := []string{}
+		for len(paths) < limit && dec.More() {
+			var p string
+			if err := dec.Decode(&p); err != nil {
+				return nil, notPaths
+			}
+			paths = append(paths, p)
+		}
+		// Short of the limit, the array has to be closed: some versions of
+		// encoding/json report no More at the end of a truncated body.
+		if len(paths) < limit {
+			if t, err := dec.Token(); err != nil || t != json.Delim(']') {
+				return nil, notPaths
+			}
+		}
+		return paths, nil
+	}
+	return nil, notPaths
+}

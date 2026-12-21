@@ -259,6 +259,56 @@ func TestLookupOrBootstrapUserDisambiguatesWhenAllCandidatesCollide(t *testing.T
 	assert.NotEqual(t, "alice", u.Username)
 }
 
+// Two first requests from one identity may both find no account.  The one that
+// loses the race to create it must use the winner's, not fail or take another
+// username.
+func TestLookupOrBootstrapUserUsesAccountCreatedMeanwhile(t *testing.T) {
+	db := setupCollectionTestDB(t)
+
+	var winner *User
+	require.NoError(t, db.Callback().Create().Before("gorm:begin_transaction").Register("test:race", func(tx *gorm.DB) {
+		if winner != nil {
+			return
+		}
+		winner = &User{} // keeps the insert below from coming back here
+		u, err := CreateUser(db, "alice", "alice@idp", "https://idp.example", CreatorSelf())
+		if assert.NoError(t, err) {
+			winner = u
+		}
+	}))
+
+	u, err := LookupOrBootstrapUser(db, "alice@idp", "https://idp.example", "Alice", []string{"alice", "alicia"})
+	require.NoError(t, err)
+	assert.Equal(t, winner.ID, u.ID)
+	assert.Equal(t, "alice", u.Username)
+}
+
+// UserForIdentity finds an account by its own identity or one linked to it,
+// and makes one only when asked to, and only for an identity that has none.
+func TestUserForIdentity(t *testing.T) {
+	db := setupCollectionTestDB(t)
+	const iss, other = "https://idp.example", "https://other.example"
+
+	u, err := UserForIdentity(db, "alice", iss, false)
+	require.NoError(t, err)
+	assert.Nil(t, u, "no account, and none made")
+
+	alice, err := UserForIdentity(db, "alice", iss, true)
+	require.NoError(t, err)
+	require.NotNil(t, alice)
+	assert.Equal(t, "alice", alice.Username)
+
+	u, err = UserForIdentity(db, "alice", iss, true)
+	require.NoError(t, err)
+	assert.Equal(t, alice.ID, u.ID, "the account's own identity")
+
+	_, err = CreateUserIdentity(db, alice.ID, "alice-elsewhere", other)
+	require.NoError(t, err)
+	u, err = UserForIdentity(db, "alice-elsewhere", other, true)
+	require.NoError(t, err)
+	assert.Equal(t, alice.ID, u.ID, "a linked identity, which makes no second account")
+}
+
 func TestLookupOrBootstrapUserSyntheticNameWhenNoCandidatesUseable(t *testing.T) {
 	db := setupCollectionTestDB(t)
 	// Every candidate sanitises to "" → the function must still produce

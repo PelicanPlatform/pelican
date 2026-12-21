@@ -2506,6 +2506,22 @@ func RenameUser(db *gorm.DB, id, newUsername, localIssuer string) error {
 	})
 }
 
+// UserForIdentity returns the account an identity belongs to, whether as the
+// account's own identity or one linked to it.  With create, an identity that
+// has no account is given one, named after its subject; without, the user
+// returned for it is nil.  Unlike LookupOrBootstrapUser, it never makes a
+// second account for an identity linked to an existing one.
+func UserForIdentity(db *gorm.DB, sub, issuer string, create bool) (*User, error) {
+	user, err := GetUserByIdentity(db, sub, issuer)
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return user, err
+	}
+	if !create {
+		return nil, nil
+	}
+	return LookupOrBootstrapUser(db, sub, issuer, "", []string{sub})
+}
+
 // LookupOrBootstrapUser is the first-login (and every-subsequent-login)
 // entry point for OIDC authentication.
 //
@@ -2572,6 +2588,14 @@ func LookupOrBootstrapUser(db *gorm.DB, sub, issuer, displayName string, usernam
 		}
 		if !isUniqueConstraintError(createErr) {
 			return nil, createErr
+		}
+		// The collision may be with this very identity, if another request
+		// created its account since we looked for it.  That account is the
+		// one to use.
+		if err := db.Where("sub = ? AND issuer = ?", sub, issuer).First(existing).Error; err == nil {
+			return existing, nil
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
 		}
 		// Username taken by some other account; try the next candidate.
 	}

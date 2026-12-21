@@ -1099,6 +1099,26 @@ type: url
 default: https://${Server.Hostname}:${Origin.Port}
 components: ["origin"]
 ---
+name: Origin.ArchiveBatchWindow
+description: |+
+  How long a recall from archival storage waits for others to join it before the origin sends them to the archive
+  together.
+  A longer window gives the archive more requests to order, which matters most for tape.
+
+  Applies to exports with an `Archive` block.
+type: duration
+default: 30s
+components: ["origin"]
+---
+name: Origin.ArchiveRequestRetention
+description: |+
+  How long the origin keeps a finished stage request, for clients to read its outcome, once its last pin has ended.
+
+  Applies to exports with an `Archive` block.
+type: duration
+default: 168h
+components: ["origin"]
+---
 name: Origin.Port
 description: |+
   The TCP port to be used by the origin service for serving files.  If set to 0,
@@ -1184,9 +1204,9 @@ description: |+
 
   If Origin.StorageType == "s3v2", the following additional field is available:
   - Archive: [OPTIONAL] Marks an export whose bucket holds objects in archive storage classes, such as S3 Glacier
-      or a Versity gateway in front of tape. The block currently takes no settings; write `Archive: {}` to enable it.
-      The origin then reports whether each object can be read now or must first be staged, using the
-      `X-Pelican-Locality` response header and a `locality` property in `PROPFIND` responses.
+      or a Versity gateway in front of tape. The origin then reports whether each object can be read now and lets
+      clients stage objects through the WLCG Tape REST API. `Archive: {}` enables it with defaults; see
+      [Serving Archival Storage](/federating-your-data/archival-storage) for its settings.
       Reads of objects that must be staged fail with `409 Conflict` whether or not this is set.
       Archive storage is supported only for S3; an `Origin.ObjectProviderURL` of another kind is refused.
       An export with this block cannot yet be served through the origin storage cache (`Origin.StorageCacheLocation`).

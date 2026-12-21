@@ -34,8 +34,10 @@ import (
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
+	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
@@ -63,11 +65,16 @@ type (
 		err error
 	}
 
-	// cachedTokenInfo stores authorization scopes, user info, and issuer for a token
+	// cachedTokenInfo stores authorization scopes, user info, and issuer for
+	// a token.  Verified says whether the token's signature and claims were
+	// checked.  UserID is the Pelican account the token's identity belongs
+	// to, once tokenUser has found it.
 	cachedTokenInfo struct {
 		Scopes   []token_scopes.ResourceScope
 		UserInfo *userInfo
 		Issuer   string
+		Verified bool
+		UserID   string
 	}
 
 	acls []token_scopes.ResourceScope
@@ -373,8 +380,10 @@ func (ac *authConfig) SetTokenHintHeaders(hdr http.Header, resource string) {
 	server_structs.SetXTokenGenHeader(hdr, *nsAd)
 }
 
-// Given a token, calculate the corresponding access control list
-func (ac *authConfig) getAcls(token string) (newAcls acls, err error) {
+// getAcls returns what a token grants on this origin's exports.  verified is
+// true when the token's signature and claims were checked, which is so for
+// every non-empty token once exports are configured.
+func (ac *authConfig) getAcls(token string) (newAcls acls, verified bool, err error) {
 	exports := ac.exports.Load()
 	if exports == nil {
 		return
@@ -383,6 +392,7 @@ func (ac *authConfig) getAcls(token string) (newAcls acls, err error) {
 	if err != nil {
 		return
 	}
+	verified = token != ""
 
 	newAcls = make(acls, 0)
 	for _, export := range *exports {
@@ -428,7 +438,7 @@ func (ac *authConfig) getAcls(token string) (newAcls acls, err error) {
 }
 
 func (ac *authConfig) loader(cache *ttlcache.Cache[string, cachedTokenInfo], tokenStr string) *ttlcache.Item[string, cachedTokenInfo] {
-	acls, err := ac.getAcls(tokenStr)
+	acls, verified, err := ac.getAcls(tokenStr)
 	if err != nil {
 		// If the token is not a valid one signed by a known issuer, do not keep it in memory (avoids a DoS)
 		log.Warningln("Rejecting invalid token:", err)
@@ -454,9 +464,53 @@ func (ac *authConfig) loader(cache *ttlcache.Cache[string, cachedTokenInfo], tok
 		Scopes:   acls,
 		UserInfo: userInfo,
 		Issuer:   issuer,
+		Verified: verified,
 	}
 	item := cache.Set(tokenStr, info, ttlcache.DefaultTTL)
 	return item
+}
+
+// tokenUser returns the ID of the Pelican account that a token's identity,
+// its issuer and subject, belongs to, counting identities linked to an
+// account as well as its own.  The account is looked up in db the first
+// time and kept with the token's authorization after that.  With create,
+// an identity that has no account is given one; without, the ID is "".
+// identified is false for a token this origin did not verify, or that
+// names no one.
+func (ac *authConfig) tokenUser(db *gorm.DB, tokenStr string, create bool) (userID string, identified bool, err error) {
+	if tokenStr == "" || db == nil {
+		return "", false, nil
+	}
+	item := ac.tokenAuthz.Get(tokenStr)
+	if item == nil {
+		return "", false, nil
+	}
+	info := item.Value()
+	if !info.Verified {
+		return "", false, nil
+	}
+	if info.UserID != "" {
+		return info.UserID, true, nil
+	}
+	// Verified when the token was cached, so its claims can be trusted.
+	tok, err := token.UnsafeParseClaims(tokenStr)
+	if err != nil || tok.Issuer() == "" || tok.Subject() == "" {
+		return "", false, nil
+	}
+	user, err := database.UserForIdentity(db, tok.Subject(), tok.Issuer(), create)
+	if err != nil {
+		return "", true, errors.Wrap(err, "failed to look up the token's account")
+	}
+	if user == nil {
+		// Not remembered: the account may be made later, through another
+		// token of the same identity.
+		return "", true, nil
+	}
+	info.UserID = user.ID
+	if ttl := time.Until(item.ExpiresAt()); ttl > 0 {
+		ac.tokenAuthz.Set(tokenStr, info, ttl)
+	}
+	return user.ID, true, nil
 }
 
 func (ac *authConfig) authorize(action token_scopes.TokenScope, resource, token string) bool {

@@ -195,9 +195,16 @@ func (rt *regexpTransformHook) Fire(entry *log.Entry) (err error) {
 // does not catch it.
 var macaroonAuthzRegex = regexp.MustCompile(`(authz=)MDA[A-Za-z0-9_-]{16,}={0,2}`)
 
-// censor applies the bearer-token transform and then redacts macaroons.
+// stageCapabilityRegex matches a stage request's capability, which is a bearer
+// credential for that request; see archive.ManageCapabilityPrefix.  The prefix
+// is kept, so that a log still says what kind of credential was there.
+var stageCapabilityRegex = regexp.MustCompile(`(pelican-stage-v1\.(?:manage|status)\.)[A-Za-z0-9_-]{20,}`)
+
+// censor applies the bearer-token transform and then redacts macaroons and
+// stage capabilities.
 func censor(regex *regexp.Regexp, s, template string) string {
-	return macaroonAuthzRegex.ReplaceAllString(regex.ReplaceAllString(s, template), "${1}REDACTED")
+	s = macaroonAuthzRegex.ReplaceAllString(regex.ReplaceAllString(s, template), "${1}REDACTED")
+	return stageCapabilityRegex.ReplaceAllString(s, "${1}REDACTED")
 }
 
 // redactEntryInPlace censors credentials in an entry's message and "url"

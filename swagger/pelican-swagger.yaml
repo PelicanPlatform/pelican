@@ -3287,6 +3287,110 @@ definitions:
       credential:
         $ref: "#/definitions/TransferCredentialResponse"
 
+  ArchiveProblem:
+    type: object
+    description: An RFC 7807 problem document, as the WLCG Tape REST API uses for errors.
+    properties:
+      type:
+        type: string
+      title:
+        type: string
+      status:
+        type: integer
+      detail:
+        type: string
+  ArchiveStageRequest:
+    type: object
+    required: [files]
+    properties:
+      files:
+        type: array
+        items:
+          type: object
+          required: [path]
+          properties:
+            path:
+              type: string
+              description: A federation path in an export with an `Archive` block.
+              example: /lab/archive/run1.tar
+            diskLifetime:
+              type: string
+              description: >-
+                How long the object should stay online once staged, as an ISO 8601 duration
+                such as `PT12H` or `P2D`, in weeks, days, hours, minutes and seconds only.
+                Capped by the export's `MaxPinLifetime`; when absent, the export's
+                `DefaultPinLifetime` applies. A zero duration, such as `PT0S`, is refused with
+                `400`.
+            targetedMetadata:
+              type: object
+              description: >-
+                Hints for the archive, keyed by site name; the origin uses only the entry
+                under its own `Xrootd.Sitename`. Keys beginning `pelican.` are reserved.
+              additionalProperties:
+                type: object
+  ArchiveStageResponse:
+    type: object
+    properties:
+      requestId:
+        type: string
+      capability:
+        type: string
+        description: >-
+          A secret that by itself allows reading, cancelling, releasing and deleting this
+          request, presented as a bearer token. Pelican's addition to Tape REST.
+  ArchiveStageStatus:
+    type: object
+    properties:
+      id:
+        type: string
+      createdAt:
+        type: integer
+        description: Seconds since the epoch.
+      startedAt:
+        type: integer
+        description: >-
+          Seconds since the epoch. Absent until a file starts or completes, which departs
+          from Tape REST, where it is always present.
+      completedAt:
+        type: integer
+        description: Seconds since the epoch; absent until every file is in a final state.
+      files:
+        type: array
+        items:
+          type: object
+          properties:
+            path:
+              type: string
+            state:
+              type: string
+              enum: [SUBMITTED, STARTED, COMPLETED, FAILED, CANCELLED]
+            error:
+              type: string
+            startedAt:
+              type: integer
+              description: Seconds since the epoch; absent until the file starts or completes.
+            finishedAt:
+              type: integer
+              description: Seconds since the epoch; absent until the file is in a final state.
+  ArchivePaths:
+    type: object
+    required: [paths]
+    properties:
+      paths:
+        type: array
+        items:
+          type: string
+  ArchiveInfoEntry:
+    type: object
+    properties:
+      path:
+        type: string
+      locality:
+        type: string
+        enum: [DISK, TAPE, DISK_AND_TAPE, LOST, NONE, UNAVAILABLE]
+      error:
+        type: string
+
 tags:
   - name: auth
     description: Authentication APIs for all servers
@@ -3322,6 +3426,14 @@ tags:
     description: Acceptable Use Policy — public reads (current and versioned), admin edit, and persisted version history
   - name: issuer-admin
     description: Admin APIs for managing the embedded OIDC issuer clients and token exchange
+  - name: archive
+    description: >-
+      The origin's staging API for exports with an `Archive` block, following the WLCG
+      Tape REST API v1. The origin publishes it at `/.well-known/wlcg-tape-rest-api`, a
+      discovery document outside this API's base path, which is not described here.
+      Errors are RFC 7807 problem documents. A request's `capability`, or the status
+      capability derived from it, may be presented as a bearer token in place of the
+      submitter's own for the operations on that request.
   - name: logs
     description: >-
       Read the server's in-memory log buffer. Gated by the
@@ -10273,3 +10385,224 @@ paths:
             `pelican.log_read` scope
           schema:
             $ref: "#/definitions/SimpleApiResp"
+
+  /archive/stage:
+    post:
+      tags:
+        - archive
+      summary: Stage objects from archival storage
+      description: >-
+        `Authentication Required`. Needs a token with the `storage.stage` scope covering
+        every path, even on exports with public reads; a request with any path the token
+        does not cover is refused whole. A file that cannot be staged fails individually.
+        Capabilities are not accepted here.
+      security:
+        - Bearer: []
+      parameters:
+        - in: body
+          name: body
+          required: true
+          schema:
+            $ref: "#/definitions/ArchiveStageRequest"
+      responses:
+        "201":
+          description: Created; the `Location` header names the request.
+          schema:
+            $ref: "#/definitions/ArchiveStageResponse"
+        "400":
+          description: Malformed request, or more files than the export allows
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "401":
+          description: No valid token
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "403":
+          description: >-
+            The token does not grant `storage.stage` on every path, or the submitter's
+            account is not active
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "429":
+          description: >-
+            The submitter has too many files waiting to be staged; `Retry-After` suggests a
+            time, currently always 60 seconds, after which to try again
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "503":
+          description: The archive is unavailable
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "507":
+          description: The request alone exceeds a pin quota, so it could never be staged
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /archive/stage/{id}:
+    parameters:
+      - in: path
+        name: id
+        type: string
+        required: true
+    get:
+      tags:
+        - archive
+      summary: Read a stage request
+      description: >-
+        `Authentication Required`. Allowed to the submitter, and to the request's manage or
+        status capability.
+      security:
+        - Bearer: []
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: "#/definitions/ArchiveStageStatus"
+        "401":
+          description: No credential, or a token or capability that is not valid at this origin
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "403":
+          description: The credential does not allow reading this request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "404":
+          description: No such request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+    delete:
+      tags:
+        - archive
+      summary: Cancel a stage request and forget it
+      description: >-
+        `Authentication Required`. Allowed to the submitter and to the request's manage
+        capability. Its pins and capabilities end with it.
+      security:
+        - Bearer: []
+      responses:
+        "200":
+          description: Deleted
+        "401":
+          description: No credential, or a token or capability that is not valid at this origin
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "403":
+          description: The credential does not allow managing this request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "404":
+          description: No such request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /archive/stage/{id}/cancel:
+    post:
+      tags:
+        - archive
+      summary: Cancel files of a stage request
+      description: >-
+        `Authentication Required`. Allowed to the submitter and to the request's manage
+        capability. Files already finished are left as they are.
+      security:
+        - Bearer: []
+      parameters:
+        - in: path
+          name: id
+          type: string
+          required: true
+        - in: body
+          name: body
+          required: true
+          schema:
+            $ref: "#/definitions/ArchivePaths"
+      responses:
+        "200":
+          description: Cancelled
+        "400":
+          description: >-
+            Malformed request: invalid JSON, no paths, an invalid path, or a path that is
+            not part of the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "401":
+          description: No credential, or a token or capability that is not valid at this origin
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "403":
+          description: The credential does not allow managing this request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "404":
+          description: No such request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /archive/release/{id}:
+    post:
+      tags:
+        - archive
+      summary: Release staged files of a request
+      description: >-
+        `Authentication Required`. Allowed to the submitter and to the request's manage
+        capability. Ends the request's pins on the files; a file not yet staged is
+        cancelled.
+      security:
+        - Bearer: []
+      parameters:
+        - in: path
+          name: id
+          type: string
+          required: true
+        - in: body
+          name: body
+          required: true
+          schema:
+            $ref: "#/definitions/ArchivePaths"
+      responses:
+        "200":
+          description: Released
+        "400":
+          description: >-
+            Malformed request: invalid JSON, no paths, an invalid path, or a path that is
+            not part of the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "401":
+          description: No credential, or a token or capability that is not valid at this origin
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "403":
+          description: The credential does not allow managing this request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "404":
+          description: No such request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /archive/archiveinfo:
+    post:
+      tags:
+        - archive
+      summary: Report where objects' data is
+      description: >-
+        Each path needs read access, which public exports grant without a token; a path
+        the caller may not read gets a per-path error. Localities use the Tape REST
+        vocabulary.
+      security:
+        - Bearer: []
+      parameters:
+        - in: body
+          name: body
+          required: true
+          schema:
+            $ref: "#/definitions/ArchivePaths"
+      responses:
+        "200":
+          description: >-
+            One entry per path, in order. Paths beyond the origin's limit on files per
+            request are left out.
+          schema:
+            type: array
+            items:
+              $ref: "#/definitions/ArchiveInfoEntry"
+        "400":
+          description: Malformed request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
