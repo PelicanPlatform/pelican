@@ -1269,6 +1269,11 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Handler,
 	federationPrefix, routePrefix string) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// Everything served from an export is stored content, served on the
+		// web UI's host and port; keep a browser from running it as the
+		// web UI. The directory listing is ours, but it needs no script.
+		utils.SetUntrustedContentHeaders(c.Writer.Header())
+
 		// Ask the backend whether it can serve requests right now.
 		if err := backend.CheckAvailability(); err != nil {
 			statusCode := http.StatusServiceUnavailable
