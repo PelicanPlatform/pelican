@@ -283,6 +283,32 @@ func TestLookupOrBootstrapUserUsesAccountCreatedMeanwhile(t *testing.T) {
 	assert.Equal(t, "alice", u.Username)
 }
 
+// UserForIdentity finds an account by its own identity or one linked to it,
+// and makes one only when asked to, and only for an identity that has none.
+func TestUserForIdentity(t *testing.T) {
+	db := setupCollectionTestDB(t)
+	const iss, other = "https://idp.example", "https://other.example"
+
+	u, err := UserForIdentity(db, "alice", iss, false)
+	require.NoError(t, err)
+	assert.Nil(t, u, "no account, and none made")
+
+	alice, err := UserForIdentity(db, "alice", iss, true)
+	require.NoError(t, err)
+	require.NotNil(t, alice)
+	assert.Equal(t, "alice", alice.Username)
+
+	u, err = UserForIdentity(db, "alice", iss, true)
+	require.NoError(t, err)
+	assert.Equal(t, alice.ID, u.ID, "the account's own identity")
+
+	_, err = CreateUserIdentity(db, alice.ID, "alice-elsewhere", other)
+	require.NoError(t, err)
+	u, err = UserForIdentity(db, "alice-elsewhere", other, true)
+	require.NoError(t, err)
+	assert.Equal(t, alice.ID, u.ID, "a linked identity, which makes no second account")
+}
+
 func TestLookupOrBootstrapUserSyntheticNameWhenNoCandidatesUseable(t *testing.T) {
 	db := setupCollectionTestDB(t)
 	// Every candidate sanitises to "" → the function must still produce

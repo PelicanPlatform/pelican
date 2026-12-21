@@ -33,20 +33,19 @@ import (
 // token validation.
 type archiveAuthorizer struct{}
 
-func (archiveAuthorizer) Identity(token string) (issuer, subject string, ok bool) {
+func (archiveAuthorizer) User(token string, create bool) (string, error) {
 	ac := GetAuthConfig()
-	if ac == nil || token == "" {
-		return "", "", false
+	if ac == nil {
+		return "", origin_archive.ErrNoIdentity
 	}
-	item := ac.tokenAuthz.Get(token)
-	if item == nil {
-		return "", "", false
+	id, identified, err := ac.tokenUser(database.ServerDatabase, token, create)
+	if err != nil {
+		return "", err
 	}
-	info := item.Value()
-	if info.Issuer == "" || info.Subject == "" {
-		return "", "", false
+	if !identified {
+		return "", origin_archive.ErrNoIdentity
 	}
-	return info.Issuer, info.Subject, true
+	return id, nil
 }
 
 func (archiveAuthorizer) Allowed(token string, scope token_scopes.TokenScope, fedPath string) bool {

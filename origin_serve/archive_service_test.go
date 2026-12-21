@@ -21,8 +21,11 @@ package origin_serve
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/lestrrat-go/jwx/v2/jwa"
@@ -30,7 +33,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
+	"gorm.io/gorm"
 
+	"github.com/pelicanplatform/pelican/database"
+	dbutils "github.com/pelicanplatform/pelican/database/utils"
+	"github.com/pelicanplatform/pelican/origin_archive"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/token_scopes"
@@ -62,13 +69,33 @@ func newTestIssuer(t *testing.T, key jwk.Key) string {
 	return srv.URL
 }
 
-// TestArchiveAuthorizer checks the archive service's view of tokens: who a
-// token names, and that storage.stage comes only from a token that grants it.
+// useUserTestDB makes the server database, for the length of a test, a new one
+// with the tables that hold accounts.
+func useUserTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, err := dbutils.InitSQLiteDB(filepath.Join(t.TempDir(), "users.sqlite"))
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	require.NoError(t, dbutils.MigrateDB(sqlDB, database.EmbedUniversalMigrations, "universal_migrations"))
+	prev := database.ServerDatabase
+	database.ServerDatabase = db
+	t.Cleanup(func() { database.ServerDatabase = prev })
+	return db
+}
+
+// TestArchiveAuthorizer checks the archive service's view of tokens: whose
+// account a token is, and that storage.stage comes only from a token that
+// grants it.
 func TestArchiveAuthorizer(t *testing.T) {
 	key := generateTestKey(t)
 	issuer := newTestIssuer(t, key)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// A second issuer, at which an account may have an identity of its own.
+	otherKey := generateTestKey(t)
+	otherIssuer := newTestIssuer(t, otherKey)
 	require.NoError(t, InitAuthConfig(ctx, &errgroup.Group{}, []server_utils.OriginExport{
 		{
 			FederationPrefix: "/public",
@@ -77,7 +104,7 @@ func TestArchiveAuthorizer(t *testing.T) {
 		},
 		{
 			FederationPrefix: "/private",
-			IssuerUrls:       []string{issuer},
+			IssuerUrls:       []string{issuer, otherIssuer},
 			Capabilities:     server_structs.Capabilities{Reads: true},
 		},
 	}))
@@ -87,15 +114,35 @@ func TestArchiveAuthorizer(t *testing.T) {
 	reader := createTestToken(t, key, issuer, "bob", nil, "storage.read:/", aud)
 	forged := createTestToken(t, generateTestKey(t), issuer, "mallory", nil, "storage.stage:/ storage.read:/", aud)
 
+	db := useUserTestDB(t)
 	var a archiveAuthorizer
-	iss, sub, ok := a.Identity(stager)
-	assert.True(t, ok)
-	assert.Equal(t, issuer, iss)
-	assert.Equal(t, "alice", sub)
-	_, _, ok = a.Identity(forged)
-	assert.False(t, ok, "a token whose signature does not verify names no one")
-	_, _, ok = a.Identity("")
-	assert.False(t, ok)
+
+	id, err := a.User(stager, false)
+	require.NoError(t, err)
+	assert.Empty(t, id, "an identity with no account has none until one is made")
+	alice, err := a.User(stager, true)
+	require.NoError(t, err)
+	assert.NotEmpty(t, alice)
+	id, err = a.User(stager, false)
+	require.NoError(t, err)
+	assert.Equal(t, alice, id)
+	other := createTestToken(t, key, issuer, "alice", []string{"other"}, "storage.read:/", aud)
+	id, err = a.User(other, false)
+	require.NoError(t, err)
+	assert.Equal(t, alice, id, "another token of the same identity is the same account")
+
+	// An identity linked to the account is that account too.
+	_, err = database.CreateUserIdentity(db, alice, "alice-elsewhere", otherIssuer)
+	require.NoError(t, err)
+	linked := createTestToken(t, otherKey, otherIssuer, "alice-elsewhere", nil, "storage.read:/private", aud)
+	id, err = a.User(linked, true)
+	require.NoError(t, err)
+	assert.Equal(t, alice, id, "a linked identity is its account, and makes no new one")
+
+	_, err = a.User(forged, true)
+	assert.ErrorIs(t, err, origin_archive.ErrNoIdentity, "a token whose signature does not verify names no one")
+	_, err = a.User("", true)
+	assert.ErrorIs(t, err, origin_archive.ErrNoIdentity)
 
 	for _, tc := range []struct {
 		name  string
@@ -148,4 +195,39 @@ func TestArchiveExportNeedsS3(t *testing.T) {
 	export.Archive.S3.RestoreTier = "Glacial"
 	_, err = newArchiveExport(export, s3be)
 	assert.Error(t, err)
+}
+
+// TestArchiveAuthorizerConcurrentFirstRequests checks that first requests that
+// arrive together, with different tokens of one identity, share one account.
+func TestArchiveAuthorizerConcurrentFirstRequests(t *testing.T) {
+	key := generateTestKey(t)
+	issuer := newTestIssuer(t, key)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, InitAuthConfig(ctx, &errgroup.Group{}, []server_utils.OriginExport{{
+		FederationPrefix: "/tape",
+		IssuerUrls:       []string{issuer},
+		Capabilities:     server_structs.Capabilities{Reads: true},
+	}}))
+	useUserTestDB(t)
+	var a archiveAuthorizer
+
+	for round := range 5 {
+		subject := fmt.Sprintf("https://orcid.example/%d", round)
+		ids := make([]string, 8)
+		var wg sync.WaitGroup
+		for i := range ids {
+			tok := createTestToken(t, key, issuer, subject, []string{fmt.Sprintf("g%d", i)}, "storage.stage:/tape", "https://wlcg.cern.ch/jwt/v1/any")
+			wg.Go(func() {
+				id, err := a.User(tok, true)
+				assert.NoError(t, err)
+				ids[i] = id
+			})
+		}
+		wg.Wait()
+		assert.NotEmpty(t, ids[0])
+		for _, id := range ids {
+			assert.Equal(t, ids[0], id)
+		}
+	}
 }

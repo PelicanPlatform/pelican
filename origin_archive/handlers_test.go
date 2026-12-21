@@ -26,13 +26,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/database"
@@ -41,9 +41,13 @@ import (
 
 // fakeAuthorizer knows a few tokens, each with an identity and the path
 // prefixes it may stage and read.  The empty token may read /tape/public.
+// Identities are resolved to accounts in db, as the origin does.
 type fakeAuthorizer struct {
+	db     *gorm.DB
 	tokens map[string]fakeToken
 }
+
+const fakeIssuer = "https://issuer.example"
 
 type fakeToken struct {
 	subject string
@@ -51,9 +55,16 @@ type fakeToken struct {
 	read    []string
 }
 
-func (a *fakeAuthorizer) Identity(token string) (string, string, bool) {
+func (a *fakeAuthorizer) User(token string, create bool) (string, error) {
 	t, ok := a.tokens[token]
-	return "https://issuer.example", t.subject, ok
+	if !ok {
+		return "", ErrNoIdentity
+	}
+	u, err := database.UserForIdentity(a.db, t.subject, fakeIssuer, create)
+	if err != nil || u == nil {
+		return "", err
+	}
+	return u.ID, nil
 }
 
 func (a *fakeAuthorizer) Allowed(token string, scope token_scopes.TokenScope, fedPath string) bool {
@@ -88,7 +99,7 @@ func newAPIFixture(t *testing.T) *apiFixture {
 	f.backend.put("/cold", 10, archive.LocalityNearline)
 	f.backend.put("/other", 10, archive.LocalityNearline)
 	f.backend.put("/public/cold", 10, archive.LocalityNearline)
-	authz := &fakeAuthorizer{tokens: map[string]fakeToken{
+	authz := &fakeAuthorizer{db: f.db, tokens: map[string]fakeToken{
 		"alice-jwt":   {subject: "alice", stage: []string{"/tape"}, read: []string{"/tape"}},
 		"bob-jwt":     {subject: "bob", stage: []string{"/tape"}, read: []string{"/tape"}},
 		"reader-jwt":  {subject: "reader", read: []string{"/tape"}},
@@ -359,28 +370,8 @@ func TestAPIAuthorizesTheCleanedPath(t *testing.T) {
 func TestAPIInactiveAccountIsRefused(t *testing.T) {
 	f := newAPIFixture(t)
 	resp := f.stage(t, "/tape/cold")
-	require.NoError(t, f.db.Model(&database.User{}).Where("sub = ?", "alice").Update("status", database.UserStatusInactive).Error)
+	require.NoError(t, f.db.Model(&database.User{}).Where("username = ?", "alice").Update("status", database.UserStatusInactive).Error)
 	body := archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape/cold"}}}
 	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "alice-jwt", body), http.StatusForbidden)
 	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID, "alice-jwt", nil), http.StatusForbidden)
-}
-
-func TestConcurrentFirstRequestsShareAUser(t *testing.T) {
-	f := newAPIFixture(t)
-	for round := range 10 {
-		subject := fmt.Sprintf("https://orcid.example/%d", round)
-		ids := make([]string, 8)
-		var wg sync.WaitGroup
-		for i := range ids {
-			wg.Go(func() {
-				id, err := f.service.lookupUser("https://issuer.example", subject, true)
-				assert.NoError(t, err)
-				ids[i] = id
-			})
-		}
-		wg.Wait()
-		for _, id := range ids {
-			assert.Equal(t, ids[0], id)
-		}
-	}
 }

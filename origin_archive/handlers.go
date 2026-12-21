@@ -52,12 +52,18 @@ const (
 	maxInfoBody = 16 << 20
 )
 
+// ErrNoIdentity is what Authorizer.User returns for a token this origin does
+// not accept, or that names no one.
+var ErrNoIdentity = errors.New("the token names no identity this origin accepts")
+
 // Authorizer answers the service's questions about bearer tokens, using the
 // origin's own token validation.
 type Authorizer interface {
-	// Identity returns the issuer and subject of a token this origin
-	// accepts.
-	Identity(token string) (issuer, subject string, ok bool)
+	// User returns the ID of the Pelican account that a token's identity
+	// belongs to.  With create, an identity that has no account is given
+	// one; without, the ID is "".  A token this origin does not accept, or
+	// that names no one, gives ErrNoIdentity.
+	User(token string, create bool) (string, error)
 	// Allowed reports whether a token, which may be empty, grants scope on
 	// a federation path.  Public reads count, for storage.read.
 	Allowed(token string, scope token_scopes.TokenScope, fedPath string) bool
@@ -175,18 +181,20 @@ func readJSON(c *gin.Context, v any) bool {
 	return true
 }
 
-// lookupUser finds the user a token's identity is linked to, creating it if
-// create is true.  It returns "" when there is none.
-func (s *Service) lookupUser(issuer, subject string, create bool) (string, error) {
+// user returns the account a token belongs to, as Authorizer.User does, and
+// refuses a token that names no one, or whose account is inactive or gone.
+func (s *Service) user(token string, create bool) (string, error) {
+	id, err := s.opts.Authorizer.User(token, create)
+	if errors.Is(err, ErrNoIdentity) {
+		return "", &RequestError{Status: http.StatusUnauthorized, Title: "Authentication required", Detail: "the token is not valid at this origin"}
+	}
+	if err != nil || id == "" {
+		return "", err
+	}
 	u := &database.User{}
-	var err error
-	if create {
-		u, err = database.LookupOrBootstrapUser(s.db, subject, issuer, "", []string{subject})
-	} else {
-		err = s.db.Where("sub = ? AND issuer = ?", subject, issuer).Take(u).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return "", nil
-		}
+	err = s.db.Select("id", "status").Where("id = ?", id).Take(u).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", &RequestError{Status: http.StatusForbidden, Title: "Forbidden", Detail: "the account no longer exists at this origin"}
 	}
 	if err != nil {
 		return "", err
@@ -194,7 +202,7 @@ func (s *Service) lookupUser(issuer, subject string, create bool) (string, error
 	if u.Status == database.UserStatusInactive {
 		return "", &RequestError{Status: http.StatusForbidden, Title: "Forbidden", Detail: "the account is inactive at this origin"}
 	}
-	return u.ID, nil
+	return id, nil
 }
 
 func (s *Service) stage(c *gin.Context) {
@@ -203,9 +211,10 @@ func (s *Service) stage(c *gin.Context) {
 		problem(c, http.StatusUnauthorized, "Authentication required", "staging needs a token with the storage.stage scope")
 		return
 	}
-	issuer, subject, ok := s.opts.Authorizer.Identity(token)
-	if !ok {
-		problem(c, http.StatusUnauthorized, "Authentication required", "the token is not valid at this origin")
+	// Checked before the request is, so that a token that names no one
+	// is told so; the account is made only for a valid request, below.
+	if _, err := s.user(token, false); err != nil {
+		fail(c, err)
 		return
 	}
 
@@ -252,7 +261,7 @@ func (s *Service) stage(c *gin.Context) {
 		}
 	}
 
-	userID, err := s.lookupUser(issuer, subject, true)
+	userID, err := s.user(token, true)
 	if err != nil {
 		fail(c, err)
 		return
@@ -324,12 +333,7 @@ func (s *Service) authorizeRequest(c *gin.Context, need access) (*Request, bool)
 			granted = accessStatus
 		}
 	default:
-		issuer, subject, ok := s.opts.Authorizer.Identity(token)
-		if !ok {
-			problem(c, http.StatusUnauthorized, "Authentication required", "the token is not valid at this origin")
-			return nil, false
-		}
-		userID, err := s.lookupUser(issuer, subject, false)
+		userID, err := s.user(token, false)
 		if err != nil {
 			fail(c, err)
 			return nil, false
