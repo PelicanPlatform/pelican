@@ -596,7 +596,7 @@ func ValidateRequiredPlugins(isOrigin bool, xrdConfig *XrootdConfig) error {
 		if len(lacking) > 0 {
 			return errors.Errorf(
 				"The Origin has %d Globus exports, but the installed xrootd-s3-http plugins do not support more than one export: %s\n"+
-					"Upgrade xrootd-s3-http to a release later than v0.6.10, or configure a single export",
+					"Upgrade xrootd-s3-http to v0.7.0 or later, or configure a single export",
 				len(xrdConfig.Origin.GlobusExports),
 				strings.Join(lacking, ", "),
 			)
