@@ -135,7 +135,10 @@ func IsTransient(err error) bool {
 	var respErr *awshttp.ResponseError
 	if errors.As(err, &respErr) {
 		code := respErr.HTTPStatusCode()
-		return code == http.StatusTooManyRequests ||
+		// The SDK reports a request that got no answer at all, because the
+		// service could not be reached or the request ran out of time, as a
+		// response with no status.
+		return code == 0 || code == http.StatusTooManyRequests ||
 			code >= http.StatusInternalServerError && code != http.StatusNotImplemented
 	}
 	var apiErr smithy.APIError

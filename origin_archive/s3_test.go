@@ -311,6 +311,28 @@ func TestS3BackendSubmitSurvivesTransientFailures(t *testing.T) {
 	assert.Error(t, err, "a batch that got nowhere is reported, so it is retried whole")
 }
 
+// An S3 that cannot be reached is unavailable for now; it has not refused
+// anything.
+func TestS3BackendUnreachable(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	client := s3.New(s3.Options{
+		Region:           "us-east-1",
+		BaseEndpoint:     aws.String(srv.URL),
+		UsePathStyle:     true,
+		Credentials:      credentials.NewStaticCredentialsProvider("AKID", "SECRET", ""),
+		RetryMaxAttempts: 1,
+	})
+	b, err := NewS3Backend(client, "tapes", "", server_utils.OriginExportArchiveS3{})
+	require.NoError(t, err)
+
+	_, err = b.Stat(context.Background(), "/cold")
+	assert.ErrorIs(t, err, ErrUnavailable)
+	_, declined, err := b.SubmitRecalls(context.Background(), []RecallSpec{{Path: "/cold"}})
+	assert.Error(t, err, "a batch that got nowhere is retried whole")
+	assert.Empty(t, declined, "nothing was refused")
+}
+
 func TestS3BackendRecallStatus(t *testing.T) {
 	fake, b := newTestS3Backend(t, server_utils.OriginExportArchiveS3{})
 	fake.put("data/restoring", 10, "GLACIER", `ongoing-request="true"`)
