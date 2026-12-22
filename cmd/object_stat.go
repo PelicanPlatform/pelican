@@ -46,10 +46,10 @@ func init() {
 	flagSet := statCmd.Flags()
 	flagSet.StringP("token", "t", "", "Token file to use for transfer")
 	flagSet.BoolP("json", "j", false, "Print results in JSON format")
-	flagSet.StringArray(
-		"checksums",
-		[]string{},
-		fmt.Sprintf("Checksums to request from the server.  Known values are: %s",
+	flagSet.StringP(
+		"checksum", "", "",
+		fmt.Sprintf(
+			"Single checksum to request from the server. Known values are: %s",
 			strings.Join(client.KnownChecksumTypesAsHttpDigest(), ", "),
 		),
 	)
@@ -73,23 +73,27 @@ func statMain(cmd *cobra.Command, args []string) {
 	tokenLocation, _ := cmd.Flags().GetString("token")
 	jsn, _ := cmd.Flags().GetBool("json")
 
-	// Get the checksums to request
-	checksums, _ := cmd.Flags().GetStringArray("checksums")
-	checksumTypes := make([]client.ChecksumType, 0, len(checksums))
-	if len(checksums) > 0 {
+	// Get the checksum to request
+	checksum, err := cmd.Flags().GetString("checksum")
+	checksumTypes := make([]client.ChecksumType, 0, 1)
+	if err != nil {
+		log.Errorln("Error occurred when getting checksum", err.Error())
+		os.Exit(1)
+	}
+	if checksum != "" {
+		log.Debugln("Checksum got from CLI is", checksum)
 		// Convert the checksums to the correct type
-		for _, checksum := range checksums {
-			checksumType := client.ChecksumFromHttpDigest(checksum)
-			if checksumType == client.AlgUnknown {
-				log.Errorf("Unknown checksum type: %s", checksum)
-				err = cmd.Help()
-				if err != nil {
-					log.Errorln("Failed to print out help:", err)
-				}
-				os.Exit(1)
-			}
-			checksumTypes = append(checksumTypes, checksumType)
+		checksumType := client.ChecksumFromHttpDigest(checksum)
+		if checksumType == client.AlgUnknown {
+			log.Errorf(
+				"Unknown checksum type: %s. Known checksum types are: %s",
+				checksum, strings.Join(client.KnownChecksumTypesAsHttpDigest(), ", "),
+			)
+			os.Exit(1)
 		}
+		checksumTypes = append(checksumTypes, checksumType)
+	} else {
+		log.Debugln("Checksum got from CLI is empty")
 	}
 
 	if len(args) < 1 {
