@@ -242,6 +242,16 @@ var runtimeConfigurableMap = map[string]bool{
 	"Issuer.DisableGroupAutoCreation": false,
 	"Issuer.DynamicClientStaleTimeout": false,
 	"Issuer.DynamicClientUnusedTimeout": false,
+	"Issuer.ExternalExchange.AutoCreateUser": false,
+	"Issuer.ExternalExchange.Enabled": false,
+	"Issuer.ExternalExchange.FederationListUrl": false,
+	"Issuer.ExternalExchange.LocalBlockedClients": false,
+	"Issuer.ExternalExchange.LocalIssuers": false,
+	"Issuer.ExternalExchange.RefreshInterval": false,
+	"Issuer.ExternalExchange.RequireActor": false,
+	"Issuer.ExternalExchange.RequirePelicanClient": false,
+	"Issuer.ExternalExchange.TrustSource": false,
+	"Issuer.ExternalExchange.UsernameClaim": false,
 	"Issuer.GroupFile": false,
 	"Issuer.GroupFileRefreshInterval": false,
 	"Issuer.GroupRequirements": false,
@@ -722,6 +732,9 @@ var stringAccessors = map[string]func(*Config) string{
 	"IssuerKey": func(c *Config) string { return c.IssuerKey },
 	"IssuerKeysDirectory": func(c *Config) string { return c.IssuerKeysDirectory },
 	"Issuer.AuthenticationSource": func(c *Config) string { return c.Issuer.AuthenticationSource },
+	"Issuer.ExternalExchange.FederationListUrl": func(c *Config) string { return c.Issuer.ExternalExchange.FederationListUrl },
+	"Issuer.ExternalExchange.TrustSource": func(c *Config) string { return c.Issuer.ExternalExchange.TrustSource },
+	"Issuer.ExternalExchange.UsernameClaim": func(c *Config) string { return c.Issuer.ExternalExchange.UsernameClaim },
 	"Issuer.GroupFile": func(c *Config) string { return c.Issuer.GroupFile },
 	"Issuer.GroupSource": func(c *Config) string { return c.Issuer.GroupSource },
 	"Issuer.IssuerClaimValue": func(c *Config) string { return c.Issuer.IssuerClaimValue },
@@ -932,6 +945,7 @@ var stringSliceAccessors = map[string]func(*Config) []string{
 	"Director.CacheResponseHostnames": func(c *Config) []string { return c.Director.CacheResponseHostnames },
 	"Director.FilteredServers": func(c *Config) []string { return c.Director.FilteredServers },
 	"Director.OriginResponseHostnames": func(c *Config) []string { return c.Director.OriginResponseHostnames },
+	"Issuer.ExternalExchange.LocalBlockedClients": func(c *Config) []string { return c.Issuer.ExternalExchange.LocalBlockedClients },
 	"Issuer.GroupRequirements": func(c *Config) []string { return c.Issuer.GroupRequirements },
 	"Issuer.RedirectUris": func(c *Config) []string { return c.Issuer.RedirectUris },
 	"Monitoring.AggregatePrefixes": func(c *Config) []string { return c.Monitoring.AggregatePrefixes },
@@ -1170,6 +1184,10 @@ var boolAccessors = map[string]func(*Config) bool{
 	"DisableHttpProxy": func(c *Config) bool { return c.DisableHttpProxy },
 	"DisableProxyFallback": func(c *Config) bool { return c.DisableProxyFallback },
 	"Issuer.DisableGroupAutoCreation": func(c *Config) bool { return c.Issuer.DisableGroupAutoCreation },
+	"Issuer.ExternalExchange.AutoCreateUser": func(c *Config) bool { return c.Issuer.ExternalExchange.AutoCreateUser },
+	"Issuer.ExternalExchange.Enabled": func(c *Config) bool { return c.Issuer.ExternalExchange.Enabled },
+	"Issuer.ExternalExchange.RequireActor": func(c *Config) bool { return c.Issuer.ExternalExchange.RequireActor },
+	"Issuer.ExternalExchange.RequirePelicanClient": func(c *Config) bool { return c.Issuer.ExternalExchange.RequirePelicanClient },
 	"Issuer.OIDCPreferClaimsFromIDToken": func(c *Config) bool { return c.Issuer.OIDCPreferClaimsFromIDToken },
 	"Issuer.UserStripDomain": func(c *Config) bool { return c.Issuer.UserStripDomain },
 	"Logging.Client.DisableProgressBars": func(c *Config) bool { return c.Logging.Client.DisableProgressBars },
@@ -1302,6 +1320,7 @@ var durationAccessors = map[string]func(*Config) time.Duration{
 	"Issuer.DeviceCodePollingInterval": func(c *Config) time.Duration { return c.Issuer.DeviceCodePollingInterval },
 	"Issuer.DynamicClientStaleTimeout": func(c *Config) time.Duration { return c.Issuer.DynamicClientStaleTimeout },
 	"Issuer.DynamicClientUnusedTimeout": func(c *Config) time.Duration { return c.Issuer.DynamicClientUnusedTimeout },
+	"Issuer.ExternalExchange.RefreshInterval": func(c *Config) time.Duration { return c.Issuer.ExternalExchange.RefreshInterval },
 	"Issuer.GroupFileRefreshInterval": func(c *Config) time.Duration { return c.Issuer.GroupFileRefreshInterval },
 	"Issuer.IDTokenLifetime": func(c *Config) time.Duration { return c.Issuer.IDTokenLifetime },
 	"Issuer.RefreshTokenGracePeriod": func(c *Config) time.Duration { return c.Issuer.RefreshTokenGracePeriod },
@@ -1611,6 +1630,16 @@ var allParameterNames = []string{
 	"Issuer.DisableGroupAutoCreation",
 	"Issuer.DynamicClientStaleTimeout",
 	"Issuer.DynamicClientUnusedTimeout",
+	"Issuer.ExternalExchange.AutoCreateUser",
+	"Issuer.ExternalExchange.Enabled",
+	"Issuer.ExternalExchange.FederationListUrl",
+	"Issuer.ExternalExchange.LocalBlockedClients",
+	"Issuer.ExternalExchange.LocalIssuers",
+	"Issuer.ExternalExchange.RefreshInterval",
+	"Issuer.ExternalExchange.RequireActor",
+	"Issuer.ExternalExchange.RequirePelicanClient",
+	"Issuer.ExternalExchange.TrustSource",
+	"Issuer.ExternalExchange.UsernameClaim",
 	"Issuer.GroupFile",
 	"Issuer.GroupFileRefreshInterval",
 	"Issuer.GroupRequirements",
@@ -2064,6 +2093,9 @@ var (
 	IssuerKey = StringParam{"IssuerKey"}
 	IssuerKeysDirectory = StringParam{"IssuerKeysDirectory"}
 	Issuer_AuthenticationSource = StringParam{"Issuer.AuthenticationSource"}
+	Issuer_ExternalExchange_FederationListUrl = StringParam{"Issuer.ExternalExchange.FederationListUrl"}
+	Issuer_ExternalExchange_TrustSource = StringParam{"Issuer.ExternalExchange.TrustSource"}
+	Issuer_ExternalExchange_UsernameClaim = StringParam{"Issuer.ExternalExchange.UsernameClaim"}
 	Issuer_GroupFile = StringParam{"Issuer.GroupFile"}
 	Issuer_GroupSource = StringParam{"Issuer.GroupSource"}
 	Issuer_IssuerClaimValue = StringParam{"Issuer.IssuerClaimValue"}
@@ -2246,6 +2278,7 @@ var (
 	Director_CacheResponseHostnames = StringSliceParam{"Director.CacheResponseHostnames"}
 	Director_FilteredServers = StringSliceParam{"Director.FilteredServers"}
 	Director_OriginResponseHostnames = StringSliceParam{"Director.OriginResponseHostnames"}
+	Issuer_ExternalExchange_LocalBlockedClients = StringSliceParam{"Issuer.ExternalExchange.LocalBlockedClients"}
 	Issuer_GroupRequirements = StringSliceParam{"Issuer.GroupRequirements"}
 	Issuer_RedirectUris = StringSliceParam{"Issuer.RedirectUris"}
 	Monitoring_AggregatePrefixes = StringSliceParam{"Monitoring.AggregatePrefixes"}
@@ -2391,6 +2424,10 @@ var (
 	DisableHttpProxy = BoolParam{"DisableHttpProxy"}
 	DisableProxyFallback = BoolParam{"DisableProxyFallback"}
 	Issuer_DisableGroupAutoCreation = BoolParam{"Issuer.DisableGroupAutoCreation"}
+	Issuer_ExternalExchange_AutoCreateUser = BoolParam{"Issuer.ExternalExchange.AutoCreateUser"}
+	Issuer_ExternalExchange_Enabled = BoolParam{"Issuer.ExternalExchange.Enabled"}
+	Issuer_ExternalExchange_RequireActor = BoolParam{"Issuer.ExternalExchange.RequireActor"}
+	Issuer_ExternalExchange_RequirePelicanClient = BoolParam{"Issuer.ExternalExchange.RequirePelicanClient"}
 	Issuer_OIDCPreferClaimsFromIDToken = BoolParam{"Issuer.OIDCPreferClaimsFromIDToken"}
 	Issuer_UserStripDomain = BoolParam{"Issuer.UserStripDomain"}
 	Logging_Client_DisableProgressBars = BoolParam{"Logging.Client.DisableProgressBars"}
@@ -2495,6 +2532,7 @@ var (
 	Issuer_DeviceCodePollingInterval = DurationParam{"Issuer.DeviceCodePollingInterval"}
 	Issuer_DynamicClientStaleTimeout = DurationParam{"Issuer.DynamicClientStaleTimeout"}
 	Issuer_DynamicClientUnusedTimeout = DurationParam{"Issuer.DynamicClientUnusedTimeout"}
+	Issuer_ExternalExchange_RefreshInterval = DurationParam{"Issuer.ExternalExchange.RefreshInterval"}
 	Issuer_GroupFileRefreshInterval = DurationParam{"Issuer.GroupFileRefreshInterval"}
 	Issuer_IDTokenLifetime = DurationParam{"Issuer.IDTokenLifetime"}
 	Issuer_RefreshTokenGracePeriod = DurationParam{"Issuer.RefreshTokenGracePeriod"}
@@ -2577,6 +2615,7 @@ var (
 	Cache_TieringTargets = ObjectParam{"Cache.TieringTargets"}
 	GeoIPOverrides = ObjectParam{"GeoIPOverrides"}
 	Issuer_AuthorizationTemplates = ObjectParam{"Issuer.AuthorizationTemplates"}
+	Issuer_ExternalExchange_LocalIssuers = ObjectParam{"Issuer.ExternalExchange.LocalIssuers"}
 	Issuer_OIDCAuthenticationRequirements = ObjectParam{"Issuer.OIDCAuthenticationRequirements"}
 	LocalCache_StorageDirs = ObjectParam{"LocalCache.StorageDirs"}
 	Lotman_PolicyDefinitions = ObjectParam{"Lotman.PolicyDefinitions"}
@@ -2648,6 +2687,9 @@ func init() {
 		"IssuerKey": IssuerKey,
 		"IssuerKeysDirectory": IssuerKeysDirectory,
 		"Issuer.AuthenticationSource": Issuer_AuthenticationSource,
+		"Issuer.ExternalExchange.FederationListUrl": Issuer_ExternalExchange_FederationListUrl,
+		"Issuer.ExternalExchange.TrustSource": Issuer_ExternalExchange_TrustSource,
+		"Issuer.ExternalExchange.UsernameClaim": Issuer_ExternalExchange_UsernameClaim,
 		"Issuer.GroupFile": Issuer_GroupFile,
 		"Issuer.GroupSource": Issuer_GroupSource,
 		"Issuer.IssuerClaimValue": Issuer_IssuerClaimValue,
@@ -2827,6 +2869,7 @@ func init() {
 		"Director.CacheResponseHostnames": Director_CacheResponseHostnames,
 		"Director.FilteredServers": Director_FilteredServers,
 		"Director.OriginResponseHostnames": Director_OriginResponseHostnames,
+		"Issuer.ExternalExchange.LocalBlockedClients": Issuer_ExternalExchange_LocalBlockedClients,
 		"Issuer.GroupRequirements": Issuer_GroupRequirements,
 		"Issuer.RedirectUris": Issuer_RedirectUris,
 		"Monitoring.AggregatePrefixes": Monitoring_AggregatePrefixes,
@@ -2963,6 +3006,10 @@ func init() {
 		"DisableHttpProxy": DisableHttpProxy,
 		"DisableProxyFallback": DisableProxyFallback,
 		"Issuer.DisableGroupAutoCreation": Issuer_DisableGroupAutoCreation,
+		"Issuer.ExternalExchange.AutoCreateUser": Issuer_ExternalExchange_AutoCreateUser,
+		"Issuer.ExternalExchange.Enabled": Issuer_ExternalExchange_Enabled,
+		"Issuer.ExternalExchange.RequireActor": Issuer_ExternalExchange_RequireActor,
+		"Issuer.ExternalExchange.RequirePelicanClient": Issuer_ExternalExchange_RequirePelicanClient,
 		"Issuer.OIDCPreferClaimsFromIDToken": Issuer_OIDCPreferClaimsFromIDToken,
 		"Issuer.UserStripDomain": Issuer_UserStripDomain,
 		"Logging.Client.DisableProgressBars": Logging_Client_DisableProgressBars,
@@ -3064,6 +3111,7 @@ func init() {
 		"Issuer.DeviceCodePollingInterval": Issuer_DeviceCodePollingInterval,
 		"Issuer.DynamicClientStaleTimeout": Issuer_DynamicClientStaleTimeout,
 		"Issuer.DynamicClientUnusedTimeout": Issuer_DynamicClientUnusedTimeout,
+		"Issuer.ExternalExchange.RefreshInterval": Issuer_ExternalExchange_RefreshInterval,
 		"Issuer.GroupFileRefreshInterval": Issuer_GroupFileRefreshInterval,
 		"Issuer.IDTokenLifetime": Issuer_IDTokenLifetime,
 		"Issuer.RefreshTokenGracePeriod": Issuer_RefreshTokenGracePeriod,
@@ -3143,6 +3191,7 @@ func init() {
 		"Cache.TieringTargets": Cache_TieringTargets,
 		"GeoIPOverrides": GeoIPOverrides,
 		"Issuer.AuthorizationTemplates": Issuer_AuthorizationTemplates,
+		"Issuer.ExternalExchange.LocalIssuers": Issuer_ExternalExchange_LocalIssuers,
 		"Issuer.OIDCAuthenticationRequirements": Issuer_OIDCAuthenticationRequirements,
 		"LocalCache.StorageDirs": LocalCache_StorageDirs,
 		"Lotman.PolicyDefinitions": Lotman_PolicyDefinitions,
