@@ -21,6 +21,7 @@
 package main
 
 import (
+	stderrors "errors"
 	"net/url"
 	"os"
 	"strings"
@@ -73,8 +74,10 @@ func readPluginJobAd() *classad.ClassAd {
 }
 
 // jobAdStrings returns a string attribute's value, or a list attribute's
-// elements, which must all be strings. found is false when the attribute is
-// absent or undefined.
+// string elements. found is false when the attribute is absent or undefined.
+// A list element that is not a string is skipped and reported in err, with
+// the other elements still returned; an attribute of another type has no
+// values.
 func jobAdStrings(ad *classad.ClassAd, attr string) (values []string, found bool, err error) {
 	if ad == nil {
 		return nil, false, nil
@@ -91,35 +94,44 @@ func jobAdStrings(ad *classad.ClassAd, attr string) (values []string, found bool
 		if err != nil {
 			return nil, true, err
 		}
+		var errs []error
 		for i, item := range items {
-			if !item.IsString() {
-				return nil, true, errors.Errorf("element %d of %s is not a string", i, attr)
-			}
 			s, err := item.StringValue()
-			if err != nil {
-				return nil, true, err
+			if !item.IsString() || err != nil {
+				errs = append(errs, errors.Errorf("element %d of %s is not a string", i, attr))
+				continue
 			}
 			values = append(values, s)
 		}
-		return values, true, nil
+		return values, true, stderrors.Join(errs...)
 	default:
 		return nil, true, errors.Errorf("%s is neither a string nor a list of strings", attr)
 	}
 }
 
-// splitCacheList validates a preferred-cache list: no empty entries, "+" at
-// most once and only last. A single string is split on commas and whitespace.
-func splitCacheList(values []string) ([]string, error) {
-	var out []string
+// splitCacheList splits a preferred-cache list into its entries; a single
+// string is split on commas and whitespace. An entry that is not a URL, or a
+// "+" that is not last, is skipped and reported in err; the other entries are
+// returned.
+func splitCacheList(values []string) (out []string, err error) {
+	var entries []string
 	for _, v := range values {
-		out = append(out, strings.FieldsFunc(v, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })...)
+		entries = append(entries, strings.FieldsFunc(v, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })...)
 	}
-	for i, entry := range out {
-		if entry == "+" && i != len(out)-1 {
-			return nil, errors.New("'+' must be the last cache in the list")
+	var errs []error
+	for i, entry := range entries {
+		if entry == "+" {
+			if i != len(entries)-1 {
+				errs = append(errs, errors.New("'+' must be the last cache in the list"))
+				continue
+			}
+		} else if _, parseErr := url.Parse(entry); parseErr != nil {
+			errs = append(errs, errors.Wrapf(parseErr, "cache %q", entry))
+			continue
 		}
+		out = append(out, entry)
 	}
-	return out, nil
+	return out, stderrors.Join(errs...)
 }
 
 // cacheHostKey identifies a cache entry by its host and port, so the same
@@ -168,17 +180,16 @@ func mergePreferredCaches(configured, fromJob []string) []string {
 
 // pluginPreferredCaches returns the caches the plugin should prefer:
 // Client.PreferredCaches, then any the job ad's PelicanPreferredCaches adds.
-// A job ad list that does not parse is ignored with a warning.
+// Job ad entries that do not parse are skipped with a warning.
 func pluginPreferredCaches(jobAd *classad.ClassAd) ([]*url.URL, error) {
 	configured := param.Client_PreferredCaches.GetStringSlice()
-	var fromJob []string
-	if values, found, err := jobAdStrings(jobAd, jobAdPreferredCaches); err != nil {
-		log.Warningf("Ignoring job ad attribute %s: %v", jobAdPreferredCaches, err)
-	} else if found {
-		if fromJob, err = splitCacheList(values); err != nil {
-			log.Warningf("Ignoring job ad attribute %s: %v", jobAdPreferredCaches, err)
-			fromJob = nil
-		}
+	values, _, err := jobAdStrings(jobAd, jobAdPreferredCaches)
+	if err != nil {
+		log.Warningf("Ignoring part of job ad attribute %s: %v", jobAdPreferredCaches, err)
+	}
+	fromJob, err := splitCacheList(values)
+	if err != nil {
+		log.Warningf("Ignoring part of job ad attribute %s: %v", jobAdPreferredCaches, err)
 	}
 
 	var caches []*url.URL
@@ -193,21 +204,22 @@ func pluginPreferredCaches(jobAd *classad.ClassAd) ([]*url.URL, error) {
 }
 
 // installJobAdCachePins makes the client trust the keys the job ad's
-// PelicanCachePins gives for each cache. A value that does not parse is
-// ignored, with a warning, leaving every connection verified as usual.
+// PelicanCachePins gives for each cache. An entry that does not parse is
+// skipped with a warning, leaving its cache verified as usual.
 func installJobAdCachePins(jobAd *classad.ClassAd) {
-	values, found, err := jobAdStrings(jobAd, jobAdCachePins)
-	if err == nil && found {
-		var pins config.TLSKeyPins
-		if pins, err = config.ParseTLSKeyPins(values...); err == nil {
-			config.SetTLSKeyPins(pins)
-			for hostPort := range pins {
-				log.Debugf("Trusting the keys pinned by job ad attribute %s for %s", jobAdCachePins, hostPort)
-			}
-			return
-		}
-	}
+	values, _, err := jobAdStrings(jobAd, jobAdCachePins)
 	if err != nil {
-		log.Warningf("Ignoring job ad attribute %s: %v", jobAdCachePins, err)
+		log.Warningf("Ignoring part of job ad attribute %s: %v", jobAdCachePins, err)
+	}
+	pins, err := config.ParseTLSKeyPins(values...)
+	if err != nil {
+		log.Warningf("Ignoring part of job ad attribute %s: %v", jobAdCachePins, err)
+	}
+	if len(pins) == 0 {
+		return
+	}
+	config.SetTLSKeyPins(pins)
+	for hostPort := range pins {
+		log.Debugf("Trusting the keys pinned by job ad attribute %s for %s", jobAdCachePins, hostPort)
 	}
 }

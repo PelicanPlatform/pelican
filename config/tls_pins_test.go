@@ -76,10 +76,27 @@ func TestParseTLSKeyPins(t *testing.T) {
 		"cache.example.org:8443=" + pinA.String() + ",",
 	} {
 		t.Run("invalid/"+bad, func(t *testing.T) {
-			_, err := ParseTLSKeyPins(bad)
+			pins, err := ParseTLSKeyPins(bad)
 			assert.Error(t, err)
+			assert.Empty(t, pins)
+		})
+
+		// A bad entry is skipped; the entries around it are kept
+		t.Run("skipped/"+bad, func(t *testing.T) {
+			pins, err := ParseTLSKeyPins("a.example.org:8443=" + pinA.String() + "; " + bad + "; b.example.org:8443=" + pinB.String())
+			assert.Error(t, err)
+			assert.Equal(t, TLSKeyPins{
+				"a.example.org:8443": {pinA},
+				"b.example.org:8443": {pinB},
+			}, pins)
 		})
 	}
+
+	t.Run("skipped/port-out-of-range", func(t *testing.T) {
+		pins, err := ParseTLSKeyPins("local.invalid:99999=" + pinA.String() + "; 127.0.0.1:56772=" + pinB.String())
+		assert.ErrorContains(t, err, "local.invalid:99999")
+		assert.Equal(t, TLSKeyPins{"127.0.0.1:56772": {pinB}}, pins)
+	})
 }
 
 // testCert is a key and certificate for a TLS test server
