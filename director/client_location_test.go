@@ -257,4 +257,40 @@ func TestClientLocationHint(t *testing.T) {
 		assert.NotNil(t, clientIpRandAssignmentCache.Get(netip.MustParseAddr(unknownIP)))
 		assert.Nil(t, clientIpRandAssignmentCache.Get(netip.MustParseAddr(connIP)))
 	})
+
+	t.Run("the-applied-hint-is-echoed", func(t *testing.T) {
+		const applied = "X-Pelican-Client-Location-Applied"
+		redirect := func(t *testing.T, handler func(*gin.Context), headers map[string]string) *httptest.ResponseRecorder {
+			c, w := newCtx(headers)
+			handler(c)
+			require.Equal(t, http.StatusTemporaryRedirect, w.Code)
+			return w
+		}
+
+		// The canonical form of the hint the sort used, on cache and origin
+		// redirects alike
+		w := redirect(t, redirectToCache, hint("ip="+hintIP))
+		assert.Equal(t, "ip="+hintIP, w.Header().Get(applied))
+		assert.NotEmpty(t, w.Header().Get("Link"))
+		w = redirect(t, redirectToCache, hint("lat=43.10,long=-89.400"))
+		assert.Equal(t, "lat=43.1,long=-89.4", w.Header().Get(applied))
+		w = redirect(t, redirectToOrigin, hint("ip="+hintIP))
+		assert.Equal(t, "ip="+hintIP, w.Header().Get(applied))
+
+		// Absent without a hint
+		w = redirect(t, redirectToCache, nil)
+		assert.Empty(t, w.Header().Values(applied))
+
+		// Absent when the knob is off
+		require.NoError(t, param.Director_EnableClientLocationHint.Set(false))
+		w = redirect(t, redirectToCache, hint("ip="+hintIP))
+		require.NoError(t, param.Director_EnableClientLocationHint.Set(true))
+		assert.Empty(t, w.Header().Values(applied))
+
+		// Absent when the sort does not use the client's location
+		require.NoError(t, param.Director_CacheSortMethod.Set(server_structs.RandomType.String()))
+		w = redirect(t, redirectToCache, hint("ip="+hintIP))
+		require.NoError(t, param.Director_CacheSortMethod.Set(server_structs.DistanceType.String()))
+		assert.Empty(t, w.Header().Values(applied))
+	})
 }

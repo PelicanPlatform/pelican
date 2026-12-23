@@ -487,6 +487,7 @@ func sortCachesHoldingObject(ctx *gin.Context, requestId uuid.UUID, reqPath stri
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to sort the caches by distance")
 	}
+	setClientLocationAppliedHeader(ctx)
 	if ctx.GetHeader("X-Pelican-Debug") == "true" {
 		ctx.Set("redirectInfo", redirectInfo)
 	}
@@ -771,6 +772,7 @@ func getSortedAds(ctx *gin.Context, requestId uuid.UUID) (sortedOrigins, sortedC
 	if lastError != nil {
 		return nil, nil, server_structs.NamespaceAd{}, lastError
 	}
+	setClientLocationAppliedHeader(ctx)
 
 	// Provide redirect debugging info if asked to. This gets set in the context and should be retrieved
 	// by redirectTo{Cache/Origin}

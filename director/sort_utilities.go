@@ -449,6 +449,26 @@ func logServerLocationDiscrepancy(sAd server_structs.ServerAd) {
 		sAd.Name, distKm, locationDiscrepancyThresholdKm)
 }
 
+// clientLocationAppliedKey is the gin context key under which
+// getClientCoordinate records the canonical form of a location hint it sorted
+// for; see setClientLocationAppliedHeader.
+const clientLocationAppliedKey = "clientLocationApplied"
+
+// setClientLocationAppliedHeader echoes, in the response's
+// X-Pelican-Client-Location-Applied header, the location hint a sort for this
+// request used.  It sets nothing when no sort used one: the request had no
+// hint, Director.EnableClientLocationHint is off, or the sort does not use the
+// client's location.  Called once the sorts are done, from the request's own
+// goroutine, since they may run concurrently.
+func setClientLocationAppliedHeader(ginCtx *gin.Context) {
+	if ginCtx == nil {
+		return
+	}
+	if applied := ginCtx.GetString(clientLocationAppliedKey); applied != "" {
+		ginCtx.Header(string(server_structs.XPelicanClientLocationAppliedHeaderName), applied)
+	}
+}
+
 // clientLocationHint returns the location named by the request's
 // X-Pelican-Client-Location header. ok is false, with no error, when the
 // request carries no such header or Director.EnableClientLocationHint is off;
@@ -490,6 +510,7 @@ func getClientCoordinate(ctx context.Context, addr netip.Addr, ginCtx *gin.Conte
 	// A malformed hint was refused before the sort began (see
 	// validateIncomingRequest); any other caller falls back to addr.
 	if hint, ok, _ := clientLocationHint(ginCtx); ok {
+		ginCtx.Set(clientLocationAppliedKey, hint.String())
 		if hint.Coordinate != nil {
 			coord = *hint.Coordinate
 			log.Tracef("Using coordinate from %s header (request from %s): lat=%f long=%f",
