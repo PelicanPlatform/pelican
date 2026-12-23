@@ -1506,7 +1506,7 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 				}
 			}
 			if c.Request.Method == "COPY" || c.Request.Method == "MOVE" {
-				if !checkCopyMoveDestination(c, routePrefix, federationPrefix) {
+				if !checkCopyMoveDestination(c, modifiedReq, routePrefix, federationPrefix) {
 					return
 				}
 			}
@@ -1629,7 +1629,9 @@ func RegisterHandlers(engine *gin.Engine, directorEnabled bool) error {
 
 // checkCopyMoveDestination validates and authorizes the Destination header of
 // a COPY or MOVE.  It returns true when the request should proceed and
-// otherwise writes the response itself.
+// otherwise writes the response itself.  On success it rewrites the header on
+// req, the request about to be given to the WebDAV handler, to the resolved
+// destination, so the handler acts on the path that was authorized.
 //
 // golang.org/x/net/webdav does neither. Its handleCopyMove takes the
 // destination's URL path, strips the handler's prefix with a bare
@@ -1649,7 +1651,7 @@ func RegisterHandlers(engine *gin.Engine, directorEnabled bool) error {
 // its own right: authMiddleware only ever authorized the request path, so a
 // token scoped to one subtree could write to another, including one whose
 // export is configured Writes: false.
-func checkCopyMoveDestination(c *gin.Context, routePrefix, federationPrefix string) bool {
+func checkCopyMoveDestination(c *gin.Context, req *http.Request, routePrefix, federationPrefix string) bool {
 	hdr := c.GetHeader("Destination")
 	if hdr == "" {
 		// The WebDAV handler reports the missing header itself (400).
@@ -1665,8 +1667,12 @@ func checkCopyMoveDestination(c *gin.Context, routePrefix, federationPrefix stri
 		return true
 	}
 
-	dst := path.Clean(u.Path)
-	if !hasPathPrefix(dst, routePrefix) {
+	// resolveExportPath roots its argument at "/" before cleaning, so a
+	// relative destination would be silently promoted to an absolute one.
+	// It names no export, and the WebDAV handler could not strip its prefix
+	// from it either.
+	dst, ok := resolveExportPath(u.Path, routePrefix, federationPrefix)
+	if !ok || !strings.HasPrefix(u.Path, "/") {
 		log.Warnf("Refusing %s to %q: destination is outside the export at %s",
 			c.Request.Method, hdr, routePrefix)
 		c.String(http.StatusForbidden, "Destination is outside the export")
@@ -1682,18 +1688,26 @@ func checkCopyMoveDestination(c *gin.Context, routePrefix, federationPrefix stri
 		return false
 	}
 
-	// Token scopes are expressed against federation paths, so map the route
-	// path back before asking.
-	resource := path.Join(federationPrefix, strings.TrimPrefix(dst, routePrefix))
 	action := getActionFromMethod(c.Request.Method)
 	for _, tok := range extractTokens(c.Request) {
-		if ac.authorize(action, resource, tok) {
+		if ac.authorize(action, dst.resource, tok) {
+			// The WebDAV handler strips its prefix from the header's path
+			// without cleaning it, so give it the path already resolved.
+			// path.Join drops a trailing slash, and the handler needs one to
+			// read a destination of the export root as "/" rather than "".
+			resolved := *u
+			resolved.Path = path.Join(routePrefix, dst.rel)
+			if strings.HasSuffix(u.Path, "/") {
+				resolved.Path += "/"
+			}
+			resolved.RawPath = ""
+			req.Header.Set("Destination", resolved.String())
 			return true
 		}
 	}
 
 	log.Warnf("Refusing %s to %s: no token authorizes %s on the destination",
-		c.Request.Method, resource, action)
+		c.Request.Method, dst.resource, action)
 	c.String(http.StatusForbidden, "Not authorized to write to the destination")
 	return false
 }

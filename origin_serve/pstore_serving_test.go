@@ -35,6 +35,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -404,6 +405,114 @@ func TestReadOnlyExportIsNotWritableViaMoveDestination(t *testing.T) {
 	body, err := o.store(t, "/rw").ReadAll("/tenantRW/mine.txt")
 	require.NoError(t, err)
 	assert.Equal(t, "mine", string(body))
+}
+
+// TestCopyMoveDestinationHeaderIsRewritten pins the Destination handed to the
+// WebDAV handler, which strips its prefix from that header without cleaning
+// it. The header must carry the path that was authorized.
+func TestCopyMoveDestinationHeaderIsRewritten(t *testing.T) {
+	issuer := "https://issuer.example.com"
+	o := newServedOrigin(t, []server_utils.OriginExport{{
+		FederationPrefix: "/data",
+		StoragePrefix:    "/tenant",
+		IssuerUrls:       []string{issuer},
+		Capabilities:     server_structs.Capabilities{Reads: true, Writes: true},
+	}}, nil)
+	tok := o.token(t, issuer, "storage.read:/ storage.create:/ storage.modify:/")
+
+	// check runs the destination guard alone and reports both its verdict and
+	// the header the WebDAV handler would go on to see.
+	check := func(destination string) (bool, string, *httptest.ResponseRecorder) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest("MOVE", "/data/sub/mine.txt", nil)
+		c.Request.Header.Set("Authorization", "Bearer "+tok)
+		c.Request.Header.Set("Destination", destination)
+		forwarded := c.Request.Clone(c.Request.Context())
+		ok := checkCopyMoveDestination(c, forwarded, "/data", "/data")
+		return ok, forwarded.Header.Get("Destination"), rec
+	}
+
+	t.Run("allowed", func(t *testing.T) {
+		for destination, want := range map[string]string{
+			"/data/sub/x.txt":                   "/data/sub/x.txt",
+			"/data/../data/sub/x.txt":           "/data/sub/x.txt",
+			"/data/sub/%2e%2e/x.txt":            "/data/x.txt",
+			"/data/sub/":                        "/data/sub/",
+			"http://example.com/data/sub/x.txt": "http://example.com/data/sub/x.txt",
+			// The export root. path.Join drops the trailing slash, and
+			// without it the WebDAV handler strips its prefix to an empty
+			// path and answers 502 rather than acting on the root.
+			"/data/": "/data/",
+		} {
+			t.Run(destination, func(t *testing.T) {
+				ok, got, _ := check(destination)
+				require.True(t, ok, "destination should be authorized")
+				assert.Equal(t, want, got)
+			})
+		}
+	})
+
+	t.Run("refused", func(t *testing.T) {
+		for name, destination := range map[string]string{
+			// A relative destination names no export, and resolving it
+			// would silently promote it to an absolute path.
+			"relative":       "data/sub/x.txt",
+			"outside":        "/data/../other/x.txt",
+			"above the root": "/../x.txt",
+		} {
+			t.Run(name, func(t *testing.T) {
+				ok, _, rec := check(destination)
+				assert.False(t, ok, "destination should be refused")
+				assert.Equal(t, http.StatusForbidden, rec.Code)
+			})
+		}
+	})
+}
+
+// TestMoveDestinationIsServedWhereItIsAuthorized covers a Destination whose
+// dot-segments leave the export and come back. It is authorized at the path
+// it resolves to, so that is where the object has to land.
+func TestMoveDestinationIsServedWhereItIsAuthorized(t *testing.T) {
+	issuer := "https://issuer.example.com"
+	o := newServedOrigin(t, []server_utils.OriginExport{{
+		FederationPrefix: "/data",
+		StoragePrefix:    "/tenant",
+		IssuerUrls:       []string{issuer},
+		Capabilities:     server_structs.Capabilities{Reads: true, Writes: true},
+	}}, nil)
+
+	// Authorized for /data/sub only.
+	tok := o.token(t, issuer, "storage.read:/sub storage.create:/sub storage.modify:/sub")
+
+	move := func(t *testing.T, destination string) *httptest.ResponseRecorder {
+		writeObject(t, o.backendFor(t, "/data"), "/sub/mine.txt", "mine")
+		req := httptest.NewRequest("MOVE", "/data/sub/mine.txt", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Destination", destination)
+		return o.do(req)
+	}
+
+	for name, destination := range map[string]string{
+		"literal": "/data/../data/sub/a.txt",
+		"encoded": "/data/%2e%2e/data/sub/b.txt",
+		"deep":    "/data/sub/../../data/sub/c.txt",
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := move(t, destination)
+			require.Less(t, rec.Code, 300, "got %d: %s", rec.Code, rec.Body.String())
+			body, err := o.store(t, "/data").ReadAll("/tenant/sub/" + path.Base(destination))
+			require.NoError(t, err)
+			assert.Equal(t, "mine", string(body))
+		})
+	}
+
+	t.Run("resolves outside the scope", func(t *testing.T) {
+		rec := move(t, "/data/../data/elsewhere.txt")
+		assert.Equal(t, http.StatusForbidden, rec.Code, "got %d: %s", rec.Code, rec.Body.String())
+		_, err := o.store(t, "/data").Stat("/tenant/elsewhere.txt")
+		assert.Error(t, err)
+	})
 }
 
 // TestMoveDestinationOutsideTokenScopeIsRefused checks the finer case: the
