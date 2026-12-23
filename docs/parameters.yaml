@@ -4213,6 +4213,23 @@ type: string
 default: distance
 components: ["director"]
 ---
+name: Director.EnableClientLocationHint
+description: |+
+  If true, the Director sorts origins and caches for a request as if it came from the location named in the request's
+  `X-Pelican-Client-Location` header, when one is present.
+  The header is meant for a service asking on behalf of another host, such as an access point choosing caches for the
+  execution point a job will run on.
+  It names either an IP address (`ip=203.0.113.7`), which the Director locates the same way it locates a client address,
+  including `GeoIPOverrides`, or coordinates (`lat=43.07,long=-89.40`).
+  The hint affects only the sort: logs, metrics and every other use of the client address still see the address the
+  request came from.
+  A malformed header is answered with 400 Bad Request.
+
+  If false, the Director ignores the header.
+type: bool
+default: true
+components: ["director"]
+---
 name: Director.FilterCachesInErrorState
 description: |+
   If true, the Director will filter out any caches that report a health status worse than "warning" when deciding which

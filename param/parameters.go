@@ -202,6 +202,7 @@ var runtimeConfigurableMap = map[string]bool{
 	"Director.DbLocation": false,
 	"Director.DefaultResponse": false,
 	"Director.EnableBroker": false,
+	"Director.EnableClientLocationHint": false,
 	"Director.EnableFederationMetadataHosting": false,
 	"Director.EnableOIDC": false,
 	"Director.EnableStat": false,
@@ -1163,6 +1164,7 @@ var boolAccessors = map[string]func(*Config) bool{
 	"Director.CheckCachePresence": func(c *Config) bool { return c.Director.CheckCachePresence },
 	"Director.CheckOriginPresence": func(c *Config) bool { return c.Director.CheckOriginPresence },
 	"Director.EnableBroker": func(c *Config) bool { return c.Director.EnableBroker },
+	"Director.EnableClientLocationHint": func(c *Config) bool { return c.Director.EnableClientLocationHint },
 	"Director.EnableFederationMetadataHosting": func(c *Config) bool { return c.Director.EnableFederationMetadataHosting },
 	"Director.EnableOIDC": func(c *Config) bool { return c.Director.EnableOIDC },
 	"Director.EnableStat": func(c *Config) bool { return c.Director.EnableStat },
@@ -1571,6 +1573,7 @@ var allParameterNames = []string{
 	"Director.DbLocation",
 	"Director.DefaultResponse",
 	"Director.EnableBroker",
+	"Director.EnableClientLocationHint",
 	"Director.EnableFederationMetadataHosting",
 	"Director.EnableOIDC",
 	"Director.EnableStat",
@@ -2384,6 +2387,7 @@ var (
 	Director_CheckCachePresence = BoolParam{"Director.CheckCachePresence"}
 	Director_CheckOriginPresence = BoolParam{"Director.CheckOriginPresence"}
 	Director_EnableBroker = BoolParam{"Director.EnableBroker"}
+	Director_EnableClientLocationHint = BoolParam{"Director.EnableClientLocationHint"}
 	Director_EnableFederationMetadataHosting = BoolParam{"Director.EnableFederationMetadataHosting"}
 	Director_EnableOIDC = BoolParam{"Director.EnableOIDC"}
 	Director_EnableStat = BoolParam{"Director.EnableStat"}
@@ -2956,6 +2960,7 @@ func init() {
 		"Director.CheckCachePresence": Director_CheckCachePresence,
 		"Director.CheckOriginPresence": Director_CheckOriginPresence,
 		"Director.EnableBroker": Director_EnableBroker,
+		"Director.EnableClientLocationHint": Director_EnableClientLocationHint,
 		"Director.EnableFederationMetadataHosting": Director_EnableFederationMetadataHosting,
 		"Director.EnableOIDC": Director_EnableOIDC,
 		"Director.EnableStat": Director_EnableStat,
