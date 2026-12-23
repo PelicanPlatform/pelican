@@ -337,6 +337,9 @@ func stashPluginMain(args []string) {
 
 	results := make(chan *classad.ClassAd, 5)
 
+	// Trust the keys the access point pinned for the caches it chose
+	installJobAdCachePins(readPluginJobAd())
+
 	egrp.Go(func() error {
 		return runPluginWorker(ctx, upload, workChan, results)
 	})
@@ -446,9 +449,9 @@ func runPluginWorker(ctx context.Context, upload bool, workChan <-chan PluginTra
 		}
 	}()
 
-	// Get any configured preferred caches, to be passed along to the client
-	// as options.
-	caches, err := getPreferredCaches()
+	// Get any configured preferred caches, and any the job ad adds, to be
+	// passed along to the client as options.
+	caches, err := pluginPreferredCaches(readPluginJobAd())
 	if err != nil {
 		return errors.Wrap(err, "unable to determine whether to use any preferred caches")
 	}
