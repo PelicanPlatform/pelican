@@ -56,20 +56,25 @@ func TestMergePreferredCaches(t *testing.T) {
 		configured []string
 		fromJob    []string
 		want       []string
+		ignored    bool
 	}{
-		{"nothing-from-the-job", []string{"https://local:8443"}, nil, []string{"https://local:8443"}},
-		{"nothing-configured", nil, []string{"https://a:8443", "+"}, []string{"https://a:8443", "+"}},
-		{"configured-first", []string{"https://local:8443"}, []string{"https://a:8443", "https://b:8443"},
-			[]string{"https://local:8443", "https://a:8443", "https://b:8443"}},
-		{"plus-from-the-job", []string{"https://local:8443"}, []string{"https://a:8443", "+"},
-			[]string{"https://local:8443", "https://a:8443", "+"}},
-		{"plus-from-the-configuration", []string{"https://local:8443", "+"}, []string{"https://a:8443"},
-			[]string{"https://local:8443", "https://a:8443", "+"}},
-		{"a-configured-cache-is-not-repeated", []string{"https://local:8443"}, []string{"https://LOCAL:8443/", "https://a:8443", "+"},
-			[]string{"https://local:8443", "https://a:8443", "+"}},
+		{"nothing-from-the-job", []string{"https://local:8443"}, nil, []string{"https://local:8443"}, false},
+		{"nothing-configured", nil, []string{"https://a:8443", "+"}, []string{"https://a:8443", "+"}, false},
+		{"a-closed-configured-list-drops-the-job-list", []string{"https://local:8443"}, []string{"https://b:8443", "+"},
+			[]string{"https://local:8443"}, true},
+		{"configured-first", []string{"https://local:8443", "+"}, []string{"https://a:8443", "https://b:8443"},
+			[]string{"https://local:8443", "https://a:8443", "https://b:8443", "+"}, false},
+		{"plus-from-the-job", []string{"+"}, []string{"https://a:8443", "+"},
+			[]string{"https://a:8443", "+"}, false},
+		{"no-plus-from-the-job", nil, []string{"https://a:8443"},
+			[]string{"https://a:8443"}, false},
+		{"a-configured-cache-is-not-repeated", []string{"https://local:8443", "+"}, []string{"https://LOCAL:8443/", "https://a:8443", "+"},
+			[]string{"https://local:8443", "https://a:8443", "+"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, mergePreferredCaches(tc.configured, tc.fromJob))
+			merged, ignored := mergePreferredCaches(tc.configured, tc.fromJob)
+			assert.Equal(t, tc.want, merged)
+			assert.Equal(t, tc.ignored, ignored)
 		})
 	}
 }
@@ -93,8 +98,10 @@ func TestPluginPreferredCaches(t *testing.T) {
 		want       []string
 	}{
 		{"no-job-ad-attribute", []string{"https://local:8443", "+"}, nil, []string{"https://local:8443", "+"}},
-		{"a-string", []string{"https://local:8443"}, []string{`PelicanPreferredCaches = "https://a:8443, https://b:8443 +"`},
+		{"a-string", []string{"https://local:8443", "+"}, []string{`PelicanPreferredCaches = "https://a:8443, https://b:8443 +"`},
 			[]string{"https://local:8443", "https://a:8443", "https://b:8443", "+"}},
+		{"a-closed-configured-list-wins", []string{"https://local:8443"}, []string{`PelicanPreferredCaches = "https://b:8443, +"`},
+			[]string{"https://local:8443"}},
 		{"a-list", nil, []string{`PelicanPreferredCaches = { "https://a:8443", "+" }`},
 			[]string{"https://a:8443", "+"}},
 		{"a-misplaced-plus-is-ignored", []string{"https://local:8443"}, []string{`PelicanPreferredCaches = "+, https://a:8443"`},

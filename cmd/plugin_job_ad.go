@@ -135,12 +135,19 @@ func cacheHostKey(entry string) string {
 // prefers, then those the job ad adds that the configuration does not name.
 // The result ends in "+", letting the client fall back to the director's
 // caches, if either list does.
-func mergePreferredCaches(configured, fromJob []string) []string {
+//
+// A configured list that does not end in "+" names the only caches the EP
+// may use, so the job ad's caches are dropped; ignoredJob reports when that
+// happened.
+func mergePreferredCaches(configured, fromJob []string) (merged []string, ignoredJob bool) {
 	if len(fromJob) == 0 {
-		return configured
+		return configured, false
+	}
+	if len(configured) > 0 && configured[len(configured)-1] != "+" {
+		return configured, true
 	}
 	appendDirector := false
-	merged := make([]string, 0, len(configured)+len(fromJob))
+	merged = make([]string, 0, len(configured)+len(fromJob))
 	configuredHosts := map[string]bool{}
 	for _, entry := range configured {
 		if entry == "+" {
@@ -163,12 +170,13 @@ func mergePreferredCaches(configured, fromJob []string) []string {
 	if appendDirector {
 		merged = append(merged, "+")
 	}
-	return merged
+	return merged, false
 }
 
 // pluginPreferredCaches returns the caches the plugin should prefer:
-// Client.PreferredCaches, then any the job ad's PelicanPreferredCaches adds.
-// A job ad list that does not parse is ignored with a warning.
+// Client.PreferredCaches, then any the job ad's PelicanPreferredCaches adds,
+// unless the configured list is closed (see mergePreferredCaches). A job ad
+// list that does not parse is ignored with a warning.
 func pluginPreferredCaches(jobAd *classad.ClassAd) ([]*url.URL, error) {
 	configured := param.Client_PreferredCaches.GetStringSlice()
 	var fromJob []string
@@ -181,8 +189,13 @@ func pluginPreferredCaches(jobAd *classad.ClassAd) ([]*url.URL, error) {
 		}
 	}
 
+	merged, ignoredJob := mergePreferredCaches(configured, fromJob)
+	if ignoredJob {
+		log.Infof("Ignoring the caches in job ad attribute %s: %s lists the only caches this EP uses (it does not end in '+')",
+			jobAdPreferredCaches, param.Client_PreferredCaches.GetName())
+	}
 	var caches []*url.URL
-	for _, cacheStr := range mergePreferredCaches(configured, fromJob) {
+	for _, cacheStr := range merged {
 		cache, err := url.Parse(cacheStr)
 		if err != nil {
 			return nil, errors.Wrapf(err, "failed to parse preferred cache URL %s", cacheStr)
