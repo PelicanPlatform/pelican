@@ -46,8 +46,8 @@ const expectedChecksumSource = "job ad attribute " + jobAdExpectedChecksums
 // looked up by, so that the URL in the job ad and the one HTCondor hands the
 // plugin match however each is written: a "name+" token prefix in the scheme,
 // the query and the fragment are dropped, osdf:// and stash:// URLs (with two
-// or three slashes) become pelican://osg-htc.org URLs, and the host is
-// lowercased.
+// or three slashes) become pelican://osg-htc.org URLs, and a pelican:// host
+// is lowercased.
 func expectedChecksumKey(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
@@ -57,13 +57,16 @@ func expectedChecksumKey(raw string) (string, error) {
 	if idx := strings.LastIndex(scheme, "+"); idx >= 0 {
 		scheme = scheme[idx+1:]
 	}
-	host := strings.ToLower(u.Host)
+	host := u.Host
 	objPath := u.Path
 	switch scheme {
 	case pelican_url.OsdfScheme, pelican_url.StashScheme:
+		// In osdf://a/b the "host" is the first path component, so its case
+		// is kept.
 		objPath = path.Join("/", host, objPath)
 		host = pelican_url.OsdfDiscoveryHost
 	case pelican_url.PelicanScheme:
+		host = strings.ToLower(host)
 		if host == "" {
 			return "", errors.Errorf("%s has no host", raw)
 		}
@@ -158,12 +161,12 @@ func parseExpectedChecksumEntry(entry string) (expectedChecksumEntry, error) {
 
 // pluginExpectedChecksums returns the checksums the job ad's
 // PelicanExpectedChecksums gives, keyed by expectedChecksumKey.  An attribute
-// of the wrong type is ignored with a warning.
+// of the wrong type, or a list element that is not a string, is ignored with a
+// warning.
 func pluginExpectedChecksums(jobAd *classad.ClassAd) map[string][]client.ChecksumInfo {
 	values, found, err := jobAdStrings(jobAd, jobAdExpectedChecksums)
 	if err != nil {
-		log.Warningf("Ignoring job ad attribute %s: %v", jobAdExpectedChecksums, err)
-		return nil
+		log.Warningf("Ignoring part of job ad attribute %s: %v", jobAdExpectedChecksums, err)
 	}
 	if !found {
 		return nil

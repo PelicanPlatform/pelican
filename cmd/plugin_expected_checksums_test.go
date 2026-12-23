@@ -54,6 +54,20 @@ func TestExpectedChecksumKey(t *testing.T) {
 		assert.Equal(t, want, got, raw)
 	}
 
+	// The first component of a two-slash osdf:// URL is part of the path, so
+	// its case is kept
+	upper, err := expectedChecksumKey("osdf://Data/x")
+	require.NoError(t, err)
+	assert.Equal(t, "pelican://osg-htc.org/Data/x", upper)
+	for _, raw := range []string{"osdf:///Data/x", "stash://Data/x"} {
+		got, err := expectedChecksumKey(raw)
+		require.NoError(t, err)
+		assert.Equal(t, upper, got, raw)
+	}
+	lower, err := expectedChecksumKey("osdf:///data/x")
+	require.NoError(t, err)
+	assert.NotEqual(t, upper, lower)
+
 	got, err := expectedChecksumKey("pelican://fed.example.org:8443/a/b")
 	require.NoError(t, err)
 	assert.Equal(t, "pelican://fed.example.org:8443/a/b", got)
@@ -103,6 +117,11 @@ func TestPluginExpectedChecksums(t *testing.T) {
 		got := pluginExpectedChecksums(readPluginJobAd())
 		assert.Len(t, got, 2)
 	})
+	t.Run("a-non-string-element-is-skipped", func(t *testing.T) {
+		writeJobAd(t, `PelicanExpectedChecksums = {42, "osdf:///b/y=md5:`+md5OfFoo+`"}`)
+		got := pluginExpectedChecksums(readPluginJobAd())
+		assert.Len(t, got, 1)
+	})
 	t.Run("wrong-type", func(t *testing.T) {
 		writeJobAd(t, `PelicanExpectedChecksums = 42`)
 		assert.Empty(t, pluginExpectedChecksums(readPluginJobAd()))
@@ -135,4 +154,26 @@ func TestExpectedChecksumOptions(t *testing.T) {
 		assert.Empty(t, expectedChecksumOptions(expected, parse(raw)), raw)
 	}
 	assert.Empty(t, expectedChecksumOptions(nil, parse("osdf:///a/x.tgz")))
+}
+
+// TestExpectedChecksumsCaseDistinct checks that objects whose paths differ
+// only in case keep their own checksums, however their URLs are written.
+func TestExpectedChecksumsCaseDistinct(t *testing.T) {
+	upper, err := client.ChecksumFromHttpDigestValue("crc32c", "aaaaaaaa")
+	require.NoError(t, err)
+	lower, err := client.ChecksumFromHttpDigestValue("crc32c", "bbbbbbbb")
+	require.NoError(t, err)
+	expected := parseExpectedChecksums([]string{"osdf://Data/x=crc32c:aaaaaaaa; osdf:///data/x=crc32c:bbbbbbbb"})
+	require.Len(t, expected, 2)
+
+	for raw, want := range map[string]client.ChecksumInfo{
+		"osdf:///data/x": lower,
+		"osdf://data/x":  lower,
+		"osdf:///Data/x": upper,
+		"osdf://Data/x":  upper,
+	} {
+		key, err := expectedChecksumKey(raw)
+		require.NoError(t, err)
+		assert.Equal(t, []client.ChecksumInfo{want}, expected[key], raw)
+	}
 }
