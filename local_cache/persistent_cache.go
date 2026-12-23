@@ -770,16 +770,22 @@ func NewPersistentCache(ctx context.Context, egrp *errgroup.Group, cfg Persisten
 
 	// Initialize the transfer engine, sized and (for a cache server) governed
 	// by newCacheScheduler.
+	//
+	// Every fetch carries the requester's credential (or the federation
+	// token), never one the cache acquires: without WithoutTokenAcquisition, a
+	// request lacking a token for a protected namespace would register a new
+	// OAuth2 client with that namespace's issuer.
 	var te *client.TransferEngine
 	workers, pcScheduler := newCacheScheduler(cfg.Mode)
+	engineOpts := []client.TransferEngineOption{client.WithoutTokenAcquisition()}
 	switch {
 	case workers <= 0:
-		te, err = client.NewTransferEngine(ctx)
 	case pcScheduler != nil:
-		te, err = client.NewTransferEngine(ctx, client.WithWorkerCount(workers), client.WithScheduler(pcScheduler))
+		engineOpts = append(engineOpts, client.WithWorkerCount(workers), client.WithScheduler(pcScheduler))
 	default:
-		te, err = client.NewTransferEngine(ctx, client.WithWorkerCount(workers))
+		engineOpts = append(engineOpts, client.WithWorkerCount(workers))
 	}
+	te, err = client.NewTransferEngine(ctx, engineOpts...)
 	if err != nil {
 		return failInit(errors.Wrap(err, "failed to create transfer engine"))
 	}

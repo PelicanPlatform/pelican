@@ -176,7 +176,7 @@ func (pfs *PelicanFS) openFile(name string, flag int, lazyStat bool) (fs.File, e
 		return nil, &fs.PathError{Op: "open", Path: name, Err: err2}
 	}
 
-	token := newTokenGenerator(pUrl, &dirResp, operation, true)
+	token := pfs.transferEngine.restrictTokenGenerator(newTokenGenerator(pUrl, &dirResp, operation, true))
 	for _, option := range pfs.options {
 		switch option.Ident() {
 		case identTransferOptionTokenLocation{}:
@@ -217,7 +217,7 @@ func (pfs *PelicanFS) openFile(name string, flag int, lazyStat bool) (fs.File, e
 				if err != nil {
 					return nil, &fs.PathError{Op: "open", Path: name, Err: err}
 				}
-				token = NewTokenGenerator(pUrl, &dirResp, uploadTokenOperation(), true)
+				token = pfs.transferEngine.restrictTokenGenerator(NewTokenGenerator(pUrl, &dirResp, uploadTokenOperation(), true))
 				for _, option := range pfs.options {
 					switch option.Ident() {
 					case identTransferOptionTokenLocation{}:

@@ -304,7 +304,10 @@ func NewLocalCache(ctx context.Context, egrp *errgroup.Group, options ...LocalCa
 		return
 	}
 
-	te, err := client.NewTransferEngine(ctx)
+	// The cache fetches with the requester's credential or none at all; it
+	// must never go to an issuer for one of its own (see
+	// client.WithoutTokenAcquisition).
+	te, err := client.NewTransferEngine(ctx, client.WithoutTokenAcquisition())
 	if err != nil {
 		return nil, err
 	}
