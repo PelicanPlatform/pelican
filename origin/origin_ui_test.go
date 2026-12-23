@@ -24,6 +24,7 @@ import (
 
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/database"
+	dbutils "github.com/pelicanplatform/pelican/database/utils"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/test_utils"
@@ -81,10 +82,9 @@ func generateToken(t *testing.T, scopes []token_scopes.TokenScope, subject strin
 		_, aupVersion, _ := web_ui.CurrentAUPVersion()
 		require.NoError(t, database.ServerDatabase.Clauses(clause.OnConflict{DoNothing: true}).
 			Create(&database.User{
-				ID:         subject,
-				Username:   subject,
-				Sub:        subject,
-				Issuer:     "https://example.com",
+				ID:       subject,
+				Username: subject,
+
 				Status:     database.UserStatusActive,
 				AUPVersion: aupVersion,
 			}).Error)
@@ -185,24 +185,14 @@ func TestCollectionsAPI(t *testing.T) {
 	database.ServerDatabase = mockDB
 	require.NoError(t, err, "Error setting up mock origin DB")
 
-	err = database.ServerDatabase.AutoMigrate(&database.Collection{})
-	require.NoError(t, err, "Failed to migrate DB for collections table")
-	err = database.ServerDatabase.AutoMigrate(&database.CollectionMember{})
-	require.NoError(t, err, "Failed to migrate DB for collection members table")
-	err = database.ServerDatabase.AutoMigrate(&database.CollectionMetadata{})
-	require.NoError(t, err, "Failed to migrate DB for collection metadata table")
-	err = database.ServerDatabase.AutoMigrate(&database.CollectionACL{})
-	require.NoError(t, err, "Failed to migrate DB for collection ACLs table")
-	err = database.ServerDatabase.AutoMigrate(&database.Group{})
-	require.NoError(t, err, "Failed to migrate DB for groups table")
-	err = database.ServerDatabase.AutoMigrate(&database.GroupMember{})
-	require.NoError(t, err, "Failed to migrate DB for group members table")
-	err = database.ServerDatabase.AutoMigrate(&database.User{})
-	require.NoError(t, err, "Failed to migrate DB for users table")
-	err = database.ServerDatabase.AutoMigrate(&database.GroupInviteLink{})
-	require.NoError(t, err, "Failed to migrate DB for group invite links table")
-	err = database.ServerDatabase.AutoMigrate(&database.UserIdentity{})
-	require.NoError(t, err, "Failed to migrate DB for user identities table")
+	// The production migrations, not AutoMigrate: the handlers resolve
+	// tokens to accounts, and an account is read with columns (such as
+	// password_hash) that only the migrations add. Each connection to
+	// ":memory:" is its own database, so the pool is pinned to one.
+	sqlDB, err := database.ServerDatabase.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, dbutils.MigrateDB(sqlDB, database.EmbedUniversalMigrations, "universal_migrations"))
 
 	t.Run("create-delete-collection", func(t *testing.T) {
 		createReq := CreateCollectionReq{
@@ -686,6 +676,12 @@ func TestCollectionsAPI(t *testing.T) {
 		// the API would require a second token + the membership flow;
 		// the listing-visibility behavior we want to pin is
 		// independent of how the membership got there.
+		// The member's account must exist first: membership is keyed to it.
+		require.NoError(t, database.ServerDatabase.Clauses(clause.OnConflict{DoNothing: true}).Create(&database.User{
+			ID:       "ag-member-user",
+			Username: "ag-member-user",
+			Status:   database.UserStatusActive,
+		}).Error)
 		require.NoError(t, database.ServerDatabase.Create(&database.GroupMember{
 			GroupID: groupID,
 			UserID:  "ag-member-user",

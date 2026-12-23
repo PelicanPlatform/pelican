@@ -470,10 +470,10 @@ func (ac *authConfig) loader(cache *ttlcache.Cache[string, cachedTokenInfo], tok
 	return item
 }
 
-// tokenUser returns the ID of the Pelican account that a token's identity,
-// its issuer and subject, belongs to, counting identities linked to an
-// account as well as its own.  The account is looked up in db the first
-// time and kept with the token's authorization after that.  With create,
+// tokenUser returns the ID of the Pelican account a token was issued to, as
+// database.ResolveTokenUser finds it for every service that takes tokens.
+// The account is looked up in db the first time and kept with the token's
+// authorization after that.  With create,
 // an identity that has no account is given one; without, the ID is "".
 // identified is false for a token this origin did not verify, or that
 // names no one.
@@ -497,7 +497,7 @@ func (ac *authConfig) tokenUser(db *gorm.DB, tokenStr string, create bool) (user
 	if err != nil || tok.Issuer() == "" || tok.Subject() == "" {
 		return "", false, nil
 	}
-	user, err := database.UserForIdentity(db, tok.Subject(), tok.Issuer(), create)
+	user, err := database.ResolveTokenUser(db, tok, create)
 	if err != nil {
 		return "", true, errors.Wrap(err, "failed to look up the token's account")
 	}

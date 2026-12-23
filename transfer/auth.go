@@ -144,12 +144,22 @@ func TransferAuthMiddleware(db *gorm.DB) gin.HandlerFunc {
 			}
 		}
 
-		// Resolve (issuer, subject) → users table ID, creating the user if needed.
-		// The bearer authenticated themselves via their token, so the user row is
-		// self-enrolled (as with OIDC first login).
-		user, err := database.GetOrCreateUser(db, subject, subject, issuer, database.CreatorSelf())
+		// Resolve the token to the account it was issued to, as every service
+		// that takes tokens does. The bearer authenticated themselves with
+		// the token, so an account it names that does not exist yet is
+		// enrolled (as with an OIDC first login).
+		user, err := database.ResolveTokenUser(db, result.Token, true)
+		if errors.Is(err, database.ErrTokenUserRejected) {
+			// 403 with UNAUTHORIZED, as for any token this API does not
+			// accept (token.Verify answers 403 for those too).
+			c.AbortWithStatusJSON(http.StatusForbidden, ErrorResponse{
+				Code:  "UNAUTHORIZED",
+				Error: "The token was refused: " + err.Error(),
+			})
+			return
+		}
 		if err != nil {
-			log.Errorf("Failed to resolve user (sub=%s, iss=%s): %v", subject, issuer, err)
+			log.Errorf("Failed to resolve the account of a token (sub=%s, iss=%s): %v", subject, issuer, err)
 			c.AbortWithStatusJSON(http.StatusInternalServerError, ErrorResponse{
 				Code:  "INTERNAL",
 				Error: "Failed to resolve user identity",

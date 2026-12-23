@@ -76,6 +76,13 @@ func setupIntegration(t *testing.T) (*OIDCProvider, *httptest.Server) {
 // registration rate limiter.
 func setupIntegrationWithRegistry(t *testing.T) (*OIDCProvider, *ProviderRegistry, *httptest.Server) {
 	t.Helper()
+	return setupIntegrationAt(t, func() string { return IssuerURLForNamespace(testNamespace) })
+}
+
+// setupIntegrationAt is setupIntegrationWithRegistry for a provider whose issuer
+// URL is issuerURLFn(), evaluated once the server configuration is in place.
+func setupIntegrationAt(t *testing.T, issuerURLFn func() string) (*OIDCProvider, *ProviderRegistry, *httptest.Server) {
+	t.Helper()
 
 	// Reset config and set up signing key
 	config.ResetConfig()
@@ -114,7 +121,7 @@ func setupIntegrationWithRegistry(t *testing.T) (*OIDCProvider, *ProviderRegistr
 	require.NoError(t, dbutils.MigrateServerSpecificDB(sqlDB, database.EmbedOriginMigrations, "origin_migrations", "origin"))
 
 	gracePeriod := 5 * time.Minute
-	issuerURL := IssuerURLForNamespace(testNamespace)
+	issuerURL := issuerURLFn()
 	provider, err := NewOIDCProvider(db, issuerURL, gracePeriod, testNamespace)
 	require.NoError(t, err)
 
@@ -213,7 +220,7 @@ func validateWLCGToken(t *testing.T, tokenStr string, provider *OIDCProvider) jw
 
 	// Basic JWT claims
 	assert.NotEmpty(t, tok.Issuer(), "iss claim should be present")
-	assert.Equal(t, IssuerURLForNamespace(provider.Namespace), tok.Issuer(), "iss should match provider issuer")
+	assert.Equal(t, provider.Issuer(), tok.Issuer(), "iss should match provider issuer")
 	assert.NotEmpty(t, tok.Subject(), "sub claim should be present")
 	assert.False(t, tok.IssuedAt().IsZero(), "iat claim should be present")
 	assert.False(t, tok.Expiration().IsZero(), "exp claim should be present")

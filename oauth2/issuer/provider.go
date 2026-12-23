@@ -411,6 +411,45 @@ func DefaultOIDCSession(subject string, issuer string, groups []string, scopes [
 	}
 }
 
+// userIDClaim names the account a token was issued to by its users-table ID.
+// token.checkLocalIssuer reads it under the same name.
+const userIDClaim = "user_id"
+
+// setUserID records the account a token is issued to, for a token whose issuer
+// is this server's local issuer.
+//
+// Such a token's subject is a username, and a username is not an identity: a
+// local account is stored under (username, database.InternalIssuer) and keeps
+// that subject across a rename, while a federated account's identity is
+// whatever its IdP assigned. A consumer that resolved the subject through the
+// identity table would miss every federated account and could reach a renamed
+// local one through the name it used to hold. The ID cannot drift either way.
+//
+// token.checkLocalIssuer trusts the claim only after verifying that this server
+// signed the token under its local issuer URL, so it is written for exactly
+// those tokens. A namespace issuer's tokens go to caches and origins, which
+// have no use for an internal ID.
+func (s *WLCGSession) setUserID(userID string) {
+	if userID == "" || s.JWTClaims == nil || s.JWTClaims.Issuer != config.GetLocalIssuerUrl() {
+		return
+	}
+	if s.JWTClaims.Extra == nil {
+		s.JWTClaims.Extra = map[string]interface{}{}
+	}
+	s.JWTClaims.Extra[userIDClaim] = userID
+}
+
+// userIDFromSession returns the account ID a session was issued with, or ""
+// when it has none.
+func userIDFromSession(session fosite.Session) string {
+	ws, ok := session.(*WLCGSession)
+	if !ok || ws.JWTClaims == nil {
+		return ""
+	}
+	id, _ := ws.JWTClaims.Extra[userIDClaim].(string)
+	return id
+}
+
 // EnsureClient registers a default client if absent.
 // secret should be the plaintext secret; it will be bcrypt-hashed before storage.
 func (p *OIDCProvider) EnsureClient(ctx context.Context, clientID, secret string, redirectURIs []string) error {

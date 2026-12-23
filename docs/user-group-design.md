@@ -14,10 +14,14 @@ The user’s record has the following properties:
 - **Name**: The unique machine-readable name (“bockelman”). May be used for authorization decisions or in policy written by humans (e.g., referred to in the configuration file under the list of administrators; web displays should manipulate based on ID instead). Editable only by administrators. It may be auto-created based on the first sign-in from the
 - **Display Name**: The human-readable name (“Brian Bockelman”). Used to display information to humans in the web interface. Decisions that impact authorization (e.g., add/remove from a group, transfer ownership) MUST show both display name and name in the UI. Can be self-edited by the user.
 - **Identities**: A user has one or more *identity*; the identity is used solely for authentication (not authorization). Identities have an issuer and subject (terminology mirroring the fact these are created via OIDC typically).
-  - The “internal issuer” (the issuer URL used by the server for creating authorizations like cookies, not for data access) identity is set when the user has a locally-stored password. In this case, the sub must match the user’s name.
+  - All identities are equal. They live in `user_identities` and none of them is distinguished as "primary" — an account is reached through any of them, and any of them may be unlinked.
+  - The “internal issuer” identity — the one this server itself authenticates, through an htpasswd entry or a stored password — is created when a local account is made. It is an ordinary identity row; nothing special-cases it. Its issuer is the constant `urn:pelican:internal`, deliberately not `Server.ExternalWebUrl`: the URL appears in no token and is never dereferenced, but an operator may change it, and every account whose identity was written under the old value then became unreachable. A stored password resolves by username, which is globally unique; an htpasswd entry resolves by this identity, and never by a bare username match — the username namespace is shared with every configured OIDC issuer, so adopting whatever account holds a name would let a self-enrolled person inherit a local account, or be inherited by one.
   - To prevent humans from sharing an account, each user may have at most one associated sub per issuer.
   - A (sub, issuer) tuple may not be associated with more than one user.
-  - Users may not edit their identities but are permitted to unlink one.
+  - Both of the rules above are unique indexes on `user_identities`, so they hold for every writer. They were previously split across the `users` row and `user_identities`, which no constraint could span; the hand-written checks that stood in for one missed cases in both directions.
+  - Users may not edit their identities but are permitted to unlink one, provided they keep some way to sign in — the last identity of an account with no password cannot be removed.
+  - An administrator may *move* an identity between accounts (`AdoptUserIdentity`), which is how a mis-enrollment is corrected without deleting the account that wrongly holds it.
+  - The built-in admin, the account holding `("admin", urn:pelican:internal)`, is the exception to the above: it cannot be renamed, no other account may be renamed to `admin`, no identity may be linked to or moved onto it, and its internal identity cannot be unlinked or moved away. Its privileges are granted by username and its password reaches it only through that identity, so each of those changes would hand the privileges to the wrong account or lock the password out of the right one.
 - **Creation date, last edit date**: Metadata about changes; useful in diagnosing the source of users.
 - **Creator**: The user ID + session info that created this record. A special value, “self-enrolled” indicates the user was created on login. The special value “unknown” indicates the user record predated this field. The session info should indicate whether the creator was from the web interface or an API key (and what API key)
 - **Scopes**: A list of known permissions the user has in the Pelican server. These may be implicit (not stored in the DB; current example: UI access). Scopes are not editable by users.
@@ -28,6 +32,15 @@ The user’s record has the following properties:
 - Users are solely used for *authentication*. Existence of a user record does not imply specific authorizations.
 - Admins may create invite links, a randomly-generated capability (used in a link) that is used in password creation workflows for the internal issuer.
 - Users should NOT be able to create passwords on their own; that would allow them to persist after OIDC-based access goes away. Administrators (or users with the appropriate permissions) should be able to invite users to create passwords or remove user’s ability to use passwords.
+
+## Tokens and accounts
+
+Every service that takes tokens (the web UI, the transfer API, and the origin's archive service) turns a token into an account by the same rule, so one token is one account wherever it is presented.
+
+- A token from any other issuer names its account by identity: its `(subject, issuer)`, whether the account's own identity or one linked to it.
+- A token this server issued names its account by ID, in its `user_id` claim. The ID never changes, so the token stays with the account through a rename, and is refused once the account is deleted.
+- A token this server issued without a `user_id`, such as one minted with `pelican-server origin token create --subject <name>`, names its account by username. Because a username can pass to another account, by a rename or by deleting one account and enrolling another, such a token is honored only if it was issued after the account took the name. A token minted for one person is refused, rather than becoming whoever holds the name next.
+- Only this server's issuer may say which account a token belongs to through `user_id`. Some identity providers let users assert claims of their own, so the claim is ignored on any other issuer's token.
 
 # Groups
 

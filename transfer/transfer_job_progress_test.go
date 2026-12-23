@@ -31,7 +31,6 @@ import (
 
 	"github.com/pelicanplatform/pelican/client_agent"
 	"github.com/pelicanplatform/pelican/database"
-	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/test_utils"
 )
 
@@ -89,9 +88,8 @@ func TestTransferJobStatusCarriesProgressForLiveJob(t *testing.T) {
 func TestTransferJobStatusOmitsProgressForEvictedJob(t *testing.T) {
 	_, db := setupTestEnvironment(t)
 	tok := generateTransferToken(t, "evicted-user")
-	issuer := param.Server_ExternalWebUrl.GetString()
 
-	user, err := database.GetOrCreateUser(db, "evicted-user", "evicted-user", issuer, database.CreatorSelf())
+	user, err := database.GetOrCreateLocalUser(db, "evicted-user", database.CreatorSelf())
 	require.NoError(t, err)
 
 	now := time.Now()
