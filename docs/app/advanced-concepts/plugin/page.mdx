@@ -104,7 +104,7 @@ a ClassAd list of strings, or one string whose entries are separated by commas o
 The caches the EP owner configured in `Client.PreferredCaches` come first, as they are typically the site's own;
 the job ad's caches follow, less any the configuration already names.
 The combined list ends in `+`, falling back to the Director, if either list does.
-A list that does not parse is ignored.
+An entry that does not parse, or a `+` that is not last, is skipped; the other entries still apply.
 
 `PelicanCachePins` gives the TLS keys those caches present, so the Plugin can reach them even when the EP's certificate authorities are out of date.
 Each entry names a cache's host and port and one or more pins, and a string holds entries separated by `;`:
@@ -118,4 +118,4 @@ Give more than one pin to roll a key over.
 The Plugin trusts a pinned cache when the certificate it presents is valid for the cache's host name and its chain contains a pinned key, whatever the chain's issuer or validity dates.
 A pin applies only to connections to exactly that host and port, including after a redirect to it;
 every other connection, to the Director, the registry, origins, token issuers or other caches, is verified as usual.
-A value that does not parse is ignored, leaving every connection verified as usual.
+An entry that does not parse is skipped, leaving that cache verified as usual; the other entries still apply.

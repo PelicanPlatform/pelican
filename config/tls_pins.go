@@ -23,6 +23,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	stderrors "errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -80,32 +81,47 @@ type TLSKeyPins map[string][]TLSKeyPin
 // and a string may hold several entries separated by ";". Whitespace around
 // entries, hosts and pins is ignored. A host may be given more than one pin
 // (to roll a key over) in one entry or in several.
+//
+// An entry that does not parse is skipped, whole, and the others are kept:
+// pins only ever add trust, so a skipped entry leaves its host verified as
+// usual. The error, if not nil, describes every skipped entry.
 func ParseTLSKeyPins(entries ...string) (TLSKeyPins, error) {
 	pins := TLSKeyPins{}
+	var errs []error
 	for _, s := range entries {
 		for _, entry := range strings.Split(s, ";") {
 			entry = strings.TrimSpace(entry)
 			if entry == "" {
 				continue
 			}
-			hostPort, pinList, ok := strings.Cut(entry, "=")
-			if !ok {
-				return nil, errors.Errorf("pin entry %q is not <host>:<port>=<pin>", entry)
-			}
-			key, err := canonicalHostPort(strings.TrimSpace(hostPort))
+			key, entryPins, err := parseTLSKeyPinEntry(entry)
 			if err != nil {
-				return nil, errors.Wrapf(err, "pin entry %q", entry)
+				errs = append(errs, errors.Wrapf(err, "pin entry %q", entry))
+				continue
 			}
-			for _, pinStr := range strings.Split(pinList, ",") {
-				pin, err := ParseTLSKeyPin(strings.TrimSpace(pinStr))
-				if err != nil {
-					return nil, errors.Wrapf(err, "pin entry %q", entry)
-				}
-				pins[key] = append(pins[key], pin)
-			}
+			pins[key] = append(pins[key], entryPins...)
 		}
 	}
-	return pins, nil
+	return pins, stderrors.Join(errs...)
+}
+
+// parseTLSKeyPinEntry parses one "<host>:<port>=<pin>[,<pin>...]" entry.
+func parseTLSKeyPinEntry(entry string) (key string, pins []TLSKeyPin, err error) {
+	hostPort, pinList, ok := strings.Cut(entry, "=")
+	if !ok {
+		return "", nil, errors.New("not <host>:<port>=<pin>")
+	}
+	if key, err = canonicalHostPort(strings.TrimSpace(hostPort)); err != nil {
+		return "", nil, err
+	}
+	for _, pinStr := range strings.Split(pinList, ",") {
+		pin, err := ParseTLSKeyPin(strings.TrimSpace(pinStr))
+		if err != nil {
+			return "", nil, err
+		}
+		pins = append(pins, pin)
+	}
+	return key, pins, nil
 }
 
 // canonicalHostPort checks that s is "host:port" with a numeric port, and

@@ -97,8 +97,12 @@ func TestPluginPreferredCaches(t *testing.T) {
 			[]string{"https://local:8443", "https://a:8443", "https://b:8443", "+"}},
 		{"a-list", nil, []string{`PelicanPreferredCaches = { "https://a:8443", "+" }`},
 			[]string{"https://a:8443", "+"}},
-		{"a-misplaced-plus-is-ignored", []string{"https://local:8443"}, []string{`PelicanPreferredCaches = "+, https://a:8443"`},
-			[]string{"https://local:8443"}},
+		{"a-misplaced-plus-is-skipped", []string{"https://local:8443"}, []string{`PelicanPreferredCaches = "+, https://a:8443"`},
+			[]string{"https://local:8443", "https://a:8443"}},
+		{"a-bad-url-is-skipped", []string{"https://local:8443"}, []string{`PelicanPreferredCaches = "https://[bad, https://a:8443"`},
+			[]string{"https://local:8443", "https://a:8443"}},
+		{"a-non-string-element-is-skipped", nil, []string{`PelicanPreferredCaches = { 42, "https://a:8443" }`},
+			[]string{"https://a:8443"}},
 		{"a-non-string-is-ignored", []string{"https://local:8443"}, []string{`PelicanPreferredCaches = 42`},
 			[]string{"https://local:8443"}},
 	} {
@@ -158,7 +162,10 @@ func TestInstallJobAdCachePins(t *testing.T) {
 		{"a-list", fmt.Sprintf(`PelicanCachePins = { "%s=%s, %s" }`, cacheURL.Host, config.TLSKeyPin{7}, pin), true},
 		{"the-wrong-pin", fmt.Sprintf(`PelicanCachePins = "%s=%s"`, cacheURL.Host, config.TLSKeyPin{7}), false},
 		{"another-port", fmt.Sprintf(`PelicanCachePins = "%s:1=%s"`, cacheURL.Hostname(), pin), false},
-		{"a-malformed-value-is-ignored", fmt.Sprintf(`PelicanCachePins = "%s=%s; bogus"`, cacheURL.Host, pin), false},
+		{"a-malformed-entry-is-skipped", fmt.Sprintf(`PelicanCachePins = "%s=%s; bogus"`, cacheURL.Host, pin), true},
+		{"a-bad-port-entry-is-skipped", fmt.Sprintf(`PelicanCachePins = "local.invalid:99999=%s; %s=%s"`, pin, cacheURL.Host, pin), true},
+		{"a-non-string-element-is-skipped", fmt.Sprintf(`PelicanCachePins = { 42, "%s=%s" }`, cacheURL.Host, pin), true},
+		{"only-malformed-entries", `PelicanCachePins = "bogus; local.invalid:99999=sha256/AAAA"`, false},
 		{"no-attribute", `ProjectName = "x"`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
