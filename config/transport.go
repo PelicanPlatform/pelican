@@ -205,4 +205,10 @@ func setupTransport() {
 	transportNoProxy = transport.Clone()
 	transportNoProxy.Proxy = nil
 	clientNoProxy = &http.Client{Transport: transportNoProxy}
+
+	// Requests to hosts given TLS key pins (see SetTLSKeyPins) take a
+	// transport of their own; all others are left to these transports
+	for _, t := range []*http.Transport{transport, basicTransport, transportNoProxy} {
+		RouteTLSKeyPins(t)
+	}
 }

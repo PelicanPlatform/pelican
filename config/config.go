@@ -2979,6 +2979,7 @@ func ResetConfig() {
 	onceTransport = sync.Once{}
 	transport = nil
 	basicTransport = nil
+	SetTLSKeyPins(nil)
 
 	// Clear cached SSRF transport object
 	ResetSSRFTransportForTest()
