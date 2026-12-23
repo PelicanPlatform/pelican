@@ -263,8 +263,11 @@ func (b *TapeRESTBackend) ValidateHints(hints map[string]string) error {
 // Stat implements Backend.  An object that is online but that no upstream
 // pin of the origin's holds may go at any moment, so it is reported as
 // expiring now: the service then stages it upstream, which pins it, before it
-// pins it itself.  An object online with no archive copy is online for good,
-// since there is nothing to evict it to; it cannot be staged either.
+// pins it itself.  That holds for an object with no archive copy too, which
+// the upstream may yet migrate and evict; one the upstream will never put on
+// tape fails the stage, and RecallStatus then finds it online for good.  So
+// a remembered locality never completes a stage by itself: the upstream's
+// answer, or a fresh look at the object, does.
 func (b *TapeRESTBackend) Stat(ctx context.Context, p string) (ObjectInfo, error) {
 	fi, err := b.opts.Stat(ctx, p)
 	switch {
@@ -282,7 +285,7 @@ func (b *TapeRESTBackend) Stat(ctx context.Context, p string) (ObjectInfo, error
 		return ObjectInfo{}, err
 	}
 	info := ObjectInfo{Size: fi.Size(), Locality: loc}
-	if loc.Online && loc.Nearline {
+	if loc.Online {
 		info.OnlineUntil = b.now()
 		if until := b.pinnedUntil(b.UpstreamPath(p)); until.After(info.OnlineUntil) {
 			info.OnlineUntil = until
@@ -701,8 +704,46 @@ func (b *TapeRESTBackend) RecallStatus(ctx context.Context, ref string, paths []
 			out[i].Progress = RecallInProgress
 		}
 	}
+	b.onlineForGood(ctx, known, out)
 	b.tidy(ctx, c, decodeRef(ref))
 	return out, nil
+}
+
+// onlineForGood finds, among the recalls the upstream failed, the objects it
+// will never put on tape: those still online with no archive copy, as a
+// fresh look, not a remembered one, shows.  They have nothing to be evicted
+// to, so they are online for good.  dCache fails stages of such files
+// ("Cannot stage DISK only files"), as the Tape REST specification says a
+// server should for files it would not store on tape.
+func (b *TapeRESTBackend) onlineForGood(ctx context.Context, known map[string]archive.StageFileStatus, out []RecallStatus) {
+	var ups []string
+	for i := range out {
+		up := b.UpstreamPath(out[i].Path)
+		if f, ok := known[up]; ok && f.State == archive.StateFailed {
+			ups = append(ups, up)
+		}
+	}
+	if len(ups) == 0 {
+		return
+	}
+	got, err := b.lookup(ctx, ups)
+	if err != nil {
+		// The recalls stay stopped, and are tried again.
+		log.Debugf("Archive: looking up %d objects whose recalls failed: %v", len(ups), err)
+		return
+	}
+	now := b.now()
+	for i := range out {
+		up := b.UpstreamPath(out[i].Path)
+		r, ok := got[up]
+		if !ok || r.err != nil {
+			continue
+		}
+		b.loc.put(up, r.loc, now.Add(b.opts.LocalityTTL))
+		if r.loc.Online && !r.loc.Nearline {
+			out[i] = RecallStatus{Path: out[i].Path, Progress: RecallOnline}
+		}
+	}
 }
 
 // pinned records that an upstream request of the batch ref pins an object,
