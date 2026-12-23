@@ -98,6 +98,7 @@ type (
 		TokenName               string
 		Operation               config.TokenOperation
 		EnableAcquire           bool
+		acquireForbidden        bool // set for an engine built WithoutTokenAcquisition; unlike EnableAcquire, no option clears it
 		nonInteractive          bool // if true, never fall back to interactive (device-code) acquisition
 		Token                   atomic.Pointer[tokenInfo]
 		Iterator                *tokenContentIterator
@@ -151,6 +152,22 @@ func newTokenGenerator(dest *pelican_url.PelicanURL, dirResp *server_structs.Dir
 		EnableAcquire: enableAcquire,
 		Sync:          new(singleflight.Group),
 	}
+}
+
+// mayAcquire reports whether the generator may go to an issuer for a token
+// when it finds none it can use.
+func (tg *tokenGenerator) mayAcquire() bool {
+	return tg.EnableAcquire && !tg.acquireForbidden
+}
+
+// restrictTokenGenerator applies the engine's acquisition policy to tg and
+// returns it.  Every generator built for work the engine runs passes through
+// here; te may be nil (DoStat and friends run without an engine).
+func (te *TransferEngine) restrictTokenGenerator(tg *tokenGenerator) *tokenGenerator {
+	if te != nil && te.noTokenAcquisition && tg != nil {
+		tg.acquireForbidden = true
+	}
+	return tg
 }
 
 // NewTokenGenerator creates a token generator for the given destination and
@@ -331,13 +348,14 @@ func (tg *tokenGenerator) setNamedObjServers(servers []*url.URL) {
 // leaves it empty and recomputes it from Destination.
 func (tg *tokenGenerator) withTokenHint(dirResp *server_structs.DirectorResponse) *tokenGenerator {
 	return &tokenGenerator{
-		DirResp:        dirResp,
-		Destination:    tg.Destination,
-		TokenLocation:  tg.TokenLocation,
-		Operation:      tg.Operation,
-		EnableAcquire:  tg.EnableAcquire,
-		nonInteractive: tg.nonInteractive,
-		Sync:           new(singleflight.Group),
+		DirResp:          dirResp,
+		Destination:      tg.Destination,
+		TokenLocation:    tg.TokenLocation,
+		Operation:        tg.Operation,
+		EnableAcquire:    tg.EnableAcquire,
+		acquireForbidden: tg.acquireForbidden,
+		nonInteractive:   tg.nonInteractive,
+		Sync:             new(singleflight.Group),
 	}
 }
 
@@ -648,7 +666,7 @@ func (tg *tokenGenerator) getToken() (token interface{}, err error) {
 		return
 	}
 
-	if tg.EnableAcquire && tg.Destination != nil && tg.DirResp != nil {
+	if tg.mayAcquire() && tg.Destination != nil && tg.DirResp != nil {
 		opts := config.TokenGenerationOpts{
 			Operation:      tg.Operation,
 			DiscoveryURL:   tg.Destination.FedInfo.DiscoveryEndpoint,
@@ -695,7 +713,7 @@ func (tg *tokenGenerator) Get() (token string, err error) {
 	info := tg.Token.Load()
 	if info != nil && time.Until(info.Expiry) > 0 && info.Contents != "" {
 		// if AcquireToken is enabled and the token is unacceptable, clear the cache and force a new token to be generated
-		if tg.EnableAcquire && tg.DirResp != nil && !tg.usingUnacceptableToken.Load() &&
+		if tg.mayAcquire() && tg.DirResp != nil && !tg.usingUnacceptableToken.Load() &&
 			!tokenIsAcceptable(info.Contents, tg.Destination.Path, *tg.DirResp, config.TokenGenerationOpts{Operation: tg.Operation}) {
 			tg.Token.Store(nil) // clear the cache and force a new token to be generated
 			log.Debugln("Token is not acceptable; clearing cache")

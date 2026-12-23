@@ -257,7 +257,7 @@ func stat(ctx context.Context, te *TransferEngine, destination string, options .
 
 	var requestedChecksums []ChecksumType
 
-	token := NewTokenGenerator(pUrl, &dirResp, tokenOperation, true)
+	token := te.restrictTokenGenerator(NewTokenGenerator(pUrl, &dirResp, tokenOperation, true))
 	applyTokenOptions(token, nil, uploadDestination, options)
 	var fedToken TokenProvider
 	for _, option := range options {
@@ -635,7 +635,7 @@ func walkOn(ctx context.Context, te *TransferEngine, remoteObject string, fn Wal
 	directorless := pUrl.FedInfo.DirectorEndpoint == "" && pUrl.FedInfo.DiscoveryEndpoint != ""
 
 	// Get our token if needed
-	token := NewTokenGenerator(pUrl, &dirResp, config.TokenRead, true)
+	token := te.restrictTokenGenerator(NewTokenGenerator(pUrl, &dirResp, config.TokenRead, true))
 	collectionsOverride := ""
 	recursive := false
 	depth := -1
@@ -897,7 +897,7 @@ func deleteObj(ctx context.Context, te *TransferEngine, remoteDestination string
 		operation.Set(config.TokenList)
 	}
 
-	token := newTokenGenerator(pUrl, &dirResp, operation, true)
+	token := te.restrictTokenGenerator(newTokenGenerator(pUrl, &dirResp, operation, true))
 	for _, option := range options {
 		switch option.Ident() {
 		case identTransferOptionTokenLocation{}:
