@@ -29,6 +29,7 @@ import (
 
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -595,4 +596,29 @@ func TestBuildPropfindMultistatus(t *testing.T) {
 		assert.Nil(t, prop.ResourceType.Collection, "forged collection element was parsed: %s", body)
 		assert.NotContains(t, string(body), "<D:collection")
 	})
+}
+
+// TestHandleErrorLogsNotFoundQuietly checks that an object the origin says
+// does not exist is logged as the requester's problem, not as a cache
+// failure.  Health probes that ask for absent objects on purpose filled the
+// production log with error-level lines.
+func TestHandleErrorLogsNotFoundQuietly(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantCode  int
+		wantLevel log.Level
+	}{
+		{"origin-not-found", error_codes.NewSpecification_FileNotFoundError(errors.New("no such file")), http.StatusNotFound, log.InfoLevel},
+		{"internal-failure", errors.New("disk on fire"), http.StatusInternalServerError, log.ErrorLevel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, hook := logrustest.NewNullLogger()
+			rec := httptest.NewRecorder()
+			(&PersistentCache{}).handleError(rec, tc.err, "/test/object", false, log.NewEntry(logger))
+			assert.Equal(t, tc.wantCode, rec.Code)
+			require.Len(t, hook.AllEntries(), 1)
+			assert.Equal(t, tc.wantLevel, hook.LastEntry().Level)
+		})
+	}
 }
