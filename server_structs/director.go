@@ -385,6 +385,10 @@ const (
 	XPelicanTokenGenerationHeaderName XPelHeaderName = "X-Pelican-Token-Generation"
 )
 
+// XPelicanClientLocationAppliedHeaderName is the response header in which the
+// director echoes the X-Pelican-Client-Location hint its sort used.
+const XPelicanClientLocationAppliedHeaderName XPelHeaderName = "X-Pelican-Client-Location-Applied"
+
 func (x XPelCoordinate) GetName() string {
 	return string(XPelicanCoordinateHeaderName)
 }
