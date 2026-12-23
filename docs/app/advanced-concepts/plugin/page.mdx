@@ -104,7 +104,6 @@ a ClassAd list of strings, or one string whose entries are separated by commas o
 The caches the EP owner configured in `Client.PreferredCaches` come first, as they are typically the site's own;
 the job ad's caches follow, less any the configuration already names.
 The combined list ends in `+`, falling back to the Director, if either list does.
-If the EP owner's list does not end in `+`, it names the only caches the EP uses, and the job ad's caches are ignored.
 A list that does not parse is ignored.
 
 `PelicanCachePins` gives the TLS keys those caches present, so the Plugin can reach them even when the EP's certificate authorities are out of date.
