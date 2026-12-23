@@ -65,18 +65,16 @@ func TestGetAcls_PublicNamespaceWithInvalidToken(t *testing.T) {
 	require.NoError(t, ac.updateConfig(nsAds))
 
 	t.Run("EmptyToken", func(t *testing.T) {
-		acls, trusted, _, err := ac.getAcls("")
-		require.NoError(t, err)
-		assert.True(t, trusted, "empty token should be treated as trusted (no token)")
+		acls, _, tokenErr := ac.getAcls("")
+		assert.NoError(t, tokenErr, "empty token should be treated as trusted (no token)")
 		require.Len(t, acls, 1)
 		assert.Equal(t, token_scopes.Wlcg_Storage_Read, acls[0].Authorization)
 		assert.Equal(t, "/public", acls[0].Resource)
 	})
 
 	t.Run("GarbageToken", func(t *testing.T) {
-		acls, trusted, _, err := ac.getAcls("not-a-real-jwt")
-		require.NoError(t, err)
-		assert.False(t, trusted, "garbage token should not be trusted")
+		acls, _, tokenErr := ac.getAcls("not-a-real-jwt")
+		assert.Error(t, tokenErr, "garbage token should not be trusted")
 		require.Len(t, acls, 1, "Public ACLs must still be granted")
 		assert.Equal(t, token_scopes.Wlcg_Storage_Read, acls[0].Authorization)
 		assert.Equal(t, "/public", acls[0].Resource)
@@ -108,9 +106,8 @@ func TestGetAcls_MixedNamespaces(t *testing.T) {
 	require.NoError(t, ac.updateConfig(nsAds))
 
 	t.Run("InvalidTokenGetsOnlyPublicACLs", func(t *testing.T) {
-		acls, trusted, _, err := ac.getAcls("bad-token")
-		require.NoError(t, err)
-		assert.False(t, trusted)
+		acls, _, tokenErr := ac.getAcls("bad-token")
+		assert.Error(t, tokenErr)
 
 		// Should have public ACL only, NOT private
 		require.Len(t, acls, 1, "Should only get public ACL, not private")
@@ -202,8 +199,8 @@ func TestGetAcls_HierarchicalNamespaceOR(t *testing.T) {
 		}
 		require.NoError(t, ac.updateConfig(nsAds))
 
-		acls, _, _, err := ac.getAcls("")
-		require.NoError(t, err)
+		acls, _, tokenErr := ac.getAcls("")
+		require.NoError(t, tokenErr)
 		// Only the public namespace contributes (no valid token).
 		require.Len(t, acls, 1)
 		assert.Equal(t, "/data", acls[0].Resource)
@@ -229,8 +226,8 @@ func TestGetAcls_HierarchicalNamespaceOR(t *testing.T) {
 		}
 		require.NoError(t, ac.updateConfig(nsAds))
 
-		acls, _, _, err := ac.getAcls("")
-		require.NoError(t, err)
+		acls, _, tokenErr := ac.getAcls("")
+		require.NoError(t, tokenErr)
 		// Only the child's public namespace contributes.
 		require.Len(t, acls, 1)
 		assert.Equal(t, "/secure/public", acls[0].Resource)
@@ -253,8 +250,8 @@ func TestGetAcls_HierarchicalNamespaceOR(t *testing.T) {
 		}
 		require.NoError(t, ac.updateConfig(nsAds))
 
-		acls, _, _, err := ac.getAcls("")
-		require.NoError(t, err)
+		acls, _, tokenErr := ac.getAcls("")
+		require.NoError(t, tokenErr)
 		require.Len(t, acls, 2)
 
 		// /alpha ACL should NOT cover /beta paths.
@@ -671,4 +668,52 @@ func TestAuthorize_ExpiredTokenDenied(t *testing.T) {
 
 	cancel()
 	_ = egrp.Wait()
+}
+
+// TestAuthorizeExplainsTokenRejection checks that a refused token's denial
+// says why.  The cache used to log every such refusal as a bare "token
+// validation failed", which hid an issuer whose keys the cache could not use
+// behind what looked like users presenting bad tokens.
+func TestAuthorizeExplainsTokenRejection(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	egrp, ctx := errgroup.WithContext(ctx)
+	t.Cleanup(func() {
+		cancel()
+		_ = egrp.Wait()
+	})
+
+	ac := newAuthConfig(ctx, egrp)
+	issuer := "https://issuer.example.com"
+	privKey := setupTokenAuthConfig(t, ac, issuer)
+
+	t.Run("untrusted-issuer", func(t *testing.T) {
+		stranger := "https://stranger.example.com"
+		tok := createToken(t, token.NewWLCGToken(), privKey, stranger, token_scopes.Wlcg_Storage_Read, "/")
+		ok, reason := ac.authorize(token_scopes.Wlcg_Storage_Read, "/private/file", tok)
+		assert.False(t, ok)
+		assert.Contains(t, reason, "token validation failed: ")
+		assert.Contains(t, reason, stranger+" is not one of the trusted issuers")
+	})
+
+	t.Run("key-not-published-by-issuer", func(t *testing.T) {
+		// A trusted issuer, but signed with a key it never published.
+		otherKey, _, _, err := test_utils.GenerateJWK()
+		require.NoError(t, err)
+		tok := createToken(t, token.NewWLCGToken(), otherKey, issuer, token_scopes.Wlcg_Storage_Read, "/")
+		ok, reason := ac.authorize(token_scopes.Wlcg_Storage_Read, "/private/file", tok)
+		assert.False(t, ok)
+		assert.Contains(t, reason, "token validation failed: ")
+		assert.Contains(t, reason, "verification failed")
+	})
+
+	t.Run("namespaces-not-loaded", func(t *testing.T) {
+		// Before the director's namespace list arrives, a token cannot be
+		// trusted for anything, and the denial should say that rather than
+		// blame the token.
+		fresh := newAuthConfig(ctx, egrp)
+		tok := createToken(t, token.NewWLCGToken(), privKey, issuer, token_scopes.Wlcg_Storage_Read, "/")
+		ok, reason := fresh.authorize(token_scopes.Wlcg_Storage_Read, "/private/file", tok)
+		assert.False(t, ok)
+		assert.Contains(t, reason, "has not yet loaded the federation's namespaces")
+	})
 }

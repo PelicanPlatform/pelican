@@ -325,13 +325,26 @@ func (pc *PersistentCache) handleError(w http.ResponseWriter, getErr error, obje
 		return
 	}
 
-	reqLog.Errorln("Failed to get file from cache:", getErr)
+	status, errCode, detail := classifyFetchError(getErr)
+	if status == http.StatusNotFound {
+		// The origin answered definitively that the object does not exist;
+		// that is the requester's problem, not the cache's.
+		reqLog.Infoln("Object not found upstream:", getErr)
+	} else {
+		reqLog.Errorln("Failed to get file from cache:", getErr)
+	}
+	writeJSON(status, errCode, detail)
+}
+
+// classifyFetchError maps an error from fetching an object to the status,
+// machine-parseable code and detail of the response the requester gets.
+func classifyFetchError(getErr error) (status int, errCode, detail string) {
 	var sce *client.StatusCodeError
 	var pe *error_codes.PelicanError
 	var netErr net.Error
 	if errors.As(getErr, &sce) {
 		code := int(*sce)
-		writeJSON(code, http.StatusText(code), getErr.Error())
+		return code, http.StatusText(code), getErr.Error()
 	} else if errors.As(getErr, &pe) {
 		// Map Pelican error codes to HTTP status codes
 		switch {
@@ -339,23 +352,23 @@ func (pc *PersistentCache) handleError(w http.ResponseWriter, getErr error, obje
 			// Ranked above not-found: "you may not read this" is actionable
 			// (refresh a credential) and, unlike a sibling's 404, does not
 			// claim the object is absent.
-			writeJSON(http.StatusForbidden, "authorization_denied", getErr.Error())
+			return http.StatusForbidden, "authorization_denied", getErr.Error()
 		case pe.Code() == fileNotFoundErrorCode || anyAttemptNotFound(getErr):
 			// A definitive "the object is not here" from any attempt beats a
 			// sibling attempt's transient failure, whichever one errors.As
 			// happened to reach first. Without the second test, a throttle
 			// recorded ahead of the not-found decides the response and the
 			// client is told to come back for an object that will never exist.
-			writeJSON(http.StatusNotFound, "not_found", getErr.Error())
+			return http.StatusNotFound, "not_found", getErr.Error()
 		default:
-			writeJSON(http.StatusInternalServerError, "internal_error", getErr.Error())
+			return http.StatusInternalServerError, "internal_error", getErr.Error()
 		}
 	} else if errors.As(getErr, &netErr) && netErr.Timeout() {
-		writeJSON(http.StatusGatewayTimeout, "upstream_timeout", "upstream timeout")
+		return http.StatusGatewayTimeout, "upstream_timeout", "upstream timeout"
 	} else if isConnectionError(getErr) {
-		writeJSON(http.StatusGatewayTimeout, "upstream_connection_error", "upstream connection error")
+		return http.StatusGatewayTimeout, "upstream_connection_error", "upstream connection error"
 	} else {
-		writeJSON(http.StatusInternalServerError, "internal_error", "unexpected internal error")
+		return http.StatusInternalServerError, "internal_error", "unexpected internal error"
 	}
 }
 
