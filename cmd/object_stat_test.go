@@ -57,13 +57,24 @@ func TestObjectStat(t *testing.T) {
 		),
 	)
 
+	// Write an empty config file to mitigate a logging bug:
+	// https://github.com/PelicanPlatform/pelican/issues/4146
+	// This bug made the test in this function failed:
+	// https://github.com/PelicanPlatform/pelican/actions/runs/51199500400/job/158138638459?pr=4141
+	clientConfig := filepath.Join(t.TempDir(), "pelican.yaml")
+	require.NoError(t, os.WriteFile(clientConfig, nil, 0o644))
+
 	// A helper function so we can launch the pelican client process easily
 	pelicanCmd := func(t *testing.T, args ...string) (stdout []byte, stderr []byte, exitCode int) {
 		cmd := exec.Command(test_utils.GetPelicanBinary(t), args...)
 
 		// Get the path to test fed's certificate so client will trust it later
 		caPath := param.Server_TLSCACertificateFile.GetString()
-		cmd.Env = append(os.Environ(), "PELICAN_SERVER_TLSCACERTIFICATEFILE="+caPath)
+		cmd.Env = append(
+			os.Environ(),
+			"PELICAN_CONFIG="+clientConfig, // Last writer wins, even if PELICAN_CONFIG is already set
+			"PELICAN_SERVER_TLSCACERTIFICATEFILE="+caPath,
+		)
 
 		// Attach client process stdout and stderr to the memory of the test process
 		var stdoutBuf, stderrBuf bytes.Buffer
@@ -110,7 +121,7 @@ func TestObjectStat(t *testing.T) {
 				t, "object", "stat", "--json", "--checksum", tc.cksumType, testfileURL,
 			)
 			assert.Equal(t, 0, exitCode)
-			assert.Empty(t, stderr)
+			assert.Empty(t, string(stderr))
 			require.NoError(t, json.Unmarshal(stdout, &got))
 			assert.Equal(t, tc.expected, got.Checksum[tc.cksumType])
 		}
@@ -122,7 +133,7 @@ func TestObjectStat(t *testing.T) {
 		stdout, stderr, exitCode := pelicanCmd(
 			t, "object", "stat", "--checksum", "bogus", testfileURL,
 		)
-		assert.Empty(t, stdout)
+		assert.Empty(t, string(stdout))
 		assert.Contains(t, string(stderr), "Unknown checksum type: bogus.")
 		assert.Equal(t, 1, exitCode)
 	})
@@ -133,7 +144,7 @@ func TestObjectStat(t *testing.T) {
 		stdout, stderr, exitCode := pelicanCmd(
 			t, "object", "stat", "--checksums", "md5", testfileURL,
 		)
-		assert.Empty(t, stdout)
+		assert.Empty(t, string(stdout))
 		assert.Contains(t, string(stderr), "Error: unknown flag: --checksums")
 		assert.Equal(t, 1, exitCode)
 	})
@@ -143,7 +154,7 @@ func TestObjectStat(t *testing.T) {
 	t.Run("request-without-checksum", func(t *testing.T) {
 		stdout, stderr, exitCode := pelicanCmd(t, "object", "stat", "--json", testfileURL)
 		assert.Equal(t, 0, exitCode)
-		assert.Empty(t, stderr)
+		assert.Empty(t, string(stderr))
 
 		var got map[string]any
 		require.NoError(t, json.Unmarshal(stdout, &got))
