@@ -24,6 +24,7 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"hash"
@@ -150,6 +151,16 @@ type (
 		ServerValue []byte       // The checksum value that was calculated by the server
 	}
 
+	// ExpectedChecksumMismatchError reports that a download did not match a
+	// checksum the caller supplied with WithExpectedChecksums.
+	ExpectedChecksumMismatchError struct {
+		Server   string       // Host the object was downloaded from
+		Source   string       // Where the expected value came from, as the caller described it
+		Expected ChecksumInfo // The caller's expected checksum
+		Actual   []byte       // The value the server reported or the client computed
+		Computed bool         // Whether Actual was computed by the client rather than reported by the server
+	}
+
 	HeaderTimeoutError struct{}
 
 	InvalidByteInChunkLengthError struct {
@@ -261,6 +272,11 @@ type (
 		// any of the body.
 		ExpectedETag string
 
+		// ExpectedChecksums, when set, are checksums of the whole object that
+		// a Digest reported with the response must agree with; downloadHTTP
+		// refuses a response that disagrees before writing any of the body.
+		ExpectedChecksums *expectedChecksums
+
 		// Preferred indicates this server came from the user's PreferredCaches
 		// configuration rather than being discovered via the Director.  When true,
 		// the server must not be sorted after any non-preferred (director-provided)
@@ -293,6 +309,7 @@ type (
 		byteRange          *ByteRange              // Optional byte range for partial downloads
 		metadataChan       chan<- TransferMetadata // Optional channel to receive early transfer metadata
 		expectedETag       string                  // Optional entity tag every attempt's response must carry; see WithExpectedETag
+		expectedChecksums  *expectedChecksums      // Optional checksums the object must match; see WithExpectedChecksums
 
 		// TagScheduler hooks: nil unless the engine was constructed with a
 		// scheduler. schedFirstByte fires once (idempotent) as soon as the
@@ -364,6 +381,7 @@ type (
 		byteRange          *ByteRange              // Optional byte range for partial downloads
 		metadataChan       chan<- TransferMetadata // Optional channel to receive early transfer metadata
 		expectedETag       string                  // Optional entity tag every attempt's response must carry; see WithExpectedETag
+		expectedChecksums  *expectedChecksums      // Optional checksums the object must match; see WithExpectedChecksums
 		requestId          string                  // Caller-supplied request ID for end-to-end tracing (X-Pelican-JobId)
 		// objectMetadata is the optional client-supplied
 		// X-Pelican-Object-Metadata field-set propagated to all
@@ -477,6 +495,7 @@ type (
 	identTransferOptionByteRange                struct{}
 	identTransferOptionMetadataChannel          struct{}
 	identTransferOptionExpectedETag             struct{}
+	identTransferOptionExpectedChecksums        struct{}
 	identTransferOptionFedToken                 struct{}
 	identTransferOptionCacheEmbeddedClientMode  struct{}
 	identTransferOptionRequestId                struct{}
@@ -650,6 +669,39 @@ func checksumValueToHttpDigest(checksumType ChecksumType, checksumValue []byte) 
 		return base64.StdEncoding.EncodeToString(checksumValue)
 	}
 	return "(unknown checksum type)"
+}
+
+// ChecksumFromHttpDigestValue parses one checksum written as in an RFC 3230
+// Digest header: alg is an algorithm name ChecksumFromHttpDigest knows, and
+// value is hex for crc32 and crc32c and base64 for md5 and sha.
+func ChecksumFromHttpDigestValue(alg, value string) (ChecksumInfo, error) {
+	info := ChecksumInfo{Algorithm: ChecksumFromHttpDigest(strings.ToLower(alg))}
+	var err error
+	switch info.Algorithm {
+	case AlgCRC32, AlgCRC32C:
+		var n uint64
+		if len(value) == 0 || len(value) > 8 {
+			return ChecksumInfo{}, errors.Errorf("%s value %q is not 1 to 8 hex digits", alg, value)
+		}
+		if n, err = strconv.ParseUint(value, 16, 32); err != nil {
+			return ChecksumInfo{}, errors.Errorf("%s value %q is not hexadecimal", alg, value)
+		}
+		info.Value = binary.BigEndian.AppendUint32(nil, uint32(n))
+	case AlgMD5, AlgSHA1:
+		if info.Value, err = base64.StdEncoding.DecodeString(value); err != nil {
+			return ChecksumInfo{}, errors.Errorf("%s value %q is not base64", alg, value)
+		}
+		want := md5.Size
+		if info.Algorithm == AlgSHA1 {
+			want = sha1.Size
+		}
+		if len(info.Value) != want {
+			return ChecksumInfo{}, errors.Errorf("%s value %q decodes to %d bytes, not %d", alg, value, len(info.Value), want)
+		}
+	default:
+		return ChecksumInfo{}, errors.Errorf("unknown checksum algorithm %q", alg)
+	}
+	return info, nil
 }
 
 // createAllChecksumHashes creates hash writers for all known checksum types.
@@ -1695,18 +1747,74 @@ func WithExpectedETag(etag string) TransferOption {
 	return option.New(identTransferOptionExpectedETag{}, etag)
 }
 
-// errExpectedETagNotApplicable is the error a job is refused with when it
-// is given WithExpectedETag but is not a download of a single object.
-var errExpectedETagNotApplicable = errors.New("WithExpectedETag applies only to a non-recursive download")
+// expectedChecksums are the checksums a download must match, with a
+// description of where they came from for error messages.
+type expectedChecksums struct {
+	source string
+	values []ChecksumInfo
+}
 
-// refuseExpectedETag fails the creation of a job that WithExpectedETag
-// cannot apply to: an upload, a prestage, a third-party copy, or a
-// recursive download.  On those it would do nothing, or, on a recursive
-// download, hold every object of the collection to one object's entity tag;
-// either way the caller's intent would silently not be met.
+// WithExpectedChecksums makes a download fail when the object does not match
+// the given checksums of the whole object.  source says where the values came
+// from (for example "the job ad") and appears in the error.
+//
+// The check is made where proof is available and is otherwise advisory:
+//
+//   - A response whose Digest header reports one of the expected algorithms
+//     with a different value is refused before any of its body is written, and
+//     the attempt fails, so the download moves on to the next server.
+//   - After the download, the checksums the client computed are compared with
+//     the expected ones; a mismatch fails the transfer and the downloaded file
+//     is not kept.
+//   - An algorithm the client does not know is ignored, and a download that
+//     nothing could be compared against succeeds.
+//
+// Byte-range downloads are not checked.  The option applies only to a
+// non-recursive download: creating an upload, prestage, third-party copy or
+// recursive download job with it fails.
+func WithExpectedChecksums(source string, checksums ...ChecksumInfo) TransferOption {
+	ec := &expectedChecksums{source: source}
+	for _, c := range checksums {
+		if c.Algorithm == AlgUnknown || len(c.Value) == 0 {
+			continue
+		}
+		ec.values = append(ec.values, ChecksumInfo{Algorithm: c.Algorithm, Value: slices.Clone(c.Value)})
+	}
+	return option.New(identTransferOptionExpectedChecksums{}, ec)
+}
+
+// mismatch returns the first expected checksum that one of actual
+// contradicts, or nil when none does.  An algorithm missing on either side is
+// not a mismatch.
+func (ec *expectedChecksums) mismatch(actual []ChecksumInfo) (expected *ChecksumInfo, value []byte) {
+	if ec == nil {
+		return nil, nil
+	}
+	for i := range ec.values {
+		for _, a := range actual {
+			if a.Algorithm == ec.values[i].Algorithm && !bytes.Equal(a.Value, ec.values[i].Value) {
+				return &ec.values[i], a.Value
+			}
+		}
+	}
+	return nil, nil
+}
+
+// errExpectedETagNotApplicable is the error a job is refused with when it
+// is given WithExpectedETag or WithExpectedChecksums but is not a download
+// of a single object.
+var errExpectedETagNotApplicable = errors.New("WithExpectedETag and WithExpectedChecksums apply only to a non-recursive download")
+
+// refuseExpectedETag fails the creation of a job that WithExpectedETag or
+// WithExpectedChecksums cannot apply to: an upload, a prestage, a
+// third-party copy, or a recursive download.  On those it would do nothing,
+// or, on a recursive download, hold every object of the collection to one
+// object's entity tag or checksum; either way the caller's intent would
+// silently not be met.
 func refuseExpectedETag(options []TransferOption, kind string) error {
 	for _, opt := range options {
-		if opt.Ident() == (identTransferOptionExpectedETag{}) {
+		switch opt.Ident() {
+		case identTransferOptionExpectedETag{}, identTransferOptionExpectedChecksums{}:
 			return errors.Wrapf(errExpectedETagNotApplicable, "cannot create %s", kind)
 		}
 	}
@@ -2320,6 +2428,8 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 			tj.metadataChan = option.Value().(chan<- TransferMetadata)
 		case identTransferOptionExpectedETag{}:
 			tj.expectedETag = option.Value().(string)
+		case identTransferOptionExpectedChecksums{}:
+			tj.expectedChecksums = option.Value().(*expectedChecksums)
 		case identTransferOptionCacheEmbeddedClientMode{}:
 			tj.cacheMode = option.Value().(bool)
 		case identTransferOptionRequestId{}:
@@ -3320,6 +3430,7 @@ func (te *TransferEngine) createTransferFiles(job *clientTransferJob) (err error
 			byteRange:          job.job.byteRange,
 			metadataChan:       job.job.metadataChan,
 			expectedETag:       job.job.expectedETag,
+			expectedChecksums:  job.job.expectedChecksums,
 			objectMetadata:     job.job.objectMetadata,
 			objectMetadataBlob: job.job.objectMetadataBlob,
 		},
@@ -4076,6 +4187,7 @@ func downloadObject(transfer *transferFile) (transferResults TransferResults, er
 		if transferEndpoint.ExpectedETag == "" {
 			transferEndpoint.ExpectedETag = transferResults.ETag
 		}
+		transferEndpoint.ExpectedChecksums = transfer.expectedChecksums
 		// Determine byte range end (-1 means download to end of file)
 		byteRangeEnd := int64(-1)
 		if transfer.byteRange != nil {
@@ -4303,6 +4415,44 @@ func downloadObject(transfer *transferFile) (transferResults TransferResults, er
 		transferResults.Error = sizeErr
 	} else {
 		transferResults.Error = xferErrors
+	}
+
+	// Compare what was received with the caller's expected checksums.  The
+	// client computes every algorithm it knows while downloading, so any
+	// expected algorithm it knows is checked here; a mismatch takes
+	// precedence over the checks above and the file is not kept.
+	if success && transfer.expectedChecksums != nil && transfer.byteRange == nil {
+		computed := make([]ChecksumInfo, 0, len(allHashTypes))
+		for idx, t := range allHashTypes {
+			computed = append(computed, ChecksumInfo{Algorithm: t, Value: allHashes[idx].(hash.Hash).Sum(nil)})
+		}
+		if expected, actual := transfer.expectedChecksums.mismatch(computed); expected != nil {
+			server := ""
+			if downloadAttemptCount > 0 && transferUrls[downloadAttemptCount-1] != nil {
+				server = transferUrls[downloadAttemptCount-1].Host
+			}
+			transferResults.Error = error_codes.NewTransfer_ChecksumMismatchError(&ExpectedChecksumMismatchError{
+				Server:   server,
+				Source:   transfer.expectedChecksums.source,
+				Expected: *expected,
+				Actual:   actual,
+				Computed: true,
+			})
+			success = false
+			// A temporary file is removed by the deferred cleanup once it is
+			// not renamed into place; a file written in place is removed here.
+			if writeDestination == localPath && localPath != "" && localPath != os.DevNull && transfer.packOption == "" {
+				if fi, statErr := os.Stat(localPath); statErr == nil && fi.Mode().IsRegular() {
+					if fp != nil {
+						fp.Close()
+						fp = nil
+					}
+					if removeErr := os.Remove(localPath); removeErr != nil {
+						log.Warningln("Failed to remove downloaded file that does not match the expected checksum:", removeErr)
+					}
+				}
+			}
+		}
 	}
 
 	// Atomically rename temporary file to final destination on successful download
@@ -4909,6 +5059,19 @@ func downloadHTTP(ctx context.Context, te *TransferEngine, callback TransferCall
 		// are held to.
 		return 0, 0, -1, serverVersion, "", errors.Wrapf(ErrObjectVersionChanged,
 			"%s sent entity tag %s; expected %s", transfer.Url.Host, etag, transfer.ExpectedETag)
+	}
+	if transfer.ExpectedChecksums != nil && resp.Header.Get("Digest") != "" {
+		// A Digest describes the whole object, so it applies to a resumed
+		// (ranged) response as well.  Refused, like a mismatched entity
+		// tag, before any of the body is written or its tag recorded.
+		if expected, reported := transfer.ExpectedChecksums.mismatch(parseDigestHeader(resp.Header, fields)); expected != nil {
+			return 0, 0, -1, serverVersion, "", error_codes.NewTransfer_ChecksumMismatchError(&ExpectedChecksumMismatchError{
+				Server:   transfer.Url.Host,
+				Source:   transfer.ExpectedChecksums.source,
+				Expected: *expected,
+				Actual:   reported,
+			})
+		}
 	}
 
 	if ageStr := resp.Header.Get("Age"); ageStr != "" {

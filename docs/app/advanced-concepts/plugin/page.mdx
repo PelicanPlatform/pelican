@@ -119,3 +119,31 @@ The Plugin trusts a pinned cache when the certificate it presents is valid for t
 A pin applies only to connections to exactly that host and port, including after a redirect to it;
 every other connection, to the Director, the registry, origins, token issuers or other caches, is verified as usual.
 An entry that does not parse is skipped, leaving that cache verified as usual; the other entries still apply.
+
+## Checksums Expected by the Access Point
+
+An access point can record each input object's checksum at the origin shortly before the job starts,
+and hand those checksums to the Plugin in the job ad attribute `PelicanExpectedChecksums`.
+The Plugin then fails a download that is provably another version of the object, such as an out-of-date copy held by a cache.
+
+Each entry names an object by its URL, as it appears in `transfer_input_files`, followed by `=` and one or more comma-separated `<algorithm>:<value>` checksums.
+A string holds entries separated by `;`; a ClassAd list of strings holds one entry per element:
+
+```
+PelicanExpectedChecksums = "osdf:///ospool/ap40/data/x.tgz=crc32c:1a2b3c4d,md5:rL0Y20zC+Fzt72VPzMSk2A==; pelican://fed.example.org/data/y.dat=crc32c:0badf00d"
+```
+
+The algorithms and encodings are those of the HTTP `Digest` header: `crc32c` and `crc32` in hexadecimal, `md5` and `sha` (SHA-1) in base64.
+An object is matched however its URL is written:
+a `name+` prefix on the scheme, the query and the fragment are not part of the name,
+and `osdf://` and `stash://` URLs, with two or three slashes, name the same object as `pelican://osg-htc.org/...`.
+An entry that does not parse is ignored; the other entries still apply.
+
+The check is advisory except when the Plugin can prove a mismatch:
+
+- If a cache or origin reports a `Digest` for an expected algorithm with a different value, the Plugin refuses that response before writing any of it and tries the next cache or the origin, as it does after other errors.
+- After a download, the Plugin compares the checksums it computed while downloading with the expected ones; on a mismatch the transfer fails and the downloaded file is removed.
+- If neither applies, the download succeeds.
+
+Both failures are reported as a checksum mismatch error naming the server, the expected value from the job ad and the value found.
+Recursive and `pack=` transfers are not checked.
