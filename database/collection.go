@@ -2314,6 +2314,12 @@ func GetUserByID(db *gorm.DB, id string) (*User, error) {
 // Creator type. For the OIDC self-enrollment path use
 // LookupOrBootstrapUser instead, which stamps CreatorSelf().
 func CreateUser(db *gorm.DB, username string, sub string, issuer string, creator Creator) (*User, error) {
+	return createUser(db, username, sub, issuer, creator, time.Time{})
+}
+
+// createUser is CreateUser with the time the account takes its username;
+// zero means now.
+func createUser(db *gorm.DB, username string, sub string, issuer string, creator Creator, usernameAssignedAt time.Time) (*User, error) {
 	if err := ValidateIdentifier(username); err != nil {
 		return nil, err
 	}
@@ -2327,6 +2333,7 @@ func CreateUser(db *gorm.DB, username string, sub string, issuer string, creator
 		CreatedBy:           creatorOrUnknown(creator.UserID),
 		CreatorAuthMethod:   creator.AuthMethod,
 		CreatorAuthMethodID: creator.AuthMethodID,
+		UsernameAssignedAt:  usernameAssignedAt,
 	}
 	if err := createUserWithIdentity(db, newUser, sub, issuer); err != nil {
 		if isUniqueConstraintError(err) {

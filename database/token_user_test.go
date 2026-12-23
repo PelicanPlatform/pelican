@@ -152,10 +152,11 @@ func TestResolveTokenUserRefusesTokensOlderThanTheName(t *testing.T) {
 }
 
 // A token of this server's for a name nobody holds is given a local account
-// under it only when asked to.
+// under it only when asked to, and goes on naming that account in later
+// requests, however long after it was issued it was first used.
 func TestResolveTokenUserEnrollsUnknownName(t *testing.T) {
 	db := setupTokenUserTest(t)
-	tok := claimsToken(t, tokenTestLocalIssuer, "newcomer", time.Now(), "")
+	tok := claimsToken(t, tokenTestLocalIssuer, "newcomer", time.Now().Add(-time.Hour), "")
 
 	got, err := ResolveTokenUser(db, tok, false)
 	require.NoError(t, err)
@@ -172,6 +173,37 @@ func TestResolveTokenUserEnrollsUnknownName(t *testing.T) {
 	again, err := ResolveTokenUser(db, tok, true)
 	require.NoError(t, err)
 	assert.Equal(t, got.ID, again.ID, "the token made the account, so it may name it")
+	again, err = ResolveTokenUser(db, tok, false)
+	require.NoError(t, err)
+	assert.Equal(t, got.ID, again.ID)
+
+	// So may a token for the name issued since; not one issued before.
+	_, err = ResolveTokenUser(db, claimsToken(t, tokenTestLocalIssuer, "newcomer", time.Now(), ""), false)
+	require.NoError(t, err)
+	_, err = ResolveTokenUser(db, claimsToken(t, tokenTestLocalIssuer, "newcomer", time.Now().Add(-2*time.Hour), ""), false)
+	assert.ErrorIs(t, err, ErrTokenUserRejected)
+}
+
+// A token issued while a since-deleted account held its name is that
+// account's, and must not bring the name back as a new account. One issued
+// after the deletion may.
+func TestResolveTokenUserDoesNotReviveDeletedHolder(t *testing.T) {
+	db := setupTokenUserTest(t)
+	gone, err := GetOrCreateLocalUser(db, "gone", CreatorSelf())
+	require.NoError(t, err)
+	setUsernameAssignedAt(t, db, gone.ID, time.Now().Add(-2*time.Hour))
+	before := claimsToken(t, tokenTestLocalIssuer, "gone", time.Now().Add(-time.Hour), "")
+	require.NoError(t, DeleteUser(db, gone.ID, "", true))
+
+	_, err = ResolveTokenUser(db, before, true)
+	assert.ErrorIs(t, err, ErrTokenUserRejected)
+	_, err = GetUserByUsername(db, "gone")
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound, "the refused token must not have made an account")
+
+	after := claimsToken(t, tokenTestLocalIssuer, "gone", time.Now().Add(time.Second), "")
+	got, err := ResolveTokenUser(db, after, true)
+	require.NoError(t, err)
+	assert.NotEqual(t, gone.ID, got.ID)
 }
 
 // Any other issuer's token names its account by identity, linked or not, and

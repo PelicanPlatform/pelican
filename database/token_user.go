@@ -97,8 +97,7 @@ func ResolveTokenUser(db *gorm.DB, tok jwt.Token, create bool) (*User, error) {
 		if !create {
 			return nil, nil
 		}
-		// Made for this token, so the token cannot predate it.
-		return enrollLocalUsername(db, subject)
+		return enrollLocalUsername(db, subject, tok.IssuedAt())
 	}
 	if err != nil {
 		return nil, err
@@ -122,21 +121,54 @@ func issuedSince(iat, assigned time.Time) bool {
 }
 
 // enrollLocalUsername makes a local account under username, for a token of
-// this server's that names one nobody holds.
+// this server's, issued at iat, that names one nobody holds.
 //
-// The account's internal identity, (username, InternalIssuer), may already
-// belong to an account that has since been renamed away from the name.
-// Creation then fails rather than handing the token that account: nothing in
-// the token says it was meant for the person who used to be called this.
-func enrollLocalUsername(db *gorm.DB, username string) (*User, error) {
-	user, createErr := CreateUser(db, username, username, InternalIssuer, CreatorSelf())
+// The account takes the name as of iat, not as of now: it was made for this
+// token, which must go on naming it in later requests, as must any token for
+// the name issued since.
+//
+// The token is refused instead when it could belong to someone who held the
+// name before:
+//
+//   - An account deleted after the token was issued held the name when it
+//     was, so the token is that account's, and must not bring the name back.
+//   - The account's internal identity, (username, InternalIssuer), may belong
+//     to an account since renamed away from the name. Creation then fails
+//     rather than handing the token that account: nothing in the token says
+//     it was meant for the person who used to be called this.
+func enrollLocalUsername(db *gorm.DB, username string, iat time.Time) (*User, error) {
+	if iat.IsZero() {
+		return nil, fmt.Errorf("%w: it names an account by username and has no issue time", ErrTokenUserRejected)
+	}
+	var deletedAt []time.Time
+	if err := db.Unscoped().Model(&User{}).
+		Where("username = ? AND deleted_at IS NOT NULL", username).
+		Pluck("deleted_at", &deletedAt).Error; err != nil {
+		return nil, err
+	}
+	for _, at := range deletedAt {
+		if !at.Before(iat) {
+			return nil, fmt.Errorf("%w: it was issued while the username %q belonged to an account since deleted",
+				ErrTokenUserRejected, username)
+		}
+	}
+
+	assigned := iat
+	if now := time.Now(); assigned.After(now) {
+		assigned = now
+	}
+	user, createErr := createUser(db, username, username, InternalIssuer, CreatorSelf(), assigned)
 	if createErr == nil {
 		return user, nil
 	}
 	// A concurrent first request may have enrolled the name between the
-	// lookup and the insert. That account is as new as this one would
-	// have been.
+	// lookup and the insert; it is this token's if the token is as new as
+	// the account's hold on the name.
 	if user, err := GetUserByUsername(db, username); err == nil {
+		if !issuedSince(iat, user.UsernameAssignedAt) {
+			return nil, fmt.Errorf("%w: it names the account %q by username and was issued before that account took the name; issue a new token",
+				ErrTokenUserRejected, username)
+		}
 		return user, nil
 	}
 	if errors.Is(createErr, ErrUserExists) {
