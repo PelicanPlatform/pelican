@@ -54,6 +54,23 @@ func WithDirectorDebug(ctx context.Context) context.Context {
 	return context.WithValue(ctx, directorDebugCtxKey{}, true)
 }
 
+// directorClientLocationCtxKey carries the location director queries ask
+// servers to be sorted for.
+type directorClientLocationCtxKey struct{}
+
+// WithDirectorClientLocation returns a derived context whose director queries
+// ask the director to sort origins and caches as if the request came from loc,
+// sent in the X-Pelican-Client-Location header. It is for a caller asking on
+// behalf of another host, e.g. an access point calling GetDirectorInfoForPath
+// to learn which caches an execution point should use. A director that does
+// not honor the header sorts for the caller's own location.
+//
+// The transfer engine's cache of director answers does not distinguish
+// locations, so use this for one-off queries, not for transfers.
+func WithDirectorClientLocation(ctx context.Context, loc server_structs.XPelClientLocation) context.Context {
+	return context.WithValue(ctx, directorClientLocationCtxKey{}, loc)
+}
+
 // Check whether an HTTP response is actually a response from a Pelican service, as
 // indicated by the "Server" header pointing to a pelican process.
 //
@@ -135,6 +152,12 @@ func queryDirector(ctx context.Context, verb string, pUrl *pelican_url.PelicanUR
 					fmt.Sprintf("lat=%g,long=%g", lat, long))
 			} else {
 				log.Warningf("Ignoring invalid %s value %q: %v", param.GeoLocation.GetName(), geoStr, geoErr)
+			}
+		}
+
+		if loc, ok := ctx.Value(directorClientLocationCtxKey{}).(server_structs.XPelClientLocation); ok {
+			if locStr := loc.String(); locStr != "" {
+				req.Header.Set(loc.GetName(), locStr)
 			}
 		}
 

@@ -554,6 +554,12 @@ func validateIncomingRequest(ctx *gin.Context) (err error) {
 		return errors.Wrap(err, "invalid query parameter combination")
 	}
 
+	// A location hint the sort cannot use is refused rather than ignored: the
+	// caller would otherwise get servers sorted for the wrong place
+	if _, _, err = clientLocationHint(ctx); err != nil {
+		return err
+	}
+
 	return nil
 }
 

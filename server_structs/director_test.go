@@ -189,6 +189,98 @@ func TestXPelCoordinateParsing(t *testing.T) {
 	})
 }
 
+func TestXPelClientLocationParsing(t *testing.T) {
+	t.Run("valid", func(t *testing.T) {
+		for _, tc := range []struct {
+			value     string
+			wantAddr  string
+			wantLat   float64
+			wantLong  float64
+			wantCoord bool
+			canonical string
+		}{
+			{value: "ip=203.0.113.7", wantAddr: "203.0.113.7", canonical: "ip=203.0.113.7"},
+			{value: " ip = 2001:db8::7 ", wantAddr: "2001:db8::7", canonical: "ip=2001:db8::7"},
+			{value: "ip=::ffff:203.0.113.7", wantAddr: "203.0.113.7", canonical: "ip=203.0.113.7"},
+			{value: "lat=43.07,long=-89.40", wantCoord: true, wantLat: 43.07, wantLong: -89.40, canonical: "lat=43.07,long=-89.4"},
+			{value: "long=-89.40, lat=43.07", wantCoord: true, wantLat: 43.07, wantLong: -89.40, canonical: "lat=43.07,long=-89.4"},
+			{value: "lat=-90,long=180", wantCoord: true, wantLat: -90, wantLong: 180, canonical: "lat=-90,long=180"},
+		} {
+			t.Run(tc.value, func(t *testing.T) {
+				h := http.Header{}
+				h.Set("X-Pelican-Client-Location", tc.value)
+				var loc XPelClientLocation
+				require.NoError(t, loc.ParseRawHeader(&h))
+				if tc.wantCoord {
+					require.NotNil(t, loc.Coordinate)
+					assert.False(t, loc.Addr.IsValid())
+					assert.Equal(t, tc.wantLat, loc.Coordinate.Lat)
+					assert.Equal(t, tc.wantLong, loc.Coordinate.Long)
+					assert.Equal(t, CoordinateSource(CoordinateSourceDeclared), loc.Coordinate.Source)
+				} else {
+					assert.Nil(t, loc.Coordinate)
+					assert.Equal(t, tc.wantAddr, loc.Addr.String())
+				}
+				assert.Equal(t, tc.canonical, loc.String())
+				again, err := ParseClientLocation(loc.String())
+				require.NoError(t, err)
+				assert.Equal(t, loc.String(), again.String())
+			})
+		}
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		for _, value := range []string{
+			"",
+			"203.0.113.7",
+			"ip=",
+			"ip=not-an-ip",
+			"ip=203.0.113.0/24",
+			"ip=fe80::1%eth0",
+			"ip=0.0.0.0",
+			"ip=::",
+			"ip=203.0.113.7,lat=1,long=2",
+			"ip=203.0.113.7,ip=198.51.100.1",
+			"lat=43.07",
+			"long=-89.40",
+			"lat=43.07,long=-89.40,alt=10",
+			"lat=91,long=0",
+			"lat=0,long=181",
+			"lat=NaN,long=0",
+			"lat=Inf,long=0",
+			"lat=north,long=0",
+			"lat=1,,long=2",
+			"LAT=1,LONG=2",
+			"host=example.org",
+		} {
+			t.Run(value, func(t *testing.T) {
+				_, err := ParseClientLocation(value)
+				assert.Error(t, err)
+			})
+		}
+	})
+
+	t.Run("missing-header", func(t *testing.T) {
+		var loc XPelClientLocation
+		h := http.Header{}
+		assert.Error(t, loc.ParseRawHeader(&h))
+	})
+
+	t.Run("repeated-header", func(t *testing.T) {
+		var loc XPelClientLocation
+		h := http.Header{}
+		h.Add("X-Pelican-Client-Location", "ip=203.0.113.7")
+		h.Add("X-Pelican-Client-Location", "ip=198.51.100.1")
+		err := loc.ParseRawHeader(&h)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "2 times")
+	})
+
+	t.Run("zero-value-renders-empty", func(t *testing.T) {
+		assert.Equal(t, "", XPelClientLocation{}.String())
+	})
+}
+
 func TestServerBaseAdAfter(t *testing.T) {
 	t.Run("AfterMethod", func(t *testing.T) {
 		instanceID := uuid.New().String()

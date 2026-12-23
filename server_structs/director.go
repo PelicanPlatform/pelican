@@ -21,7 +21,9 @@ package server_structs
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"reflect"
 	"strconv"
@@ -221,6 +223,19 @@ type (
 		Coordinate Coordinate
 	}
 
+	// XPelClientLocation is where a request asks the Director to sort servers
+	// for, sent in the X-Pelican-Client-Location header. A caller asking on
+	// behalf of another host (e.g. an access point choosing caches for an
+	// execution point) sends that host's address or coordinates. The Director
+	// uses it only to order servers; it does not change the client address used
+	// for anything else. Exactly one of Addr and Coordinate is set.
+	XPelClientLocation struct {
+		// Addr is an address whose GeoIP location the sort uses.
+		Addr netip.Addr
+		// Coordinate is a location the sort uses without any GeoIP lookup.
+		Coordinate *Coordinate
+	}
+
 	XPelAuth struct {
 		Issuers []*url.URL
 	}
@@ -252,6 +267,10 @@ type (
 	ClientRedirectInfo struct {
 		Coordinate Coordinate
 		IpAddr     string `json:"ipAddr"`
+		// LocationHint is the X-Pelican-Client-Location value the sort used in
+		// place of IpAddr's location, if any. IpAddr stays the address the
+		// request came from.
+		LocationHint string `json:"locationHint,omitempty"`
 	}
 
 	RedirectWeights struct {
@@ -360,6 +379,7 @@ const IndefiniteEndTime int64 = -1
 
 const (
 	XPelicanCoordinateHeaderName      XPelHeaderName = "X-Pelican-Coordinate"
+	XPelicanClientLocationHeaderName  XPelHeaderName = "X-Pelican-Client-Location"
 	XPelicanNamespaceHeaderName       XPelHeaderName = "X-Pelican-Namespace"
 	XPelicanAuthHeaderName            XPelHeaderName = "X-Pelican-Authorization"
 	XPelicanTokenGenerationHeaderName XPelHeaderName = "X-Pelican-Token-Generation"
@@ -408,6 +428,110 @@ func (x *XPelCoordinate) ParseRawHeader(header *http.Header) error {
 	x.Coordinate.AccuracyRadius = 0
 
 	return nil
+}
+
+func (x XPelClientLocation) GetName() string {
+	return string(XPelicanClientLocationHeaderName)
+}
+
+// String renders the location in the header's syntax: "ip=<address>" or
+// "lat=<degrees>,long=<degrees>". The zero value renders as "".
+func (x XPelClientLocation) String() string {
+	switch {
+	case x.Coordinate != nil:
+		return fmt.Sprintf("lat=%s,long=%s",
+			strconv.FormatFloat(x.Coordinate.Lat, 'g', -1, 64),
+			strconv.FormatFloat(x.Coordinate.Long, 'g', -1, 64))
+	case x.Addr.IsValid():
+		return "ip=" + x.Addr.String()
+	default:
+		return ""
+	}
+}
+
+// ParseRawHeader reads the X-Pelican-Client-Location header. Its value is
+// either "ip=<address>", an IPv4 or IPv6 address without a zone, or
+// "lat=<degrees>,long=<degrees>" in decimal degrees. Keys are lowercase and
+// appear once; any other key, a mix of the two forms, or more than one header
+// value is an error, as is a missing header.
+func (x *XPelClientLocation) ParseRawHeader(header *http.Header) error {
+	raw := header.Values(x.GetName())
+	if len(raw) == 0 {
+		return errors.Errorf("no %s header found", x.GetName())
+	}
+	if len(raw) > 1 {
+		return errors.Errorf("%s header given %d times; send it once", x.GetName(), len(raw))
+	}
+	loc, err := ParseClientLocation(raw[0])
+	if err != nil {
+		return errors.Wrapf(err, "invalid %s header", x.GetName())
+	}
+	*x = loc
+	return nil
+}
+
+// ParseClientLocation parses the value of an X-Pelican-Client-Location header;
+// see XPelClientLocation.ParseRawHeader for the syntax.
+func ParseClientLocation(value string) (XPelClientLocation, error) {
+	fields := map[string]string{}
+	for _, pair := range strings.Split(value, ",") {
+		key, val, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		key, val = strings.TrimSpace(key), strings.TrimSpace(val)
+		if !ok || key == "" || val == "" {
+			return XPelClientLocation{}, errors.Errorf("%q is not a key=value pair (want \"ip=<address>\" or \"lat=<degrees>,long=<degrees>\")", strings.TrimSpace(pair))
+		}
+		switch key {
+		case "ip", "lat", "long":
+		default:
+			return XPelClientLocation{}, errors.Errorf("unknown key %q (want \"ip\", or \"lat\" and \"long\")", key)
+		}
+		if _, dup := fields[key]; dup {
+			return XPelClientLocation{}, errors.Errorf("key %q given more than once", key)
+		}
+		fields[key] = val
+	}
+
+	if ipStr, ok := fields["ip"]; ok {
+		if len(fields) != 1 {
+			return XPelClientLocation{}, errors.New("give either ip or lat and long, not both")
+		}
+		addr, err := netip.ParseAddr(ipStr)
+		if err != nil {
+			return XPelClientLocation{}, errors.Errorf("%q is not an IP address", ipStr)
+		}
+		if addr.Zone() != "" {
+			return XPelClientLocation{}, errors.Errorf("IP address %q must not carry a zone", ipStr)
+		}
+		if addr.IsUnspecified() {
+			return XPelClientLocation{}, errors.Errorf("IP address %q is unspecified", ipStr)
+		}
+		return XPelClientLocation{Addr: addr.Unmap()}, nil
+	}
+
+	latStr, hasLat := fields["lat"]
+	longStr, hasLong := fields["long"]
+	if !hasLat || !hasLong {
+		return XPelClientLocation{}, errors.New("coordinates need both lat and long")
+	}
+	lat, err := strconv.ParseFloat(latStr, 64)
+	if err != nil {
+		return XPelClientLocation{}, errors.Errorf("latitude %q is not a number", latStr)
+	}
+	long, err := strconv.ParseFloat(longStr, 64)
+	if err != nil {
+		return XPelClientLocation{}, errors.Errorf("longitude %q is not a number", longStr)
+	}
+	if math.IsNaN(lat) || math.IsNaN(long) {
+		return XPelClientLocation{}, errors.New("coordinates must be numbers")
+	}
+	if err := utils.ValidateLatLong(lat, long); err != nil {
+		return XPelClientLocation{}, err
+	}
+	return XPelClientLocation{Coordinate: &Coordinate{
+		Lat:    lat,
+		Long:   long,
+		Source: CoordinateSourceDeclared,
+	}}, nil
 }
 
 func (x XPelNs) GetName() string {

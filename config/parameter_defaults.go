@@ -242,6 +242,8 @@ func SetParameterDefaults(v *viper.Viper, isRoot bool, isOSDF bool) {
 	v.SetDefault(param.Director_DefaultResponse.GetName(), "cache")
 	// Director.EnableBroker
 	v.SetDefault(param.Director_EnableBroker.GetName(), true)
+	// Director.EnableClientLocationHint
+	v.SetDefault(param.Director_EnableClientLocationHint.GetName(), true)
 	// Director.EnableFederationMetadataHosting
 	v.SetDefault(param.Director_EnableFederationMetadataHosting.GetName(), true)
 	// Director.EnableOIDC

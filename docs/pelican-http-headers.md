@@ -12,6 +12,8 @@ This document describes the custom HTTP headers used throughout the Pelican plat
   - [X-Transfer-Status](#x-transfer-status)
   - [X-Pelican-Object-Metadata](#x-pelican-object-metadata)
   - [X-Pelican-Accept-Redirect](#x-pelican-accept-redirect)
+  - [X-Pelican-Coordinate](#x-pelican-coordinate)
+  - [X-Pelican-Client-Location](#x-pelican-client-location)
 - [Response Headers](#response-headers)
   - [X-Pelican-Authorization](#x-pelican-authorization)
   - [X-Pelican-Token-Generation](#x-pelican-token-generation)
@@ -216,6 +218,51 @@ X-Pelican-Accept-Redirect: file-verified
 - A cache sends a `file://` redirect only to a client that advertises `file-verified`; a bare `file` is not enough. Whoever can rearrange a directory above the cache's could rename it away and put their own in its place, and a client that did not check would read their files.
 - This is an assertion by the client about itself and cannot be verified by the cache, which is why it is required rather than inferred: a cache must never direct a client to read an unrelated local file.
 - Enabling it grants the cache a say in which local paths the client reads, so it is off by default. See `Client.FileRedirectRoots` for the full rationale.
+
+---
+
+### X-Pelican-Coordinate
+
+**Direction:** Client → Director
+
+**Purpose:** Declares the client's own location for the director's sort of origins and caches.
+
+**Format:** `lat=<degrees>,long=<degrees>`, in decimal degrees.
+
+**Description:** The Pelican client sends this header when `GeoLocation` is set in its configuration. The director places the client at these coordinates instead of looking up its address. A malformed value is ignored.
+
+**Example:**
+
+```
+X-Pelican-Coordinate: lat=43.0739,long=-89.3848
+```
+
+---
+
+### X-Pelican-Client-Location
+
+**Direction:** Client → Director
+
+**Purpose:** Asks the director to sort origins and caches for another location than the one the request comes from.
+
+**Format:** Either `ip=<address>`, an IPv4 or IPv6 address without a zone, or `lat=<degrees>,long=<degrees>`, in decimal degrees. Keys are lowercase and appear once; the two forms cannot be mixed.
+
+**Description:** A service asking on behalf of another host sends this header, for example an access point choosing caches for the execution point a job will run on. The director locates an `ip=` address the way it locates a client's own address, including `GeoIPOverrides`, and uses `lat=`/`long=` coordinates as they are. The header outranks `X-Pelican-Coordinate`.
+
+The location is used only to sort. Logs, metrics and every other use of the client's address still see the address the request came from; with `X-Pelican-Debug`, the decision information reports that address as `ipAddr` and the header's value as `locationHint`.
+
+A malformed value is answered with `400 Bad Request`. A director with `Director.EnableClientLocationHint` set to false ignores the header.
+
+**Example:**
+
+```
+X-Pelican-Client-Location: ip=203.0.113.7
+X-Pelican-Client-Location: lat=43.07,long=-89.40
+```
+
+**Related Code:**
+
+- Go callers set it with `client.WithDirectorClientLocation`.
 
 ---
 
