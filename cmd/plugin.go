@@ -451,9 +451,14 @@ func runPluginWorker(ctx context.Context, upload bool, workChan <-chan PluginTra
 
 	// Get any configured preferred caches, and any the job ad adds, to be
 	// passed along to the client as options.
-	caches, err := pluginPreferredCaches(readPluginJobAd())
+	jobAd := readPluginJobAd()
+	caches, err := pluginPreferredCaches(jobAd)
 	if err != nil {
 		return errors.Wrap(err, "unable to determine whether to use any preferred caches")
+	}
+	var expectedChecksums map[string][]client.ChecksumInfo
+	if !upload {
+		expectedChecksums = pluginExpectedChecksums(jobAd)
 	}
 
 	tc, err := te.NewClient(client.WithAcquireToken(false))
@@ -511,7 +516,9 @@ func runPluginWorker(ctx context.Context, upload bool, workChan <-chan PluginTra
 			if shouldRequestDirectorDecision() {
 				jobCtx = client.WithDirectorDebug(jobCtx)
 			}
-			tj, err = tc.NewTransferJob(jobCtx, &urlCopy, transfer.localFile, upload, recursive, client.WithAcquireToken(false), client.WithCaches(caches...))
+			jobOptions := []client.TransferOption{client.WithAcquireToken(false), client.WithCaches(caches...)}
+			jobOptions = append(jobOptions, expectedChecksumOptions(expectedChecksums, transfer.url)...)
+			tj, err = tc.NewTransferJob(jobCtx, &urlCopy, transfer.localFile, upload, recursive, jobOptions...)
 			if err != nil {
 				failTransfer(transfer.url.String(), transfer.localFile, results, upload, err)
 				return errors.Wrap(err, "Failed to create new transfer job")

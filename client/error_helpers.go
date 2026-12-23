@@ -392,6 +392,28 @@ func (e *ChecksumMismatchError) Error() string {
 	)
 }
 
+// ExpectedChecksumMismatchError methods
+
+func (e *ExpectedChecksumMismatchError) Error() string {
+	server := e.Server
+	if server == "" {
+		server = "the server"
+	}
+	alg := HttpDigestFromChecksum(e.Expected.Algorithm)
+	expected := checksumValueToHttpDigest(e.Expected.Algorithm, e.Expected.Value)
+	actual := checksumValueToHttpDigest(e.Expected.Algorithm, e.Actual)
+	source := ""
+	if e.Source != "" {
+		source = " (from " + e.Source + ")"
+	}
+	if e.Computed {
+		return fmt.Sprintf("object downloaded from %s differs from the version at the origin: expected %s %s%s, downloaded data has %s %s",
+			server, alg, expected, source, alg, actual)
+	}
+	return fmt.Sprintf("object at %s differs from the version at the origin: expected %s %s%s, %s reports %s",
+		server, alg, expected, source, server, actual)
+}
+
 // HeaderTimeoutError methods
 
 func (e *HeaderTimeoutError) Error() string {
