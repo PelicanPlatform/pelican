@@ -142,6 +142,24 @@ func CalculateAllowedScopes(user string, userId string, groupsList []string) ([]
 	return CalculateAllowedScopesWithRules(compiledAuthzRules, user, userId, groupsList)
 }
 
+// templatePathSegment escapes value for substitution into an authorization
+// template's prefix in place of $USER or $GROUP, and reports whether it can be
+// substituted at all.
+//
+// The value must stay one path segment beneath the template's fixed part.
+// url.PathEscape turns "/" into "%2F", but it leaves "", "." and ".."
+// unchanged, and every scope check cleans the path: a group named ".." in
+// "/projects/$GROUP" would grant "/" rather than a directory under
+// "/projects". A value containing "%" is refused too, because some verifiers
+// percent-decode scope paths, and an encoded "%2E%2E" decoded more than once
+// becomes "..".
+func templatePathSegment(value string) (string, bool) {
+	if value == "" || value == "." || value == ".." || strings.Contains(value, "%") {
+		return "", false
+	}
+	return url.PathEscape(value), true
+}
+
 // CalculateAllowedScopesWithRules determines which scopes the user is allowed
 // based on the given set of compiled authorization rules.  This is the
 // per-namespace variant; CalculateAllowedScopes delegates here using the
@@ -167,8 +185,15 @@ func CalculateAllowedScopesWithRules(rules []*CompiledAuthz, user string, userId
 	log.Debugf("calculateAllowedScopes: user=%s, userId=%s, groupsList=%v, numRules=%d", user, userId, groupsList, len(rules))
 	scopeSet := make(map[string]struct{})
 	groupSet := make(map[string]struct{})
-	userEscaped := url.PathEscape(user)
+	userEscaped, userSubstitutable := templatePathSegment(user)
+	if !userSubstitutable && user != "" {
+		log.Warningf("Authorization templates: username %q cannot be substituted for $USER (it is not a single path segment); templates using $USER grant this user nothing", user)
+	}
 	for idx, rule := range rules {
+		if strings.Contains(rule.Prefix, "$USER") && !userSubstitutable {
+			log.Debugf("calculateAllowedScopes: Rule %d skipped - username %q cannot be substituted for $USER", idx, user)
+			continue
+		}
 		log.Debugf("calculateAllowedScopes: Processing rule %d: prefix=%s, actions=%v, groupLiterals=%v, groupRegexes=%d, userSet=%v",
 			idx, rule.Prefix, rule.Actions, rule.GroupLiterals, len(rule.GroupRegexes), rule.UserSet)
 		// First, check if the user is allowed by this rule.
@@ -227,7 +252,11 @@ func CalculateAllowedScopesWithRules(rules []*CompiledAuthz, user string, userId
 				groupSet[group] = struct{}{}
 			}
 			for _, group := range groupsToIterate {
-				groupEscaped := url.PathEscape(group)
+				groupEscaped, ok := templatePathSegment(group)
+				if !ok {
+					log.Warningf("Authorization templates: group %q cannot be substituted for $GROUP (it is not a single path segment); it grants nothing through prefix %s", group, rule.Prefix)
+					continue
+				}
 				for _, action := range rule.Actions {
 					scope := ""
 					switch action {
