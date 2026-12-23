@@ -1062,7 +1062,7 @@ func handleUpdateUser(ctx *gin.Context) {
 				return
 			}
 			msg := err.Error()
-			if strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "user shares either username or (sub and iss) with another") {
+			if strings.Contains(msg, "UNIQUE constraint failed") || errors.Is(err, database.ErrUserExists) {
 				ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
 					Status: server_structs.RespFailed,
 					Msg:    msg,

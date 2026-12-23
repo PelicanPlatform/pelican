@@ -44,6 +44,8 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/database"
+	dbutils "github.com/pelicanplatform/pelican/database/utils"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
@@ -483,6 +485,22 @@ func TestSSHWebSocketAuthRequired(t *testing.T) {
 	require.NoError(t, err)
 	err = config.GeneratePrivateKey(param.IssuerKey.GetString(), elliptic.P256(), false)
 	require.NoError(t, err)
+
+	// The accounts the tokens below name by user_id. A token of this
+	// server's whose user_id names no account is refused, so the test must
+	// not depend on whatever server database an earlier test left behind.
+	db, err := dbutils.InitSQLiteDB(filepath.Join(dirName, "server.sqlite"))
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	require.NoError(t, dbutils.MigrateDB(sqlDB, database.EmbedUniversalMigrations, "universal_migrations"))
+	prevDB := database.ServerDatabase
+	database.ServerDatabase = db
+	t.Cleanup(func() { database.ServerDatabase = prevDB })
+	for _, name := range []string{"regular-user", "admin"} {
+		require.NoError(t, db.Create(&database.User{ID: name, Username: name, Status: database.UserStatusActive}).Error)
+	}
 
 	// Create router with SSH WebSocket handler protected by auth middleware
 	router := gin.New()

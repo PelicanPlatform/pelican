@@ -124,6 +124,13 @@ func TestUnificationMigrationPromotesPrimaryIdentities(t *testing.T) {
 	got, err := GetUserByIdentity(db, "bob-sub", "https://idp.example")
 	require.NoError(t, err)
 	assert.Equal(t, "u-bob", got.ID)
+
+	// An existing account is taken to have held its name since it was made.
+	var mismatched int
+	require.NoError(t, sqlDB.QueryRow(
+		`SELECT COUNT(*) FROM users WHERE username_assigned_at <> created_at`).Scan(&mismatched))
+	assert.Equal(t, 0, mismatched)
+	assert.False(t, got.UsernameAssignedAt.IsZero())
 }
 
 // A database already corrupted by the bug this work fixes cannot be carried

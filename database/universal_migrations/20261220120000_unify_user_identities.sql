@@ -60,6 +60,17 @@ ALTER TABLE users DROP COLUMN issuer;
 -- a lab's.
 ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT '';
 
+-- Step 4: when each account took its current username. A token this server
+-- issued that names an account only by username is honored only if it was
+-- issued since, so a name that passes to another account, by a rename or by
+-- deleting one account and enrolling another, does not take the first
+-- account's tokens with it. Renames before this point were not recorded, so
+-- an existing account is taken to have held its name since it was made.
+-- SQLite will not add a NOT NULL column with a non-constant default; the
+-- constant is overwritten here and by every writer after.
+ALTER TABLE users ADD COLUMN username_assigned_at DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00';
+UPDATE users SET username_assigned_at = created_at;
+
 -- +goose StatementEnd
 
 -- +goose Down
@@ -68,6 +79,7 @@ ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT '';
 -- Lossy by nature: a user may now hold several identities and only one can be
 -- restored to the row. The oldest is chosen, which for accounts that predate
 -- this migration is the identity that used to be the primary one.
+ALTER TABLE users DROP COLUMN username_assigned_at;
 ALTER TABLE users DROP COLUMN email;
 ALTER TABLE users ADD COLUMN sub TEXT NOT NULL DEFAULT '';
 ALTER TABLE users ADD COLUMN issuer TEXT NOT NULL DEFAULT '';

@@ -10430,7 +10430,10 @@ paths:
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "401":
-          description: No valid token
+          description: >-
+            No valid token, or a token whose account cannot be trusted to be the one it was
+            issued to: one this server issued for an account since deleted, or for a username
+            that has passed to another account since
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "403":

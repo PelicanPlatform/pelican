@@ -20,7 +20,10 @@ package origin_serve
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
+
+	"github.com/pkg/errors"
 
 	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/origin_archive"
@@ -39,6 +42,9 @@ func (archiveAuthorizer) User(token string, create bool) (string, error) {
 		return "", origin_archive.ErrNoIdentity
 	}
 	id, identified, err := ac.tokenUser(database.ServerDatabase, token, create)
+	if errors.Is(err, database.ErrTokenUserRejected) {
+		return "", &origin_archive.RequestError{Status: http.StatusUnauthorized, Title: "Authentication required", Detail: errors.Cause(err).Error()}
+	}
 	if err != nil {
 		return "", err
 	}

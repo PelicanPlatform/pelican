@@ -33,6 +33,15 @@ The user’s record has the following properties:
 - Admins may create invite links, a randomly-generated capability (used in a link) that is used in password creation workflows for the internal issuer.
 - Users should NOT be able to create passwords on their own; that would allow them to persist after OIDC-based access goes away. Administrators (or users with the appropriate permissions) should be able to invite users to create passwords or remove user’s ability to use passwords.
 
+## Tokens and accounts
+
+Every service that takes tokens (the web UI, the transfer API, and the origin's archive service) turns a token into an account by the same rule, so one token is one account wherever it is presented.
+
+- A token from any other issuer names its account by identity: its `(subject, issuer)`, whether the account's own identity or one linked to it.
+- A token this server issued names its account by ID, in its `user_id` claim. The ID never changes, so the token stays with the account through a rename, and is refused once the account is deleted.
+- A token this server issued without a `user_id`, such as one minted with `pelican-server origin token create --subject <name>`, names its account by username. Because a username can pass to another account, by a rename or by deleting one account and enrolling another, such a token is honored only if it was issued after the account took the name. A token minted for one person is refused, rather than becoming whoever holds the name next.
+- Only this server's issuer may say which account a token belongs to through `user_id`. Some identity providers let users assert claims of their own, so the claim is ignored on any other issuer's token.
+
 # Groups
 
 A group is a set of users; membership in a group is used to determine additional authorizations a user may receive.

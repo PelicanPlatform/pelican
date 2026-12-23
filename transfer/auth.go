@@ -29,7 +29,6 @@ import (
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 
-	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/token"
@@ -145,61 +144,20 @@ func TransferAuthMiddleware(db *gorm.DB) gin.HandlerFunc {
 			}
 		}
 
-		// Resolve the token to a users-table ID.
-		//
-		// A token this server minted names the account by user_id, and that is
-		// the only thing here that identifies it. Its SUBJECT is a username —
-		// the embedded issuer stamps the signed-in user's name — so
-		// (subject, issuer) is not an identity any account was ever stored
-		// under: a local account's identity is (username,
-		// database.InternalIssuer) and keeps that subject across a rename, and
-		// a federated account's subject is whatever its IdP assigned.
-		//
-		// checkLocalIssuer puts the claim in the context only after verifying
-		// that we signed the token and that its issuer is ours, which is what
-		// makes it safe to trust here; a federation- or origin-issued token
-		// cannot assert a user_id (see token/token_verify.go).
-		var user *database.User
-		switch {
-		case c.GetString("UserId") != "":
-			userID := c.GetString("UserId")
-			user, err = database.GetUserByID(db, userID)
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				// The account was deleted after the token was issued.
-				c.AbortWithStatusJSON(http.StatusUnauthorized, ErrorResponse{
-					Code:  "UNAUTHORIZED",
-					Error: "The account this token was issued to no longer exists",
-				})
-				return
-			}
-			if err != nil {
-				log.Errorf("Failed to resolve user (user_id=%s): %v", userID, err)
-			}
-
-		case issuer == config.GetLocalIssuerUrl():
-			// Our own token without a user_id: one issued before the embedded
-			// issuer stamped the claim (a refresh keeps the original session),
-			// or one an operator minted by hand ("pelican-server origin token
-			// create --subject admin"). Its subject is a username, so it names
-			// whoever holds that username now, as it does for the web UI
-			// (web_ui.extractUserFromBearerToken). Going through the identity
-			// table instead would miss every federated account, and would reach
-			// a renamed local account through the name it used to hold.
-			user, err = resolveLocalUsername(db, subject)
-			if err != nil {
-				log.Errorf("Failed to resolve local user (sub=%s): %v", subject, err)
-			}
-
-		default:
-			// A foreign issuer's (subject, issuer) IS the account's identity.
-			// The bearer authenticated themselves via their token, so the user
-			// row is self-enrolled (as with OIDC first login).
-			user, err = database.GetOrCreateUser(db, subject, subject, issuer, database.CreatorSelf())
-			if err != nil {
-				log.Errorf("Failed to resolve user (sub=%s, iss=%s): %v", subject, issuer, err)
-			}
+		// Resolve the token to the account it was issued to, as every service
+		// that takes tokens does. The bearer authenticated themselves with
+		// the token, so an account it names that does not exist yet is
+		// enrolled (as with an OIDC first login).
+		user, err := database.ResolveTokenUser(db, result.Token, true)
+		if errors.Is(err, database.ErrTokenUserRejected) {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, ErrorResponse{
+				Code:  "UNAUTHORIZED",
+				Error: "The token was refused: " + err.Error(),
+			})
+			return
 		}
 		if err != nil {
+			log.Errorf("Failed to resolve the account of a token (sub=%s, iss=%s): %v", subject, issuer, err)
 			c.AbortWithStatusJSON(http.StatusInternalServerError, ErrorResponse{
 				Code:  "INTERNAL",
 				Error: "Failed to resolve user identity",
@@ -210,30 +168,6 @@ func TransferAuthMiddleware(db *gorm.DB) gin.HandlerFunc {
 		c.Set(ctxKeyOwnerUserID, user.ID)
 		c.Next()
 	}
-}
-
-// resolveLocalUsername returns the live account that holds username, enrolling
-// a local account under it when nobody does.
-//
-// The enrolled account's internal identity, (username, InternalIssuer), may
-// already belong to an account that has since been renamed away from the name.
-// Creation then fails rather than handing the token that account: nothing in
-// the token says it was meant for the person who used to be called this.
-func resolveLocalUsername(db *gorm.DB, username string) (*database.User, error) {
-	user, err := database.GetUserByUsername(db, username)
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return user, err
-	}
-	user, createErr := database.CreateUser(db, username, username, database.InternalIssuer, database.CreatorSelf())
-	if createErr == nil {
-		return user, nil
-	}
-	// A concurrent first request may have enrolled the name between the
-	// lookup and the insert.
-	if user, err := database.GetUserByUsername(db, username); err == nil {
-		return user, nil
-	}
-	return nil, createErr
 }
 
 // extractRawToken retrieves the raw JWT string from the request.

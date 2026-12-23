@@ -747,9 +747,13 @@ type User struct {
 	// Email is an address to reach this person at; empty when not known.
 	// Nothing writes it yet. It stays out of API responses until whatever
 	// fills it in also decides who may see it.
-	Email       string     `gorm:"not null;default:''" json:"-"`
-	AUPVersion  string     `gorm:"not null;default:''" json:"aupVersion"`
-	AUPAgreedAt *time.Time `json:"aupAgreedAt"`
+	Email string `gorm:"not null;default:''" json:"-"`
+	// UsernameAssignedAt is when the account took its current username,
+	// when it was made or renamed. A token that names the account only by
+	// username must have been issued since (see ResolveTokenUser).
+	UsernameAssignedAt time.Time  `gorm:"not null" json:"-"`
+	AUPVersion         string     `gorm:"not null;default:''" json:"aupVersion"`
+	AUPAgreedAt        *time.Time `json:"aupAgreedAt"`
 	// GroupAdminStatus latches what has been established about this
 	// account's group-derived administrator privileges; see the type.
 	// Consulted only by the guard that stops a user-administrator from
@@ -798,6 +802,15 @@ func (u *User) HasLocalPassword() bool {
 // admin-side surfaces this powers; if hot lists become a problem,
 // batch the lookup with a single "id IN ? AND password_hash <> ”"
 // query.
+// BeforeCreate stamps when the account took its username, which for a new
+// account is now.
+func (u *User) BeforeCreate(tx *gorm.DB) error {
+	if u.UsernameAssignedAt.IsZero() {
+		u.UsernameAssignedAt = time.Now()
+	}
+	return nil
+}
+
 func (u *User) AfterFind(tx *gorm.DB) error {
 	if u.ID == "" {
 		return nil
@@ -2317,7 +2330,7 @@ func CreateUser(db *gorm.DB, username string, sub string, issuer string, creator
 	}
 	if err := createUserWithIdentity(db, newUser, sub, issuer); err != nil {
 		if isUniqueConstraintError(err) {
-			return nil, errors.New("user shares either username or (sub and iss) with another")
+			return nil, ErrUserExists
 		}
 		return nil, err
 	}
@@ -2368,7 +2381,7 @@ func CreateLocalUser(db *gorm.DB, username, displayName string, creator Creator)
 	// so nothing has to special-case "this user authenticates by password".
 	if err := createUserWithIdentity(db, user, username, InternalIssuer); err != nil {
 		if isUniqueConstraintError(err) {
-			return nil, errors.New("user shares either username or (sub and iss) with another")
+			return nil, ErrUserExists
 		}
 		return nil, err
 	}
@@ -2377,6 +2390,10 @@ func CreateLocalUser(db *gorm.DB, username, displayName string, creator Creator)
 }
 
 const builtinAdminUsername = "admin"
+
+// ErrUserExists is returned when a new account would share its username, or
+// its identity, with an existing one.
+var ErrUserExists = errors.New("user shares either username or (sub and iss) with another")
 
 // ErrBuiltinAdminProtected means a change would separate the built-in admin
 // from its name or its password. The web layer grants the built-in admin its
@@ -2546,7 +2563,10 @@ func RenameUser(db *gorm.DB, id, newUsername string) error {
 		// Only the username moves. An identity's `sub` is what the issuer
 		// calls this person and is not ours to rewrite; password login now
 		// resolves by username alone, so nothing needs them kept in lockstep.
-		updates := map[string]interface{}{"username": newUsername}
+		// A token that names an account by username is honored only if it
+		// was issued after the account took the name (ResolveTokenUser), so
+		// tokens minted for some earlier holder of the name are refused.
+		updates := map[string]interface{}{"username": newUsername, "username_assigned_at": time.Now()}
 		if err := tx.Model(&User{}).Where("id = ?", id).Updates(updates).Error; err != nil {
 			return err
 		}

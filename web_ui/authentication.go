@@ -213,35 +213,24 @@ func extractUserFromBearerToken(ctx *gin.Context, tokenStr string) (user string,
 		return "", "", nil, errors.New("token has empty subject")
 	}
 
-	// Extract userId claim
-	if userIdIface, ok := verified.Get("user_id"); ok {
-		if userIdStr, ok := userIdIface.(string); ok && userIdStr != "" {
-			userId = userIdStr
+	// Resolve the account the token was issued to, as every service that
+	// takes tokens does: by its user_id claim, or for a token without one
+	// (notably the CLI admin token minted by fetchOrGenerateWebAPIAdminToken),
+	// by its subject as a username, provided the token was issued after the
+	// account took that name. A token that names no account is still
+	// accepted, with no user ID, as it was before accounts existed; one that
+	// names an account it cannot be trusted to belong to is refused.
+	if database.ServerDatabase != nil {
+		resolved, resolveErr := database.ResolveTokenUser(database.ServerDatabase, verified, false)
+		if resolveErr != nil {
+			return "", "", nil, resolveErr
 		}
-	}
-
-	// Fallback: locally-minted tokens that carry only a subject and no
-	// user_id claim (notably the CLI admin token minted by
-	// fetchOrGenerateWebAPIAdminToken, which signs with the issuer key
-	// but has no user row handy to stamp an ID from). Because we have
-	// already proven the token was issued by *this* server — signature
-	// verified against our JWKS and issuer pinned to GetLocalIssuerUrl()
-	// above — the subject is trustworthy: only the issuer-key holder can
-	// mint such a token, and the user-management API is exactly the
-	// operator surface that key represents. Resolve the subject to a
-	// user row so RequireAUPCompliance and the /users,/groups handlers
-	// (which key off UserId) accept the request. Usernames are globally
-	// unique among live rows, so a bare username resolves to exactly one
-	// account regardless of which issuer authenticated it — there is no
-	// longer a users.issuer column to pin against (identities live in
-	// user_identities now), and pinning was only ever a disambiguator the
-	// unique-username invariant makes unnecessary.
-	if userId == "" && database.ServerDatabase != nil {
-		var resolved database.User
-		if lookupErr := database.ServerDatabase.
-			Where("username = ?", user).
-			First(&resolved).Error; lookupErr == nil {
+		if resolved != nil {
 			userId = resolved.ID
+		}
+	} else if userIdIface, ok := verified.Get("user_id"); ok {
+		if userIdStr, ok := userIdIface.(string); ok {
+			userId = userIdStr
 		}
 	}
 

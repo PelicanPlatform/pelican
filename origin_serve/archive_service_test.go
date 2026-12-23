@@ -27,17 +27,21 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/lestrrat-go/jwx/v2/jwa"
 	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v2/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
 
+	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/database"
 	dbutils "github.com/pelicanplatform/pelican/database/utils"
 	"github.com/pelicanplatform/pelican/origin_archive"
+	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/token_scopes"
@@ -230,4 +234,67 @@ func TestArchiveAuthorizerConcurrentFirstRequests(t *testing.T) {
 			assert.Equal(t, ids[0], id)
 		}
 	}
+}
+
+// TestArchiveAuthorizerResolvesServerTokensAsEveryServiceDoes checks that a
+// token this server issued is the same account at the archive service as at
+// the transfer API and the web UI: by its user_id, or else by its subject as a
+// username, and never as an identity at the server's URL, which no account is
+// stored under.
+func TestArchiveAuthorizerResolvesServerTokensAsEveryServiceDoes(t *testing.T) {
+	key := generateTestKey(t)
+	issuer := newTestIssuer(t, key)
+	prev := param.Server_ExternalWebUrl.GetString()
+	t.Cleanup(func() { require.NoError(t, param.Server_ExternalWebUrl.Set(prev)) })
+	require.NoError(t, param.Server_ExternalWebUrl.Set(issuer))
+	require.Equal(t, issuer, config.GetLocalIssuerUrl(), "the test issuer must be this server's own")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, InitAuthConfig(ctx, &errgroup.Group{}, []server_utils.OriginExport{{
+		FederationPrefix: "/tape",
+		IssuerUrls:       []string{issuer},
+		Capabilities:     server_structs.Capabilities{Reads: true},
+	}}))
+	db := useUserTestDB(t)
+	var a archiveAuthorizer
+	const aud = "https://wlcg.cern.ch/jwt/v1/any"
+
+	// As "pelican-server origin token create --subject alice" makes it.
+	alice, err := database.GetOrCreateLocalUser(db, "alice", database.CreatorSelf())
+	require.NoError(t, err)
+	minted := createTestToken(t, key, issuer, "alice", nil, "storage.stage:/tape", aud)
+	id, err := a.User(minted, true)
+	require.NoError(t, err)
+	assert.Equal(t, alice.ID, id, "the token is alice's account, not a new one")
+
+	// As the embedded issuer makes it, for an account whose name differs
+	// from the subject.
+	bob, err := database.CreateUser(db, "bob", "bob-at-idp", "https://idp.example.test", database.CreatorSelf())
+	require.NoError(t, err)
+	tok, err := jwt.NewBuilder().Issuer(issuer).Subject("robert").IssuedAt(time.Now()).
+		Expiration(time.Now().Add(time.Hour)).Audience([]string{aud}).
+		Claim("scope", "storage.stage:/tape").Claim("user_id", bob.ID).Build()
+	require.NoError(t, err)
+	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.ES256, key))
+	require.NoError(t, err)
+	id, err = a.User(string(signed), true)
+	require.NoError(t, err)
+	assert.Equal(t, bob.ID, id)
+
+	// A token for a name that has since passed to someone else is refused.
+	require.NoError(t, db.Model(&database.User{}).Where("id = ?", alice.ID).
+		Update("username_assigned_at", time.Now().Add(-2*time.Hour)).Error)
+	old, err := jwt.NewBuilder().Issuer(issuer).Subject("alice").IssuedAt(time.Now().Add(-time.Hour)).
+		Expiration(time.Now().Add(time.Hour)).Audience([]string{aud}).Claim("scope", "storage.stage:/tape").Build()
+	require.NoError(t, err)
+	oldSigned, err := jwt.Sign(old, jwt.WithKey(jwa.ES256, key))
+	require.NoError(t, err)
+	require.NoError(t, database.RenameUser(db, alice.ID, "alicia"))
+	_, err = database.CreateUser(db, "alice", "another-alice", "https://idp.example.test", database.CreatorSelf())
+	require.NoError(t, err)
+	_, err = a.User(string(oldSigned), true)
+	var re *origin_archive.RequestError
+	require.ErrorAs(t, err, &re)
+	assert.Equal(t, http.StatusUnauthorized, re.Status)
 }
