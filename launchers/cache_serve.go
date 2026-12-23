@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -106,7 +107,17 @@ func cacheServeWithPersistentCache(ctx context.Context, engine *gin.Engine, egrp
 		}
 	}
 
-	cache.RegisterCacheAPI(engine, ctx, egrp)
+	// The director asks the cache to evict each test file it is done with.
+	// The cache API is registered before the PersistentCache exists, so the
+	// evictor finds it through pcReady once it does.
+	var pcReady atomic.Pointer[local_cache.PersistentCache]
+	cache.RegisterCacheAPI(engine, ctx, egrp, func(_ context.Context, testFilePath string) error {
+		pc := pcReady.Load()
+		if pc == nil {
+			return errors.New("the cache is still starting")
+		}
+		return pc.EvictDirectorTestFile(testFilePath)
+	})
 
 	cacheServer := &cache.CacheServer{}
 	err := cacheServer.GetNamespaceAdsFromDirector()
@@ -230,6 +241,7 @@ func cacheServeWithPersistentCache(ctx context.Context, engine *gin.Engine, egrp
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create persistent cache")
 	}
+	pcReady.Store(pc)
 
 	// Now that the PersistentCache exists, start the federation token manager.
 	// The retryNow channel allows the launcher to trigger an immediate
@@ -321,7 +333,7 @@ func cacheServeWithXRootD(ctx context.Context, engine *gin.Engine, egrp *errgrou
 		return nil, err
 	}
 
-	cache.RegisterCacheAPI(engine, ctx, egrp)
+	cache.RegisterCacheAPI(engine, ctx, egrp, nil)
 
 	cacheServer := &cache.CacheServer{}
 	err = cacheServer.GetNamespaceAdsFromDirector()

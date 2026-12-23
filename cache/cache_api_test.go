@@ -72,7 +72,7 @@ func TestCheckCacheSentinelLocation(t *testing.T) {
 }
 
 // TestDirectorTestFilePattern guards the regex that the director-evict endpoint uses to
-// decide whether to act on a caller-supplied path (see HandleDirectorEvictRequest). The
+// decide whether to act on a caller-supplied path (see handleDirectorEvictRequest). The
 // endpoint mints a privileged eviction token, so any path that matches this pattern can be
 // evicted from the cache. A pattern that is too loose is a security hole (arbitrary
 // eviction / path traversal); one that is too strict silently breaks director-test
