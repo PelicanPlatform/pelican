@@ -2098,12 +2098,13 @@ func handleGetWithETag(c *gin.Context, handler *webdav.Handler, req *http.Reques
 // It extracts user/auth information, project name, and path. Byte counts and ops
 // are left at zero; the caller fills them in when the transfer completes.
 func buildTransferEvent(c *gin.Context, method string, start time.Time) metrics.TransferEvent {
-	// Determine the federation path from the request URL
-	requestPath := c.Request.URL.Path
-
-	// Strip the /api/v1.0/origin/data prefix if present (director co-located mode)
-	const apiPrefix = server_structs.OriginDataRoutePrefix
-	requestPath = strings.TrimPrefix(requestPath, apiPrefix)
+	// Report the federation path that was authorized and served. Without a
+	// resolved path, fall back to the URL with the co-located director's
+	// route prefix removed.
+	requestPath := strings.TrimPrefix(c.Request.URL.Path, server_structs.OriginDataRoutePrefix)
+	if ep, ok := exportPathFromContext(c.Request.Context()); ok {
+		requestPath = ep.resource
+	}
 
 	event := metrics.TransferEvent{
 		Path:      requestPath,

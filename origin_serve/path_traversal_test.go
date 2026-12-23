@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -717,4 +718,53 @@ func TestPathTraversal_TPCDestination(t *testing.T) {
 	code, opened := copyTo("/data/../data/b/x")
 	assert.Equal(t, http.StatusUnauthorized, code)
 	assert.Empty(t, opened)
+}
+
+// TestPathTraversal_TransferEventPath checks that monitoring reports the
+// resolved federation path of a transfer rather than the URL as it was sent.
+func TestPathTraversal_TransferEventPath(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	server_utils.ResetTestState()
+	t.Cleanup(func() {
+		globalAuthConfig = nil
+		server_utils.ResetTestState()
+	})
+
+	exports := []server_utils.OriginExport{{
+		FederationPrefix: "/data",
+		StoragePrefix:    "/s",
+		Capabilities:     server_structs.Capabilities{PublicReads: true},
+	}}
+	ac := &authConfig{}
+	ac.exports.Store(&exports)
+	globalAuthConfig = ac
+
+	const apiPrefix = server_structs.OriginDataRoutePrefix
+	var reported string
+	record := func(c *gin.Context) {
+		reported = buildTransferEvent(c, c.Request.Method, time.Now()).Path
+	}
+	engine := gin.New()
+	engine.GET("/data/*path", authMiddleware("/data", "/data"), record)
+	engine.GET(apiPrefix+"/data/*path", authMiddleware("/data", apiPrefix+"/data"), record)
+
+	for target, want := range map[string]string{
+		"/data/x":                      "/data/x",
+		"/data/a/../x":                 "/data/x",
+		"/data/a/%2e%2e/x":             "/data/x",
+		"/data//a/./x":                 "/data/a/x",
+		"/data/../data/a/x":            "/data/a/x",
+		apiPrefix + "/data/a/x":        "/data/a/x",
+		apiPrefix + "/data/a/b/../x":   "/data/a/x",
+		apiPrefix + "/data/../data/x":  "/data/x",
+		apiPrefix + "/data/a//b/../x/": "/data/a/x",
+	} {
+		t.Run(target, func(t *testing.T) {
+			reported = ""
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, nil))
+			require.Equal(t, http.StatusOK, w.Code)
+			assert.Equal(t, want, reported)
+		})
+	}
 }
