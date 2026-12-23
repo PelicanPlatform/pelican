@@ -465,6 +465,7 @@ type (
 	identTransferOptionSynchronize              struct{}
 	identTransferOptionCollectionsUrl           struct{}
 	identTransferOptionChecksums                struct{}
+	identTransferOptionOptionalChecksums        struct{}
 	identTransferOptionRequireChecksum          struct{}
 	identTransferOptionSkipChecksums            struct{}
 	identTransferOptionRecursive                struct{}
@@ -1317,6 +1318,16 @@ func WithStatUploadDestination(enable bool) TransferOption {
 // transfer
 func WithRequestChecksums(types []ChecksumType) TransferOption {
 	return option.New(identTransferOptionChecksums{}, types)
+}
+
+// WithOptionalChecksums asks a stat to fetch the given checksums if the server
+// can supply them.  Unlike WithRequestChecksums, a server that cannot -- one
+// that does not implement checksums, say, or knows none of these algorithms --
+// does not fail the stat: it returns the object's metadata with whatever
+// checksums were obtained, possibly none.  Use it where a checksum is a bonus
+// rather than the point of the call, such as a cache answering a HEAD.
+func WithOptionalChecksums(types []ChecksumType) TransferOption {
+	return option.New(identTransferOptionOptionalChecksums{}, types)
 }
 
 // Indicate that checksum verification is required

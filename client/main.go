@@ -260,12 +260,17 @@ func stat(ctx context.Context, te *TransferEngine, destination string, options .
 	token := NewTokenGenerator(pUrl, &dirResp, tokenOperation, true)
 	applyTokenOptions(token, nil, uploadDestination, options)
 	var fedToken TokenProvider
+	checksumsOptional := false
 	for _, option := range options {
 		switch option.Ident() {
 		case identTransferOptionFedToken{}:
 			fedToken = option.Value().(TokenProvider)
 		case identTransferOptionChecksums{}:
 			requestedChecksums = option.Value().([]ChecksumType)
+			checksumsOptional = false
+		case identTransferOptionOptionalChecksums{}:
+			requestedChecksums = option.Value().([]ChecksumType)
+			checksumsOptional = true
 		}
 	}
 
@@ -343,6 +348,12 @@ func stat(ctx context.Context, te *TransferEngine, destination string, options .
 			if checksumErr == nil {
 				checksumErr = errors.New("no checksum data returned by server")
 			}
+			if checksumsOptional {
+				// The stat itself succeeded; the checksums were only ever a
+				// bonus, so report the object without them.
+				log.Debugf("No checksums available for %s: %v", pUrl.Path, checksumErr)
+				return &statInfo, nil
+			}
 			err = errors.Wrap(checksumErr, "failed to fetch checksums")
 			return
 		}
@@ -356,7 +367,11 @@ func stat(ctx context.Context, te *TransferEngine, destination string, options .
 				}
 			}
 			sort.Strings(missing)
-			log.Warnf("Did not receive requested checksum(s): %s", strings.Join(missing, ", "))
+			if checksumsOptional {
+				log.Debugf("Did not receive optional checksum(s) for %s: %s", pUrl.Path, strings.Join(missing, ", "))
+			} else {
+				log.Warnf("Did not receive requested checksum(s): %s", strings.Join(missing, ", "))
+			}
 		}
 	}
 	return &statInfo, nil

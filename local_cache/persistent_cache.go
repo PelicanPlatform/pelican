@@ -1837,7 +1837,9 @@ func (pc *PersistentCache) HeadObject(objectPath, token string) (*HeadResult, er
 
 	// Not cached — query the origin for size and checksums so the HEAD
 	// response can still carry a Digest header (clients fetch checksums via
-	// HEAD before/independent of downloading).
+	// HEAD before/independent of downloading).  The checksums are optional:
+	// an origin that cannot compute them must not turn the HEAD into an error.
+	// The client asked for the object's metadata, which the origin supplied.
 	dUrl := *pc.directorURL
 	dUrl.Path = objectPath
 	dUrl.Scheme = "pelican"
@@ -1845,7 +1847,7 @@ func (pc *PersistentCache) HeadObject(objectPath, token string) (*HeadResult, er
 	opts := []client.TransferOption{
 		client.WithToken(token),
 		client.WithCacheEmbeddedClientMode(useEmbeddedCacheMode()),
-		client.WithRequestChecksums(client.KnownChecksumTypes()),
+		client.WithOptionalChecksums(client.KnownChecksumTypes()),
 	}
 	if ft := pc.getFedToken(); ft != "" {
 		opts = append(opts, client.WithFedToken(pc.fedTokenAsProvider()))
