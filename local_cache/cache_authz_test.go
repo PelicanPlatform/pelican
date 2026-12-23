@@ -506,3 +506,32 @@ func TestAuthorizeAcceptSciTokens(t *testing.T) {
 		assert.True(t, ok, "write should be granted, got reason: %s", reason)
 	})
 }
+
+// TestGetAclsAcceptsIssuerKeysWithoutAlg covers issuers whose JWKS leaves out
+// each key's "alg" (optional per RFC 7517; IceCube's issuer does this).  The
+// cache refused every token such an issuer signed, while XRootD-based caches
+// accepted them.
+func TestGetAclsAcceptsIssuerKeysWithoutAlg(t *testing.T) {
+	ac := &authConfig{}
+	issuer := "https://issuer.example.com"
+	privKey := setupTokenAuthConfig(t, ac, issuer)
+
+	// Republish the issuer's keys the way such an issuer does.
+	published := ac.issuerKeys.Get(issuer).Value().set
+	stripped := jwk.NewSet()
+	for i := 0; i < published.Len(); i++ {
+		key, ok := published.Key(i)
+		require.True(t, ok)
+		clone, err := key.Clone()
+		require.NoError(t, err)
+		require.NoError(t, clone.Remove(jwk.AlgorithmKey))
+		require.NoError(t, stripped.AddKey(clone))
+	}
+	ac.issuerKeys.Set(issuer, authConfigItem{set: stripped}, ttlcache.NoTTL)
+
+	tok := createToken(t, token.NewWLCGToken(), privKey, issuer, token_scopes.Wlcg_Storage_Read, "/")
+	acls, trusted, err := ac.getAcls(tok)
+	require.NoError(t, err)
+	assert.True(t, trusted, "a token from a trusted issuer must verify against its alg-less keys")
+	assert.Contains(t, acls, token_scopes.ResourceScope{Authorization: token_scopes.Wlcg_Storage_Read, Resource: "/private"})
+}

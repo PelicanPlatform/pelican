@@ -30,6 +30,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v2/jws"
 	"github.com/lestrrat-go/jwx/v2/jwt"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
@@ -345,6 +346,21 @@ func UnsafeParseClaims(tokenStr string) (jwt.Token, error) {
 	return jwt.Parse([]byte(tokenStr), jwt.WithVerify(false), jwt.WithValidate(false))
 }
 
+// WithKeySet is the parse option every signature check against a key set
+// uses; call it rather than jwt.WithKeySet.
+//
+// A JWK need not say which algorithm it is for: "alg" is optional (RFC 7517
+// section 4.4), and some issuers leave it out -- IceCube's, for one.  Given
+// such a key, jwt.WithKeySet offers it for no algorithm at all, so every
+// token the issuer signs fails verification however valid.  Inferring the
+// algorithm from the key fixes that without loosening anything: a key that
+// does name its algorithm is still held to it, an inferred one is offered only
+// for the algorithms its key type can perform (an RSA key for RS* and PS*,
+// say), and a token whose header names some other algorithm is refused.
+func WithKeySet(jwks jwk.Set) jwt.ParseOption {
+	return jwt.WithKeySet(jwks, jws.WithInferAlgorithmFromKey(true)) //nolint:forbidigo // the one sanctioned use
+}
+
 // VerifyWithKeysetStrict verifies tokenStr's signature against jwks
 // and then validates its claims with no clock-skew leeway.
 //
@@ -354,7 +370,7 @@ func UnsafeParseClaims(tokenStr string) (jwt.Token, error) {
 //   - WithClock(jwt.ClockFunc(time.Now)): callers cannot shift the clock
 //   - WithAcceptableSkew(0): callers cannot add skew tolerance
 func VerifyWithKeysetStrict(tokenStr string, jwks jwk.Set, opts ...jwt.ValidateOption) (jwt.Token, error) {
-	tok, err := jwt.Parse([]byte(tokenStr), jwt.WithKeySet(jwks), jwt.WithValidate(false))
+	tok, err := jwt.Parse([]byte(tokenStr), WithKeySet(jwks), jwt.WithValidate(false))
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to verify token signature")
 	}
@@ -380,7 +396,7 @@ func VerifyWithKeysetStrict(tokenStr string, jwks jwk.Set, opts ...jwt.ValidateO
 //   - WithClock(jwt.ClockFunc(time.Now)): callers cannot shift the clock
 //   - WithAcceptableSkew(ClockSkewLeeway): callers cannot shrink or expand the window
 func VerifyWithKeyset(tokenStr string, jwks jwk.Set, opts ...jwt.ValidateOption) (jwt.Token, error) {
-	tok, err := jwt.Parse([]byte(tokenStr), jwt.WithKeySet(jwks), jwt.WithValidate(false))
+	tok, err := jwt.Parse([]byte(tokenStr), WithKeySet(jwks), jwt.WithValidate(false))
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to verify token signature")
 	}
@@ -573,7 +589,7 @@ func CheckOriginIssuer(ctx *gin.Context, strToken string, expectedScopes []token
 		return errors.Wrap(err, "failed to load server's public key for origin issuer check")
 	}
 
-	parsed, err := jwt.Parse([]byte(strToken), jwt.WithKeySet(jwks))
+	parsed, err := jwt.Parse([]byte(strToken), WithKeySet(jwks))
 	if err != nil {
 		return errors.Wrap(err, "failed to verify JWT with origin's key")
 	}

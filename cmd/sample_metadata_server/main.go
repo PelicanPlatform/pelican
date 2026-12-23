@@ -110,6 +110,7 @@ import (
 	"time"
 
 	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v2/jws"
 	"github.com/lestrrat-go/jwx/v2/jwt"
 )
 
@@ -420,7 +421,9 @@ func (v *verifier) verify(ctx context.Context, authHeader string, req verifyRequ
 	}
 
 	opts := []jwt.ParseOption{
-		jwt.WithKeySet(keySet),
+		// "alg" is optional in a JWK; infer it from the key so issuers
+		// that omit it (as some do) still verify.
+		jwt.WithKeySet(keySet, jws.WithInferAlgorithmFromKey(true)), //nolint:forbidigo // standalone example; cannot import token.WithKeySet
 		jwt.WithValidate(true),
 		jwt.WithAcceptableSkew(req.skew),
 	}

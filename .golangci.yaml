@@ -36,9 +36,17 @@ run:
 
 linters:
   enable:
+    - forbidigo
     - misspell
   disable:
     - staticcheck
+  settings:
+    forbidigo:
+      forbid:
+        # A JWK may omit "alg", and jwt.WithKeySet then verifies nothing
+        # signed with that key.  token.WithKeySet infers the algorithm.
+        - pattern: ^jwt\.WithKeySet$
+          msg: use token.WithKeySet, which accepts issuer keys that do not name their algorithm
   exclusions:
     generated: lax
     presets:
