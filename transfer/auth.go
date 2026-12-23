@@ -150,7 +150,9 @@ func TransferAuthMiddleware(db *gorm.DB) gin.HandlerFunc {
 		// enrolled (as with an OIDC first login).
 		user, err := database.ResolveTokenUser(db, result.Token, true)
 		if errors.Is(err, database.ErrTokenUserRejected) {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, ErrorResponse{
+			// 403 with UNAUTHORIZED, as for any token this API does not
+			// accept (token.Verify answers 403 for those too).
+			c.AbortWithStatusJSON(http.StatusForbidden, ErrorResponse{
 				Code:  "UNAUTHORIZED",
 				Error: "The token was refused: " + err.Error(),
 			})

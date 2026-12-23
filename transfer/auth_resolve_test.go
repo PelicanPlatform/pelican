@@ -146,5 +146,6 @@ func TestTransferAuthResolvesUserIDClaim(t *testing.T) {
 
 	require.NoError(t, database.DeleteUser(db, fed.ID, "", true))
 	w := doRequest(t, engine, "GET", "/api/v1.0/transfer/jobs", nil, tok)
-	assert.Equal(t, http.StatusUnauthorized, w.Code, "Body: %s", w.Body.String())
+	assert.Equal(t, http.StatusForbidden, w.Code, "Body: %s", w.Body.String())
+	assert.Contains(t, w.Body.String(), `"UNAUTHORIZED"`)
 }
