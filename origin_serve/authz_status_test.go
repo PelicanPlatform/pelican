@@ -120,7 +120,7 @@ func TestAuthFailureStatusDependsOnStandaloneMode(t *testing.T) {
 		require.NoError(t, InitAuthConfig(ctx, egrp, exports))
 
 		engine := gin.New()
-		engine.GET("/protected/*path", authMiddleware(), func(c *gin.Context) {
+		engine.GET("/protected/*path", authMiddleware("/protected", "/protected"), func(c *gin.Context) {
 			c.Status(http.StatusOK)
 		})
 

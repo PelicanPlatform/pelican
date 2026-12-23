@@ -71,7 +71,7 @@ func setupTPCRouter(backend *mockBackend) *gin.Engine {
 	engine := gin.New()
 	exportPrefixMap = map[string]string{"/": ""}
 	engine.Handle("COPY", "/*path", func(c *gin.Context) {
-		handleCopyTPC(c, backend, "/")
+		handleCopyTPC(c, backend, "/", c.Param("path"))
 	})
 	return engine
 }
@@ -196,7 +196,7 @@ func TestHandleCopyTPC(t *testing.T) {
 		router := gin.New()
 		exportPrefixMap = map[string]string{"/": ""}
 		router.Handle("COPY", "/*path", func(c *gin.Context) {
-			handleCopyTPC(c, backend, "/missing")
+			handleCopyTPC(c, backend, "/missing", c.Param("path"))
 		})
 
 		req := httptest.NewRequest("COPY", "/testfile.txt", nil)

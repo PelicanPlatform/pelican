@@ -364,8 +364,41 @@ func getActionFromMethod(method string) token_scopes.TokenScope {
 	}
 }
 
-// authMiddleware handles token-based authorization
-func authMiddleware() gin.HandlerFunc {
+// exportPath is the one resolution of a request's URL against the export
+// whose route matched it. Authorization and serving both read it, so the
+// object a token is checked against is the object the backend is asked for.
+type exportPath struct {
+	// rel is the cleaned path below the export, always rooted at "/".
+	rel string
+	// resource is the federation path of rel, the form token scopes use.
+	resource string
+}
+
+type exportPathContextKey struct{}
+
+// resolveExportPath cleans urlPath and splits it against the export mounted at
+// routePrefix. It reports false when the dot-segments carry the path out of
+// that export: the route has already been chosen, so such a request names an
+// object this handler cannot serve.
+func resolveExportPath(urlPath, routePrefix, federationPrefix string) (exportPath, bool) {
+	cleaned := path.Clean("/" + urlPath)
+	cleanRoute := path.Clean("/" + routePrefix)
+	if !hasPathPrefix(cleaned, cleanRoute) {
+		return exportPath{}, false
+	}
+	rel := "/" + strings.TrimPrefix(strings.TrimPrefix(cleaned, cleanRoute), "/")
+	return exportPath{rel: rel, resource: path.Join("/", federationPrefix, rel)}, true
+}
+
+// exportPathFromContext returns the path authMiddleware resolved for ctx.
+func exportPathFromContext(ctx context.Context) (exportPath, bool) {
+	ep, ok := ctx.Value(exportPathContextKey{}).(exportPath)
+	return ep, ok
+}
+
+// authMiddleware handles token-based authorization for the export with the
+// given federation prefix, mounted at routePrefix.
+func authMiddleware(federationPrefix, routePrefix string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// Log the request, including the request ID if provided
 		reqLog := log.WithFields(log.Fields{
@@ -380,16 +413,22 @@ func authMiddleware() gin.HandlerFunc {
 
 		tokens := extractTokens(c.Request)
 		action := getActionFromMethod(c.Request.Method)
-		// Clean the request path to prevent path-traversal attacks
-		// via URL-encoded dot segments (e.g., %2e%2e). Gin and Go's
-		// net/http do NOT normalize these before reaching handlers.
-		resource := path.Clean(c.Request.URL.Path)
-		// Strip the /api/v1.0/origin/data prefix if present
-		// This happens when the director is co-located with the origin
-		// Token scopes are always for the federation prefix (e.g., /test/...),
-		// not the HTTP route prefix
-		const apiPrefix = server_structs.OriginDataRoutePrefix
-		resource = strings.TrimPrefix(resource, apiPrefix)
+		// Gin and Go's net/http do not normalize dot-segments (literal or
+		// %2e%2e) before routing, so resolve them here, once. Token scopes
+		// are written against the federation prefix, not the HTTP route
+		// prefix, which is why the resource is rebuilt from the former.
+		ep, ok := resolveExportPath(c.Request.URL.Path, routePrefix, federationPrefix)
+		if !ok {
+			reqLog.Warningf("Rejecting request whose path leaves the export at %s", routePrefix)
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+				"error":  "bad_request",
+				"detail": "request path resolves outside the export it addresses",
+			})
+			return
+		}
+		resource := ep.resource
+		c.Request = c.Request.WithContext(
+			context.WithValue(c.Request.Context(), exportPathContextKey{}, ep))
 		ac := GetAuthConfig()
 		if ac == nil {
 			reqLog.Error("Auth config not initialized")
@@ -1311,23 +1350,26 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 			return
 		}
 
-		// Get the path relative to the export (strip the federation prefix)
-		wildcardPath := c.Param("path")
-
-		// Clean the path to prevent traversal attacks via
-		// URL-encoded dot-dot sequences (%2e%2e). Without
-		// this, a request like /prefix/%2e%2e/secret reaches
-		// the backend with ".." intact, potentially escaping
-		// the storage root.
-		newPath := path.Clean(wildcardPath)
-		// path.Clean("") == "." and path.Clean("/") == "/"; collapse the
-		// degenerate "." back to "/" so the URL we hand the WebDAV
-		// handler stays well-formed.
-		if newPath == "." {
-			newPath = "/"
+		// Serve the path that was authorized, not a second reading of the
+		// URL: the raw wildcard still carries its dot-segments, and cleaning
+		// it here on its own can land on a different object.
+		ep, ok := exportPathFromContext(c.Request.Context())
+		if !ok {
+			// No authorizing middleware ran: this handler is also mounted on
+			// a bare engine to exercise its dispatch. Resolve with the same
+			// rule and the same prefixes, which is what authMiddleware would
+			// have put in the context.
+			if ep, ok = resolveExportPath(c.Request.URL.Path, routePrefix, federationPrefix); !ok {
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+					"error":  "bad_request",
+					"detail": "request path resolves outside the export it addresses",
+				})
+				return
+			}
 		}
+		newPath := ep.rel
 
-		// path.Clean also strips a trailing separator, which the WebDAV
+		// Cleaning strips a trailing separator, which the WebDAV
 		// handler does not care about but a directory URL does: the browser
 		// listing titles itself with this path and a client resolves relative
 		// links against it, so "/dir" and "/dir/" are not interchangeable.
@@ -1335,7 +1377,7 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 		// reintroduce traversal -- the dot-segments are already gone by here,
 		// and "/a/../b/" has become "/b/".
 		relPath := newPath
-		if newPath != "/" && strings.HasSuffix(wildcardPath, "/") {
+		if newPath != "/" && strings.HasSuffix(c.Request.URL.Path, "/") {
 			relPath += "/"
 		}
 
@@ -1396,7 +1438,7 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 		// them), and a backend that joins the path onto a storage prefix
 		// resolves them into a neighbouring export.
 		if isTPCRequest(c.Request) {
-			handleCopyTPC(c, backend, federationPrefix)
+			handleCopyTPC(c, backend, federationPrefix, newPath)
 		} else if c.Request.Method == http.MethodHead {
 			// For HEAD requests, pass the modified request to the WebDAV
 			// handler (it needs the full URL so its Prefix stripping works
@@ -1464,7 +1506,7 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 				}
 			}
 			if c.Request.Method == "COPY" || c.Request.Method == "MOVE" {
-				if !checkCopyMoveDestination(c, routePrefix, federationPrefix) {
+				if !checkCopyMoveDestination(c, modifiedReq, routePrefix, federationPrefix) {
 					return
 				}
 			}
@@ -1551,7 +1593,7 @@ func RegisterHandlers(engine *gin.Engine, directorEnabled bool) error {
 		// Create a route group for this prefix
 		group := engine.Group(routePrefix)
 		group.Use(httpMetricsMiddleware())
-		group.Use(authMiddleware())
+		group.Use(authMiddleware(prefix, routePrefix))
 		group.Use(xrdMonitoringMiddleware())
 		group.Use(listingModeMiddleware())
 
@@ -1587,7 +1629,9 @@ func RegisterHandlers(engine *gin.Engine, directorEnabled bool) error {
 
 // checkCopyMoveDestination validates and authorizes the Destination header of
 // a COPY or MOVE.  It returns true when the request should proceed and
-// otherwise writes the response itself.
+// otherwise writes the response itself.  On success it rewrites the header on
+// req, the request about to be given to the WebDAV handler, to the resolved
+// destination, so the handler acts on the path that was authorized.
 //
 // golang.org/x/net/webdav does neither. Its handleCopyMove takes the
 // destination's URL path, strips the handler's prefix with a bare
@@ -1607,7 +1651,7 @@ func RegisterHandlers(engine *gin.Engine, directorEnabled bool) error {
 // its own right: authMiddleware only ever authorized the request path, so a
 // token scoped to one subtree could write to another, including one whose
 // export is configured Writes: false.
-func checkCopyMoveDestination(c *gin.Context, routePrefix, federationPrefix string) bool {
+func checkCopyMoveDestination(c *gin.Context, req *http.Request, routePrefix, federationPrefix string) bool {
 	hdr := c.GetHeader("Destination")
 	if hdr == "" {
 		// The WebDAV handler reports the missing header itself (400).
@@ -1623,8 +1667,12 @@ func checkCopyMoveDestination(c *gin.Context, routePrefix, federationPrefix stri
 		return true
 	}
 
-	dst := path.Clean(u.Path)
-	if !hasPathPrefix(dst, routePrefix) {
+	// resolveExportPath roots its argument at "/" before cleaning, so a
+	// relative destination would be silently promoted to an absolute one.
+	// It names no export, and the WebDAV handler could not strip its prefix
+	// from it either.
+	dst, ok := resolveExportPath(u.Path, routePrefix, federationPrefix)
+	if !ok || !strings.HasPrefix(u.Path, "/") {
 		log.Warnf("Refusing %s to %q: destination is outside the export at %s",
 			c.Request.Method, hdr, routePrefix)
 		c.String(http.StatusForbidden, "Destination is outside the export")
@@ -1640,18 +1688,26 @@ func checkCopyMoveDestination(c *gin.Context, routePrefix, federationPrefix stri
 		return false
 	}
 
-	// Token scopes are expressed against federation paths, so map the route
-	// path back before asking.
-	resource := path.Join(federationPrefix, strings.TrimPrefix(dst, routePrefix))
 	action := getActionFromMethod(c.Request.Method)
 	for _, tok := range extractTokens(c.Request) {
-		if ac.authorize(action, resource, tok) {
+		if ac.authorize(action, dst.resource, tok) {
+			// The WebDAV handler strips its prefix from the header's path
+			// without cleaning it, so give it the path already resolved.
+			// path.Join drops a trailing slash, and the handler needs one to
+			// read a destination of the export root as "/" rather than "".
+			resolved := *u
+			resolved.Path = path.Join(routePrefix, dst.rel)
+			if strings.HasSuffix(u.Path, "/") {
+				resolved.Path += "/"
+			}
+			resolved.RawPath = ""
+			req.Header.Set("Destination", resolved.String())
 			return true
 		}
 	}
 
 	log.Warnf("Refusing %s to %s: no token authorizes %s on the destination",
-		c.Request.Method, resource, action)
+		c.Request.Method, dst.resource, action)
 	c.String(http.StatusForbidden, "Not authorized to write to the destination")
 	return false
 }
@@ -2042,12 +2098,13 @@ func handleGetWithETag(c *gin.Context, handler *webdav.Handler, req *http.Reques
 // It extracts user/auth information, project name, and path. Byte counts and ops
 // are left at zero; the caller fills them in when the transfer completes.
 func buildTransferEvent(c *gin.Context, method string, start time.Time) metrics.TransferEvent {
-	// Determine the federation path from the request URL
-	requestPath := c.Request.URL.Path
-
-	// Strip the /api/v1.0/origin/data prefix if present (director co-located mode)
-	const apiPrefix = server_structs.OriginDataRoutePrefix
-	requestPath = strings.TrimPrefix(requestPath, apiPrefix)
+	// Report the federation path that was authorized and served. Without a
+	// resolved path, fall back to the URL with the co-located director's
+	// route prefix removed.
+	requestPath := strings.TrimPrefix(c.Request.URL.Path, server_structs.OriginDataRoutePrefix)
+	if ep, ok := exportPathFromContext(c.Request.Context()); ok {
+		requestPath = ep.resource
+	}
 
 	event := metrics.TransferEvent{
 		Path:      requestPath,
