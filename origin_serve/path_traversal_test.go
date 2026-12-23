@@ -34,6 +34,8 @@ import (
 	"golang.org/x/net/webdav"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
 )
@@ -638,4 +640,81 @@ func TestPathTraversal_ServedPathIsAuthorizedPath(t *testing.T) {
 				"the authorized resource must be the served path under the federation prefix")
 		})
 	}
+}
+
+// TestPathTraversal_TPCDestination checks that a third-party COPY writes to
+// the path the request was authorized for, when the dot-segments in its URL
+// leave the export and come back.
+func TestPathTraversal_TPCDestination(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	server_utils.ResetTestState()
+	ResetHandlers()
+	t.Cleanup(func() {
+		ResetHandlers()
+		globalAuthConfig = nil
+		config.ResetSSRFTransportForTest()
+		server_utils.ResetTestState()
+	})
+	// The source below listens on localhost.
+	require.NoError(t, param.Server_SSRFProtection_Disabled.Set(true))
+	config.ResetSSRFTransportForTest()
+
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("payload"))
+	}))
+	t.Cleanup(source.Close)
+
+	key := generateTestKey(t)
+	issuer := startTestIssuer(t, key)
+	exports := []server_utils.OriginExport{{
+		FederationPrefix: "/data",
+		StoragePrefix:    "/s",
+		IssuerUrls:       []string{issuer},
+		Capabilities:     server_structs.Capabilities{Reads: true, Writes: true, Copies: true},
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	require.NoError(t, InitAuthConfig(ctx, &errgroup.Group{}, exports))
+
+	spy := &spyFileSystem{}
+	backends = map[string]server_utils.OriginBackend{"/data": &spyBackend{fs: spy}}
+	webdavHandlers = map[string]*webdav.Handler{
+		"/data": {FileSystem: spy, LockSystem: webdav.NewMemLS()},
+	}
+	exportPrefixMap = map[string]string{"/data": "/s"}
+	copyEnabledPrefixes = map[string]bool{"/data": true}
+
+	engine := gin.New()
+	require.NoError(t, RegisterHandlers(engine, false))
+
+	// Authorized for /data/a only.
+	tok := createTestToken(t, key, issuer, "alice", nil,
+		"storage.create:/a", "https://wlcg.cern.ch/jwt/v1/any")
+
+	copyTo := func(target string) (int, string) {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest("COPY", target, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Source", toLocalhostURL(source.URL)+"/obj")
+		engine.ServeHTTP(w, req)
+		return w.Code, spy.take()
+	}
+
+	_, opened := copyTo("/data/a/x")
+	require.Equal(t, "/a/x", opened, "a plain TPC must reach the backend")
+
+	for _, target := range []string{
+		"/data/../data/a/x",
+		"/data/%2e%2e/data/a/x",
+		"/data/a/../../data/a/x",
+	} {
+		t.Run(target, func(t *testing.T) {
+			_, opened := copyTo(target)
+			assert.Equal(t, "/a/x", opened)
+		})
+	}
+
+	code, opened := copyTo("/data/../data/b/x")
+	assert.Equal(t, http.StatusUnauthorized, code)
+	assert.Empty(t, opened)
 }

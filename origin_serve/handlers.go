@@ -1438,7 +1438,7 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 		// them), and a backend that joins the path onto a storage prefix
 		// resolves them into a neighbouring export.
 		if isTPCRequest(c.Request) {
-			handleCopyTPC(c, backend, federationPrefix)
+			handleCopyTPC(c, backend, federationPrefix, newPath)
 		} else if c.Request.Method == http.MethodHead {
 			// For HEAD requests, pass the modified request to the WebDAV
 			// handler (it needs the full URL so its Prefix stripping works
