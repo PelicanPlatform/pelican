@@ -58,18 +58,18 @@ func TestGetAcls_PublicNamespaceWithInvalidToken(t *testing.T) {
 	require.NoError(t, ac.updateConfig(nsAds))
 
 	t.Run("EmptyToken", func(t *testing.T) {
-		acls, trusted, err := ac.getAcls("")
+		acls, tokenErr, err := ac.getAcls("")
 		require.NoError(t, err)
-		assert.True(t, trusted, "empty token should be treated as trusted (no token)")
+		assert.NoError(t, tokenErr, "empty token should be treated as trusted (no token)")
 		require.Len(t, acls, 1)
 		assert.Equal(t, token_scopes.Wlcg_Storage_Read, acls[0].Authorization)
 		assert.Equal(t, "/public", acls[0].Resource)
 	})
 
 	t.Run("GarbageToken", func(t *testing.T) {
-		acls, trusted, err := ac.getAcls("not-a-real-jwt")
+		acls, tokenErr, err := ac.getAcls("not-a-real-jwt")
 		require.NoError(t, err)
-		assert.False(t, trusted, "garbage token should not be trusted")
+		assert.Error(t, tokenErr, "garbage token should not be trusted")
 		require.Len(t, acls, 1, "Public ACLs must still be granted")
 		assert.Equal(t, token_scopes.Wlcg_Storage_Read, acls[0].Authorization)
 		assert.Equal(t, "/public", acls[0].Resource)
@@ -101,9 +101,9 @@ func TestGetAcls_MixedNamespaces(t *testing.T) {
 	require.NoError(t, ac.updateConfig(nsAds))
 
 	t.Run("InvalidTokenGetsOnlyPublicACLs", func(t *testing.T) {
-		acls, trusted, err := ac.getAcls("bad-token")
+		acls, tokenErr, err := ac.getAcls("bad-token")
 		require.NoError(t, err)
-		assert.False(t, trusted)
+		assert.Error(t, tokenErr)
 
 		// Should have public ACL only, NOT private
 		require.Len(t, acls, 1, "Should only get public ACL, not private")
@@ -504,5 +504,43 @@ func TestAuthorizeAcceptSciTokens(t *testing.T) {
 		tok := createToken(t, token.NewScitoken(), privKey, issuer, token_scopes.Scitokens_Write, res)
 		ok, reason := ac.authorize(token_scopes.Wlcg_Storage_Modify, "/private/file", tok)
 		assert.True(t, ok, "write should be granted, got reason: %s", reason)
+	})
+}
+
+// TestAuthorizeExplainsTokenRejection checks that a refused token's denial
+// says why.  The cache used to log every such refusal as a bare "token
+// validation failed", which hid an issuer whose keys the cache could not use
+// behind what looked like users presenting bad tokens.
+func TestAuthorizeExplainsTokenRejection(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	egrp, ctx := errgroup.WithContext(ctx)
+	t.Cleanup(func() {
+		cancel()
+		_ = egrp.Wait()
+	})
+
+	ac := newAuthConfig(ctx, egrp)
+	issuer := "https://issuer.example.com"
+	privKey := setupTokenAuthConfig(t, ac, issuer)
+
+	t.Run("untrusted-issuer", func(t *testing.T) {
+		stranger := "https://stranger.example.com"
+		tok := createToken(t, token.NewWLCGToken(), privKey, stranger, token_scopes.Wlcg_Storage_Read, "/")
+		ok, reason := ac.authorize(token_scopes.Wlcg_Storage_Read, "/private/file", tok)
+		assert.False(t, ok)
+		assert.Contains(t, reason, "token validation failed: ")
+		assert.Contains(t, reason, stranger+" is not one of the trusted issuers")
+	})
+
+	t.Run("issuer-without-keys", func(t *testing.T) {
+		// A trusted issuer whose key set is unavailable must not have its
+		// tokens treated as trusted-but-empty.
+		ac.issuerKeys.Set(issuer, authConfigItem{}, ttlcache.NoTTL)
+		tok := createToken(t, token.NewWLCGToken(), privKey, issuer, token_scopes.Wlcg_Storage_Read, "/")
+		acls, tokenErr, err := ac.getAcls(tok)
+		require.NoError(t, err)
+		require.Error(t, tokenErr)
+		assert.Contains(t, tokenErr.Error(), "no public key set is available for issuer "+issuer)
+		assert.Empty(t, acls)
 	})
 }

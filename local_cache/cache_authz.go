@@ -274,11 +274,9 @@ func (ac *authConfig) getResourceScopes(tokenStr string) (scopes []token_scopes.
 
 	item := issuerConfItem.Value()
 	if item.set == nil {
-		if item.err == nil {
-			err = item.err
-		} else {
-			err = errors.Errorf("failed to fetch public key set")
-		}
+		// issuerConf.err is nil here (checked above), so returning it would
+		// report a token with no key set to check it against as trusted.
+		err = errors.Errorf("no public key set is available for issuer %s", issuer)
 		return
 	}
 	tok, err = token.VerifyWithKeyset(tokenStr, item.set)
@@ -323,13 +321,17 @@ func calcResourceScopes(rs token_scopes.ResourceScope, basePaths []string, restr
 // Public namespaces always grant read ACLs regardless of the token's
 // validity.  An invalid or untrusted token only prevents private-namespace
 // ACLs from being generated; it is not an error.
-func (ac *authConfig) getAcls(token string) (newAcls acls, tokenTrusted bool, err error) {
+//
+// tokenErr says why a token was not trusted; it is nil when the token was
+// trusted or no token was given.  err is reserved for failures unrelated to
+// the token.
+func (ac *authConfig) getAcls(token string) (newAcls acls, tokenErr error, err error) {
 	namespaces := ac.ns.Load()
 	if namespaces == nil {
 		return
 	}
 	resources, issuer, tokenErr := ac.getResourceScopes(token)
-	tokenTrusted = (tokenErr == nil)
+	tokenTrusted := (tokenErr == nil)
 	if tokenErr != nil && token != "" {
 		log.Debugln("Token validation failed (public ACLs still granted):", tokenErr)
 	}
@@ -367,24 +369,22 @@ func (ac *authConfig) getAcls(token string) (newAcls acls, tokenTrusted bool, er
 }
 
 func (ac *authConfig) loader(cache *ttlcache.Cache[string, authzResult], token string) *ttlcache.Item[string, authzResult] {
-	newAcls, tokenTrusted, tokenValidationErr := ac.getAcls(token)
-	if tokenValidationErr != nil && token == "" {
+	newAcls, tokenValidationErr, err := ac.getAcls(token)
+	if err != nil {
 		// Non-token-related error (e.g., namespace config issue) should
 		// be logged and result in a nil return.
-		log.Warningln("Failed to compute ACLs:", tokenValidationErr)
+		log.Warningln("Failed to compute ACLs:", err)
 		return nil
 	}
+	tokenTrusted := tokenValidationErr == nil
 
 	var tokenError string
 	if !tokenTrusted && token != "" {
 		// Include a human-readable reason so authorize() can return actionable
-		// deny reasons.  The underlying error is not exposed in full to avoid
-		// sensitive data leakage, but we include enough detail to be useful.
-		if tokenValidationErr != nil {
-			tokenError = fmt.Sprintf("token validation failed: %v", tokenValidationErr)
-		} else {
-			tokenError = "token validation failed"
-		}
+		// deny reasons: it reaches both the cache's log and the requester.
+		// The validation errors name the issuer and the check that failed,
+		// never the token's contents.
+		tokenError = fmt.Sprintf("token validation failed: %v", tokenValidationErr)
 	} else if token == "" {
 		// No token provided — public ACLs only.
 		tokenError = "no token provided"

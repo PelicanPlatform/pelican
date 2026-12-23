@@ -24,6 +24,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -62,6 +63,19 @@ func TestBadConfigKeys(t *testing.T) {
 		hook := setupFunc()
 		os.Setenv("PELICAN_ORIGIN_FEDERATIONPREFIX", "/a/prefix")
 		defer os.Unsetenv("PELICAN_ORIGIN_FEDERATIONPREFIX")
+		InitConfigInternal(logrus.DebugLevel)
+
+		assertNoUnknownKeyLogs(t, hook.AllEntries())
+	})
+
+	t.Run("testInternalKeyNotReported", func(t *testing.T) {
+		// Pelican records whether it created the runtime directory in Viper.
+		// Startup used to report that record as an unknown key of the user's.
+		hook := setupFunc()
+		t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+		_, _, err := ensureRuntimeDir(viper.GetViper())
+		require.NoError(t, err)
+		require.True(t, viper.IsSet(runtimeDirCleanupKey), "fixture must store the internal key")
 		InitConfigInternal(logrus.DebugLevel)
 
 		assertNoUnknownKeyLogs(t, hook.AllEntries())
