@@ -32,6 +32,7 @@ import (
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 
+	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/token_scopes"
 )
 
@@ -540,7 +541,24 @@ func (pc *PersistentCache) EvictObject(objectPath, token string) error {
 	if ok, reason := pc.ac.authorize(token_scopes.Wlcg_Storage_Modify, objectPath, token); !ok {
 		return newAuthorizationDenied(reason)
 	}
+	return pc.evictObject(objectPath)
+}
 
+// EvictDirectorTestFile removes one of the director's health-test files, as
+// the director asks after each successful test.  It takes no token: the
+// director's request carries one the cache API has already verified, and the
+// cache's own namespace authorization knows nothing of the director's
+// monitoring namespace.  Paths outside that namespace are refused.
+func (pc *PersistentCache) EvictDirectorTestFile(testFilePath string) error {
+	dirTestPrefix := path.Join(server_utils.MonitoringBaseNs, server_utils.DirectorTestDir) + "/"
+	if cleaned := path.Clean(testFilePath); cleaned != testFilePath || !strings.HasPrefix(cleaned, dirTestPrefix) {
+		return errors.Errorf("%q is not a director test file", testFilePath)
+	}
+	return pc.evictObject(testFilePath)
+}
+
+// evictObject removes objectPath from the cache; callers have authorized it.
+func (pc *PersistentCache) evictObject(objectPath string) error {
 	pelicanURL := pc.normalizePath(objectPath)
 	objectHash := pc.db.ObjectHash(pelicanURL)
 
