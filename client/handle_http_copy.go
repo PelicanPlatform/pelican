@@ -438,10 +438,10 @@ func monitorTPC(ctx context.Context, messages chan tpcStatus, body io.Reader) er
 	curStripe := 0
 	curStripeBytes := uint64(0)
 	var err error
-	// The WLCG spec ends the stream with exactly one verdict line, "success:"
-	// or "failure:".  Perf markers are optional; the verdict is not.  Its
-	// absence is tracked rather than assumed benign -- see the check after the
-	// loop for why.
+	// `sawVerdict` records whether the destination sent its verdict line.
+	// The verdict line is the last line of the stream and starts with
+	// "success:" or "failure:". The WLCG specification requires exactly one.
+	// Progress lines before it are optional.
 	sawVerdict := false
 Listener:
 	for scanner.Scan() {
@@ -508,23 +508,29 @@ Listener:
 	if err == nil {
 		err = scanner.Err()
 	}
-	// Falling out of the loop with no verdict and no read error means the
-	// destination closed the stream cleanly without ever saying how the copy
-	// went.  That is not a success: the client is not in the data path, so the
-	// verdict line is the only thing that ever reports one.  Treating silence
-	// as success reported a completed transfer -- with the source's full byte
-	// count attached, since TransferredBytes comes from the source HEAD -- for
-	// a copy that may have moved nothing at all, and exited 0.
-	//
-	// A body truncated mid-chunk does not land here: the transport surfaces
-	// that as an unexpected-EOF read error, which scanner.Err() reports above.
-	// This is the clean-close case -- a destination whose TPC handler exits
-	// without writing a verdict, or an intermediary that ends the stream
-	// early but properly.
+	// When we reach this line: the destination closed the progress stream
+	//   cleanly, no read error occurred, and no "success" or "failure" line
+	//   was ever received.
+	// What we do and why: report this as a failed copy. The bytes flow directly
+	//   from source to destination, never through this client, so the verdict
+	//   line is the only evidence that the copy finished. No verdict means
+	//   no evidence.
+	// Consequence of not doing it: the copy would be reported as successful,
+	//   with the full source size counted as bytes transferred, and the command
+	//   would exit 0, even if nothing was copied.
 	if err == nil && !sawVerdict {
 		err = errors.New("the destination ended the third-party-copy stream without reporting success or failure; " +
 			"the copy cannot be assumed to have completed")
 	}
+	// When we reach this line: the stream has ended, and `err` holds the
+	//   outcome of the copy. It is nil only if the destination sent "success".
+	// What we do and why: send the outcome on `messages` instead of returning
+	//   it. This function runs as a goroutine in the transfer engine's
+	//   errgroup, which all transfers share. Nothing reads an error returned to
+	//   that group until the engine shuts down. The channel is the only path
+	//   back to `copyHTTP`, which reports the result of this copy.
+	// Consequence of not doing it: `copyHTTP` would see the channel close with
+	//   no final message and would report the copy as successful.
 	select {
 	case messages <- tpcStatus{
 		err:     err,
