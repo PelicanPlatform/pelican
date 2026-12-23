@@ -64,6 +64,11 @@ type Server struct {
 	// PathForm, if set, rewrites the paths in answers, as a server that
 	// echoes paths in a form of its own does.
 	PathForm func(string) string
+	// StagesDiskCopies accepts stages of objects with no archive copy
+	// yet, completing and pinning them, as a tape system does for files it
+	// has still to migrate.  Without it the fake fails them, as dCache does
+	// for files it will never put on tape.
+	StagesDiskCopies bool
 
 	mu       sync.Mutex
 	objects  map[string]*object
@@ -374,8 +379,8 @@ func (s *Server) stage(w http.ResponseWriter, r *http.Request) {
 		case o == nil:
 			now := time.Now().Unix()
 			fl.state, fl.err, fl.finished = archive.StateFailed, "no such file", &now
-		case !o.locality.Nearline:
-			// As dCache does: there is no archive copy to stage from.
+		case !o.locality.Nearline && !s.StagesDiskCopies:
+			// As dCache does for a file it will never put on tape.
 			now := time.Now().Unix()
 			fl.state, fl.err, fl.finished = archive.StateFailed, "Cannot stage DISK only files", &now
 		case o.locality.Online:

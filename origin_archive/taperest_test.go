@@ -535,25 +535,66 @@ func TestTapeRESTBackendUnderTheEngine(t *testing.T) {
 	assert.Len(t, asked, 1, "both objects went in one batch: %v", asked)
 }
 
-// An object only on the upstream's disk, with no archive copy, cannot be
-// staged there (dCache: "Cannot stage DISK only files"), and needs no
-// staging: it is online for good.
-func TestTapeRESTBackendDiskOnly(t *testing.T) {
-	tf := newTapeFixture(t, nil)
-	tf.put("/disk", 10, archive.LocalityOnline)
-	info, err := tf.backend.Stat(context.Background(), "/disk")
-	require.NoError(t, err)
-	assert.True(t, info.OnlineUntil.IsZero(), "online for good")
-
+// tapeEngine runs an engine over the fixture's backend.
+func tapeEngine(t *testing.T, tf *tapeFixture) *engineFixture {
 	f := newEngineFixture(t, nil)
 	f.clock = tf.clock
 	f.cfg.Now = tf.clock.Now
 	f.export = &Export{FederationPrefix: "/tape", Backend: tf.backend, Settings: f.export.Settings}
 	f.engine = NewEngine(f.db, []*Export{f.export}, f.cfg)
+	return f
+}
+
+// An object only on the upstream's disk, with no archive copy, is staged
+// upstream all the same, since the upstream may yet migrate and evict it.
+// One the upstream will never put on tape fails there (dCache: "Cannot stage
+// DISK only files"), and is then online for good: the stage completes after
+// one upstream request, not after the service's retries.
+func TestTapeRESTBackendDiskOnly(t *testing.T) {
+	tf := newTapeFixture(t, nil)
+	tf.put("/disk", 10, archive.LocalityOnline)
+	f := tapeEngine(t, tf)
 	s := f.submit(t, f.user(t, "alice"), "/tape/disk")
 	f.settle(t)
 	assert.Equal(t, archive.StateCompleted, f.states(t, s.ID)["/tape/disk"])
-	assert.Empty(t, tf.fake.Requests(), "nothing was staged upstream")
+	assert.Len(t, tf.fake.Requests(), 1, "the upstream was asked once")
+}
+
+// An object the upstream has yet to migrate is pinned there by the stage, so
+// that the upstream cannot migrate and evict it while the origin pins it.
+func TestTapeRESTBackendNotYetMigrated(t *testing.T) {
+	tf := newTapeFixture(t, func(s *taperesttest.Server, _ *TapeRESTBackendOptions) { s.StagesDiskCopies = true })
+	tf.put("/new", 10, archive.LocalityOnline)
+	f := tapeEngine(t, tf)
+	s := f.submit(t, f.user(t, "alice"), "/tape/new")
+	f.settle(t)
+	assert.Equal(t, archive.StateCompleted, f.states(t, s.ID)["/tape/new"])
+	assert.Equal(t, 1, tf.fake.Pins(upstreamPrefix+"/new"))
+}
+
+// A remembered locality never completes a stage: an object remembered as
+// online with no archive copy, then migrated and evicted before it is staged,
+// completes only when the upstream has staged it.
+func TestTapeRESTBackendRememberedOnlineIsNotTrusted(t *testing.T) {
+	tf := newTapeFixture(t, func(s *taperesttest.Server, _ *TapeRESTBackendOptions) { s.StagesDiskCopies = true })
+	tf.put("/new", 10, archive.LocalityOnline)
+	loc, err := tf.backend.Locality(context.Background(), "/new")
+	require.NoError(t, err)
+	require.Equal(t, archive.LocalityOnline, loc)
+	tf.fake.Put(upstreamPrefix+"/new", archive.LocalityNearline)
+	loc, err = tf.backend.Locality(context.Background(), "/new")
+	require.NoError(t, err)
+	require.Equal(t, archive.LocalityOnline, loc, "the backend still remembers the object online")
+
+	f := tapeEngine(t, tf)
+	s := f.submit(t, f.user(t, "alice"), "/tape/new")
+	f.settle(t)
+	assert.NotEqual(t, archive.StateCompleted, f.states(t, s.ID)["/tape/new"])
+
+	tf.fake.Finish(upstreamPrefix + "/new")
+	f.settle(t)
+	assert.Equal(t, archive.StateCompleted, f.states(t, s.ID)["/tape/new"])
+	assert.Equal(t, 1, tf.fake.Pins(upstreamPrefix+"/new"))
 }
 
 // Pelican's own hints mean nothing to a tape system; others pass through.
