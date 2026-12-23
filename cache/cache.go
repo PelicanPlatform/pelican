@@ -33,7 +33,15 @@ var (
 	notificationChan = make(chan bool)
 )
 
-func RegisterCacheAPI(router *gin.Engine, ctx context.Context, egrp *errgroup.Group) {
+// DirectorTestEvictor removes a director test file, named by its federation
+// path, from the cache's storage.  The path has already been checked against
+// the director-test file shape and the request against the director's token.
+type DirectorTestEvictor func(ctx context.Context, testFilePath string) error
+
+// RegisterCacheAPI registers the endpoints the director calls on a cache.
+// evict disposes of the director's previous test file when it asks; nil
+// selects the XRootD cache's evict plugin, which only an XRootD cache has.
+func RegisterCacheAPI(router *gin.Engine, ctx context.Context, egrp *errgroup.Group, evict DirectorTestEvictor) {
 	if param.Cache_EnableSiteLocalMode.GetBool() {
 		log.Debug("Skipping Cache API registration because site-local mode is enabled and the server does not expect Director tests")
 		return
@@ -45,6 +53,9 @@ func RegisterCacheAPI(router *gin.Engine, ctx context.Context, egrp *errgroup.Gr
 	group := router.Group("/api/v1.0/cache")
 	{
 		group.POST("/directorTest", func(ginCtx *gin.Context) { server_utils.HandleDirectorTestResponse(ginCtx, notificationChan) })
-		group.POST("/evictTestFile", HandleDirectorEvictRequest)
+		if evict == nil {
+			evict = evictViaLocalPlugin
+		}
+		group.POST("/evictTestFile", directorEvictHandler(evict))
 	}
 }
