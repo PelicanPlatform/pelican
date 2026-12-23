@@ -9724,7 +9724,13 @@ paths:
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "403":
-          description: Authentication required or insufficient permissions
+          description: >-
+            The transfer API refused the caller. The request carries no token
+            with the `pelican.transfer` scope from an accepted issuer, whether
+            none was presented or it failed verification (`code`
+            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
+            of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "409":
@@ -9750,7 +9756,13 @@ paths:
             items:
               $ref: "#/definitions/TransferCredentialResponse"
         "403":
-          description: Authentication required or insufficient permissions
+          description: >-
+            The transfer API refused the caller. The request carries no token
+            with the `pelican.transfer` scope from an accepted issuer, whether
+            none was presented or it failed verification (`code`
+            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
+            of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
             $ref: "#/definitions/TransferErrorResponse"
 
@@ -9778,7 +9790,13 @@ paths:
           schema:
             $ref: "#/definitions/TransferCredentialResponse"
         "403":
-          description: Authentication required or insufficient permissions
+          description: >-
+            The transfer API refused the caller. The request carries no token
+            with the `pelican.transfer` scope from an accepted issuer, whether
+            none was presented or it failed verification (`code`
+            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
+            of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "404":
@@ -9808,7 +9826,13 @@ paths:
           schema:
             $ref: "#/definitions/SuccessModel"
         "403":
-          description: Authentication required or insufficient permissions
+          description: >-
+            The transfer API refused the caller. The request carries no token
+            with the `pelican.transfer` scope from an accepted issuer, whether
+            none was presented or it failed verification (`code`
+            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
+            of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "404":
@@ -9847,7 +9871,15 @@ paths:
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "403":
-          description: Authentication required, insufficient permissions, or OAuth2 clients disabled
+          description: >-
+            The transfer API refused the caller. The request carries no token
+            with the `pelican.transfer` scope from an accepted issuer, whether
+            none was presented or it failed verification (`code`
+            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
+            of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
+            Also returned when `Transfer.EnableOAuth2Clients` is false
+            (`DISABLED`).
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "409":
@@ -9874,7 +9906,15 @@ paths:
             items:
               $ref: "#/definitions/TransferOAuthClientResponse"
         "403":
-          description: Authentication required, insufficient permissions, or OAuth2 clients disabled
+          description: >-
+            The transfer API refused the caller. The request carries no token
+            with the `pelican.transfer` scope from an accepted issuer, whether
+            none was presented or it failed verification (`code`
+            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
+            of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
+            Also returned when `Transfer.EnableOAuth2Clients` is false
+            (`DISABLED`).
           schema:
             $ref: "#/definitions/TransferErrorResponse"
 
@@ -9903,7 +9943,15 @@ paths:
           schema:
             $ref: "#/definitions/SuccessModel"
         "403":
-          description: Authentication required, insufficient permissions, or OAuth2 clients disabled
+          description: >-
+            The transfer API refused the caller. The request carries no token
+            with the `pelican.transfer` scope from an accepted issuer, whether
+            none was presented or it failed verification (`code`
+            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
+            of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
+            Also returned when `Transfer.EnableOAuth2Clients` is false
+            (`DISABLED`).
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "404":
@@ -9918,9 +9966,14 @@ paths:
       summary: Query supported credential bootstrap methods
       description: >-
         Returns the credential acquisition methods supported for a given
-        issuer.  This endpoint is unauthenticated so clients can discover
-        available flows before authenticating.  Possible methods are
-        "token_exchange", "authorization_code", and "device_code".
+        issuer.  Possible methods are "token_exchange",
+        "authorization_code", and "device_code".  The server contacts only
+        issuers for which the caller has a usable OAuth2 client (their own,
+        or a shared one); for any other issuer it returns an empty
+        `methods` list without contacting it.
+        Requires a valid JWT with `pelican.transfer` scope.
+      security:
+        - Bearer: []
       produces:
         - application/json
       parameters:
@@ -9936,6 +9989,16 @@ paths:
             $ref: "#/definitions/TransferAuthMethodsResponse"
         "400":
           description: Missing issuer query parameter
+          schema:
+            $ref: "#/definitions/TransferErrorResponse"
+        "403":
+          description: >-
+            The transfer API refused the caller. The request carries no token
+            with the `pelican.transfer` scope from an accepted issuer, whether
+            none was presented or it failed verification (`code`
+            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
+            of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "502":
@@ -9976,7 +10039,13 @@ paths:
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "403":
-          description: Authentication required or insufficient permissions
+          description: >-
+            The transfer API refused the caller. The request carries no token
+            with the `pelican.transfer` scope from an accepted issuer, whether
+            none was presented or it failed verification (`code`
+            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
+            of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "502":
@@ -10018,7 +10087,13 @@ paths:
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "403":
-          description: Authentication required or insufficient permissions
+          description: >-
+            The transfer API refused the caller. The request carries no token
+            with the `pelican.transfer` scope from an accepted issuer, whether
+            none was presented or it failed verification (`code`
+            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
+            of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "502":
@@ -10103,7 +10178,13 @@ paths:
           schema:
             $ref: "#/definitions/TransferAuthCodeBootstrapStatus"
         "403":
-          description: Authentication required or insufficient permissions
+          description: >-
+            The transfer API refused the caller. The request carries no token
+            with the `pelican.transfer` scope from an accepted issuer, whether
+            none was presented or it failed verification (`code`
+            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
+            of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "404":
@@ -10142,7 +10223,17 @@ paths:
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "403":
-          description: Authentication required or insufficient permissions
+          description: >-
+            The transfer API refused the caller. The request carries no token
+            with the `pelican.transfer` scope from an accepted issuer, whether
+            none was presented or it failed verification (`code`
+            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
+            of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
+            Also returned when a transfer's source or destination is outside
+            the origin's exported namespaces, when the transfer API runs on an
+            origin (`PATH_NOT_ALLOWED`), or when an http(s) endpoint is refused
+            by the server's SSRF policy (`ENDPOINT_NOT_ALLOWED`).
           schema:
             $ref: "#/definitions/TransferErrorResponse"
     get:
@@ -10181,7 +10272,13 @@ paths:
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "403":
-          description: Authentication required or insufficient permissions
+          description: >-
+            The transfer API refused the caller. The request carries no token
+            with the `pelican.transfer` scope from an accepted issuer, whether
+            none was presented or it failed verification (`code`
+            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
+            of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
             $ref: "#/definitions/TransferErrorResponse"
 
@@ -10210,7 +10307,13 @@ paths:
           schema:
             $ref: "#/definitions/TransferJobStatus"
         "403":
-          description: Authentication required or insufficient permissions
+          description: >-
+            The transfer API refused the caller. The request carries no token
+            with the `pelican.transfer` scope from an accepted issuer, whether
+            none was presented or it failed verification (`code`
+            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
+            of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "404":
@@ -10240,7 +10343,13 @@ paths:
           schema:
             $ref: "#/definitions/SuccessModel"
         "403":
-          description: Authentication required or insufficient permissions
+          description: >-
+            The transfer API refused the caller. The request carries no token
+            with the `pelican.transfer` scope from an accepted issuer, whether
+            none was presented or it failed verification (`code`
+            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
+            of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "404":
@@ -10275,7 +10384,13 @@ paths:
             object with the job ID and current status, ending with the terminal
             status.
         "403":
-          description: Authentication required or insufficient permissions
+          description: >-
+            The transfer API refused the caller. The request carries no token
+            with the `pelican.transfer` scope from an accepted issuer, whether
+            none was presented or it failed verification (`code`
+            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
+            of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
             $ref: "#/definitions/TransferErrorResponse"
         "404":
