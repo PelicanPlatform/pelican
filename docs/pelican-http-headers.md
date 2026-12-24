@@ -240,6 +240,7 @@ X-Pelican-Recall: lifetime=3600
 
 - See [X-Pelican-Recall-Status](#x-pelican-recall-status) and [X-Pelican-Request-Capability](#x-pelican-request-capability) for what the origin sends back.
 - The origin ignores this header on exports without an `Archive` block, and where `DisableRecallOnRead` is set.
+- The read and the stage may be allowed by different tokens; the stage request then belongs to the account of the token that allows the stage.
 - Caches never send it, and do not pass it on.
 
 ---
