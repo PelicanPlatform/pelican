@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -484,8 +485,8 @@ func TestMetricsCountRejections(t *testing.T) {
 	f := quotaFixture(t)
 	f.backend.put("/huge", 20, archive.LocalityNearline)
 	alice := f.user(t, "alice")
-	quota := metrics.OriginArchiveRejections.WithLabelValues(metrics.ArchiveRejectQuota)
-	watchers := metrics.OriginArchiveRejections.WithLabelValues(metrics.ArchiveRejectWatchers)
+	quota := metrics.OriginArchiveRejections.WithLabelValues("/tape", metrics.ArchiveRejectQuota)
+	watchers := metrics.OriginArchiveRejections.WithLabelValues("", metrics.ArchiveRejectWatchers)
 	quotaBefore, watchersBefore := counter(quota), counter(watchers)
 
 	_, err := f.engine.Submit(context.Background(), alice, []SubmitFile{{Path: "/tape/huge"}})
@@ -512,6 +513,31 @@ func TestMetricsCountRejections(t *testing.T) {
 		stop() // a second stop changes nothing
 	}
 	assert.Equal(t, open, counter(gauge))
+}
+
+// A refusal for too many waiting files counts once, after the change it
+// refuses is abandoned.
+func TestMetricsCountWaitingRefusals(t *testing.T) {
+	f := newEngineFixture(t, func(s *Settings, _ *Config) { s.MaxFilesPerRequest = 2 })
+	waiting := metrics.OriginArchiveRejections.WithLabelValues("", metrics.ArchiveRejectWaiting)
+	before := counter(waiting)
+	alice := f.user(t, "alice")
+	n := 0
+	for range maxWaitingRequests {
+		var files []SubmitFile
+		for range 2 {
+			n++
+			p := fmt.Sprintf("/w%d", n)
+			f.backend.put(p, 1, archive.LocalityNearline)
+			files = append(files, SubmitFile{Path: "/tape" + p})
+		}
+		_, err := f.engine.Submit(context.Background(), alice, files)
+		require.NoError(t, err)
+	}
+	f.backend.put("/one-more", 1, archive.LocalityNearline)
+	_, err := f.engine.Submit(context.Background(), alice, []SubmitFile{{Path: "/tape/one-more"}})
+	assert.Equal(t, http.StatusTooManyRequests, requestStatus(t, err))
+	assert.Equal(t, 1.0, counter(waiting)-before)
 }
 
 // The gauges are refreshed while a step waits on an archive that does not

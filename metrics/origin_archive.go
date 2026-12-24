@@ -127,8 +127,8 @@ var (
 
 	OriginArchiveRejections = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "pelican_origin_archive_rejections_total",
-		Help: "Requests and files refused by a limit: quota (a pin quota), waiting (too many files waiting for one user), or watchers (too many event streams on one request, for one user, or on the origin).",
-	}, []string{"reason"})
+		Help: "Requests and files refused by a limit, by export and reason: quota (a pin quota), waiting (too many files waiting for one user), or watchers (too many event streams on one request, for one user, or on the origin). The export is empty for waiting and watchers, which are not limits of an export.",
+	}, []string{"export", "reason"})
 
 	OriginArchiveWatchers = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "pelican_origin_archive_watchers",
