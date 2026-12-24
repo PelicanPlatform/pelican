@@ -148,3 +148,34 @@ func TestWithoutTokenAcquisitionOverridesClientOption(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, tc.skipAcquire, "the engine's policy must win over the client option")
 }
+
+// TestArchiveClientWithoutTokenAcquisitionNeverContactsIssuer checks that the
+// engine's policy reaches the tokens an ArchiveClient gets for staging, as it
+// does those of transfers.
+func TestArchiveClientWithoutTokenAcquisitionNeverContactsIssuer(t *testing.T) {
+	isolateCredentials(t)
+
+	group := func(t *testing.T, issuer string) *archiveGroup {
+		tg := protectedNamespaceGenerator(t, issuer)
+		return &archiveGroup{dirResp: *tg.DirResp, objects: []archiveObject{{name: "object", url: tg.Destination}}}
+	}
+	options := []TransferOption{WithAcquireToken(true), WithNonInteractive(true)}
+
+	t.Run("unrestricted client goes to the issuer", func(t *testing.T) {
+		issuer, hits := acquisitionIssuer(t)
+		ac := (&TransferEngine{}).NewArchiveClient(options...)
+		t.Cleanup(ac.Close)
+		_, err := ac.token(group(t, issuer.URL), config.TokenRead)
+		require.Error(t, err)
+		assert.Positive(t, hits.Load(), "fixture is wrong if an unrestricted client never asks the issuer")
+	})
+
+	t.Run("engine without acquisition never does", func(t *testing.T) {
+		issuer, hits := acquisitionIssuer(t)
+		ac := (&TransferEngine{noTokenAcquisition: true}).NewArchiveClient(options...)
+		t.Cleanup(ac.Close)
+		_, err := ac.token(group(t, issuer.URL), config.TokenRead)
+		require.Error(t, err, "with no token to use, staging must fail")
+		assert.Zero(t, hits.Load(), "the issuer must not be contacted")
+	})
+}

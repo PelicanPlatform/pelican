@@ -100,6 +100,14 @@ Public source namespaces need no source credential at all, and a public destinat
 The destination named a collection that the client could not inspect, so the copy was attempted against the collection itself.
 Name the destination object explicitly.
 
+**`the source ... is nearline`.**
+The source object is in archival storage, and the destination cannot read it until it is staged.
+Stage it first (see [Archival Storage](/federating-your-data/archival-storage)), then copy it again.
+
+**`the source ... refused the destination's read`.**
+The source answered the destination's read with the status shown, such as 404 if the object does not exist or 403 if the source credential does not allow reading it.
+The destination itself did not refuse the copy.
+
 **`the destination origin does not have the TPC module loaded (HTTP 200 instead of 201)`.**
 The destination origin accepted the request but is not configured for third-party copy.
 For a Pelican origin, check that the export has the `Copies` capability and that the backend is a POSIX-like one that supports it.

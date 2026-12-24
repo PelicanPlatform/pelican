@@ -336,10 +336,7 @@ func handleIssuerDiscovery(provider *OIDCProvider) gin.HandlerFunc {
 				"urn:ietf:params:oauth:grant-type:device_code",
 				"urn:ietf:params:oauth:grant-type:token-exchange",
 			},
-			"scopes_supported": []string{
-				"openid", "offline_access", "wlcg",
-				"storage.read:/", "storage.modify:/", "storage.create:/",
-			},
+			"scopes_supported": append([]string{"openid", "offline_access", "wlcg"}, storageScopes...),
 			"token_endpoint_auth_methods_supported": []string{
 				"client_secret_basic", "client_secret_post", "none",
 			},
@@ -1268,9 +1265,8 @@ func handleDynamicClientRegistration(provider *OIDCProvider) gin.HandlerFunc {
 		// registered for, even when the user's authorization would grant it.
 		// The collection.* scopes are namespace-agnostic control-plane scopes
 		// (the collections API is gated by the local issuer, not per data export).
-		scopes := []string{"openid", "offline_access", "wlcg", "pelican.transfer",
-			"storage.read:/", "storage.modify:/", "storage.create:/",
-			"collection.read:/", "collection.create:/", "collection.modify:/", "collection.delete:/"}
+		scopes := append([]string{"openid", "offline_access", "wlcg", "pelican.transfer",
+			"collection.read:/", "collection.create:/", "collection.modify:/", "collection.delete:/"}, storageScopes...)
 
 		client := &fosite.DefaultClient{
 			ID:            clientID,

@@ -67,6 +67,8 @@ the client should fallback to discovered caches if all preferred caches fail.`)
 	flagSet.Bool("direct", false, "Download directly from an origin, bypassing any caches (same as '?directread' query)")
 	flagSet.Bool("async", false, "Run the transfer asynchronously through the client API server and return a job ID")
 	flagSet.Bool("wait", false, "When used with --async, wait for the job to complete before returning")
+	flagSet.Bool("stage", false, "Bring objects online from archival storage first, and wait for that, where needed")
+	flagSet.Duration("stage-lifetime", 0, "With --stage, how long to keep the objects online, such as 48h (default: set by the origin)")
 	objectCmd.AddCommand(getCmd)
 }
 
@@ -87,6 +89,19 @@ func getMain(cmd *cobra.Command, args []string) {
 
 	// Check for async mode
 	isAsync, _ := cmd.Flags().GetBool("async")
+	stage, _ := cmd.Flags().GetBool("stage")
+	stageLifetime, _ := cmd.Flags().GetDuration("stage-lifetime")
+	switch {
+	case stage && isAsync:
+		log.Errorln("--stage cannot be used with --async")
+		os.Exit(1)
+	case stage && cmd.Flags().Changed("pack"):
+		log.Errorln("--stage cannot be used with --pack")
+		os.Exit(1)
+	case !stage && cmd.Flags().Changed("stage-lifetime"), stageLifetime < 0:
+		log.Errorln("--stage-lifetime needs --stage, and must not be negative")
+		os.Exit(1)
+	}
 	if isAsync {
 		// Validate arguments
 		if len(args) < 2 {
@@ -329,6 +344,34 @@ func getMain(cmd *cobra.Command, args []string) {
 			log.Errorln("Failure when shutting down transfer engine:", err)
 		}
 	}()
+
+	if stage && !dryRun {
+		ac := engine.NewArchiveClient(tokenOpts...)
+		defer ac.Close()
+		staged, err := ac.StageForDownload(ctx, source, isRecursive, client.StageOptions{Lifetime: stageLifetime}, reportStaging)
+		// This fails only when cancelled, having deleted what it staged.
+		if err != nil {
+			if handleCredentialPasswordError(err) {
+				os.Exit(1)
+			}
+			log.Errorln("Failure bringing objects online:", err)
+			if client.ShouldRetry(err) {
+				log.Errorln("Errors are retryable")
+				os.Exit(11)
+			}
+			os.Exit(1)
+		}
+		// Only a download that succeeds gets this far as a deferred call; a
+		// failed one exits.  The objects then stay online for their
+		// lifetime, for another try.
+		defer func() {
+			for _, r := range staged {
+				if err := ac.Delete(ctx, r); err != nil {
+					log.Warningln("Failed to release the objects that were staged:", err)
+				}
+			}
+		}()
+	}
 
 	tc, err := engine.NewClient(options...)
 	if err != nil {

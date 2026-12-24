@@ -34,6 +34,7 @@ import (
 
 	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/error_codes"
+	"github.com/pelicanplatform/pelican/server_structs"
 )
 
 // wrapErrorByStatusCode wraps an error based on HTTP status code using the same mapping as wrapStatusCodeError
@@ -79,12 +80,45 @@ func nearlineErrorFromResponse(resp *http.Response) error {
 	if err != nil || loc.Online || !loc.Nearline {
 		return nil
 	}
-	sce := StatusCodeError(resp.StatusCode)
+	return newNearlineError(resp.StatusCode, "request failed (HTTP status 409): the object is nearline")
+}
+
+// nearlineHint tells the user what to do about a nearline object.  Both
+// `object get` and `object copy` take --stage.
+const nearlineHint = "its data must be staged from archival storage before it can be read; rerun with --stage to stage it first"
+
+// newNearlineError is the error for a refusal, with the given status, to read
+// a nearline object; what says what was refused.
+func newNearlineError(code int, what string) error {
+	sce := StatusCodeError(code)
 	return &HttpErrResp{
-		Code: resp.StatusCode,
-		Str:  "request failed (HTTP status 409): the object is nearline; its data must be staged from archival storage before it can be downloaded",
+		Code: code,
+		Str:  what + "; " + nearlineHint,
 		Err:  error_codes.NewSpecification_FileNearlineError(&sce),
 	}
+}
+
+// tpcSourceError returns the error for a third-party COPY that the
+// destination refused because the copy's source refused the destination's
+// GET, as server_structs.TPCSourceStatusHeader says, or nil if the response
+// does not say so.  The error is classified by the source's status, so that,
+// say, a source's 404 is a missing file rather than a destination's refusal,
+// and a nearline source is not retried.
+func tpcSourceError(resp *http.Response, body []byte, source string) error {
+	code, err := strconv.Atoi(resp.Header.Get(server_structs.TPCSourceStatusHeader))
+	if err != nil || code < 400 || code > 599 {
+		return nil
+	}
+	if nearlineErrorFromResponse(resp) != nil {
+		return newNearlineError(resp.StatusCode,
+			fmt.Sprintf("TPC COPY failed: the source %s is nearline", source))
+	}
+	str := fmt.Sprintf("TPC COPY failed: the source %s refused the destination's read (HTTP status %d)", source, code)
+	if detail := summarizeCopyFailure(body); detail != "" {
+		str = fmt.Sprintf("%s: %s", str, detail)
+	}
+	return &HttpErrResp{Code: code, Str: str,
+		Err: wrapErrorByStatusCode(code, fmt.Errorf("source GET returned HTTP %d", code))}
 }
 
 // maxErrorBodySize bounds how much of an error-response body the client reads

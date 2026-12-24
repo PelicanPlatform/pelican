@@ -167,7 +167,7 @@ func handleAdminCreateClient(provider *OIDCProvider) gin.HandlerFunc {
 
 		// Default scopes if none provided
 		if len(req.Scopes) == 0 {
-			req.Scopes = []string{"openid", "offline_access", "wlcg", "storage.read:/", "storage.modify:/", "storage.create:/"}
+			req.Scopes = append([]string{"openid", "offline_access", "wlcg"}, storageScopes...)
 		}
 
 		// Default response types

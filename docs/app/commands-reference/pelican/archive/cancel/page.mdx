@@ -1,0 +1,40 @@
+---
+title: pelican archive cancel
+---
+
+## pelican archive cancel
+
+Stop staging objects
+
+### Synopsis
+
+Stop staging a request's objects: those named, or all of them.
+
+Objects already staged stay online for the rest of their lifetime; use
+"pelican archive release" if they are not needed.
+
+```
+pelican archive cancel {request} [object ...] [flags]
+```
+
+### Options
+
+```
+  -h, --help           help for cancel
+  -t, --token string   Token file to use
+```
+
+### Options inherited from parent commands
+
+```
+      --config string       config file (default is $HOME/.config/pelican/pelican.yaml)
+  -d, --debug               Enable debug log messages
+  -f, --federation string   Pelican federation to utilize
+      --json                output results in JSON format
+  -L, --log string          Specified log output file
+      --version             Print the version and exit
+```
+
+### SEE ALSO
+
+* [pelican archive](/commands-reference/pelican/archive/)	 - Bring objects online from archival storage

@@ -435,6 +435,10 @@ func TestIntegrationDynamicClientRegistration(t *testing.T) {
 	assert.NotEmpty(t, regResult["client_id"], "registered client should have client_id")
 	assert.NotEmpty(t, regResult["client_secret"], "registered client should have client_secret")
 	assert.Equal(t, "My Test App", regResult["client_name"])
+	// The client may be granted staging, so that archive commands work
+	// with tokens from this issuer.
+	scope, _ := regResult["scope"].(string)
+	assert.Contains(t, strings.Fields(scope), "storage.stage:/")
 }
 
 func TestIntegrationIssuerDiscovery(t *testing.T) {
@@ -458,6 +462,7 @@ func TestIntegrationIssuerDiscovery(t *testing.T) {
 	assert.Equal(t, serviceURI+"/authorize", discovery["authorization_endpoint"])
 	assert.Equal(t, serviceURI+"/device_authorization", discovery["device_authorization_endpoint"])
 	assert.Equal(t, serviceURI+"/.well-known/issuer.jwks", discovery["jwks_uri"])
+	assert.Contains(t, discovery["scopes_supported"], "storage.stage:/")
 
 	// Verify that the advertised signing algorithm matches the actual key type.
 	// This is critical: if the discovery document says RS256 but we sign with ES256,
@@ -1650,6 +1655,27 @@ func TestEnsurePublicClientReconcilesRedirectURIs(t *testing.T) {
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{originalRedirect, uiRedirect}, client.GetRedirectURIs(),
 		"re-running with existing URIs should not create duplicates")
+}
+
+// TestEnsurePublicClientReconcilesScopes covers a public client seeded before
+// storage.stage:/ was a scope the issuer registers: it must gain the scope,
+// and keep the ones it has, or its users can never stage.
+func TestEnsurePublicClientReconcilesScopes(t *testing.T) {
+	const publicClientID = "pelican-public-client"
+	const redirect = "https://localhost/viewer/callback"
+
+	provider, _ := setupIntegration(t)
+	ctx := context.Background()
+	require.NoError(t, provider.EnsurePublicClient(ctx, publicClientID, []string{redirect}))
+	old := []string{"openid", "wlcg", "storage.read:/", "storage.modify:/", "storage.create:/", "custom"}
+	_, err := provider.Storage().UpdateClient(ctx, publicClientID, ClientUpdate{Scopes: &old})
+	require.NoError(t, err)
+
+	require.NoError(t, provider.EnsurePublicClient(ctx, publicClientID, []string{redirect}))
+	client, err := provider.Storage().GetClient(ctx, publicClientID)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, append(old, "storage.stage:/"), client.GetScopes())
+	assert.Equal(t, []string{redirect}, client.GetRedirectURIs())
 }
 
 // TestPerNamespaceAuthzRules verifies that two namespaces can have independent
