@@ -51,8 +51,8 @@ import (
 // pluginArchiveExport is what the filesystem of an archive export served by
 // a plugin needs to know.
 type pluginArchiveExport struct {
-	// hints are the export's default archive hints, which a write's own
-	// hints override.
+	// hints are the export's archive hints, which a write's own hints add
+	// to but cannot change.
 	hints map[string]string
 }
 
@@ -184,7 +184,7 @@ func newPluginArchiveExport(ctx context.Context, egrp *errgroup.Group, export se
 	return ae, nil
 }
 
-// archiveHints merges a PUT's archive hints with the export's defaults and
+// archiveHints merges a PUT's archive hints with the export's, which win, and
 // formats them for the plugin.  It returns "" for an export without an
 // Archive block, which ignores them, as every other backend does.
 func (b *pluginBackend) archiveHints(values []string) (string, error) {
@@ -200,9 +200,12 @@ func (b *pluginBackend) archiveHints(values []string) (string, error) {
 		return "", err
 	}
 	for k, v := range b.fs.archiveExport.hints {
-		if _, ok := hints[k]; !ok {
-			hints[k] = v
+		for ck := range hints {
+			if strings.EqualFold(ck, k) {
+				delete(hints, ck)
+			}
 		}
+		hints[k] = v
 	}
 	if len(hints) == 0 {
 		return "", nil
