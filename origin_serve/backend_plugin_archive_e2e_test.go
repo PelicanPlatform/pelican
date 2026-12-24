@@ -70,6 +70,7 @@ cp "$TAPE/$2" "$3"
 // it is evicted again.
 func TestPluginArchiveEndToEnd(t *testing.T) {
 	skipPluginTestsOnWindows(t)
+	verifyNoLeaks(t)
 	gin.SetMode(gin.TestMode)
 	root := t.TempDir()
 	tape := filepath.Join(root, "tape")
@@ -186,6 +187,11 @@ func TestPluginArchiveEndToEnd(t *testing.T) {
 	case err := <-opened:
 		require.NoError(t, err)
 	case <-stageCtx.Done():
+		// Open the read end, so that the open above returns.
+		if r, err := os.OpenFile(gate, os.O_RDONLY|syscall.O_NONBLOCK, 0); err == nil {
+			_ = <-opened // its error is moot: the test fails anyway
+			_ = r.Close()
+		}
 		t.Fatal("the plugin never started recalling the object")
 	}
 	st, err := tc.Follow(stageCtx, staged.RequestID, nil)
