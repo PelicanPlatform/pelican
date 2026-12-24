@@ -38,6 +38,7 @@ import (
 	"github.com/spf13/afero"
 	"golang.org/x/net/webdav"
 	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/clientcredentials"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/blobstore"
@@ -909,6 +910,9 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 	}
 
 	var archiveExports []*origin_archive.Export
+	// The httpsv2 exports share one upstream server and one set of
+	// credentials, so they share one token source too.
+	var httpsv2Auth *httpsv2AuthSettings
 	for _, export := range exports {
 		var backend server_utils.OriginBackend
 
@@ -991,60 +995,21 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 		case server_structs.OriginStorageHTTPSv2:
 			// Native HTTPS/WebDAV backend (no XRootD)
 			httpServiceURL := param.Origin_HttpServiceUrl.GetString()
-			tokenMode := HTTPSTokenNone
-			staticTokenFile := ""
-			var oauth2Cfg *oauth2.Config
-			var oauth2Tok *oauth2.Token
-
-			// Determine token mode
-			if param.Origin_HttpAuthTokenPassthrough.GetBool() {
-				tokenMode = HTTPSTokenPassthrough
-			} else if param.Origin_HttpAuthOAuth2ClientID.GetString() != "" {
-				tokenMode = HTTPSTokenOAuth2
-
-				secretFile := param.Origin_HttpAuthOAuth2ClientSecretFile.GetString()
-				if secretFile == "" {
-					return fmt.Errorf("Origin.HttpAuthOAuth2ClientSecretFile must be set when Origin.HttpAuthOAuth2ClientID is configured")
+			if httpsv2Auth == nil {
+				var authErr error
+				if httpsv2Auth, authErr = newHTTPSv2AuthSettings(ctx); authErr != nil {
+					return authErr
 				}
-				secretBytes, rErr := os.ReadFile(secretFile)
-				if rErr != nil {
-					return fmt.Errorf("failed to read OAuth2 client secret file %s: %w", secretFile, rErr)
-				}
-
-				issuerUrl := param.Origin_HttpAuthOAuth2Issuer.GetString()
-				if issuerUrl == "" {
-					return fmt.Errorf("Origin.HttpAuthOAuth2Issuer must be set when Origin.HttpAuthOAuth2ClientID is configured")
-				}
-				issuerMeta, dErr := config.GetIssuerMetadata(issuerUrl)
-				if dErr != nil {
-					return fmt.Errorf("failed to discover OAuth2 metadata from issuer %s: %w", issuerUrl, dErr)
-				}
-				if issuerMeta.TokenURL == "" {
-					return fmt.Errorf("OAuth2 issuer %s did not advertise a token_endpoint", issuerUrl)
-				}
-
-				oauth2Cfg = &oauth2.Config{
-					ClientID:     param.Origin_HttpAuthOAuth2ClientID.GetString(),
-					ClientSecret: strings.TrimSpace(string(secretBytes)),
-					Endpoint: oauth2.Endpoint{
-						TokenURL: issuerMeta.TokenURL,
-					},
-				}
-				// For client_credentials flow, create an initial token that will be refreshed
-				oauth2Tok = &oauth2.Token{}
-			} else if param.Origin_HttpAuthTokenFile.GetString() != "" {
-				tokenMode = HTTPSTokenStatic
-				staticTokenFile = param.Origin_HttpAuthTokenFile.GetString()
 			}
+			tokenMode := httpsv2Auth.tokenMode
 
 			backend = newHTTPSBackend(HTTPSBackendOptions{
-				ServiceURL:      httpServiceURL,
-				StoragePrefix:   export.StoragePrefix,
-				TokenMode:       tokenMode,
-				StaticTokenFile: staticTokenFile,
-				OAuth2Config:    oauth2Cfg,
-				OAuth2Token:     oauth2Tok,
-				EnableAutoMkdir: true,
+				ServiceURL:        httpServiceURL,
+				StoragePrefix:     export.StoragePrefix,
+				TokenMode:         tokenMode,
+				StaticTokenFile:   httpsv2Auth.staticTokenFile,
+				OAuth2TokenSource: httpsv2Auth.tokenSource,
+				EnableAutoMkdir:   true,
 			})
 			log.Infof("Initialized native HTTPS backend for %s (upstream: %s, token mode: %d)", export.FederationPrefix, httpServiceURL, tokenMode)
 
@@ -2389,5 +2354,60 @@ func formatSize(size int64) string {
 		return fmt.Sprintf("%.1f KB", float64(size)/float64(KB))
 	default:
 		return fmt.Sprintf("%d B", size)
+	}
+}
+
+// httpsv2AuthSettings is how an httpsv2 origin authenticates to its upstream
+// server.
+type httpsv2AuthSettings struct {
+	tokenMode       HTTPSTokenMode
+	staticTokenFile string
+	tokenSource     oauth2.TokenSource
+}
+
+// newHTTPSv2AuthSettings reads the httpsv2 credential parameters.  With an
+// OAuth2 client ID, the origin obtains its token with the client-credentials
+// grant; the token source fetches a new one when the current one expires.
+func newHTTPSv2AuthSettings(ctx context.Context) (*httpsv2AuthSettings, error) {
+	switch {
+	case param.Origin_HttpAuthTokenPassthrough.GetBool():
+		return &httpsv2AuthSettings{tokenMode: HTTPSTokenPassthrough}, nil
+	case param.Origin_HttpAuthOAuth2ClientID.GetString() != "":
+		secretFile := param.Origin_HttpAuthOAuth2ClientSecretFile.GetString()
+		if secretFile == "" {
+			return nil, fmt.Errorf("Origin.HttpAuthOAuth2ClientSecretFile must be set when Origin.HttpAuthOAuth2ClientID is configured")
+		}
+		secretBytes, err := os.ReadFile(secretFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read OAuth2 client secret file %s: %w", secretFile, err)
+		}
+
+		issuerUrl := param.Origin_HttpAuthOAuth2Issuer.GetString()
+		if issuerUrl == "" {
+			return nil, fmt.Errorf("Origin.HttpAuthOAuth2Issuer must be set when Origin.HttpAuthOAuth2ClientID is configured")
+		}
+		issuerMeta, err := config.GetIssuerMetadata(issuerUrl)
+		if err != nil {
+			return nil, fmt.Errorf("failed to discover OAuth2 metadata from issuer %s: %w", issuerUrl, err)
+		}
+		if issuerMeta.TokenURL == "" {
+			return nil, fmt.Errorf("OAuth2 issuer %s did not advertise a token_endpoint", issuerUrl)
+		}
+
+		ccCfg := &clientcredentials.Config{
+			ClientID:     param.Origin_HttpAuthOAuth2ClientID.GetString(),
+			ClientSecret: strings.TrimSpace(string(secretBytes)),
+			TokenURL:     issuerMeta.TokenURL,
+		}
+		// Talk to the token endpoint with the server's TLS settings.
+		tokenCtx := context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Transport: config.GetTransport()})
+		return &httpsv2AuthSettings{tokenMode: HTTPSTokenOAuth2, tokenSource: ccCfg.TokenSource(tokenCtx)}, nil
+	case param.Origin_HttpAuthTokenFile.GetString() != "":
+		return &httpsv2AuthSettings{
+			tokenMode:       HTTPSTokenStatic,
+			staticTokenFile: param.Origin_HttpAuthTokenFile.GetString(),
+		}, nil
+	default:
+		return &httpsv2AuthSettings{tokenMode: HTTPSTokenNone}, nil
 	}
 }
