@@ -34,7 +34,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pelicanplatform/pelican/archive"
-	"github.com/pelicanplatform/pelican/metrics"
 )
 
 // sseEvent is one server-sent event; a comment has only Comment.
@@ -278,7 +277,7 @@ func (f *apiFixture) watch(t *testing.T, id string) {
 	t.Helper()
 	req, err := f.engine.Lookup(id)
 	require.NoError(t, err)
-	_, stop, err := f.engine.Watch(id, req.UserID, metrics.ArchiveWatcherEvents)
+	_, stop, err := f.engine.Watch(id, req.UserID)
 	require.NoError(t, err)
 	t.Cleanup(stop)
 }
@@ -317,7 +316,7 @@ func TestEventsAreLimitedPerUser(t *testing.T) {
 	// However the stream is authorized, it counts against the owner.
 	first, err := f.engine.Lookup(ids[0])
 	require.NoError(t, err)
-	_, stop, err := f.engine.Watch(ids[0], first.UserID, metrics.ArchiveWatcherEvents)
+	_, stop, err := f.engine.Watch(ids[0], first.UserID)
 	assert.Nil(t, stop)
 	var re *RequestError
 	require.ErrorAs(t, err, &re)
@@ -350,7 +349,7 @@ func TestEndedWatchesFreeTheirPlaces(t *testing.T) {
 	req, err := f.engine.Lookup(id)
 	require.NoError(t, err)
 	for range 3 {
-		_, stop, err := f.engine.Watch(id, req.UserID, metrics.ArchiveWatcherEvents)
+		_, stop, err := f.engine.Watch(id, req.UserID)
 		require.NoError(t, err)
 		stop()
 	}
@@ -401,7 +400,7 @@ func TestWatcherWokenByAChangeReadsWhatFollowsIt(t *testing.T) {
 	resp := f.stage(t, "/tape/cold")
 	req, err := f.engine.Lookup(resp.RequestID)
 	require.NoError(t, err)
-	changed, stop, err := f.engine.Watch(resp.RequestID, req.UserID, metrics.ArchiveWatcherEvents)
+	changed, stop, err := f.engine.Watch(resp.RequestID, req.UserID)
 	require.NoError(t, err)
 	defer stop()
 

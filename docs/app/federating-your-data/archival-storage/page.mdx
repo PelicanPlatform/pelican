@@ -404,8 +404,8 @@ The Origin reports these metrics, labelled by export where it says so:
 | `pelican_origin_archive_files_submitted_total` | Files submitted, by export and source: `api` or `read`. |
 | `pelican_origin_archive_recalls_completed_total`, `pelican_origin_archive_recall_duration_seconds` | Recalls the archive finished, and how long they took from the archive accepting them. |
 | `pelican_origin_archive_recall_failures_total` | Objects that could not be brought online, by export and reason: `refused`, `failed`, `stopped`, `unavailable`, `lost`, `not_stageable` or `error`. |
-| `pelican_origin_archive_rejections_total` | Requests and files refused by a limit: `quota`, `waiting` (too many files waiting for one user) or `watchers` (too many event streams and waiting reads on one request).     |
-| `pelican_origin_archive_watchers` | Open event streams (`events`) and reads waiting for a recall (`reads`). |
+| `pelican_origin_archive_rejections_total` | Requests and files refused by a limit: `quota`, `waiting` (too many files waiting for one user) or `watchers` (too many event streams on one request, for one user, or on the origin).
+| `pelican_origin_archive_watchers` | Open event streams on stage requests. |
 
 The gauges of files, recalls and pins are updated every 30 seconds.
 A growing number of `queued` or `submitted` recalls, or `pinned_bytes` near its limit, says that staging is falling behind.
