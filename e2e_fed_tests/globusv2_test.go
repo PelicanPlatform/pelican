@@ -28,12 +28,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/webdav"
 	"golang.org/x/oauth2"
 
 	"github.com/pelicanplatform/pelican/client"
@@ -74,10 +76,52 @@ func mockGlobusOIDC(tokenEndpointURL string) http.Handler {
 	})
 }
 
+// collectionTokens is the set of access tokens the mock collection accepts.
+// Like Globus, the collection's HTTPS server accepts only tokens issued for
+// that collection: a transfer token, or no token, is refused.
+type collectionTokens struct {
+	mu       sync.Mutex
+	accepted map[string]bool
+	last     string // Authorization header of the latest accepted request
+}
+
+func (c *collectionTokens) accept(token string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.accepted[token] = true
+}
+
+func (c *collectionTokens) lastUsed() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.last
+}
+
+// require wraps a handler so that it serves only requests that carry an
+// accepted collection token.
+func (c *collectionTokens) require(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		c.mu.Lock()
+		ok := strings.HasPrefix(auth, "Bearer ") && c.accepted[strings.TrimPrefix(auth, "Bearer ")]
+		if ok {
+			c.last = auth
+		}
+		c.mu.Unlock()
+		if !ok {
+			http.Error(w, "a collection access token is required", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // mockGlobusTokenServer serves the OAuth2 token endpoint.
 // POST /v2/oauth2/token → returns access/refresh tokens.
-// Also tracks how many refresh requests have been made.
-func mockGlobusTokenServer(refreshCount *atomic.Int64) http.Handler {
+// A refresh with a collection refresh token yields a collection access token,
+// which the mock collection then accepts; any other refresh token yields a
+// transfer token.  Also tracks how many refresh requests have been made.
+func mockGlobusTokenServer(refreshCount *atomic.Int64, tokens *collectionTokens) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/v2/oauth2/token" {
 			http.NotFound(w, r)
@@ -92,10 +136,17 @@ func mockGlobusTokenServer(refreshCount *atomic.Int64) http.Handler {
 			refreshCount.Add(1)
 		}
 
-		// Return a new access token with short expiry
+		kind := "transfer"
+		if strings.Contains(r.FormValue("refresh_token"), "collection") {
+			kind = "collection"
+		}
+		access := fmt.Sprintf("mock-%s-access-token-%d", kind, time.Now().UnixNano())
+		if kind == "collection" {
+			tokens.accept(access)
+		}
 		resp := map[string]interface{}{
-			"access_token":  fmt.Sprintf("mock-access-token-%d", time.Now().UnixNano()),
-			"refresh_token": "mock-refresh-token-stable",
+			"access_token":  access,
+			"refresh_token": r.FormValue("refresh_token"),
 			"expires_in":    3600,
 			"token_type":    "Bearer",
 		}
@@ -129,12 +180,12 @@ func mockGlobusTransferAPI(httpsServerURL string) http.Handler {
 //   - tokenURL: the token endpoint URL
 //   - transferAPIBaseURL: the Transfer API base URL (with trailing slash)
 //   - refreshCount: an atomic counter for token refresh requests
-func startMockGlobusServers(t *testing.T, webdavURL string) (oidcURL, tokenURL, transferAPIBaseURL string, refreshCount *atomic.Int64) {
+func startMockGlobusServers(t *testing.T, webdavURL string, tokens *collectionTokens) (oidcURL, tokenURL, transferAPIBaseURL string, refreshCount *atomic.Int64) {
 	t.Helper()
 	refreshCount = &atomic.Int64{}
 
 	// Token server
-	tokenSrv := httptest.NewServer(mockGlobusTokenServer(refreshCount))
+	tokenSrv := httptest.NewServer(mockGlobusTokenServer(refreshCount, tokens))
 	t.Cleanup(tokenSrv.Close)
 	tokenURL = tokenSrv.URL + "/v2/oauth2/token"
 
@@ -209,11 +260,18 @@ func TestGlobusv2Origin(t *testing.T) {
 	// Start a WebDAV server as the "Globus collection HTTPS endpoint".
 	// This is what the real Globus HTTPS endpoint exposes: a WebDAV-capable
 	// HTTP server that accepts GET, PUT, MKCOL, PROPFIND, etc.
+	// Like a real collection, it refuses requests without a collection token.
 	webdavRoot := t.TempDir()
-	webdavURL := startWebDAVServer(t, webdavRoot)
+	tokens := &collectionTokens{accepted: map[string]bool{}}
+	webdavSrv := httptest.NewServer(tokens.require(&webdav.Handler{
+		FileSystem: webdav.Dir(webdavRoot),
+		LockSystem: webdav.NewMemLS(),
+	}))
+	t.Cleanup(webdavSrv.Close)
+	webdavURL := webdavSrv.URL
 
 	// Start mock Globus API servers
-	oidcURL, tokenURL, transferAPIBaseURL, refreshCount := startMockGlobusServers(t, webdavURL)
+	oidcURL, tokenURL, transferAPIBaseURL, refreshCount := startMockGlobusServers(t, webdavURL, tokens)
 
 	// Create Globus client credential files
 	tmpDir := t.TempDir()
@@ -283,6 +341,7 @@ func TestGlobusv2Origin(t *testing.T) {
 		},
 	}
 
+	tokens.accept(collectionToken.AccessToken)
 	gb.Activate(collectionToken, transferToken, webdavURL, mockOAuth2Cfg)
 
 	testToken := getGlobusv2Token(t)
@@ -398,6 +457,7 @@ func TestGlobusv2Origin(t *testing.T) {
 			Expiry:       time.Now().Add(30 * time.Second),
 			TokenType:    "Bearer",
 		}
+		tokens.accept(shortCollectionToken.AccessToken)
 		gb.Activate(shortCollectionToken, shortTransferToken, webdavURL, mockOAuth2Cfg)
 
 		initialRefreshes := refreshCount.Load()
@@ -420,6 +480,10 @@ func TestGlobusv2Origin(t *testing.T) {
 			param.Server_Hostname.GetString(), param.Server_WebPort.GetInt())
 		_, err := client.DoPut(ft.Ctx, localFile, uploadURL, false, client.WithToken(testToken))
 		require.NoError(t, err, "upload should succeed after token refresh")
+		// The upload used the refreshed collection token, not the one the
+		// collection was activated with.
+		assert.True(t, strings.HasPrefix(tokens.lastUsed(), "Bearer mock-collection-access-token-"),
+			"the collection should have seen a refreshed token, saw %q", tokens.lastUsed())
 
 		downloadFile := filepath.Join(localTmpDir, "post_refresh_download.txt")
 		_, err = client.DoGet(ft.Ctx, uploadURL, downloadFile, false, client.WithToken(testToken))

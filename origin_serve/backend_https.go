@@ -55,7 +55,7 @@ const (
 	HTTPSTokenStatic
 	// HTTPSTokenPassthrough — the client-supplied token is forwarded.
 	HTTPSTokenPassthrough
-	// HTTPSTokenOAuth2 — an OAuth2 access token is acquired and refreshed automatically.
+	// HTTPSTokenOAuth2 — an access token is taken from an OAuth2 token source.
 	HTTPSTokenOAuth2
 )
 
@@ -87,9 +87,10 @@ type HTTPSBackendOptions struct {
 	TokenMode     HTTPSTokenMode
 	// For static tokens:
 	StaticTokenFile string
-	// For OAuth2 tokens:
-	OAuth2Config *oauth2.Config
-	OAuth2Token  *oauth2.Token // initial token (with refresh_token)
+	// For OAuth2 tokens: where each request's access token comes from.  The
+	// source is responsible for refreshing the token; it may be nil when the
+	// token is supplied later with SetOAuth2Token.
+	OAuth2TokenSource oauth2.TokenSource
 	// EnableAutoMkdir, when true, causes PUT operations to automatically
 	// create missing parent directories via WebDAV MKCOL before retrying.
 	EnableAutoMkdir bool
@@ -108,10 +109,7 @@ func newHTTPSBackend(opts HTTPSBackendOptions) *httpsBackend {
 		staticTokenFile: opts.StaticTokenFile,
 		httpClient:      &http.Client{Transport: config.GetTransport()},
 		enableAutoMkdir: opts.EnableAutoMkdir,
-	}
-	if opts.OAuth2Config != nil && opts.OAuth2Token != nil {
-		fs.oauth2Cfg = opts.OAuth2Config
-		fs.oauth2Tok = opts.OAuth2Token
+		oauth2Source:    opts.OAuth2TokenSource,
 	}
 	return &httpsBackend{fs: fs}
 }
@@ -127,13 +125,18 @@ func (b *httpsBackend) Checksummer() server_utils.OriginChecksummer {
 	return nil // Remote HTTPS backends don't support local checksums
 }
 
-// SetOAuth2Token allows external callers (e.g. Globus init) to update the
-// managed OAuth2 token at runtime.
+// SetOAuth2Token makes tok the access token sent upstream, for a caller that
+// refreshes the token itself (the Globus backend).  A nil tok leaves the
+// backend with no token, so its requests fail.
 func (b *httpsBackend) SetOAuth2Token(tok *oauth2.Token) {
 	if b.fs != nil {
 		b.fs.oauthMu.Lock()
 		defer b.fs.oauthMu.Unlock()
-		b.fs.oauth2Tok = tok
+		if tok == nil {
+			b.fs.oauth2Source = nil
+		} else {
+			b.fs.oauth2Source = oauth2.StaticTokenSource(tok)
+		}
 	}
 }
 
@@ -167,9 +170,8 @@ type httpsFileSystem struct {
 	backendMode     BackendMode
 
 	// OAuth2 token management
-	oauth2Cfg *oauth2.Config
-	oauth2Tok *oauth2.Token
-	oauthMu   sync.Mutex // protects oauth2Tok
+	oauth2Source oauth2.TokenSource
+	oauthMu      sync.Mutex // protects oauth2Source
 
 	httpClient *http.Client
 
@@ -234,7 +236,7 @@ func (fs *httpsFileSystem) davPath(name string) string {
 // this client calls getToken() afresh — this ensures tokens that expire
 // mid-transfer are transparently renewed for long-lived clients.
 func (fs *httpsFileSystem) getDavClient(ctx context.Context) *gowebdav.Client {
-	auth := &simpleBearerAuth{tokenFunc: func() string { return fs.getToken(ctx) }}
+	auth := &simpleBearerAuth{tokenFunc: func() (string, error) { return fs.getToken(ctx) }}
 	client := gowebdav.NewAuthClient(fs.serviceURL, auth)
 	if fs.httpClient.Transport != nil {
 		client.SetTransport(fs.httpClient.Transport)
@@ -254,48 +256,66 @@ func (fs *httpsFileSystem) upstreamURL(name string) string {
 	return fs.serviceURL + "/" + name
 }
 
-// getToken returns the bearer token to use for the upstream request.
-func (fs *httpsFileSystem) getToken(ctx context.Context) string {
+// errNoUpstreamToken reports that the backend is configured to send a token
+// upstream but has none to send.  The request is not made: sending it without
+// a token would turn a credential problem into an access-denied or
+// not-found answer from the upstream server.
+type errNoUpstreamToken struct {
+	reason string
+}
+
+func (e *errNoUpstreamToken) Error() string {
+	return "no token for the upstream storage: " + e.reason
+}
+
+func (e *errNoUpstreamToken) HTTPStatusCode() int { return http.StatusServiceUnavailable }
+
+// getToken returns the bearer token to use for the upstream request.  An
+// empty token with a nil error means the request goes without one, which
+// only happens when the backend sends no token, or forwards the client's and
+// the client sent none.  A backend configured with credentials of its own
+// returns an error when it cannot produce a token.
+func (fs *httpsFileSystem) getToken(ctx context.Context) (string, error) {
 	switch fs.tokenMode {
 	case HTTPSTokenStatic:
 		return fs.readStaticToken()
 	case HTTPSTokenPassthrough:
-		return tokenFromContext(ctx)
+		return tokenFromContext(ctx), nil
 	case HTTPSTokenOAuth2:
-		return fs.getOAuth2Token(ctx)
+		return fs.getOAuth2Token()
 	default:
-		return ""
+		return "", nil
 	}
 }
 
-func (fs *httpsFileSystem) readStaticToken() string {
-	if fs.staticTokenFile == "" {
-		return ""
-	}
+func (fs *httpsFileSystem) readStaticToken() (string, error) {
 	data, err := os.ReadFile(fs.staticTokenFile)
 	if err != nil {
-		log.Debugf("Failed to read HTTPS auth token file %s: %v", fs.staticTokenFile, err)
-		return ""
+		return "", &errNoUpstreamToken{reason: fmt.Sprintf("failed to read the token file: %v", err)}
 	}
-	return strings.TrimSpace(string(data))
+	tok := strings.TrimSpace(string(data))
+	if tok == "" {
+		return "", &errNoUpstreamToken{reason: fmt.Sprintf("the token file %s is empty", fs.staticTokenFile)}
+	}
+	return tok, nil
 }
 
-func (fs *httpsFileSystem) getOAuth2Token(ctx context.Context) string {
+func (fs *httpsFileSystem) getOAuth2Token() (string, error) {
 	fs.oauthMu.Lock()
-	defer fs.oauthMu.Unlock()
+	ts := fs.oauth2Source
+	fs.oauthMu.Unlock()
 
-	if fs.oauth2Cfg == nil || fs.oauth2Tok == nil {
-		return ""
+	if ts == nil {
+		return "", &errNoUpstreamToken{reason: "no OAuth2 token has been provided"}
 	}
-
-	ts := fs.oauth2Cfg.TokenSource(ctx, fs.oauth2Tok)
 	tok, err := ts.Token()
 	if err != nil {
-		log.Warningf("Failed to refresh OAuth2 token for HTTPS backend: %v", err)
-		return fs.oauth2Tok.AccessToken
+		return "", &errNoUpstreamToken{reason: fmt.Sprintf("failed to obtain an OAuth2 token: %v", err)}
 	}
-	fs.oauth2Tok = tok
-	return tok.AccessToken
+	if tok.AccessToken == "" {
+		return "", &errNoUpstreamToken{reason: "the OAuth2 token is empty"}
+	}
+	return tok.AccessToken, nil
 }
 
 // doRequest creates and executes an HTTP request to the upstream server.
@@ -314,7 +334,11 @@ func (fs *httpsFileSystem) newRequest(ctx context.Context, method, urlStr string
 	if err != nil {
 		return nil, err
 	}
-	if token := fs.getToken(ctx); token != "" {
+	token, err := fs.getToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	for k, v := range extraHeaders {
@@ -651,11 +675,11 @@ func tokenFromContext(ctx context.Context) string {
 // ---------------------------------------------------------------------------
 
 type simpleBearerAuth struct {
-	tokenFunc func() string
+	tokenFunc func() (string, error)
 }
 
 type simpleBearerAuthenticator struct {
-	tokenFunc func() string
+	tokenFunc func() (string, error)
 }
 
 func (a *simpleBearerAuth) NewAuthenticator(body io.Reader) (gowebdav.Authenticator, io.Reader) {
@@ -665,7 +689,11 @@ func (a *simpleBearerAuth) NewAuthenticator(body io.Reader) (gowebdav.Authentica
 func (a *simpleBearerAuth) AddAuthenticator(_ string, _ gowebdav.AuthFactory) {}
 
 func (auth *simpleBearerAuthenticator) Authorize(_ *http.Client, rq *http.Request, _ string) error {
-	if tok := auth.tokenFunc(); tok != "" {
+	tok, err := auth.tokenFunc()
+	if err != nil {
+		return err
+	}
+	if tok != "" {
 		rq.Header.Set("Authorization", "Bearer "+tok)
 	}
 	return nil
@@ -1029,23 +1057,14 @@ func (f *httpsWriteFile) ensureStarted() error {
 		f.putErrCh = make(chan error, 1)
 
 		urlStr := f.fs.upstreamURL(f.name)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodPut, urlStr, pipeR)
+		// reqCtx derives from f.ctx, so it carries the client's token and
+		// Pelican headers.
+		req, err := f.fs.newRequest(reqCtx, http.MethodPut, urlStr, pipeR, nil)
 		if err != nil {
 			cancel()
 			_ = pipeR.CloseWithError(err)
 			f.startErr = err
 			return
-		}
-		if token := f.fs.getToken(f.ctx); token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
-		if ph := server_utils.PelicanHeadersFromContext(f.ctx); ph != nil {
-			if ph.JobId != "" {
-				req.Header.Set("X-Pelican-JobId", ph.JobId)
-			}
-			if ph.Timeout != "" {
-				req.Header.Set("X-Pelican-Timeout", ph.Timeout)
-			}
 		}
 		// Honor a Content-Length hint from the request context so the wire
 		// stays non-chunked when the size is known up front. With no hint
