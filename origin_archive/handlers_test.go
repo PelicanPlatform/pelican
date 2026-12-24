@@ -111,6 +111,7 @@ func newAPIFixture(t *testing.T) *apiFixture {
 		"bob-jwt":     {subject: "bob", stage: []string{"/tape"}, read: []string{"/tape"}},
 		"reader-jwt":  {subject: "reader", read: []string{"/tape"}},
 		"partial-jwt": {subject: "partial", stage: []string{"/tape/cold"}},
+		"wide-jwt":    {subject: "newcomer", stage: []string{"/plain", "/other", "/tape"}},
 	}}
 	svc := NewService(f.db, []*Export{f.export}, ServiceOptions{
 		Sitename:    "TEST_ORIGIN",
@@ -447,4 +448,24 @@ func TestAPIInactiveAccountIsRefused(t *testing.T) {
 	setStatus(database.UserStatusActive)
 	assert.Equal(t, http.StatusOK, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID, "alice-jwt", nil).Code)
 	assert.Equal(t, http.StatusOK, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID, status, nil).Code)
+}
+
+// A token's identity is given an account only by a request that stages
+// something: one with no path in an export with archival storage is refused,
+// and leaves no account behind.
+func TestAPIStageMakesAnAccountOnlyForAnArchiveRequest(t *testing.T) {
+	f := newAPIFixture(t)
+	hasAccount := func() bool {
+		u, err := database.UserForIdentity(f.db, "newcomer", fakeIssuer, false)
+		require.NoError(t, err)
+		return u != nil
+	}
+	plain := archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/plain/x"}, {Path: "/other/y"}}}
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "wide-jwt", plain), http.StatusBadRequest)
+	assert.False(t, hasAccount(), "a request that stages nothing makes no account")
+
+	mixed := archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/plain/x"}, {Path: "/tape/cold"}}}
+	rec := f.do(t, http.MethodPost, APIPath+"/stage", "wide-jwt", mixed)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	assert.True(t, hasAccount())
 }

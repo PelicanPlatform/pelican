@@ -183,7 +183,7 @@ The origin serves `GET /.well-known/wlcg-tape-rest-api` on its data URL (`Origin
 
 Under `uri` it implements `stage`, `stage/{id}`, `stage/{id}/cancel`, `DELETE stage/{id}`, `release/{id}` and `archiveinfo` exactly as specified. Specifics for Pelican:
 
-- **Paths are federation paths**, such as `/ligo/frames/O4/H-H1-1400000000-4096.gwf`, the same strings clients use everywhere else. The origin maps them to storage paths through the export, as it does for `GET`. A path outside every archive-enabled export fails that file.
+- **Paths are federation paths**, such as `/ligo/frames/O4/H-H1-1400000000-4096.gwf`, the same strings clients use everywhere else. The origin maps them to storage paths through the export, as it does for `GET`. A path outside every archive-enabled export fails that file, and a request with no path in one gets `400`; only a request that has something to stage gives a token's identity an account.
 - **Per-file progress uses `state`**, never `onDisk`, because `state` also reports failure and cancellation. The specification requires clients to accept either.
 - **Request IDs** are random UUIDs.
 - **Errors** use the RFC 7807 shape the specification requires, rather than Pelican's usual API error format.

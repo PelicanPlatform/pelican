@@ -386,12 +386,9 @@ func (s *Service) stage(c *gin.Context) {
 		return
 	}
 
-	userID, err := s.user(token, true)
-	if err != nil {
-		fail(c, err)
-		return
-	}
-	sub, err := s.engine.Submit(c.Request.Context(), userID, files)
+	// The account, if the token's identity has none yet, is made only for
+	// a request the engine accepts.
+	sub, err := s.engine.SubmitAs(c.Request.Context(), func() (string, error) { return s.user(token, true) }, files)
 	if err != nil {
 		fail(c, err)
 		return

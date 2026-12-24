@@ -395,11 +395,21 @@ func (e *Engine) maxFiles() int {
 // Submit creates a stage request for userID.  The caller has already checked
 // that userID may stage every path.
 func (e *Engine) Submit(ctx context.Context, userID string, files []SubmitFile) (*Submitted, error) {
-	return e.submit(ctx, userID, files, false)
+	return e.submit(ctx, func() (string, error) { return userID, nil }, files, false)
 }
 
-// submit is Submit; onRead marks a request that a read of its one file made.
-func (e *Engine) submit(ctx context.Context, userID string, files []SubmitFile, onRead bool) (*Submitted, error) {
+// SubmitAs is Submit for a caller who may have no account yet.  owner returns
+// the caller's account ID, creating the account if need be; it is called only
+// once the request has been found valid and some file in it is in an export
+// with archival storage, so that a request that could stage nothing leaves no
+// account behind.
+func (e *Engine) SubmitAs(ctx context.Context, owner func() (string, error), files []SubmitFile) (*Submitted, error) {
+	return e.submit(ctx, owner, files, false)
+}
+
+// submit is SubmitAs; onRead marks a request that a read of its one file
+// made.
+func (e *Engine) submit(ctx context.Context, owner func() (string, error), files []SubmitFile, onRead bool) (*Submitted, error) {
 	if len(files) == 0 {
 		return nil, badRequest("a stage request needs at least one file")
 	}
@@ -491,6 +501,17 @@ func (e *Engine) submit(ctx context.Context, userID string, files []SubmitFile, 
 		return nil, &RequestError{Status: http.StatusServiceUnavailable, Title: "Archival storage is unavailable", Detail: "Try again later."}
 	}
 	if err := e.checkCouldFit(rows); err != nil {
+		return nil, err
+	}
+	archived := false
+	for i := range rows {
+		archived = archived || rows[i].Export != ""
+	}
+	if !archived {
+		return nil, badRequest("no path in the request is in an export with archival storage")
+	}
+	userID, err := owner()
+	if err != nil {
 		return nil, err
 	}
 

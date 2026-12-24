@@ -10564,7 +10564,9 @@ paths:
           schema:
             $ref: "#/definitions/ArchiveStageResponse"
         "400":
-          description: Malformed request, or more files than the export allows
+          description: >-
+            Malformed request, more files than the export allows, or no path in an export
+            with archival storage
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "401":

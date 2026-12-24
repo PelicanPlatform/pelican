@@ -223,7 +223,7 @@ func (e *Engine) recallForRead(ctx context.Context, userID, fedPath string, life
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, err
 	}
-	return e.submit(ctx, userID, []SubmitFile{{Path: fedPath, PinLifetime: lifetime}}, true)
+	return e.submit(ctx, func() (string, error) { return userID, nil }, []SubmitFile{{Path: fedPath, PinLifetime: lifetime}}, true)
 }
 
 // Check looks once at how the read's recall stands, without waiting.  It
