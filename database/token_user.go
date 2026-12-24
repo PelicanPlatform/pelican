@@ -38,6 +38,12 @@ const userIDClaim = "user_id"
 // one it was issued to.
 var ErrTokenUserRejected = errors.New("the token does not name a current account")
 
+// ErrAccountInactive is ResolveTokenUser's refusal of a token whose account an
+// administrator has marked inactive.  It is one of ErrTokenUserRejected's, so a
+// caller that treats every refusal alike need not know it; one that tells the
+// caller why may.
+var ErrAccountInactive = fmt.Errorf("%w: the account is inactive", ErrTokenUserRejected)
+
 // ResolveTokenUser returns the account a verified token was issued to. Every
 // service that turns a token into an account (the transfer API, the web UI's
 // bearer tokens, the origin's archive service) resolves through here, so that
@@ -72,8 +78,39 @@ var ErrTokenUserRejected = errors.New("the token does not name a current account
 // for this server's tokens, or through LookupOrBootstrapUser for an identity.
 // Without, (nil, nil) is returned for it.
 //
+// However the token names its account, an account an administrator has marked
+// inactive is refused with ErrAccountInactive, so that deactivating an account
+// stops its tokens at every service at once.
+//
 // tok must already be verified; this reads its claims and checks nothing else.
 func ResolveTokenUser(db *gorm.DB, tok jwt.Token, create bool) (*User, error) {
+	user, err := resolveTokenUser(db, tok, create)
+	if err != nil || user == nil {
+		return user, err
+	}
+	if user.Status == UserStatusInactive {
+		return nil, ErrAccountInactive
+	}
+	return user, nil
+}
+
+// UserIsActive reports whether an account exists and is not inactive: whether
+// ResolveTokenUser would let a token that names it through.  A service that
+// acts for an account on some other credential, such as a capability bound to
+// one of the account's requests, asks this.
+func UserIsActive(db *gorm.DB, id string) (bool, error) {
+	user, err := GetUserByID(db, id)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return user.Status != UserStatusInactive, nil
+}
+
+// resolveTokenUser is ResolveTokenUser without the account's status.
+func resolveTokenUser(db *gorm.DB, tok jwt.Token, create bool) (*User, error) {
 	subject, issuer := tok.Subject(), tok.Issuer()
 	if subject == "" || issuer == "" {
 		return nil, fmt.Errorf("%w: it has no subject or no issuer", ErrTokenUserRejected)

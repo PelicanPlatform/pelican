@@ -97,3 +97,54 @@ func ginContextWithBearer(t *testing.T, bearer string) *gin.Context {
 	c.Request = req
 	return c
 }
+
+// A bearer token of an inactive account authenticates no one, so the routes
+// behind AuthHandler refuse it, until the account is reactivated.
+func TestBearerTokenOfInactiveAccountIsRefused(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
+	setupWebUIEnv(t)
+	require.NoError(t, param.Server_ExternalWebUrl.Set("https://example.com"))
+	prevDB := database.ServerDatabase
+	mockDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	database.ServerDatabase = mockDB
+	t.Cleanup(func() { database.ServerDatabase = prevDB })
+	migrateTestDB(t)
+
+	alice, err := database.GetOrCreateLocalUser(mockDB, "alice", database.CreatorSelf())
+	require.NoError(t, err)
+	tk := token.NewWLCGToken()
+	tk.Issuer = param.Server_ExternalWebUrl.GetString()
+	tk.AddAudiences(tk.Issuer)
+	tk.Subject = "alice"
+	tk.Lifetime = 5 * time.Minute
+	tk.AddScopes(token_scopes.WebUi_Access)
+	tk.Claims = map[string]string{"user_id": alice.ID}
+	bearer, err := tk.CreateToken()
+	require.NoError(t, err)
+
+	route := gin.New()
+	route.GET("/api/v1.0/me", AuthHandler, func(c *gin.Context) { c.String(http.StatusOK, c.GetString("UserId")) })
+	get := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "https://example.com/api/v1.0/me", nil)
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		route.ServeHTTP(rec, req)
+		return rec
+	}
+	require.Equal(t, http.StatusOK, get().Code)
+
+	require.NoError(t, mockDB.Model(&database.User{}).Where("id = ?", alice.ID).Update("status", database.UserStatusInactive).Error)
+	assert.Equal(t, http.StatusUnauthorized, get().Code)
+	user, userID, _, err := GetUserGroups(ginContextWithBearer(t, bearer))
+	require.NoError(t, err)
+	assert.Empty(t, user, "the token authenticates no one")
+	assert.Empty(t, userID)
+
+	require.NoError(t, mockDB.Model(&database.User{}).Where("id = ?", alice.ID).Update("status", database.UserStatusActive).Error)
+	rec := get()
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, alice.ID, rec.Body.String())
+}

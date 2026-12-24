@@ -240,27 +240,16 @@ func readJSON(c *gin.Context, v any) bool {
 }
 
 // user returns the account a token belongs to, as Authorizer.User does, and
-// refuses a token that names no one, or whose account is inactive or gone.
+// refuses a token that names no one, or whose account is inactive.
 func (s *Service) user(token string, create bool) (string, error) {
 	id, err := s.opts.Authorizer.User(token, create)
-	if errors.Is(err, ErrNoIdentity) {
+	switch {
+	case errors.Is(err, ErrNoIdentity):
 		return "", &RequestError{Status: http.StatusUnauthorized, Title: "Authentication required", Detail: "the token is not valid at this origin"}
-	}
-	if err != nil || id == "" {
-		return "", err
-	}
-	u := &database.User{}
-	err = s.db.Select("id", "status").Where("id = ?", id).Take(u).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return "", &RequestError{Status: http.StatusForbidden, Title: "Forbidden", Detail: "the account no longer exists at this origin"}
-	}
-	if err != nil {
-		return "", err
-	}
-	if u.Status == database.UserStatusInactive {
+	case errors.Is(err, database.ErrAccountInactive):
 		return "", &RequestError{Status: http.StatusForbidden, Title: "Forbidden", Detail: "the account is inactive at this origin"}
 	}
-	return id, nil
+	return id, err
 }
 
 func (s *Service) stage(c *gin.Context) {
@@ -398,6 +387,19 @@ func (s *Service) authorizeRequest(c *gin.Context, need access) (*Request, bool)
 		}
 		if userID != "" && userID == req.UserID {
 			granted = accessManage
+		}
+	}
+	if granted != accessNone && archive.ClassifyCapability(token) != archive.CapabilityNone {
+		// A capability acts for the account that made the request, so it
+		// stops with that account, as the account's own tokens do.
+		active, err := database.UserIsActive(s.db, req.UserID)
+		if err != nil {
+			fail(c, err)
+			return nil, false
+		}
+		if !active {
+			problem(c, http.StatusForbidden, "Forbidden", "the account that made the request is inactive or no longer exists")
+			return nil, false
 		}
 	}
 	if granted < need {

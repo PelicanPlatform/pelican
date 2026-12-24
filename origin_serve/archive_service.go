@@ -42,6 +42,10 @@ func (archiveAuthorizer) User(token string, create bool) (string, error) {
 		return "", origin_archive.ErrNoIdentity
 	}
 	id, identified, err := ac.tokenUser(database.ServerDatabase, token, create)
+	if errors.Is(err, database.ErrAccountInactive) {
+		// The service says so, as every service does.
+		return "", database.ErrAccountInactive
+	}
 	if errors.Is(err, database.ErrTokenUserRejected) {
 		return "", &origin_archive.RequestError{Status: http.StatusUnauthorized, Title: "Authentication required", Detail: errors.Cause(err).Error()}
 	}

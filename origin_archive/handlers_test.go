@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/lestrrat-go/jwx/v2/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -60,7 +61,12 @@ func (a *fakeAuthorizer) User(token string, create bool) (string, error) {
 	if !ok {
 		return "", ErrNoIdentity
 	}
-	u, err := database.UserForIdentity(a.db, t.subject, fakeIssuer, create)
+	// Resolved as every service resolves a token, account status included.
+	tok, err := jwt.NewBuilder().Issuer(fakeIssuer).Subject(t.subject).Build()
+	if err != nil {
+		return "", err
+	}
+	u, err := database.ResolveTokenUser(a.db, tok, create)
 	if err != nil || u == nil {
 		return "", err
 	}
@@ -368,11 +374,25 @@ func TestAPIAuthorizesTheCleanedPath(t *testing.T) {
 	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "partial-jwt", body), http.StatusForbidden)
 }
 
+// An inactive account's tokens are refused, and so are the capabilities of
+// its requests, which act for it; both work again once it is reactivated.
 func TestAPIInactiveAccountIsRefused(t *testing.T) {
 	f := newAPIFixture(t)
 	resp := f.stage(t, "/tape/cold")
-	require.NoError(t, f.db.Model(&database.User{}).Where("username = ?", "alice").Update("status", database.UserStatusInactive).Error)
+	status, err := archive.StatusCapability(resp.Capability)
+	require.NoError(t, err)
+	setStatus := func(st database.UserStatus) {
+		require.NoError(t, f.db.Model(&database.User{}).Where("username = ?", "alice").Update("status", st).Error)
+	}
+	setStatus(database.UserStatusInactive)
 	body := archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape/cold"}}}
 	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "alice-jwt", body), http.StatusForbidden)
 	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID, "alice-jwt", nil), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID, resp.Capability, nil), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID, status, nil), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodDelete, APIPath+"/stage/"+resp.RequestID, resp.Capability, nil), http.StatusForbidden)
+
+	setStatus(database.UserStatusActive)
+	assert.Equal(t, http.StatusOK, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID, "alice-jwt", nil).Code)
+	assert.Equal(t, http.StatusOK, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID, status, nil).Code)
 }

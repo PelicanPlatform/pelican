@@ -465,7 +465,7 @@ Lustre HSM, GPFS with Spectrum Archive, ScoutFS without the Versity gateway, and
 - **Reading never stages.** No read scope, public export or cache credential can start a recall. Only `storage.stage` can, and it is never implied by anything else.
 - A stage request that is not authorized for every path is rejected whole with `403`, without per-file detail, so that a request cannot probe which paths exist. The specification prefers per-file errors for *data* problems, and allows a request-level `403`.
 - Access for origin administrators is not implemented yet.
-- A token is resolved to the Pelican account it was issued to, by the rule every service that takes tokens shares (see [Tokens and accounts](user-group-design.md#tokens-and-accounts)), and requests, pins and quotas belong to that account. A token that names no account is given one at its first stage request. An FTS service token is one user, and FTS keeps its own per-user bookkeeping, as it does at every tape site.
+- A token is resolved to the Pelican account it was issued to, by the rule every service that takes tokens shares (see [Tokens and accounts](user-group-design.md#tokens-and-accounts)), and requests, pins and quotas belong to that account. A token that names no account is given one at its first stage request. An inactive account's tokens are refused by the same rule, and so are the capabilities of its requests, which act for it. An FTS service token is one user, and FTS keeps its own per-user bookkeeping, as it does at every tape site.
 - Staging spends drive time or money, so it is never anonymous, and it is bounded by the quotas of §9.3.
 
 ## 9. Origin internals

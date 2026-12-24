@@ -9727,8 +9727,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -9759,8 +9760,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -9793,8 +9795,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -9829,8 +9832,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -9874,8 +9878,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
             Also returned when `Transfer.EnableOAuth2Clients` is false
@@ -9909,8 +9914,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
             Also returned when `Transfer.EnableOAuth2Clients` is false
@@ -9946,8 +9952,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
             Also returned when `Transfer.EnableOAuth2Clients` is false
@@ -9995,8 +10002,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -10042,8 +10050,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -10090,8 +10099,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -10181,8 +10191,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -10226,8 +10237,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
             Also returned when a transfer's source or destination is outside
@@ -10275,8 +10287,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -10310,8 +10323,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -10346,8 +10360,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -10387,8 +10402,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:

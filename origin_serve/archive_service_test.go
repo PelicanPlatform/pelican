@@ -297,4 +297,14 @@ func TestArchiveAuthorizerResolvesServerTokensAsEveryServiceDoes(t *testing.T) {
 	var re *origin_archive.RequestError
 	require.ErrorAs(t, err, &re)
 	assert.Equal(t, http.StatusUnauthorized, re.Status)
+
+	// An account made inactive stops its tokens at once, even one the
+	// origin has already seen.
+	require.NoError(t, db.Model(&database.User{}).Where("id = ?", bob.ID).Update("status", database.UserStatusInactive).Error)
+	_, err = a.User(string(signed), false)
+	assert.ErrorIs(t, err, database.ErrAccountInactive)
+	require.NoError(t, db.Model(&database.User{}).Where("id = ?", bob.ID).Update("status", database.UserStatusActive).Error)
+	id, err = a.User(string(signed), false)
+	require.NoError(t, err)
+	assert.Equal(t, bob.ID, id)
 }
