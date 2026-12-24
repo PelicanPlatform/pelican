@@ -70,3 +70,18 @@ func TestStorageCacheBackendID(t *testing.T) {
 			storageCacheBackendID(server_structs.OriginStoragePlugin, export))
 	})
 }
+
+func TestStorageCacheRefusal(t *testing.T) {
+	archived := &server_utils.OriginExportArchive{}
+	tapeREST := &server_utils.OriginExportArchive{TapeREST: &server_utils.OriginExportArchiveTapeREST{}}
+
+	// An archive that keeps its own online copies keeps the cache out.
+	assert.NotEmpty(t, storageCacheRefusal(server_structs.OriginStoragePlugin, archived))
+	assert.NotEmpty(t, storageCacheRefusal(server_structs.OriginStorageHTTPSv2, tapeREST))
+
+	// A plain plugin export may be cached, and an origin-buffered archive
+	// needs the cache as its online tier.
+	assert.Empty(t, storageCacheRefusal(server_structs.OriginStoragePlugin, nil))
+	assert.Empty(t, storageCacheRefusal(server_structs.OriginStorageHTTPSv2, archived))
+	assert.Empty(t, storageCacheRefusal(server_structs.OriginStorageHTTPSv2, nil))
+}

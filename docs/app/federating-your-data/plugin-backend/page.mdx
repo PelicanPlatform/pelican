@@ -112,6 +112,7 @@ Only objects for which the plugin reports a strong entity tag are cached; check 
 A plugin can front an archive, whose objects must be brought back online before they can be read.
 Give such an export an `Archive` block, and the origin reports where each object is, refuses reads of objects that are not online, and lets clients stage them through the plugin.
 The origin refuses to start if the plugin does not say that it fronts an archive.
+The origin does not cache such an export: its plugin keeps the online copies.
 See [Archiving with a storage plugin](/federating-your-data/archival-storage#archiving-with-a-storage-plugin).
 
 ## Platform Support

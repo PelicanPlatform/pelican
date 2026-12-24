@@ -1229,10 +1229,8 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 		// that changes which bytes a given object path resolves to, so
 		// repointing an export at other storage cannot serve entries cached
 		// from the previous one.
-		if storageCacheMgr != nil && server_utils.ArchiveUsesTapeREST(storageType, export.Archive) {
-			// A cache fill reads the upstream, which a read of a nearline
-			// object must never do.
-			log.Infof("Not layering the storage cache over %s, whose archive is the upstream's own", export.FederationPrefix)
+		if why := storageCacheRefusal(storageType, export.Archive); storageCacheMgr != nil && why != "" {
+			log.Infof("Not layering the storage cache over %s: %s", export.FederationPrefix, why)
 		} else if storageCacheMgr != nil {
 			backendID := storageCacheBackendID(storageType, export)
 			buffered := server_utils.ArchiveIsOriginBuffered(storageType, export.Archive)
@@ -2445,6 +2443,25 @@ func formatSize(size int64) string {
 	default:
 		return fmt.Sprintf("%d B", size)
 	}
+}
+
+// storageCacheRefusal says why the origin's storage cache must not sit in
+// front of an export, or "" if it may.
+func storageCacheRefusal(storageType server_structs.OriginStorageType, a *server_utils.OriginExportArchive) string {
+	switch {
+	case server_utils.ArchiveUsesTapeREST(storageType, a):
+		// A cache fill reads the upstream, which a read of a nearline
+		// object must never do.
+		return "its archive is the upstream's own"
+	case a != nil && storageType == server_structs.OriginStoragePlugin:
+		// The plugin holds the archive's online copies and reports each
+		// object's locality as it opens it.  A copy in the cache would
+		// be served without that report, so a client would not learn an
+		// object had gone nearline, and would outlive the pins and
+		// releases that govern the plugin's copies.
+		return "its storage plugin holds the archive's online copies"
+	}
+	return ""
 }
 
 // storageCacheBackendID names the storage an export reads, for the storage

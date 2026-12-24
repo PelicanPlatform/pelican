@@ -184,7 +184,7 @@ In Go, implementing `storage_plugin.FDReader` is enough; `ReadFD` is called with
 
 ### 4.7 Behind the origin's storage cache
 
-An origin with `Origin.StorageCacheLocation` set keeps local copies of what it reads from a plugin, as it does for remote backends. The cache stores an object only if the plugin's `PROPFIND` reports a strong `getetag` for it, and pins every copy to that tag, so a plugin that wants its objects cached must give tags that change whenever an object's bytes do. A Go plugin does this by implementing `webdav.ETager` on its file information; without that, `x/net/webdav` derives a tag from size and modification time, which is only as good as the modification times the plugin reports.
+An origin with `Origin.StorageCacheLocation` set keeps local copies of what it reads from a plugin, as it does for remote backends, except for an export with an `Archive` block (§4.8), whose plugin keeps the online copies. The cache stores an object only if the plugin's `PROPFIND` reports a strong `getetag` for it, and pins every copy to that tag, so a plugin that wants its objects cached must give tags that change whenever an object's bytes do. A Go plugin does this by implementing `webdav.ETager` on its file information; without that, `x/net/webdav` derives a tag from size and modification time, which is only as good as the modification times the plugin reports.
 
 The cache fills a copy with ranged `GET`s carrying `If-Match`, and without `X-Pelican-Delegate-Accept`, so the plugin streams those bytes itself (§9). It must answer `206` for the range asked, or `412` if the object has changed. `x/net/webdav` does both, given a file that seeks.
 
