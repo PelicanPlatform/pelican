@@ -1049,6 +1049,10 @@ definitions:
         type: string
         example: "/demo"
         description: The prefix to access the file through the Pelican federation
+      storagePrefix:
+        type: string
+        example: "/data"
+        description: The path within the Globus collection that is exported
   DirectorContact:
     type: object
     properties:

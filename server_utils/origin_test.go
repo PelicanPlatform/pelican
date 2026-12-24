@@ -87,7 +87,10 @@ var (
 	globusSingleExportInvalid string
 
 	//go:embed resources/globus-origins/multi-export-valid.yml
-	globusMultiExport string
+	globusMultiExportValid string
+
+	//go:embed resources/globus-origins/multi-export-invalid.yml
+	globusMultiExportInvalid string
 
 	//go:embed resources/xroot-origins/single-export-valid.yml
 	xrootSingleExportValid string
@@ -623,9 +626,23 @@ func TestGetExports(t *testing.T) {
 		assert.Equal(t, "Pelican >> Globus!", viper.GetString("Origin.GlobusCollectionName"))
 	})
 
+	t.Run("testMultiExportValidGlobus", func(t *testing.T) {
+		defer ResetTestState()
+		exports := setup(t, globusMultiExportValid, false)
+		require.Len(t, exports, 2)
+		assert.Equal(t, "/first/namespace", exports[0].FederationPrefix)
+		assert.Equal(t, "/foo", exports[0].StoragePrefix)
+		assert.Equal(t, "/second/namespace", exports[1].FederationPrefix)
+		assert.Equal(t, "/bar", exports[1].StoragePrefix)
+		for _, export := range exports {
+			assert.Equal(t, "abc123", export.GlobusCollectionID)
+		}
+	})
+
+	// All exports of a Globus origin must come from one collection
 	t.Run("testMultiExportInvalidGlobus", func(t *testing.T) {
 		defer ResetTestState()
-		_ = setup(t, globusMultiExport, true)
+		_ = setup(t, globusMultiExportInvalid, true)
 	})
 
 	t.Run("testSingleExportValidXRoot", func(t *testing.T) {

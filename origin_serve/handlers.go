@@ -63,7 +63,7 @@ var (
 	handlersRegistered  bool              // Tracks whether handlers have been registered
 
 	// globusBackends stores Globus v2 backends for token refresh management.
-	globusBackends map[string]*globusBackend
+	globusBackends map[string]*globusBackendGroup
 
 	// storagePluginSupervisor runs the storage plugin of a "plugin" origin
 	// that starts its own; every export shares it.
@@ -736,7 +736,7 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 	webdavHandlers = make(map[string]*webdav.Handler)
 	exportPrefixMap = make(map[string]string) // Initialize the global map
 	copyEnabledPrefixes = make(map[string]bool)
-	globusBackends = make(map[string]*globusBackend)
+	globusBackends = make(map[string]*globusBackendGroup)
 	poscFilesystems = make(map[string]*poscFileSystem)
 	// A plugin from an earlier initialization belongs to that origin's
 	// context, which may already have ended; start fresh.
@@ -1089,7 +1089,10 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 				StoragePrefix: export.StoragePrefix,
 			})
 			backend = gb
-			globusBackends[export.GlobusCollectionID] = gb
+			if globusBackends[export.GlobusCollectionID] == nil {
+				globusBackends[export.GlobusCollectionID] = &globusBackendGroup{}
+			}
+			globusBackends[export.GlobusCollectionID].add(gb)
 			log.Infof("Initialized native Globus backend for %s (collection: %s)", export.FederationPrefix, export.GlobusCollectionID)
 
 		default:

@@ -207,6 +207,76 @@ func (b *globusBackend) RefreshTokens() error {
 	return nil
 }
 
+// shareTokensFrom copies the tokens and activation state of src, another
+// export of the same collection.
+func (b *globusBackend) shareTokensFrom(src *globusBackend) {
+	src.mu.RLock()
+	collectionToken, transferToken, activated := src.collectionToken, src.transferToken, src.activated
+	src.mu.RUnlock()
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.collectionToken != collectionToken {
+		b.collectionToken = collectionToken
+		b.inner.SetOAuth2Token(collectionToken)
+	}
+	b.transferToken = transferToken
+	b.activated = activated
+}
+
+// globusBackendGroup is the backends serving the exports of one collection.
+// A collection is activated once, for all of its exports.
+type globusBackendGroup struct {
+	// mu serialises activation and token refresh.  Otherwise a refresh could
+	// copy the tokens from before an activation onto an export that the
+	// activation had already reached, deactivating it again.
+	mu       sync.Mutex
+	backends []*globusBackend
+}
+
+func (g *globusBackendGroup) add(b *globusBackend) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.backends = append(g.backends, b)
+}
+
+func (g *globusBackendGroup) Activate(collectionToken, transferToken *oauth2.Token, httpsServer string, oauth2Cfg *oauth2.Config) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, b := range g.backends {
+		b.Activate(collectionToken, transferToken, httpsServer, oauth2Cfg)
+	}
+}
+
+// RefreshTokens refreshes the collection's tokens once and gives the result
+// to every export.  Refreshing per export would redeem the same refresh token
+// several times, which fails if the server rotates refresh tokens.
+func (g *globusBackendGroup) RefreshTokens() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.backends) == 0 {
+		return nil
+	}
+	first := g.backends[0]
+	err := first.RefreshTokens()
+	for _, b := range g.backends[1:] {
+		b.shareTokensFrom(first)
+	}
+	return err
+}
+
+// IsActivated returns whether every export of the collection has been activated.
+func (g *globusBackendGroup) IsActivated() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, b := range g.backends {
+		if !b.IsActivated() {
+			return false
+		}
+	}
+	return len(g.backends) > 0
+}
+
 // ---------------------------------------------------------------------------
 // globusUnavailableError — HTTP 503 when collection is not activated
 // ---------------------------------------------------------------------------

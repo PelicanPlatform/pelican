@@ -20,10 +20,12 @@ package xrootd
 
 import (
 	"bufio"
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -66,10 +68,37 @@ func deduplicatePaths(paths []string) []string {
 }
 
 // getPluginSearchPaths returns a list of directories to search for XRootD plugins.
-// It includes standard library paths and paths from environment variables.
+// It includes standard library paths and paths from environment variables,
+// in roughly the order the dynamic loader searches them, so that the first
+// match is the library XRootD would load.
 func getPluginSearchPaths() []string {
 	pluginSearchPathsOnce.Do(func() {
 		searchPaths := []string{}
+
+		// Append paths from environment variables
+		appendEnvPaths := func(envVar string) {
+			if path := os.Getenv(envVar); path != "" {
+				for _, p := range strings.Split(path, string(os.PathListSeparator)) {
+					if p != "" {
+						searchPaths = append(searchPaths, p)
+					}
+				}
+			}
+		}
+
+		// The loader searches these before the system directories.
+		appendEnvPaths("LD_LIBRARY_PATH")
+		appendEnvPaths("DYLD_LIBRARY_PATH")
+
+		// Add XRootD's RPATH (../lib and ../lib64 relative to xrootd binary)
+		searchPaths = append(searchPaths, getXRootDRPaths()...)
+
+		appendEnvPaths("DYLD_FALLBACK_LIBRARY_PATH")
+
+		// On Linux, parse /etc/ld.so.conf to get additional system paths
+		if runtime.GOOS == "linux" {
+			searchPaths = append(searchPaths, parseLdSoConf()...)
+		}
 
 		// Add standard library paths based on platform
 		switch runtime.GOOS {
@@ -93,29 +122,6 @@ func getPluginSearchPaths() []string {
 				"/usr/local/lib",
 			)
 		}
-
-		// Append paths from environment variables
-		appendEnvPaths := func(envVar string) {
-			if path := os.Getenv(envVar); path != "" {
-				for _, p := range strings.Split(path, string(os.PathListSeparator)) {
-					if p != "" {
-						searchPaths = append(searchPaths, p)
-					}
-				}
-			}
-		}
-
-		appendEnvPaths("LD_LIBRARY_PATH")
-		appendEnvPaths("DYLD_LIBRARY_PATH")
-		appendEnvPaths("DYLD_FALLBACK_LIBRARY_PATH")
-
-		// On Linux, parse /etc/ld.so.conf to get additional system paths
-		if runtime.GOOS == "linux" {
-			searchPaths = append(searchPaths, parseLdSoConf()...)
-		}
-
-		// Add XRootD's RPATH (../lib and ../lib64 relative to xrootd binary)
-		searchPaths = append(searchPaths, getXRootDRPaths()...)
 
 		// Resolve absolute paths and remove duplicates while preserving order
 		pluginSearchPaths = deduplicatePaths(searchPaths)
@@ -324,6 +330,7 @@ func parsePluginConfigFile(filePath string) (string, bool) {
 // getPluginVariants returns a list of possible plugin filenames for a given base name.
 // XRootD automatically adds the major version to plugin names, so libXrdHttpPelican.so
 // may be libXrdHttpPelican-5.so or libXrdHttpPelican-6.so on disk.
+// The names are in the order XRootD tries them.
 func getPluginVariants(baseName string) []string {
 	variants := []string{}
 
@@ -339,21 +346,19 @@ func getPluginVariants(baseName string) []string {
 		nameWithoutExt = strings.TrimSuffix(nameWithoutExt, ext)
 	}
 
-	// Generate variants with and without version numbers
+	// Versioned names come first: XRootD loads the versioned name, searching
+	// every directory, and only then falls back to the unversioned one.
+	versions := []string{"5", "6"} // common versions, if we can't detect it
+	if version := GetXrootdMajorVersion(); version != "" {
+		versions = []string{version}
+	}
 	for _, ext := range exts {
-		// Base name without version
-		variants = append(variants, nameWithoutExt+ext)
-
-		// Try to get the actual XRootD version
-		version := GetXrootdMajorVersion()
-		if version != "" {
-			// Use the detected version
+		for _, version := range versions {
 			variants = append(variants, nameWithoutExt+"-"+version+ext)
-		} else {
-			// Fallback to common versions if we can't detect
-			variants = append(variants, nameWithoutExt+"-5"+ext)
-			variants = append(variants, nameWithoutExt+"-6"+ext)
 		}
+	}
+	for _, ext := range exts {
+		variants = append(variants, nameWithoutExt+ext)
 	}
 
 	// XRootD will fall back to the base name if no versioned variant is found
@@ -366,6 +371,14 @@ func getPluginVariants(baseName string) []string {
 // If includeClientPaths is true, also includes XRootD client plugin configuration directories.
 // It returns true if the plugin is found, false otherwise.
 func checkPluginExists(pluginName string, includeClientPaths bool) bool {
+	_, found := findPlugin(pluginName, includeClientPaths)
+	return found
+}
+
+// findPlugin returns the path of the library XRootD would load for
+// pluginName: the first name, in XRootD's order, found in any of the library
+// search paths.
+func findPlugin(pluginName string, includeClientPaths bool) (string, bool) {
 	searchPaths := getPluginSearchPaths()
 
 	if includeClientPaths {
@@ -375,16 +388,65 @@ func checkPluginExists(pluginName string, includeClientPaths bool) bool {
 
 	variants := getPluginVariants(pluginName)
 
-	for _, dir := range searchPaths {
-		for _, name := range variants {
+	for _, name := range variants {
+		for _, dir := range searchPaths {
 			fullPath := filepath.Join(dir, name)
 			if _, err := os.Stat(fullPath); err == nil {
-				return true
+				return fullPath, true
 			}
 		}
 	}
 
-	return false
+	return "", false
+}
+
+// pluginFeatureMarker begins the list of configuration features that
+// xrootd-s3-http writes into its plugin libraries (see src/Features.hh in that
+// repository): the marker, then feature names separated by commas, ending at
+// a NUL byte.  Builds from before the list was added carry no marker.
+const pluginFeatureMarker = "XrdS3HttpFeatures:"
+
+// globusMultiExportFeature is the xrootd-s3-http feature that understands the
+// httpserver.begin/end and globus.begin/end blocks of a multi-export config.
+const globusMultiExportFeature = "multi-export"
+
+// pluginFeatures returns the configuration features listed in the plugin
+// library at path; it returns none for a library without the list.
+func pluginFeatures(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to read XRootD plugin %s", path)
+	}
+	start := bytes.Index(data, []byte(pluginFeatureMarker))
+	if start < 0 {
+		return nil, nil
+	}
+	list := data[start+len(pluginFeatureMarker):]
+	if end := bytes.IndexByte(list, 0); end >= 0 {
+		list = list[:end]
+	}
+	return strings.Split(string(list), ","), nil
+}
+
+// pluginsLackingFeature returns the paths of the installed plugins, among
+// pluginNames, whose library does not list feature.  Plugins that are not
+// installed are left to the check for missing plugins.
+func pluginsLackingFeature(feature string, pluginNames ...string) ([]string, error) {
+	var lacking []string
+	for _, name := range pluginNames {
+		path, found := findPlugin(name, false)
+		if !found {
+			continue
+		}
+		features, err := pluginFeatures(path)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(features, feature) {
+			lacking = append(lacking, path)
+		}
+	}
+	return lacking, nil
 }
 
 // pluginPackageMap maps plugin base names (without extension) to the RPM package that provides them.
@@ -520,6 +582,24 @@ func ValidateRequiredPlugins(isOrigin bool, xrdConfig *XrootdConfig) error {
 	if !isOrigin && xrdConfig.Cache.LotmanCfg.Enabled {
 		if err := validateLotmanLibrary(); err != nil {
 			return err
+		}
+	}
+
+	// An xrootd-s3-http plugin from before multi-export support ignores the
+	// blocks that separate the exports; it starts, then serves the exports
+	// wrongly.
+	if isOrigin && xrdConfig.Origin.StorageType == "globus" && len(xrdConfig.Origin.GlobusExports) > 1 {
+		lacking, err := pluginsLackingFeature(globusMultiExportFeature, "libXrdHTTPServer.so", "libXrdOssGlobus.so")
+		if err != nil {
+			return err
+		}
+		if len(lacking) > 0 {
+			return errors.Errorf(
+				"The Origin has %d Globus exports, but the installed xrootd-s3-http plugins do not support more than one export: %s\n"+
+					"Upgrade xrootd-s3-http to v0.7.0 or later, or configure a single export",
+				len(xrdConfig.Origin.GlobusExports),
+				strings.Join(lacking, ", "),
+			)
 		}
 	}
 
