@@ -162,6 +162,11 @@ var (
 		Help: "How long the file that has waited longest to come online, of those submitted and not yet online, failed or cancelled, has waited; 0 when none waits.",
 	}, []string{"export"})
 
+	OriginArchiveTierHeldCopies = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "pelican_origin_archive_tier_held_copies",
+		Help: "Copies in an origin-buffered export's online tier held against eviction until the pins that will keep them are recorded.",
+	}, []string{"export"})
+
 	OriginArchiveBackendRequests = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "pelican_origin_archive_backend_requests_total",
 		Help: "Calls the origin made of an export's archive, by export, op (stat, submit, status, cancel or release) and result (ok, not_found, unavailable or error).",

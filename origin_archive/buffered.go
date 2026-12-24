@@ -156,6 +156,21 @@ func (b *BufferedBackend) holdLocked(path string, release func()) {
 	})
 }
 
+// HeldCopies counts the copies in the tier that the backend holds against
+// eviction, each once: finished copies not yet reported, and those held for
+// a while after being reported online, by a recall or a lookup to stage.
+func (b *BufferedBackend) HeldCopies() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(b.holds)
+	for p, f := range b.fills {
+		if _, held := b.holds[p]; f.release != nil && !held {
+			n++
+		}
+	}
+	return n
+}
+
 // Close stops every recall in progress, ends every hold, and waits for the
 // recalls to return.
 func (b *BufferedBackend) Close() {

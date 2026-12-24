@@ -26,10 +26,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pelicanplatform/pelican/archive"
+	"github.com/pelicanplatform/pelican/metrics"
 )
 
 // fakeTier is an online tier whose copies finish only when the test says.
@@ -202,9 +204,17 @@ func TestBufferedOnlineObjectIsNotCopied(t *testing.T) {
 	o, _ := tier.object("/warm")
 	assert.Zero(t, o.fills)
 	assert.NotZero(t, o.held, "the copy found online is held until it is pinned")
+	assert.Positive(t, b.HeldCopies())
+	require.NoError(t, f.engine.publishMetrics(f.clock.Now()))
+	t.Cleanup(f.engine.withdrawMetrics)
+	held := metrics.OriginArchiveTierHeldCopies.WithLabelValues("/tape")
+	assert.Equal(t, float64(b.HeldCopies()), testutil.ToFloat64(held), "the gauge reports the backend's holds")
 	b.Close()
 	o, _ = tier.object("/warm")
 	assert.Zero(t, o.held, "Close ends every hold")
+	assert.Zero(t, b.HeldCopies())
+	require.NoError(t, f.engine.publishMetrics(f.clock.Now()))
+	assert.Zero(t, testutil.ToFloat64(held))
 }
 
 // TestBufferedPinExpires checks that a pin lasts only its lifetime.
