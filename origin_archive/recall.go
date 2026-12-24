@@ -33,6 +33,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/archive"
+	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/token_scopes"
 )
 
@@ -268,7 +269,7 @@ func nearlineError(detail string) error {
 // recallFailure is the error for a read whose recall failed with msg.
 func (e *Engine) recallFailure(ctx context.Context, fedPath, msg string) error {
 	if ex, rel := e.exportFor(fedPath); ex != nil {
-		callCtx, end := e.limit(ctx, 1)
+		callCtx, end := e.backendCall(ctx, ex, metrics.ArchiveOpStat, 1)
 		info, err := ex.Backend.Stat(callCtx, rel)
 		if end(err) == nil && info.Locality.Condition == archive.ConditionLost {
 			return &RequestError{Status: http.StatusGone, Type: archive.ProblemObjectLost,

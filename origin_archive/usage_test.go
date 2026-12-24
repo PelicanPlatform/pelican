@@ -389,16 +389,24 @@ func TestMetricsCountRecalls(t *testing.T) {
 	refused := metrics.OriginArchiveRecallFailures.WithLabelValues("/tape", metrics.ArchiveFailureRefused)
 	notStageable := metrics.OriginArchiveRecallFailures.WithLabelValues("/tape", metrics.ArchiveFailureNotStageable)
 	submitted := metrics.OriginArchiveFilesSubmitted.WithLabelValues("/tape", metrics.ArchiveSourceAPI)
+	recalledBytes := metrics.OriginArchiveRecalledBytes.WithLabelValues("/tape")
+	stats := metrics.OriginArchiveBackendRequests.WithLabelValues("/tape", metrics.ArchiveOpStat, metrics.ArchiveResultOK)
+	submits := metrics.OriginArchiveBackendRequests.WithLabelValues("/tape", metrics.ArchiveOpSubmit, metrics.ArchiveResultOK)
 	before := map[prometheus.Collector]float64{}
-	for _, c := range []prometheus.Collector{completed, failed, refused, notStageable, submitted} {
+	for _, c := range []prometheus.Collector{completed, failed, refused, notStageable, submitted, recalledBytes, stats, submits} {
 		before[c] = counter(c)
 	}
-	histogram := func() uint64 {
+	samples := func(h *prometheus.HistogramVec) (uint64, float64) {
 		var m dto.Metric
-		require.NoError(t, metrics.OriginArchiveRecallSeconds.WithLabelValues("/tape").(prometheus.Metric).Write(&m))
-		return m.GetHistogram().GetSampleCount()
+		require.NoError(t, h.WithLabelValues("/tape").(prometheus.Metric).Write(&m))
+		return m.GetHistogram().GetSampleCount(), m.GetHistogram().GetSampleSum()
+	}
+	histogram := func() uint64 {
+		n, _ := samples(metrics.OriginArchiveRecallSeconds)
+		return n
 	}
 	observed := histogram()
+	waitsBefore, waitedBefore := samples(metrics.OriginArchiveStageWaitSeconds)
 
 	f.submit(t, alice, "/tape/cold", "/tape/failing", "/tape/bad", "/tape/online")
 	f.settle(t)
@@ -411,7 +419,17 @@ func TestMetricsCountRecalls(t *testing.T) {
 	f.settle(t)
 	assert.Equal(t, 1.0, counter(completed)-before[completed], "the object found online was not recalled")
 	assert.Equal(t, observed+1, histogram())
+	assert.Equal(t, 10.0, counter(recalledBytes)-before[recalledBytes], "only /tape/cold was brought online")
 	assert.Equal(t, 1.0, counter(failed)-before[failed])
+	waits, waited := samples(metrics.OriginArchiveStageWaitSeconds)
+	assert.Equal(t, waitsBefore+2, waits, "/tape/online and /tape/cold came online")
+	assert.GreaterOrEqual(t, waited-waitedBefore, time.Hour.Seconds(), "/tape/cold waited the hour")
+	assert.Less(t, waited-waitedBefore, (time.Hour + 10*time.Minute).Seconds(), "and little more, and /tape/online hardly at all")
+	assert.GreaterOrEqual(t, counter(stats)-before[stats], 4.0, "each object was looked up when it was submitted")
+	assert.Positive(t, counter(submits)-before[submits])
+	var timed dto.Metric
+	require.NoError(t, metrics.OriginArchiveBackendRequestSeconds.WithLabelValues("/tape", metrics.ArchiveOpSubmit).(prometheus.Metric).Write(&timed))
+	assert.Positive(t, timed.GetHistogram().GetSampleCount())
 
 	// An object that vanishes before it is checked cannot be staged.
 	f.backend.put("/online2", 10, archive.LocalityOnline)
@@ -594,9 +612,15 @@ func TestMetricsGauges(t *testing.T) {
 	assert.Equal(t, 1.0, gauge(metrics.OriginArchivePinnedObjects, "/tape"))
 	assert.Equal(t, 100.0, gauge(metrics.OriginArchivePinnedBytesLimit, "/tape"))
 
+	f.clock.advance(time.Hour)
+	require.NoError(t, f.engine.publishMetrics(f.clock.Now()))
+	assert.GreaterOrEqual(t, gauge(metrics.OriginArchiveOldestWaitingSeconds, "/tape"), time.Hour.Seconds(),
+		"both files have waited the hour")
+
 	f.engine.withdrawMetrics()
 	for _, v := range []*prometheus.GaugeVec{metrics.OriginArchiveFiles, metrics.OriginArchiveRecalls,
-		metrics.OriginArchivePinnedBytes, metrics.OriginArchivePinnedObjects, metrics.OriginArchivePinnedBytesLimit} {
+		metrics.OriginArchivePinnedBytes, metrics.OriginArchivePinnedObjects, metrics.OriginArchivePinnedBytesLimit,
+		metrics.OriginArchiveOldestWaitingSeconds} {
 		assert.Zero(t, testutil.CollectAndCount(v), "an engine that stops withdraws its export's gauges")
 	}
 }
