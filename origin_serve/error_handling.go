@@ -164,7 +164,8 @@ func (eh *ErrorHandler) MapToHTTPStatus(err error) int {
 //
 // Only errors whose meaning is unambiguous are rewritten; anything else is
 // left to the WebDAV handler, so this cannot turn a correct status into a
-// worse one.
+// worse one.  First among them is an upstreamStatusError, the backend's own
+// account of what its storage answered.
 //
 // conditional says the request carried If-Match or If-None-Match, which is
 // what distinguishes "the object already exists" as a failed precondition
@@ -173,7 +174,10 @@ func statusForBackendError(err error, conditional bool) int {
 	if err == nil {
 		return 0
 	}
+	var use *upstreamStatusError
 	switch {
+	case errors.As(err, &use):
+		return use.status
 	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
 		return http.StatusInsufficientStorage
 	case errors.Is(err, pstore.ErrPreconditionFailed):

@@ -148,3 +148,14 @@ func IsTransient(err error) bool {
 	// No answer from the service at all.
 	return true
 }
+
+// HTTPResponse returns the status and headers of the HTTP answer behind a
+// failed blob operation, when the failure was an answer from the store
+// rather than, say, a dropped connection.  Only the S3 driver keeps them.
+func HTTPResponse(err error) (status int, header http.Header, ok bool) {
+	var respErr *awshttp.ResponseError
+	if errors.As(err, &respErr) && respErr.Response != nil && respErr.Response.Response != nil {
+		return respErr.HTTPStatusCode(), respErr.Response.Header, true
+	}
+	return 0, nil, false
+}

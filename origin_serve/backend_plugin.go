@@ -108,6 +108,8 @@ func newPluginBackend(opts pluginBackendOptions) *pluginBackend {
 		httpClient:      &http.Client{Transport: transport},
 		enableAutoMkdir: true,
 		pluginReads:     &pluginReader{delegateClient: &checked, socketPath: socketPath},
+		// A plugin that does not answer is down, and is restarted.
+		unreachableStatus: http.StatusServiceUnavailable,
 	}
 	return &pluginBackend{fs: fs, supervisor: opts.Supervisor}
 }
@@ -271,7 +273,7 @@ func (d *pluginReader) open(f *httpsReadFile) (io.ReadCloser, error) {
 		resp, err = f.fs.httpClient.Do(req)
 	}
 	if err != nil {
-		return nil, err
+		return nil, upstreamTransportError(http.StatusServiceUnavailable, err)
 	}
 	if storage_plugin.IsFD(resp) {
 		defer resp.Body.Close()
