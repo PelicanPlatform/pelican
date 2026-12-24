@@ -36,14 +36,15 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/webdav"
-	"golang.org/x/oauth2"
 
 	"github.com/pelicanplatform/pelican/client"
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/fed_test_utils"
 	"github.com/pelicanplatform/pelican/origin"
 	"github.com/pelicanplatform/pelican/origin_serve"
 	"github.com/pelicanplatform/pelican/param"
+	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/test_utils"
 	"github.com/pelicanplatform/pelican/token"
@@ -76,38 +77,50 @@ func mockGlobusOIDC(tokenEndpointURL string) http.Handler {
 	})
 }
 
-// collectionTokens is the set of access tokens the mock collection accepts.
-// Like Globus, the collection's HTTPS server accepts only tokens issued for
-// that collection: a transfer token, or no token, is refused.
-type collectionTokens struct {
-	mu       sync.Mutex
-	accepted map[string]bool
-	last     string // Authorization header of the latest accepted request
+// mockGlobusAuth stands in for Globus Auth and for the collection's HTTPS
+// server, enforcing what the real services enforce:
+//   - the collection accepts only access tokens issued for it -- a transfer
+//     token, or no token, is refused;
+//   - each refresh token works once and is replaced by a new one, so two
+//     refreshers redeeming the same token get invalid_grant.
+type mockGlobusAuth struct {
+	mu               sync.Mutex
+	collectionTokens []string // collection access tokens issued, oldest first
+	accepted         map[string]bool
+	redeemed         map[string]bool
+	lastAuth         string // Authorization header of the latest accepted request
+	refreshCount     atomic.Int64
+	rejectedRefresh  atomic.Int64
+	issued           int
 }
 
-func (c *collectionTokens) accept(token string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.accepted[token] = true
+func newMockGlobusAuth() *mockGlobusAuth {
+	return &mockGlobusAuth{accepted: map[string]bool{}, redeemed: map[string]bool{}}
 }
 
-func (c *collectionTokens) lastUsed() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.last
+func (m *mockGlobusAuth) lastUsed() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastAuth
 }
 
-// require wraps a handler so that it serves only requests that carry an
-// accepted collection token.
-func (c *collectionTokens) require(next http.Handler) http.Handler {
+func (m *mockGlobusAuth) issuedCollectionTokens() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.collectionTokens...)
+}
+
+// requireCollectionToken wraps the collection's HTTPS server so that it serves
+// only requests that carry an access token issued for the collection.
+func (m *mockGlobusAuth) requireCollectionToken(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
-		c.mu.Lock()
-		ok := strings.HasPrefix(auth, "Bearer ") && c.accepted[strings.TrimPrefix(auth, "Bearer ")]
+		m.mu.Lock()
+		ok := strings.HasPrefix(auth, "Bearer ") && m.accepted[strings.TrimPrefix(auth, "Bearer ")]
 		if ok {
-			c.last = auth
+			m.lastAuth = auth
 		}
-		c.mu.Unlock()
+		m.mu.Unlock()
 		if !ok {
 			http.Error(w, "a collection access token is required", http.StatusUnauthorized)
 			return
@@ -116,12 +129,12 @@ func (c *collectionTokens) require(next http.Handler) http.Handler {
 	})
 }
 
-// mockGlobusTokenServer serves the OAuth2 token endpoint.
-// POST /v2/oauth2/token → returns access/refresh tokens.
-// A refresh with a collection refresh token yields a collection access token,
-// which the mock collection then accepts; any other refresh token yields a
-// transfer token.  Also tracks how many refresh requests have been made.
-func mockGlobusTokenServer(refreshCount *atomic.Int64, tokens *collectionTokens) http.Handler {
+// tokenEndpoint serves POST /v2/oauth2/token for refresh_token grants.  A
+// collection refresh token yields a collection access token, which the
+// collection then accepts; a transfer refresh token yields a transfer token.
+// The access tokens expire within the origin's 10-minute refresh window, so
+// every periodic refresh redeems the refresh tokens again.
+func (m *mockGlobusAuth) tokenEndpoint() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/v2/oauth2/token" {
 			http.NotFound(w, r)
@@ -131,27 +144,42 @@ func mockGlobusTokenServer(refreshCount *atomic.Int64, tokens *collectionTokens)
 			http.Error(w, "bad form", http.StatusBadRequest)
 			return
 		}
-		grantType := r.FormValue("grant_type")
-		if grantType == "refresh_token" {
-			refreshCount.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.FormValue("grant_type") != "refresh_token" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "unsupported_grant_type"})
+			return
 		}
-
+		m.refreshCount.Add(1)
+		old := r.FormValue("refresh_token")
 		kind := "transfer"
-		if strings.Contains(r.FormValue("refresh_token"), "collection") {
+		if strings.HasPrefix(old, "mock-collection-") {
 			kind = "collection"
 		}
-		access := fmt.Sprintf("mock-%s-access-token-%d", kind, time.Now().UnixNano())
+
+		m.mu.Lock()
+		if m.redeemed[old] {
+			m.mu.Unlock()
+			m.rejectedRefresh.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
+			return
+		}
+		m.redeemed[old] = true
+		m.issued++
+		access := fmt.Sprintf("mock-%s-access-token-%d", kind, m.issued)
 		if kind == "collection" {
-			tokens.accept(access)
+			m.accepted[access] = true
+			m.collectionTokens = append(m.collectionTokens, access)
 		}
-		resp := map[string]interface{}{
+		m.mu.Unlock()
+
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"access_token":  access,
-			"refresh_token": r.FormValue("refresh_token"),
-			"expires_in":    3600,
+			"refresh_token": fmt.Sprintf("mock-%s-refresh-token-%d", kind, m.issued),
+			"expires_in":    300,
 			"token_type":    "Bearer",
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(resp)
+		})
 	})
 }
 
@@ -177,17 +205,14 @@ func mockGlobusTransferAPI(httpsServerURL string) http.Handler {
 
 // startMockGlobusServers starts all mock Globus services and returns:
 //   - oidcURL: the base URL for OIDC discovery
-//   - tokenURL: the token endpoint URL
 //   - transferAPIBaseURL: the Transfer API base URL (with trailing slash)
-//   - refreshCount: an atomic counter for token refresh requests
-func startMockGlobusServers(t *testing.T, webdavURL string, tokens *collectionTokens) (oidcURL, tokenURL, transferAPIBaseURL string, refreshCount *atomic.Int64) {
+func startMockGlobusServers(t *testing.T, webdavURL string, auth *mockGlobusAuth) (oidcURL, transferAPIBaseURL string) {
 	t.Helper()
-	refreshCount = &atomic.Int64{}
 
 	// Token server
-	tokenSrv := httptest.NewServer(mockGlobusTokenServer(refreshCount, tokens))
+	tokenSrv := httptest.NewServer(auth.tokenEndpoint())
 	t.Cleanup(tokenSrv.Close)
-	tokenURL = tokenSrv.URL + "/v2/oauth2/token"
+	tokenURL := tokenSrv.URL + "/v2/oauth2/token"
 
 	// OIDC discovery server
 	oidcSrv := httptest.NewServer(mockGlobusOIDC(tokenURL))
@@ -200,6 +225,26 @@ func startMockGlobusServers(t *testing.T, webdavURL string, tokens *collectionTo
 	transferAPIBaseURL = transferSrv.URL + "/v0.10/"
 
 	return
+}
+
+// seedActivatedGlobusCollection stores a collection in the origin's database
+// the way activating it in the web UI does, so the origin starts with the
+// collection activated: it redeems the stored refresh tokens, activates the
+// collection's exports and keeps the tokens refreshed, as in production.
+func seedActivatedGlobusCollection(t *testing.T, collectionID, name, httpsServer string) {
+	t.Helper()
+	require.NoError(t, database.InitServerDatabase(server_structs.OriginType))
+	collectionRefresh, err := config.EncryptString("mock-collection-refresh-token-0")
+	require.NoError(t, err)
+	transferRefresh, err := config.EncryptString("mock-transfer-refresh-token-0")
+	require.NoError(t, err)
+	require.NoError(t, database.ServerDatabase.Create(&origin.GlobusCollection{
+		UUID:                 collectionID,
+		Name:                 name,
+		ServerURL:            httpsServer,
+		RefreshToken:         collectionRefresh,
+		TransferRefreshToken: transferRefresh,
+	}).Error)
 }
 
 // globusv2OriginConfig returns a YAML origin config for the Globus v2 E2E test.
@@ -262,8 +307,8 @@ func TestGlobusv2Origin(t *testing.T) {
 	// HTTP server that accepts GET, PUT, MKCOL, PROPFIND, etc.
 	// Like a real collection, it refuses requests without a collection token.
 	webdavRoot := t.TempDir()
-	tokens := &collectionTokens{accepted: map[string]bool{}}
-	webdavSrv := httptest.NewServer(tokens.require(&webdav.Handler{
+	auth := newMockGlobusAuth()
+	webdavSrv := httptest.NewServer(auth.requireCollectionToken(&webdav.Handler{
 		FileSystem: webdav.Dir(webdavRoot),
 		LockSystem: webdav.NewMemLS(),
 	}))
@@ -271,7 +316,7 @@ func TestGlobusv2Origin(t *testing.T) {
 	webdavURL := webdavSrv.URL
 
 	// Start mock Globus API servers
-	oidcURL, tokenURL, transferAPIBaseURL, refreshCount := startMockGlobusServers(t, webdavURL, tokens)
+	oidcURL, transferAPIBaseURL := startMockGlobusServers(t, webdavURL, auth)
 
 	// Create Globus client credential files
 	tmpDir := t.TempDir()
@@ -290,14 +335,21 @@ func TestGlobusv2Origin(t *testing.T) {
 
 	originConfig := globusv2OriginConfig(testCollectionID, "Mock Test Collection")
 
-	ft := fed_test_utils.NewFedTest(t, originConfig)
+	// The collection was activated before this start; the origin restores it
+	// from the database.
+	ft := fed_test_utils.NewFedTest(t, originConfig, func(string) {
+		seedActivatedGlobusCollection(t, testCollectionID, "Mock Test Collection", webdavURL)
+	})
 	require.NotNil(t, ft)
 	require.Greater(t, len(ft.Exports), 0)
 
-	// NewFedTest overrides StoragePrefix to a random temp path. The Globus
-	// backend was created with an empty HTTPSServer and not activated (because
-	// InitGlobusBackend found no DB records to load).
-	// Activate the backend directly with mock tokens pointing at the WebDAV server.
+	gb, ok := origin_serve.GetGlobusBackends()[testCollectionID]
+	require.True(t, ok, "Globus backend for %s should exist", testCollectionID)
+	require.True(t, gb.IsActivated(), "the origin should activate the collection it restored")
+	startupTokens := auth.issuedCollectionTokens()
+	require.NotEmpty(t, startupTokens, "the origin should redeem the stored refresh token at startup")
+
+	// NewFedTest overrides StoragePrefix to a random temp path.
 	storagePrefix := ft.Exports[0].StoragePrefix
 
 	// Create the directory structure that the WebDAV server needs.
@@ -312,37 +364,6 @@ func TestGlobusv2Origin(t *testing.T) {
 	if data, err := os.ReadFile(hwSrc); err == nil {
 		require.NoError(t, os.WriteFile(hwDst, data, 0644))
 	}
-
-	// Activate the Globus backend with mock tokens
-	gBackends := origin_serve.GetGlobusBackends()
-	require.Contains(t, gBackends, testCollectionID, "Globus backend for %s should exist", testCollectionID)
-	gb := gBackends[testCollectionID]
-
-	collectionToken := &oauth2.Token{
-		AccessToken:  "mock-collection-access-token",
-		RefreshToken: "mock-collection-refresh-token",
-		Expiry:       time.Now().Add(1 * time.Hour),
-		TokenType:    "Bearer",
-	}
-	transferToken := &oauth2.Token{
-		AccessToken:  "mock-transfer-access-token",
-		RefreshToken: "mock-transfer-refresh-token",
-		Expiry:       time.Now().Add(1 * time.Hour),
-		TokenType:    "Bearer",
-	}
-
-	// Create an OAuth2 config pointing at the mock token endpoint for refresh
-	mockOAuth2Cfg := &oauth2.Config{
-		ClientID:     "test-globus-client-id",
-		ClientSecret: "test-globus-client-secret",
-		Endpoint: oauth2.Endpoint{
-			TokenURL:  tokenURL,
-			AuthStyle: oauth2.AuthStyleInHeader,
-		},
-	}
-
-	tokens.accept(collectionToken.AccessToken)
-	gb.Activate(collectionToken, transferToken, webdavURL, mockOAuth2Cfg)
 
 	testToken := getGlobusv2Token(t)
 	localTmpDir := t.TempDir()
@@ -443,32 +464,17 @@ func TestGlobusv2Origin(t *testing.T) {
 	})
 
 	t.Run("TokenRefresh", func(t *testing.T) {
-		// The token refresh interval is set to 2s. Give short-lived tokens
-		// so the refresher actually hits the mock token endpoint.
-		shortCollectionToken := &oauth2.Token{
-			AccessToken:  "short-lived-collection-token",
-			RefreshToken: "mock-collection-refresh-token",
-			Expiry:       time.Now().Add(30 * time.Second), // expiring soon (within 10min threshold)
-			TokenType:    "Bearer",
-		}
-		shortTransferToken := &oauth2.Token{
-			AccessToken:  "short-lived-transfer-token",
-			RefreshToken: "mock-transfer-refresh-token",
-			Expiry:       time.Now().Add(30 * time.Second),
-			TokenType:    "Bearer",
-		}
-		tokens.accept(shortCollectionToken.AccessToken)
-		gb.Activate(shortCollectionToken, shortTransferToken, webdavURL, mockOAuth2Cfg)
-
-		initialRefreshes := refreshCount.Load()
-		// Wait for the periodic refresh (interval = 2s) to trigger
+		// The tokens expire within the refresh window, so they are redeemed
+		// again: by the periodic refresh (every 2s), and by the backend's
+		// token source whenever a request needs a token.
 		require.Eventually(t, func() bool {
-			return refreshCount.Load() > initialRefreshes
-		}, 10*time.Second, 500*time.Millisecond, "expected at least one token refresh to occur")
+			return len(auth.issuedCollectionTokens()) > len(startupTokens)
+		}, 10*time.Second, 100*time.Millisecond, "expected the origin to refresh the collection token")
+		t.Logf("Globus token requests so far: %d", auth.refreshCount.Load())
 
-		t.Logf("Token refresh count increased from %d to %d", initialRefreshes, refreshCount.Load())
-
-		// Verify the backend is still activated after refresh
+		// One component owns the collection's tokens: no refresh token was
+		// redeemed twice, so the collection is still activated.
+		assert.Zero(t, auth.rejectedRefresh.Load(), "a refresh token was redeemed more than once")
 		assert.True(t, gb.IsActivated(), "backend should remain activated after token refresh")
 
 		// Verify file operations still work after token refresh
@@ -480,10 +486,11 @@ func TestGlobusv2Origin(t *testing.T) {
 			param.Server_Hostname.GetString(), param.Server_WebPort.GetInt())
 		_, err := client.DoPut(ft.Ctx, localFile, uploadURL, false, client.WithToken(testToken))
 		require.NoError(t, err, "upload should succeed after token refresh")
-		// The upload used the refreshed collection token, not the one the
-		// collection was activated with.
-		assert.True(t, strings.HasPrefix(tokens.lastUsed(), "Bearer mock-collection-access-token-"),
-			"the collection should have seen a refreshed token, saw %q", tokens.lastUsed())
+		// The upload used a refreshed collection token, not the one the
+		// collection was activated with at startup.
+		used := strings.TrimPrefix(auth.lastUsed(), "Bearer ")
+		assert.Contains(t, auth.issuedCollectionTokens(), used)
+		assert.NotContains(t, startupTokens, used, "the collection should have seen a refreshed token")
 
 		downloadFile := filepath.Join(localTmpDir, "post_refresh_download.txt")
 		_, err = client.DoGet(ft.Ctx, uploadURL, downloadFile, false, client.WithToken(testToken))

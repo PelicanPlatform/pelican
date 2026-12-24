@@ -29,11 +29,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/oauth2"
 
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_utils"
@@ -111,61 +110,39 @@ func TestHTTPSBackend_NoTokenStopsRequest(t *testing.T) {
 	assert.Empty(t, upstream.authHeaders(), "no request should reach the upstream server")
 }
 
-// The Globus backend sends the collection's access token -- never the
-// transfer token -- and, after a refresh, the new one.
+// The Globus backend sends the collection token its source hands out, follows
+// the source through a refresh, and makes no request once the source has no
+// token for it.
 func TestGlobusBackend_SendsCollectionToken(t *testing.T) {
 	upstream := newTokenCheckingUpstream(t)
 	upstream.accept("collection-1")
-
-	var issued atomic.Int64
-	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.NoError(t, r.ParseForm())
-		n := issued.Add(1)
-		kind := "transfer"
-		if r.FormValue("refresh_token") == "collection-refresh" {
-			kind = "collection"
-		}
-		access := fmt.Sprintf("%s-refreshed-%d", kind, n)
-		if kind == "collection" {
-			upstream.accept(access)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"access_token":  access,
-			"refresh_token": r.FormValue("refresh_token"),
-			"token_type":    "Bearer",
-			"expires_in":    3600,
-		})
-	}))
-	t.Cleanup(tokenSrv.Close)
+	upstream.accept("collection-2")
 
 	gb := NewGlobusBackend(GlobusBackendConfig{CollectionID: "c1", StoragePrefix: "/data"})
 	_, err := upstream.get(t, gb.inner.fs)
 	var noTok *errNoUpstreamToken
 	require.ErrorAs(t, err, &noTok, "an inactive collection has no token to send")
 
-	expiring := time.Now().Add(time.Minute)
-	gb.Activate(
-		&oauth2.Token{AccessToken: "collection-1", RefreshToken: "collection-refresh", Expiry: expiring},
-		&oauth2.Token{AccessToken: "transfer-1", RefreshToken: "transfer-refresh", Expiry: expiring},
-		upstream.srv.URL,
-		&oauth2.Config{ClientID: "id", ClientSecret: "secret", Endpoint: oauth2.Endpoint{TokenURL: tokenSrv.URL}},
-	)
+	tokens := &changingTokens{}
+	tokens.set("collection-1", nil)
+	gb.Activate(upstream.srv.URL, tokens)
 	status, err := upstream.get(t, gb.inner.fs)
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, status)
 
-	require.NoError(t, gb.RefreshTokens())
+	tokens.set("collection-2", nil)
 	status, err = upstream.get(t, gb.inner.fs)
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, status)
-
 	seen := upstream.authHeaders()
 	require.NotEmpty(t, seen)
-	assert.Equal(t, "Bearer collection-refreshed-1", seen[len(seen)-1])
-	for _, h := range seen {
-		assert.NotContains(t, h, "transfer", "the transfer token must not be sent to the collection")
-	}
+	assert.Equal(t, "Bearer collection-2", seen[len(seen)-1])
+
+	tokens.set("", errors.New("collection is not activated"))
+	_, err = upstream.get(t, gb.inner.fs)
+	require.ErrorAs(t, err, &noTok)
+	assert.Equal(t, http.StatusServiceUnavailable, noTok.HTTPStatusCode())
+	assert.Len(t, upstream.authHeaders(), len(seen), "a collection without credentials makes no request")
 }
 
 // An httpsv2 origin with OAuth2 client credentials obtains its token with the

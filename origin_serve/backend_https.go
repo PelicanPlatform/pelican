@@ -125,18 +125,15 @@ func (b *httpsBackend) Checksummer() server_utils.OriginChecksummer {
 	return nil // Remote HTTPS backends don't support local checksums
 }
 
-// SetOAuth2Token makes tok the access token sent upstream, for a caller that
-// refreshes the token itself (the Globus backend).  A nil tok leaves the
-// backend with no token, so its requests fail.
-func (b *httpsBackend) SetOAuth2Token(tok *oauth2.Token) {
+// SetOAuth2TokenSource makes src the source of the access token sent
+// upstream, for a backend whose token source is known only once it is
+// activated (the Globus backend).  A nil src leaves the backend with no token,
+// so its requests fail.
+func (b *httpsBackend) SetOAuth2TokenSource(src oauth2.TokenSource) {
 	if b.fs != nil {
 		b.fs.oauthMu.Lock()
 		defer b.fs.oauthMu.Unlock()
-		if tok == nil {
-			b.fs.oauth2Source = nil
-		} else {
-			b.fs.oauth2Source = oauth2.StaticTokenSource(tok)
-		}
+		b.fs.oauth2Source = src
 	}
 }
 

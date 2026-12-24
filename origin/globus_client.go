@@ -512,8 +512,8 @@ func activateGlobusCollection(cid, name, httpsServer string, collectionToken, tr
 	log.Infof("Updating existing Globus collection %s with new token", cid)
 	col.Name = name
 	col.HttpsServer = httpsServer
-	col.Token = collectionToken
-	col.TransferToken = transferToken
+	col.tokens = newGlobusTokenSource(cid, TokenTypeCollection, collectionToken)
+	col.transferTokens = newGlobusTokenSource(cid, TokenTypeTransfer, transferToken)
 	col.Status = GlobusActivated
 	col.Description = ""
 	col.TokenFile = collectionTokenFile
@@ -602,17 +602,8 @@ func handleGlobusAuth(ctx *gin.Context) {
 	ctx.Redirect(http.StatusTemporaryRedirect, redirectUrl)
 }
 
-// Persist a Globus access token on the disk
-func persistToken(collectionID string, token *oauth2.Token, tokenType GlobusTokenType) (string, error) {
-	uid, err := config.GetDaemonUID()
-	if err != nil {
-		return "", errors.Wrapf(err, "failed to persist Globus %s access token on disk: failed to get uid", tokenType)
-	}
-
-	gid, err := config.GetDaemonGID()
-	if err != nil {
-		return "", errors.Wrapf(err, "failed to persist Globus %s access token on disk: failed to get gid", tokenType)
-	}
+// The file a Globus access token of a collection is written to, for XRootD to read
+func globusTokenPath(collectionID string, tokenType GlobusTokenType) (string, error) {
 	globusFdr := param.Origin_GlobusConfigLocation.GetString()
 	tokBase := filepath.Join(globusFdr, "tokens")
 	if filepath.Clean(tokBase) == "" {
@@ -638,56 +629,28 @@ func persistToken(collectionID string, token *oauth2.Token, tokenType GlobusToke
 	if filepath.Base(filename) != filename {
 		return "", fmt.Errorf("failed to update Globus %s token: collection ID %q is not a valid file name", tokenType, collectionID)
 	}
+	return filepath.Join(tokBase, filename), nil
+}
 
-	tokFileName := filepath.Join(tokBase, filename)
+// Persist a Globus access token on the disk
+func persistToken(collectionID string, token *oauth2.Token, tokenType GlobusTokenType) (string, error) {
+	uid, err := config.GetDaemonUID()
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to persist Globus %s access token on disk: failed to get uid", tokenType)
+	}
+
+	gid, err := config.GetDaemonGID()
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to persist Globus %s access token on disk: failed to get gid", tokenType)
+	}
+
+	tokFileName, err := globusTokenPath(collectionID, tokenType)
+	if err != nil {
+		return "", err
+	}
 	// The token must be owned by the XRootD user/group so that XRootD can read it
 	if err = utils.WriteFileAtomic(tokFileName, []byte(token.AccessToken+"\n"), 0600, utils.WithOwner(uid, gid)); err != nil {
 		return "", errors.Wrapf(err, "failed to update Globus %s token file %s", tokenType, tokFileName)
 	}
 	return tokFileName, nil
-}
-
-// Refresh a Globus OAuth2 token
-//
-// Returns nil if the token is still valid (expire time > 10 min) or the refreshed token.
-// Returns error if any
-func refreshGlobusToken(cid string, token *oauth2.Token, tokenType GlobusTokenType) (*oauth2.Token, error) {
-	if token == nil {
-		return nil, fmt.Errorf("failed to update Globus %s token for collection %s: token is nil", tokenType, cid)
-	}
-	// If token is not expired in the next 10 min, return
-	if !token.Expiry.Before(time.Now().Add(10 * time.Minute)) {
-		return nil, nil
-	}
-	config, err := GetGlobusOAuthCfg()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get Globus client to update Globus %s token for collection %s", tokenType, cid)
-	}
-	ts := config.TokenSource(context.Background(), token)
-	newTok, err := ts.Token()
-	if err != nil {
-		return nil, fmt.Errorf("failed to update Globus %s token for collection %s", tokenType, cid)
-	}
-	// Update access token location with the new token
-	_, err = persistToken(cid, newTok, tokenType)
-	if err != nil {
-		return nil, err
-	}
-
-	// Update the appropriate refresh token in the database
-	var updateData *GlobusCollection
-	switch tokenType {
-	case TokenTypeCollection:
-		updateData = &GlobusCollection{RefreshToken: newTok.RefreshToken}
-	case TokenTypeTransfer:
-		updateData = &GlobusCollection{TransferRefreshToken: newTok.RefreshToken}
-	default:
-		return nil, fmt.Errorf("unknown token type: %s", tokenType)
-	}
-
-	if err := updateCollection(cid, updateData); err != nil {
-		return nil, err
-	}
-
-	return newTok, nil
 }

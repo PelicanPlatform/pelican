@@ -48,12 +48,13 @@ type globusExportStatus string
 // The state of one Globus collection. Activation, credentials and the HTTPS server belong
 // to the collection, so every export of the collection shares them.
 type globusCollection struct {
-	Name              string // The collection's own display name, as reported by Globus
-	Status            globusExportStatus
-	Description       string // Status description
-	HttpsServer       string // Server URL to access files in the collection
-	Token             *oauth2.Token
-	TransferToken     *oauth2.Token
+	Name        string // The collection's own display name, as reported by Globus
+	Status      globusExportStatus
+	Description string // Status description
+	HttpsServer string // Server URL to access files in the collection
+	// The sources of the collection's access tokens; see newGlobusTokenSource
+	tokens            oauth2.TokenSource
+	transferTokens    oauth2.TokenSource
 	TokenFile         string
 	TransferTokenFile string
 	Exports           []server_utils.OriginExport // The exports served from this collection
@@ -116,19 +117,6 @@ func RegisterGlobusAPI(routerGroup *gin.RouterGroup) error {
 	return nil
 }
 
-// loadTokenFromDB loads and refreshes a token from the database for a specific token type
-func loadTokenFromDB(cid string, refreshToken string, tokenType GlobusTokenType, globusAuthCfg *oauth2.Config) (*oauth2.Token, error) {
-	refToken := &oauth2.Token{
-		RefreshToken: refreshToken,
-	}
-	tokenSource := globusAuthCfg.TokenSource(context.Background(), refToken)
-	token, err := tokenSource.Token()
-	if err != nil {
-		return nil, fmt.Errorf("failed to refresh %s token for collection %s: %v", tokenType, cid, err)
-	}
-	return token, nil
-}
-
 // InitGlobusBackend initializes the Globus backend by loading existing collections from the database
 func InitGlobusBackend(exps []server_utils.OriginExport) error {
 	// Get pelican user for directory ownership (pelican process writes tokens)
@@ -176,8 +164,7 @@ func InitGlobusBackend(exps []server_utils.OriginExport) error {
 		return errors.Wrapf(err, "unable to change the ownership of %s to pelican uid %d and gid %d for Globus tokens", tokFdr, puser.Uid, tokenGid)
 	}
 
-	globusAuthCfg, err := GetGlobusOAuthCfg()
-	if err != nil {
+	if _, err := GetGlobusOAuthCfg(); err != nil {
 		return errors.Wrap(err, "failed to get Globus OAuth config")
 	}
 
@@ -191,7 +178,7 @@ func InitGlobusBackend(exps []server_utils.OriginExport) error {
 			col.Exports = append(col.Exports, esp)
 			continue
 		}
-		col, err := loadGlobusCollection(cid, globusAuthCfg)
+		col, err := loadGlobusCollection(cid)
 		if err != nil {
 			return err
 		}
@@ -207,7 +194,7 @@ func InitGlobusBackend(exps []server_utils.OriginExport) error {
 
 // Restore a collection from the credentials saved in the database when it was activated.
 // The collection is inactive if there are none, or if they no longer work.
-func loadGlobusCollection(cid string, globusAuthCfg *oauth2.Config) (*globusCollection, error) {
+func loadGlobusCollection(cid string) (*globusCollection, error) {
 	inactive := &globusCollection{Status: GlobusInactive, Description: "Not activated"}
 
 	ok, err := collectionExistsByUUID(cid)
@@ -223,30 +210,25 @@ func loadGlobusCollection(cid string, globusAuthCfg *oauth2.Config) (*globusColl
 		return nil, errors.Wrapf(err, "failed to get credentials for Globus collection %s", cid)
 	}
 
-	collectionToken, err := loadTokenFromDB(cid, col.RefreshToken, TokenTypeCollection, globusAuthCfg)
-	if err != nil {
-		if err := deleteCollectionByUUID(cid); err != nil {
-			return nil, errors.Wrapf(err, "failed to delete expired credential record for Globus collection %s with name %s", cid, col.Name)
+	// Redeem the saved refresh tokens now; this also writes the token files and
+	// saves the refresh tokens Globus returns in their place.
+	tokens := newGlobusTokenSource(cid, TokenTypeCollection, &oauth2.Token{RefreshToken: col.RefreshToken})
+	transferTokens := newGlobusTokenSource(cid, TokenTypeTransfer, &oauth2.Token{RefreshToken: col.TransferRefreshToken})
+	for _, src := range []oauth2.TokenSource{tokens, transferTokens} {
+		if _, err := src.Token(); err != nil {
+			if err := deleteCollectionByUUID(cid); err != nil {
+				return nil, errors.Wrapf(err, "failed to delete expired credential record for Globus collection %s with name %s", cid, col.Name)
+			}
+			log.Infof("Access credentials for Globus collection %s with name %s no longer work and are removed: %v", cid, col.Name, err)
+			return inactive, nil
 		}
-		log.Infof("Access credentials for Globus collection %s with name %s is expired and removed.", cid, col.Name)
-		return inactive, nil
 	}
 
-	transferToken, err := loadTokenFromDB(cid, col.TransferRefreshToken, TokenTypeTransfer, globusAuthCfg)
-	if err != nil {
-		if err := deleteCollectionByUUID(cid); err != nil {
-			return nil, errors.Wrapf(err, "failed to delete expired credential record for Globus collection %s with name %s", cid, col.Name)
-		}
-		log.Infof("Transfer access credentials for Globus collection %s with name %s is expired and removed.", cid, col.Name)
-		return inactive, nil
-	}
-
-	// Save the new access tokens
-	tokenFile, err := persistToken(cid, collectionToken, TokenTypeCollection)
+	tokenFile, err := globusTokenPath(cid, TokenTypeCollection)
 	if err != nil {
 		return nil, err
 	}
-	transferTokenFile, err := persistToken(cid, transferToken, TokenTypeTransfer)
+	transferTokenFile, err := globusTokenPath(cid, TokenTypeTransfer)
 	if err != nil {
 		return nil, err
 	}
@@ -256,8 +238,8 @@ func loadGlobusCollection(cid string, globusAuthCfg *oauth2.Config) (*globusColl
 		Status:            GlobusActivated,
 		Description:       "Activated with cached credentials",
 		HttpsServer:       col.ServerURL,
-		Token:             collectionToken,
-		TransferToken:     transferToken,
+		tokens:            tokens,
+		transferTokens:    transferTokens,
 		TokenFile:         tokenFile,
 		TransferTokenFile: transferTokenFile,
 	}, nil
@@ -279,30 +261,39 @@ func isExportActivated(fedPrefix string) bool {
 	return false
 }
 
-// refreshTokenWithRetry handles token refresh with retry logic for a specific token type
-func refreshTokenWithRetry(cid string, token *oauth2.Token, tokenType GlobusTokenType, col *globusCollection) (*oauth2.Token, error) {
-	newTok, err := refreshGlobusToken(cid, token, tokenType)
-	if err != nil {
-		log.Errorf("Failed to refresh Globus %s token for collection %s with name %s. Will retry once: %v", tokenType, cid, col.Name, err)
-		newTok, err = refreshGlobusToken(cid, token, tokenType)
-		if err != nil {
-			log.Errorf("Failed to retry refreshing Globus %s token for collection %s with name %s: %v", tokenType, cid, col.Name, err)
-			col.Status = GlobusInactive
-			col.Description = fmt.Sprintf("Failed to refresh %s token: %v", tokenType, err)
-			return nil, err
+// Make sure an activated collection's tokens are fresh: asking their sources
+// for them refreshes those about to expire.  Retry once if the first attempt
+// fails; if the retry fails too, mark the collection inactive, with the error
+// in its description.
+func refreshGlobusCollection(cid string, col *globusCollection) error {
+	globusCollectionsMutex.RLock()
+	active := col.Status == GlobusActivated
+	sources := map[GlobusTokenType]oauth2.TokenSource{
+		TokenTypeCollection: col.tokens,
+		TokenTypeTransfer:   col.transferTokens,
+	}
+	globusCollectionsMutex.RUnlock()
+	if !active {
+		return nil
+	}
+
+	for tokenType, src := range sources {
+		if _, err := src.Token(); err != nil {
+			log.Errorf("Failed to refresh Globus %s token for collection %s with name %s. Will retry once: %v", tokenType, cid, col.Name, err)
+			if _, err = src.Token(); err != nil {
+				log.Errorf("Failed to retry refreshing Globus %s token for collection %s with name %s: %v", tokenType, cid, col.Name, err)
+				globusCollectionsMutex.Lock()
+				col.Status = GlobusInactive
+				col.Description = fmt.Sprintf("Failed to refresh %s token: %v", tokenType, err)
+				globusCollectionsMutex.Unlock()
+				return err
+			}
 		}
 	}
-	if newTok == nil {
-		log.Debugf("Globus %s token for collection %s with name %s is still valid. Refresh skipped", tokenType, cid, col.Name)
-	} else {
-		log.Debugf("Globus %s token for collection %s with name %s is refreshed", tokenType, cid, col.Name)
-	}
-	return newTok, nil
+	return nil
 }
 
-// Iterate over all Globus collections and refresh the tokens. Skip any inactive collections.
-// Retry once if first attempt failed. If retry failed, mark the activated collection as inactive
-// and provide error detail in its description.
+// Refresh the tokens of every activated Globus collection.
 //
 // Return the first error if any.
 func doGlobusTokenRefresh() error {
@@ -320,40 +311,13 @@ func doGlobusTokenRefresh() error {
 	return errors.Wrap(firstErr, "failed to refresh Globus tokens")
 }
 
-// Refresh both tokens of one collection, if it is activated
-func refreshGlobusCollection(cid string, col *globusCollection) error {
-	globusCollectionsMutex.Lock()
-	defer globusCollectionsMutex.Unlock()
-
-	// We can't refresh collections that are never activated
-	if col.Status == GlobusInactive {
-		return nil
-	}
-
-	newTok, err := refreshTokenWithRetry(cid, col.Token, TokenTypeCollection, col)
-	if err != nil {
-		return err
-	}
-	if newTok != nil {
-		col.Token = newTok
-	}
-
-	newTransferTok, err := refreshTokenWithRetry(cid, col.TransferToken, TokenTypeTransfer, col)
-	if err != nil {
-		return err
-	}
-	if newTransferTok != nil {
-		col.TransferToken = newTransferTok
-	}
-
-	return nil
-}
-
-// Launch an errgroup goroutine to periodically (5min) refresh access tokens for activated Globus exports
-func LaunchGlobusTokenRefresh(ctx context.Context, egrp *errgroup.Group) {
-	log.Debug("Launching periodic update of Globus access token.")
+// Launch an errgroup goroutine that refreshes the access tokens of activated
+// Globus collections every interval, so that the token files stay fresh and a
+// collection whose credentials stop working is shown as inactive.
+func LaunchGlobusTokenRefresh(ctx context.Context, egrp *errgroup.Group, interval time.Duration) {
+	log.Debugf("Launching periodic update of Globus access tokens every %s.", interval)
 	egrp.Go(func() error {
-		ticker := time.NewTicker(5 * time.Minute)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -410,26 +374,22 @@ func GetGlobusExportsValues(activeOnly bool) []globusExport {
 	return exps
 }
 
-// GlobusCollectionInfo holds exported Globus collection data for use by
-// native (non-XRootD) backends.
+// GlobusCollectionInfo is what a native globusv2 backend needs to serve an
+// activated collection.
 type GlobusCollectionInfo struct {
-	CollectionID    string
-	HTTPSServer     string
-	CollectionToken *oauth2.Token
-	TransferToken   *oauth2.Token
-	OAuth2Config    *oauth2.Config
+	CollectionID string
+	HTTPSServer  string
+	// CollectionTokens hands out the collection's current access token,
+	// refreshing it as needed.  It fails once the collection is no longer
+	// activated.
+	CollectionTokens oauth2.TokenSource
 }
 
 // GetActivatedGlobusCollections returns info about all activated Globus collections,
-// suitable for initializing native Globus v2 backends.
-func GetActivatedGlobusCollections() ([]GlobusCollectionInfo, error) {
+// suitable for activating native Globus v2 backends.
+func GetActivatedGlobusCollections() []GlobusCollectionInfo {
 	globusCollectionsMutex.RLock()
 	defer globusCollectionsMutex.RUnlock()
-
-	authCfg, err := GetGlobusOAuthCfg()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get Globus OAuth config: %w", err)
-	}
 
 	var result []GlobusCollectionInfo
 	for cid, col := range globusCollections {
@@ -437,14 +397,12 @@ func GetActivatedGlobusCollections() ([]GlobusCollectionInfo, error) {
 			continue
 		}
 		result = append(result, GlobusCollectionInfo{
-			CollectionID:    cid,
-			HTTPSServer:     col.HttpsServer,
-			CollectionToken: col.Token,
-			TransferToken:   col.TransferToken,
-			OAuth2Config:    authCfg,
+			CollectionID:     cid,
+			HTTPSServer:      col.HttpsServer,
+			CollectionTokens: globusCollectionTokens{cid: cid},
 		})
 	}
-	return result, nil
+	return result
 }
 
 // Handle listing all Globus exports
