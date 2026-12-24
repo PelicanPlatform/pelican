@@ -88,14 +88,15 @@ type GlobusBackendConfig struct {
 
 // NewGlobusBackend creates a new native Globus backend.
 func NewGlobusBackend(cfg GlobusBackendConfig) *globusBackend {
+	// The Globus backend refreshes the collection token itself and hands
+	// each new token to the HTTPS backend, which sends it unchanged.
 	inner := newHTTPSBackend(HTTPSBackendOptions{
 		ServiceURL:      cfg.HTTPSServer,
 		StoragePrefix:   cfg.StoragePrefix,
 		TokenMode:       HTTPSTokenOAuth2,
-		OAuth2Config:    cfg.OAuth2Config,
-		OAuth2Token:     cfg.CollectionToken,
 		EnableAutoMkdir: true,
 	})
+	inner.SetOAuth2Token(cfg.CollectionToken)
 
 	return &globusBackend{
 		inner:           inner,
