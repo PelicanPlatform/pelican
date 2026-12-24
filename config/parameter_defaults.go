@@ -304,6 +304,8 @@ func SetParameterDefaults(v *viper.Viper, isRoot bool, isOSDF bool) {
 	v.SetDefault(param.Issuer_AuthorizationCodeLifetime.GetName(), "10m")
 	// Issuer.DeviceCodePollingInterval
 	v.SetDefault(param.Issuer_DeviceCodePollingInterval.GetName(), "5s")
+	// Issuer.DisableExternalTokenExchange
+	v.SetDefault(param.Issuer_DisableExternalTokenExchange.GetName(), false)
 	// Issuer.DisableGroupAutoCreation
 	v.SetDefault(param.Issuer_DisableGroupAutoCreation.GetName(), false)
 	// Issuer.DynamicClientStaleTimeout

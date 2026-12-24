@@ -239,9 +239,11 @@ var runtimeConfigurableMap = map[string]bool{
 	"Issuer.AuthorizationCodeLifetime": false,
 	"Issuer.AuthorizationTemplates": false,
 	"Issuer.DeviceCodePollingInterval": false,
+	"Issuer.DisableExternalTokenExchange": false,
 	"Issuer.DisableGroupAutoCreation": false,
 	"Issuer.DynamicClientStaleTimeout": false,
 	"Issuer.DynamicClientUnusedTimeout": false,
+	"Issuer.ExternalIssuers": false,
 	"Issuer.GroupFile": false,
 	"Issuer.GroupFileRefreshInterval": false,
 	"Issuer.GroupRequirements": false,
@@ -1169,6 +1171,7 @@ var boolAccessors = map[string]func(*Config) bool{
 	"Director.FilterCachesInErrorState": func(c *Config) bool { return c.Director.FilterCachesInErrorState },
 	"DisableHttpProxy": func(c *Config) bool { return c.DisableHttpProxy },
 	"DisableProxyFallback": func(c *Config) bool { return c.DisableProxyFallback },
+	"Issuer.DisableExternalTokenExchange": func(c *Config) bool { return c.Issuer.DisableExternalTokenExchange },
 	"Issuer.DisableGroupAutoCreation": func(c *Config) bool { return c.Issuer.DisableGroupAutoCreation },
 	"Issuer.OIDCPreferClaimsFromIDToken": func(c *Config) bool { return c.Issuer.OIDCPreferClaimsFromIDToken },
 	"Issuer.UserStripDomain": func(c *Config) bool { return c.Issuer.UserStripDomain },
@@ -1608,9 +1611,11 @@ var allParameterNames = []string{
 	"Issuer.AuthorizationCodeLifetime",
 	"Issuer.AuthorizationTemplates",
 	"Issuer.DeviceCodePollingInterval",
+	"Issuer.DisableExternalTokenExchange",
 	"Issuer.DisableGroupAutoCreation",
 	"Issuer.DynamicClientStaleTimeout",
 	"Issuer.DynamicClientUnusedTimeout",
+	"Issuer.ExternalIssuers",
 	"Issuer.GroupFile",
 	"Issuer.GroupFileRefreshInterval",
 	"Issuer.GroupRequirements",
@@ -2390,6 +2395,7 @@ var (
 	Director_FilterCachesInErrorState = BoolParam{"Director.FilterCachesInErrorState"}
 	DisableHttpProxy = BoolParam{"DisableHttpProxy"}
 	DisableProxyFallback = BoolParam{"DisableProxyFallback"}
+	Issuer_DisableExternalTokenExchange = BoolParam{"Issuer.DisableExternalTokenExchange"}
 	Issuer_DisableGroupAutoCreation = BoolParam{"Issuer.DisableGroupAutoCreation"}
 	Issuer_OIDCPreferClaimsFromIDToken = BoolParam{"Issuer.OIDCPreferClaimsFromIDToken"}
 	Issuer_UserStripDomain = BoolParam{"Issuer.UserStripDomain"}
@@ -2577,6 +2583,7 @@ var (
 	Cache_TieringTargets = ObjectParam{"Cache.TieringTargets"}
 	GeoIPOverrides = ObjectParam{"GeoIPOverrides"}
 	Issuer_AuthorizationTemplates = ObjectParam{"Issuer.AuthorizationTemplates"}
+	Issuer_ExternalIssuers = ObjectParam{"Issuer.ExternalIssuers"}
 	Issuer_OIDCAuthenticationRequirements = ObjectParam{"Issuer.OIDCAuthenticationRequirements"}
 	LocalCache_StorageDirs = ObjectParam{"LocalCache.StorageDirs"}
 	Lotman_PolicyDefinitions = ObjectParam{"Lotman.PolicyDefinitions"}
@@ -2962,6 +2969,7 @@ func init() {
 		"Director.FilterCachesInErrorState": Director_FilterCachesInErrorState,
 		"DisableHttpProxy": DisableHttpProxy,
 		"DisableProxyFallback": DisableProxyFallback,
+		"Issuer.DisableExternalTokenExchange": Issuer_DisableExternalTokenExchange,
 		"Issuer.DisableGroupAutoCreation": Issuer_DisableGroupAutoCreation,
 		"Issuer.OIDCPreferClaimsFromIDToken": Issuer_OIDCPreferClaimsFromIDToken,
 		"Issuer.UserStripDomain": Issuer_UserStripDomain,
@@ -3143,6 +3151,7 @@ func init() {
 		"Cache.TieringTargets": Cache_TieringTargets,
 		"GeoIPOverrides": GeoIPOverrides,
 		"Issuer.AuthorizationTemplates": Issuer_AuthorizationTemplates,
+		"Issuer.ExternalIssuers": Issuer_ExternalIssuers,
 		"Issuer.OIDCAuthenticationRequirements": Issuer_OIDCAuthenticationRequirements,
 		"LocalCache.StorageDirs": LocalCache_StorageDirs,
 		"Lotman.PolicyDefinitions": Lotman_PolicyDefinitions,

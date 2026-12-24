@@ -24,6 +24,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // ErrInvalidIdentifier is returned when a user-supplied name (a username
@@ -99,6 +100,23 @@ func ValidateDisplayName(name string) error {
 		}
 	}
 	return nil
+}
+
+// SanitizeDisplayName coerces a display name taken from an IdP's claim into
+// one ValidateDisplayName accepts: control characters are dropped and the
+// result is cut to at most 128 bytes, on a character boundary.
+func SanitizeDisplayName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > 128 {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // SanitizeIdentifier coerces a candidate identifier (typically a value

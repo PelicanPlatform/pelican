@@ -74,6 +74,10 @@ type (
 		// are merged into the per-namespace JWKS endpoint alongside the
 		// server's exported public key set.
 		IssuerJwks string `json:"issuerJwks,omitempty" mapstructure:"issuerjwks" yaml:"IssuerJwks"`
+		// ExternalIssuers are the trusted external OAuth2/OIDC issuers whose
+		// tokens may be exchanged (RFC 8693) for this export's namespace. When
+		// set, these override the global Issuer.ExternalIssuers.
+		ExternalIssuers []interface{} `json:"externalIssuers,omitempty" mapstructure:"externalissuers" yaml:"ExternalIssuers"`
 
 		// Metadata holds per-export overrides for the object-commit publisher.
 		// When unset, the origin-wide Origin.Metadata.* settings apply.

@@ -38,7 +38,11 @@ type OIDCClientRecord struct {
 	RegistrationIP          string
 	RegistrationAccessToken string
 	ClientName              string
-	CreatedAt               time.Time
+	// AllowExternalExchange blesses this client to exchange tokens from ANY of
+	// the namespace's configured external issuers (all-or-none). False (the
+	// default) means it may only exchange tokens this server issued.
+	AllowExternalExchange bool
+	CreatedAt             time.Time
 }
 
 func (OIDCClientRecord) TableName() string { return "oidc_clients" }

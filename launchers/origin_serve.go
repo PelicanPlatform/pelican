@@ -597,6 +597,21 @@ func configureEmbeddedIssuer(ctx context.Context, egrp *errgroup.Group, engine *
 			provider.SetAuthzRules(rules)
 		}
 
+		// Trusted external issuers for token exchange. Parsed and validated
+		// here so a bad configuration fails the launch with a clear error
+		// rather than at exchange time.
+		externalIssuerCfg, err := exportExternalIssuerConfig(export.ExternalIssuers)
+		if err != nil {
+			return err
+		}
+		if len(externalIssuerCfg) > 0 {
+			extIssuers, err := issuer.ParseExternalIssuers(externalIssuerCfg)
+			if err != nil {
+				return errors.Wrapf(err, "invalid ExternalIssuers configuration for namespace %s", namespace)
+			}
+			provider.SetExternalIssuers(ctx, extIssuers)
+		}
+
 		// Seed the pre-allocated public client for browser-based flows (PKCE).
 		if publicClientID != "" {
 			if err := provider.EnsurePublicClient(ctx, publicClientID, redirectURIs); err != nil {
@@ -661,4 +676,19 @@ func configureEmbeddedIssuer(ctx context.Context, egrp *errgroup.Group, engine *
 
 	log.Info("Embedded OIDC issuer configured successfully")
 	return nil
+}
+
+// exportExternalIssuerConfig picks the external-issuer configuration for one
+// export. An export that sets ExternalIssuers uses only its own list, even an
+// empty one, which is how an export opts out of the global list; an export
+// that leaves it unset uses the global Issuer.ExternalIssuers.
+func exportExternalIssuerConfig(exportCfg []interface{}) ([]interface{}, error) {
+	if exportCfg != nil {
+		return exportCfg, nil
+	}
+	var global []interface{}
+	if err := param.Issuer_ExternalIssuers.Unmarshal(&global); err != nil {
+		return nil, errors.Wrap(err, "invalid Issuer.ExternalIssuers configuration")
+	}
+	return global, nil
 }

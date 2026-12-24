@@ -1,0 +1,51 @@
+---
+title: pelican server server user identity adopt
+---
+
+## pelican-server server user identity adopt
+
+Move an identity from another account onto this user
+
+### Synopsis
+
+Move an existing (sub, issuer) identity onto the named user, taking it from
+whichever account currently holds it.
+
+This is the correction path for a mis-enrollment — most often an account that
+auto-enrolled from an external issuer when it should have been a link to the
+person's existing account. Nothing is deleted: the losing account keeps
+everything it owns, so anything it accumulated is still there to deal with.
+
+Refused if the target user already has an identity at that issuer, since a
+user may hold at most one identity per issuer.
+
+Example:
+  pelican-server user identity adopt &lt;real-user-id&gt; \
+      --sub 8f3c-... --issuer https://keycloak.example.org/realms/project
+
+```
+pelican-server server user identity adopt <user-id> [flags]
+```
+
+### Options
+
+```
+  -h, --help            help for adopt
+      --issuer string   OIDC issuer URL of the identity to move (required)
+      --sub string      OIDC subject claim of the identity to move (required)
+```
+
+### Options inherited from parent commands
+
+```
+      --config string       config file (default is $HOME/.config/pelican/pelican.yaml)
+  -d, --debug               Enable debug log messages
+  -f, --federation string   Pelican federation to utilize
+      --json                output results in JSON format
+  -L, --log string          Specified log output file
+      --version             Print the version and exit
+```
+
+### SEE ALSO
+
+* [pelican-server server user identity](/commands-reference/pelican-server/server/user/identity/)	 - Manage user identities

@@ -19,6 +19,7 @@
 package issuer
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -48,6 +49,10 @@ type AdminCreateClientRequest struct {
 	Scopes []string `json:"scopes"`
 	// Public indicates whether this client is a public (no secret) client.
 	Public bool `json:"public"`
+	// AllowExternalTokenExchange blesses this client to exchange tokens from the
+	// namespace's configured external issuers (all-or-none). False (default)
+	// means it may only exchange tokens this server issued.
+	AllowExternalTokenExchange bool `json:"allow_external_token_exchange"`
 }
 
 // AdminClientResponse is the JSON returned when listing or retrieving a client.
@@ -58,7 +63,10 @@ type AdminClientResponse struct {
 	ResponseTypes []string `json:"response_types"`
 	Scopes        []string `json:"scopes"`
 	Public        bool     `json:"public"`
-	CreatedAt     string   `json:"created_at"`
+	// AllowExternalTokenExchange reports whether this client may exchange tokens
+	// from the namespace's configured external issuers.
+	AllowExternalTokenExchange bool   `json:"allow_external_token_exchange"`
+	CreatedAt                  string `json:"created_at"`
 }
 
 // AdminCreateClientResponse extends AdminClientResponse with the plaintext
@@ -214,7 +222,11 @@ func handleAdminCreateClient(provider *OIDCProvider) gin.HandlerFunc {
 			Public:        req.Public,
 		}
 
-		if err := provider.Storage().CreateClient(ctx, client); err != nil {
+		if req.Public && req.AllowExternalTokenExchange {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request", "error_description": ErrPublicClientExternalExchange.Error()})
+			return
+		}
+		if err := provider.Storage().CreateClientWithExternalExchange(ctx, client, req.AllowExternalTokenExchange); err != nil {
 			log.WithError(err).Warn("Embedded issuer admin: failed to create client")
 			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error", "error_description": "Failed to create client"})
 			return
@@ -224,12 +236,13 @@ func handleAdminCreateClient(provider *OIDCProvider) gin.HandlerFunc {
 
 		resp := AdminCreateClientResponse{
 			AdminClientResponse: AdminClientResponse{
-				ClientID:      clientID,
-				RedirectURIs:  req.RedirectURIs,
-				GrantTypes:    req.GrantTypes,
-				ResponseTypes: req.ResponseTypes,
-				Scopes:        req.Scopes,
-				Public:        req.Public,
+				ClientID:                   clientID,
+				RedirectURIs:               req.RedirectURIs,
+				GrantTypes:                 req.GrantTypes,
+				ResponseTypes:              req.ResponseTypes,
+				Scopes:                     req.Scopes,
+				Public:                     req.Public,
+				AllowExternalTokenExchange: req.AllowExternalTokenExchange,
 			},
 			ClientSecret: clientSecret,
 		}
@@ -271,10 +284,11 @@ func handleAdminDeleteClient(provider *OIDCProvider) gin.HandlerFunc {
 // AdminUpdateClientRequest is the JSON body for PUT /admin/clients/:id.
 // All fields are optional; only provided fields are updated.
 type AdminUpdateClientRequest struct {
-	RedirectURIs  *[]string `json:"redirect_uris"`
-	GrantTypes    *[]string `json:"grant_types"`
-	ResponseTypes *[]string `json:"response_types"`
-	Scopes        *[]string `json:"scopes"`
+	RedirectURIs               *[]string `json:"redirect_uris"`
+	GrantTypes                 *[]string `json:"grant_types"`
+	ResponseTypes              *[]string `json:"response_types"`
+	Scopes                     *[]string `json:"scopes"`
+	AllowExternalTokenExchange *bool     `json:"allow_external_token_exchange"`
 }
 
 // handleAdminUpdateClient updates mutable fields of an existing client.
@@ -319,16 +333,21 @@ func handleAdminUpdateClient(provider *OIDCProvider) gin.HandlerFunc {
 		}
 
 		update := ClientUpdate{
-			RedirectURIs:  req.RedirectURIs,
-			GrantTypes:    req.GrantTypes,
-			ResponseTypes: req.ResponseTypes,
-			Scopes:        req.Scopes,
+			RedirectURIs:          req.RedirectURIs,
+			GrantTypes:            req.GrantTypes,
+			ResponseTypes:         req.ResponseTypes,
+			Scopes:                req.Scopes,
+			AllowExternalExchange: req.AllowExternalTokenExchange,
 		}
 
 		updated, err := provider.Storage().UpdateClient(ctx, clientID, update)
 		if err != nil {
 			if err == fosite.ErrNotFound {
 				ctx.JSON(http.StatusNotFound, gin.H{"error": "not_found", "error_description": "Client not found"})
+				return
+			}
+			if errors.Is(err, ErrPublicClientExternalExchange) {
+				ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request", "error_description": err.Error()})
 				return
 			}
 			log.WithError(err).Warn("Embedded issuer admin: failed to update client")
@@ -409,16 +428,54 @@ func handleTokenExchange(ctx *gin.Context, provider *OIDCProvider) {
 	if subjectTokenType == "" {
 		subjectTokenType = "urn:ietf:params:oauth:token-type:access_token"
 	}
-	if subjectTokenType != "urn:ietf:params:oauth:token-type:access_token" {
+	// `jwt` is accepted alongside `access_token` because a bearer JWT from a
+	// foreign issuer is legitimately describable either way, and RFC 8693
+	// leaves the choice to the client. `id_token` is deliberately NOT accepted:
+	// an ID token is audienced to a *client*, not to a resource server, so
+	// honoring one here would invite confused-deputy problems.
+	if subjectTokenType != "urn:ietf:params:oauth:token-type:access_token" &&
+		subjectTokenType != "urn:ietf:params:oauth:token-type:jwt" {
 		ctx.JSON(http.StatusBadRequest, gin.H{
 			"error":             "invalid_request",
-			"error_description": "Only subject_token_type=urn:ietf:params:oauth:token-type:access_token is supported",
+			"error_description": "Only subject_token_type=urn:ietf:params:oauth:token-type:access_token or :jwt is supported",
 		})
 		return
 	}
 
+	// The provider's own issuer URL, not one derived from its namespace: they
+	// differ for the local issuer (/pelican/local-issuer), and a mismatch would
+	// route this server's own tokens to the external path.
+	issuerURL := provider.Issuer()
+
+	// Parse the requested scopes once; both the local and the external path
+	// need them.
+	requestedScopeStr := r.FormValue("scope")
+	var requestedScopes []string
+	if requestedScopeStr != "" {
+		requestedScopes = strings.Split(requestedScopeStr, " ")
+	}
+
+	// A subject token claiming an issuer other than our own is handled by the
+	// external path, which verifies it against a trusted external issuer's
+	// keys and derives authorizations from the mapped local user. Dispatching
+	// on the issuer up front — rather than trying local introspection and
+	// falling back — keeps a locally-issued token from ever being evaluated
+	// under foreign-issuer policy, or vice versa.
+	if subjectTokenIsExternal(subjectToken, issuerURL) {
+		clientDetail, cdErr := provider.Storage().GetClientDetail(rCtx, clientID)
+		if cdErr != nil {
+			log.WithError(cdErr).Warn("Embedded issuer: failed to load client for token exchange")
+			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "server_error", "error_description": "Failed to load client"})
+			return
+		}
+		// A public client is never allowed external exchange (the admin API
+		// refuses the combination); check here too, so a row written some
+		// other way cannot turn the exchange into an unauthenticated one.
+		handleExternalTokenExchange(ctx, provider, client, dc, clientDetail.AllowExternalExchange && !dc.Public, subjectToken, requestedScopes)
+		return
+	}
+
 	// Introspect the subject token — this validates signature, expiry, etc.
-	issuerURL := IssuerURLForNamespace(provider.Namespace)
 	introSession := DefaultOIDCSession("", issuerURL, nil, nil)
 	_, subjectAR, err := provider.Provider().IntrospectToken(rCtx, subjectToken, fosite.AccessToken, introSession)
 	if err != nil {
@@ -431,12 +488,6 @@ func handleTokenExchange(ctx *gin.Context, provider *OIDCProvider) {
 	}
 
 	// ---- Determine scopes for the exchanged token ----
-	requestedScopeStr := r.FormValue("scope")
-	var requestedScopes []string
-	if requestedScopeStr != "" {
-		requestedScopes = strings.Split(requestedScopeStr, " ")
-	}
-
 	// If no explicit scopes requested, inherit from the subject token.
 	subjectGrantedScopes := subjectAR.GetGrantedScopes()
 	if len(requestedScopes) == 0 {
@@ -506,9 +557,52 @@ func handleTokenExchange(ctx *gin.Context, provider *OIDCProvider) {
 		}
 	}
 
+	// A subject carrying an act (RFC 8693 §4.1) claim was itself minted by an
+	// exchange, possibly of an external issuer's token. Its limits must survive
+	// a local re-exchange, or exchanging it again would undo them: the new
+	// token keeps the act claim, never outlives the subject, and gets no
+	// refresh token (an issuer that allows refresh already handed one out on
+	// the original exchange).
+	var act interface{}
+	if ws, ok := subjectAR.GetSession().(*WLCGSession); ok && ws.JWTClaims != nil && ws.JWTClaims.Extra != nil {
+		act = ws.JWTClaims.Extra["act"]
+	}
+	delegated := act != nil
+	lifetime := provider.config.AccessTokenLifespan
+	if delegated {
+		subjectExp := subjectAR.GetSession().GetExpiresAt(fosite.AccessToken)
+		if subjectExp.IsZero() {
+			// Introspection always restores the stored expiry; refuse rather
+			// than guess if it ever does not.
+			ctx.JSON(http.StatusBadRequest, gin.H{
+				"error":             "invalid_grant",
+				"error_description": "The subject_token's expiry is unknown",
+			})
+			return
+		}
+		if remaining := time.Until(subjectExp); remaining < lifetime {
+			lifetime = remaining
+		}
+		if lifetime <= 0 {
+			ctx.JSON(http.StatusBadRequest, gin.H{
+				"error":             "invalid_grant",
+				"error_description": "The subject_token is invalid or expired",
+			})
+			return
+		}
+		grantedScopes = withoutScope(grantedScopes, "offline_access")
+	}
+
 	session := DefaultOIDCSession(subject, issuerURL, groups, grantedScopes)
 	session.setUserID(userIDFromSession(subjectAR.GetSession()))
-	session.SetExpiresAt(fosite.AccessToken, time.Now().Add(provider.config.AccessTokenLifespan))
+	session.ExternalIssuer = externalIssuerFromSession(subjectAR.GetSession())
+	if delegated && session.JWTClaims != nil {
+		if session.JWTClaims.Extra == nil {
+			session.JWTClaims.Extra = map[string]interface{}{}
+		}
+		session.JWTClaims.Extra["act"] = act
+	}
+	session.SetExpiresAt(fosite.AccessToken, time.Now().Add(lifetime))
 	ar := fosite.NewAccessRequest(session)
 	ar.Client = client
 	ar.GrantedScope = grantedScopes
@@ -540,7 +634,7 @@ func handleTokenExchange(ctx *gin.Context, provider *OIDCProvider) {
 		"access_token":      accessToken,
 		"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
 		"token_type":        "Bearer",
-		"expires_in":        int(provider.config.AccessTokenLifespan.Seconds()),
+		"expires_in":        int(lifetime.Seconds()),
 	}
 
 	// Optionally issue a refresh token if offline_access is among scopes

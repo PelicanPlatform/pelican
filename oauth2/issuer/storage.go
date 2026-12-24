@@ -129,6 +129,20 @@ func (s *OIDCStorage) GetClient(_ context.Context, clientID string) (fosite.Clie
 
 // CreateClient stores a new OAuth2 client.
 func (s *OIDCStorage) CreateClient(ctx context.Context, client *fosite.DefaultClient) error {
+	return s.CreateClientWithExternalExchange(ctx, client, false)
+}
+
+// ErrPublicClientExternalExchange refuses to let a public client exchange
+// external tokens. A public client has no secret, so anyone who knows its ID
+// could use it, and the blessing is meant to name one trusted party.
+var ErrPublicClientExternalExchange = errors.New("a public client cannot be allowed to exchange tokens from external issuers")
+
+// CreateClientWithExternalExchange is CreateClient that also sets the
+// client's allow_external_exchange flag in the same insert.
+func (s *OIDCStorage) CreateClientWithExternalExchange(ctx context.Context, client *fosite.DefaultClient, allowExternalExchange bool) error {
+	if allowExternalExchange && client.Public {
+		return ErrPublicClientExternalExchange
+	}
 	redirectURIs, _ := json.Marshal(client.RedirectURIs)
 	grantTypes, _ := json.Marshal(client.GrantTypes)
 	responseTypes, _ := json.Marshal(client.ResponseTypes)
@@ -143,6 +157,8 @@ func (s *OIDCStorage) CreateClient(ctx context.Context, client *fosite.DefaultCl
 		ResponseTypes: string(responseTypes),
 		Scopes:        string(scopes),
 		Public:        client.Public,
+
+		AllowExternalExchange: allowExternalExchange,
 	}
 
 	// Client creation should fail on duplicate (id, namespace) so operators
@@ -401,7 +417,10 @@ type ClientDetail struct {
 	Scopes                []string `json:"scopes"`
 	Public                bool     `json:"public"`
 	DynamicallyRegistered bool     `json:"dynamically_registered"`
-	CreatedAt             string   `json:"created_at"`
+	// AllowExternalExchange blesses this client to exchange tokens from the
+	// namespace's configured external issuers (all-or-none).
+	AllowExternalExchange bool   `json:"allow_external_token_exchange"`
+	CreatedAt             string `json:"created_at"`
 }
 
 // ListClients returns all registered OIDC clients for this namespace.
@@ -423,6 +442,7 @@ func (s *OIDCStorage) ListClients(ctx context.Context) ([]ClientDetail, error) {
 		_ = json.Unmarshal([]byte(r.GrantTypes), &cd.GrantTypes)
 		_ = json.Unmarshal([]byte(r.ResponseTypes), &cd.ResponseTypes)
 		_ = json.Unmarshal([]byte(r.Scopes), &cd.Scopes)
+		cd.AllowExternalExchange = r.AllowExternalExchange
 
 		clients = append(clients, cd)
 	}
@@ -452,6 +472,7 @@ func (s *OIDCStorage) GetClientDetail(ctx context.Context, clientID string) (*Cl
 	_ = json.Unmarshal([]byte(record.GrantTypes), &cd.GrantTypes)
 	_ = json.Unmarshal([]byte(record.ResponseTypes), &cd.ResponseTypes)
 	_ = json.Unmarshal([]byte(record.Scopes), &cd.Scopes)
+	cd.AllowExternalExchange = record.AllowExternalExchange
 
 	return cd, nil
 }
@@ -484,6 +505,13 @@ func (s *OIDCStorage) UpdateClient(ctx context.Context, clientID string, update 
 	if update.Scopes != nil {
 		scopes = *update.Scopes
 	}
+	allowExternalExchange := existing.AllowExternalExchange
+	if update.AllowExternalExchange != nil {
+		allowExternalExchange = *update.AllowExternalExchange
+	}
+	if allowExternalExchange && existing.Public {
+		return nil, ErrPublicClientExternalExchange
+	}
 
 	redirectJSON, _ := json.Marshal(redirectURIs)
 	grantJSON, _ := json.Marshal(grantTypes)
@@ -492,10 +520,11 @@ func (s *OIDCStorage) UpdateClient(ctx context.Context, clientID string, update 
 
 	err = s.db.WithContext(ctx).Model(&OIDCClientRecord{}).Where("id = ? AND namespace = ?", clientID, s.Namespace).
 		Updates(map[string]interface{}{
-			"redirect_uris":  string(redirectJSON),
-			"grant_types":    string(grantJSON),
-			"response_types": string(responseJSON),
-			"scopes":         string(scopesJSON),
+			"redirect_uris":           string(redirectJSON),
+			"grant_types":             string(grantJSON),
+			"response_types":          string(responseJSON),
+			"scopes":                  string(scopesJSON),
+			"allow_external_exchange": allowExternalExchange,
 		}).Error
 	if err != nil {
 		return nil, err
@@ -508,10 +537,11 @@ func (s *OIDCStorage) UpdateClient(ctx context.Context, clientID string, update 
 // ClientUpdate carries the fields that may be changed via the admin update API.
 // Pointer-to-slice fields distinguish "omitted" (nil) from "set to empty" (non-nil, len 0).
 type ClientUpdate struct {
-	RedirectURIs  *[]string
-	GrantTypes    *[]string
-	ResponseTypes *[]string
-	Scopes        *[]string
+	RedirectURIs          *[]string
+	GrantTypes            *[]string
+	ResponseTypes         *[]string
+	Scopes                *[]string
+	AllowExternalExchange *bool
 }
 
 // DeleteClient removes a client by ID. Returns true if a row was deleted.

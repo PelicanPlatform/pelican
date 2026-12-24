@@ -1,0 +1,49 @@
+---
+title: pelican server origin issuer external issuer dry run
+---
+
+## pelican-server origin issuer external-issuer dry-run
+
+Evaluate a sample subject token without issuing anything
+
+### Synopsis
+
+Run a sample external access token through the real token-exchange decision path
+and report what would happen — whether it verifies, which Pelican user it maps
+to (or would enroll as), which groups it yields, and which scopes it would be
+granted. Nothing is minted and no state changes.
+
+Example:
+  pelican-server origin issuer external-issuer dry-run --server https://my-origin:8447 \
+    --namespace /project --name keycloak --token-file ./keycloak-access-token.jwt
+
+```
+pelican-server origin issuer external-issuer dry-run [flags]
+```
+
+### Options
+
+```
+      --client-id string    Evaluate against this client's scope allow-list
+  -h, --help                help for dry-run
+      --name string         Configured external issuer name (required)
+      --token-file string   File containing a sample external access token (required)
+```
+
+### Options inherited from parent commands
+
+```
+      --config string       config file (default is $HOME/.config/pelican/pelican.yaml)
+  -d, --debug               Enable debug log messages
+  -f, --federation string   Pelican federation to utilize
+      --json                output results in JSON format
+  -L, --log string          Specified log output file
+      --namespace string    Federation namespace prefix for the issuer (e.g. /data/analysis) (required)
+      --server string       Web URL of the Pelican origin server (e.g. https://my-origin:8447)
+      --token string        Path to a file containing an admin token (optional; generated automatically if omitted)
+      --version             Print the version and exit
+```
+
+### SEE ALSO
+
+* [pelican-server origin issuer external-issuer](/commands-reference/pelican-server/origin/issuer/external-issuer/)	 - Inspect trusted external issuers for token exchange (read-only)

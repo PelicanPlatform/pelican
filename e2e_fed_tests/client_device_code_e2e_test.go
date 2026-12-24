@@ -24,7 +24,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -41,16 +44,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/crypto/curve25519"
+	"golang.org/x/crypto/nacl/box"
+	"gopkg.in/yaml.v3"
 
-	"github.com/pelicanplatform/pelican/client"
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/fed_test_utils"
 	oauth2 "github.com/pelicanplatform/pelican/oauth2"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/test_utils"
-	"github.com/pelicanplatform/pelican/token"
-	"github.com/pelicanplatform/pelican/token_scopes"
 )
 
 // clientDeviceCodeOriginConfig enables the embedded OIDC issuer on a POSIXv2
@@ -59,6 +62,8 @@ import (
 // NOTE: AuthorizationTemplate prefix is /$USER (namespace-relative), NOT /data/$USER.
 // The client requests scopes relative to the namespace (e.g. storage.create:/testuser)
 // and XRootD validates with base_path=/data, so scope paths must also be namespace-relative.
+//
+// NewFedTest replaces the StoragePrefix with a temporary directory.
 const clientDeviceCodeOriginConfig = `
 Origin:
   StorageType: posixv2
@@ -66,7 +71,7 @@ Origin:
   IssuerMode: embedded
   Exports:
     - FederationPrefix: /data
-      StoragePrefix: %s
+      StoragePrefix: /replaced-by-NewFedTest
       Capabilities: ["Reads", "Writes", "Listings"]
 Issuer:
   AuthorizationTemplates:
@@ -187,34 +192,20 @@ func TestClientDeviceCodeE2E(t *testing.T) {
 	assert.Contains(t, scopeStr, "storage.read:/testuser",
 		"$USER template should expand in storage.read scope")
 
-	// ---- Step 7: Upload + download with the client library ----
-	// Use client.DoPut / client.DoGet — the real transfer functions.
+	// ---- Step 7: What the token authorizes at the origin ----
+	// Checked with raw requests to the origin, not client.DoPut/DoGet: the
+	// in-process client can mint its own token from the server's issuer key,
+	// so a client transfer succeeds whatever token it is handed.
 	testContent := "Hello from the client device code E2E test!"
-	localTmpDir := t.TempDir()
-	localFile := filepath.Join(localTmpDir, "client_e2e_test.txt")
-	require.NoError(t, os.WriteFile(localFile, []byte(testContent), 0644))
-
-	hostname := param.Server_Hostname.GetString()
-	port := param.Server_WebPort.GetInt()
-	uploadURL := fmt.Sprintf("pelican://%s:%d/data/testuser/client_e2e_test.txt", hostname, port)
-
-	uploadResults, err := client.DoPut(ft.Ctx, localFile, uploadURL, false,
-		client.WithToken(accessToken))
-	require.NoError(t, err, "DoPut should succeed with the device-code-issued token")
-	require.NotEmpty(t, uploadResults)
-	assert.Greater(t, uploadResults[0].TransferredBytes, int64(0))
-	t.Log("Upload OK via client.DoPut")
-
-	downloadFile := filepath.Join(localTmpDir, "downloaded.txt")
-	downloadResults, err := client.DoGet(ft.Ctx, uploadURL, downloadFile, false,
-		client.WithToken(accessToken))
-	require.NoError(t, err, "DoGet should succeed with the device-code-issued token")
-	require.NotEmpty(t, downloadResults)
-
-	downloadedContent, err := os.ReadFile(downloadFile)
-	require.NoError(t, err)
-	assert.Equal(t, testContent, string(downloadedContent), "Downloaded content should match")
-	t.Log("Download OK via client.DoGet; content verified")
+	status, body := originDataRequest(t, httpClient, http.MethodPut,
+		"/data/testuser/client_e2e_test.txt", accessToken, []byte(testContent))
+	requireWriteAccepted(t, status, body, "PUT to /data/testuser with the device-code token")
+	status, body = originDataRequest(t, httpClient, http.MethodGet,
+		"/data/testuser/client_e2e_test.txt", accessToken, nil)
+	require.Equal(t, http.StatusOK, status, "GET from /data/testuser with the device-code token: %s", body)
+	assert.Equal(t, testContent, body, "Downloaded content should match")
+	assertTokenScopedToTestUser(t, httpClient, accessToken, "the device-code token")
+	t.Log("Origin accepted the device-code token for /data/testuser and refused it elsewhere")
 
 	// ---- Step 8: Token refresh via oauth2.RetrieveToken (refresh_token grant) ----
 	refreshValues := url.Values{
@@ -229,26 +220,19 @@ func TestClientDeviceCodeE2E(t *testing.T) {
 		"Refreshed token should differ from original")
 	t.Logf("Refresh OK: new access_token length=%d", len(refreshedTok.AccessToken))
 
-	// Prove the refreshed token works for a transfer
+	// Prove the origin accepts the refreshed token within its scope.
 	refreshContent := "Content uploaded with refreshed token"
-	refreshFile := filepath.Join(localTmpDir, "refreshed.txt")
-	require.NoError(t, os.WriteFile(refreshFile, []byte(refreshContent), 0644))
+	status, body = originDataRequest(t, httpClient, http.MethodPut,
+		"/data/testuser/refreshed.txt", refreshedTok.AccessToken, []byte(refreshContent))
+	requireWriteAccepted(t, status, body, "PUT to /data/testuser with the refreshed token")
+	status, body = originDataRequest(t, httpClient, http.MethodGet,
+		"/data/testuser/refreshed.txt", refreshedTok.AccessToken, nil)
+	require.Equal(t, http.StatusOK, status, "GET from /data/testuser with the refreshed token: %s", body)
+	assert.Equal(t, refreshContent, body)
+	assertTokenScopedToTestUser(t, httpClient, refreshedTok.AccessToken, "the refreshed token")
+	t.Log("Refreshed token verified at the origin")
 
-	refreshUploadURL := fmt.Sprintf("pelican://%s:%d/data/testuser/refreshed.txt", hostname, port)
-	_, err = client.DoPut(ft.Ctx, refreshFile, refreshUploadURL, false,
-		client.WithToken(refreshedTok.AccessToken))
-	require.NoError(t, err, "DoPut with refreshed token should succeed")
-
-	refreshDown := filepath.Join(localTmpDir, "refreshed_down.txt")
-	_, err = client.DoGet(ft.Ctx, refreshUploadURL, refreshDown, false,
-		client.WithToken(refreshedTok.AccessToken))
-	require.NoError(t, err, "DoGet with refreshed token should succeed")
-	refreshedContent, err := os.ReadFile(refreshDown)
-	require.NoError(t, err)
-	assert.Equal(t, refreshContent, string(refreshedContent))
-	t.Log("Refreshed token transfer verified")
-
-	t.Log("Client device code E2E complete: discovery, DCR, device auth, token exchange, transfers, refresh — all verified via client library functions")
+	t.Log("Client device code E2E complete: discovery, DCR, device auth, token exchange, origin authorization, refresh — all verified via client library functions")
 }
 
 // deviceCodeGrantSupported checks if the device code grant type is in the list.
@@ -262,7 +246,8 @@ func deviceCodeGrantSupported(grants []string) bool {
 }
 
 // setupFedAndUsers creates a federation with an embedded issuer, htpasswd, and
-// groups. Returns the FedTest, the test user password, and the data directory.
+// groups. Returns the FedTest, the test user password, and the storage
+// directory of the /data export.
 func setupFedAndUsers(t *testing.T) (ft *fed_test_utils.FedTest, testUserPassword string, dataDir string) {
 	t.Helper()
 	t.Cleanup(test_utils.SetupTestLogging(t))
@@ -289,15 +274,36 @@ func setupFedAndUsers(t *testing.T) (ft *fed_test_utils.FedTest, testUserPasswor
 	require.NoError(t, param.Issuer_GroupSource.Set("file"))
 	require.NoError(t, param.Issuer_GroupFile.Set(groupFilePath))
 
-	tmpDir := t.TempDir()
-	dataDir = filepath.Join(tmpDir, "data-store")
-	require.NoError(t, os.MkdirAll(dataDir, 0755))
-	require.NoError(t, os.MkdirAll(filepath.Join(dataDir, "testuser"), 0755))
-
-	originConfig := fmt.Sprintf(clientDeviceCodeOriginConfig, dataDir)
-	ft = fed_test_utils.NewFedTest(t, originConfig)
+	ft = fed_test_utils.NewFedTest(t, clientDeviceCodeOriginConfig)
 	require.NotNil(t, ft)
+
+	// NewFedTest gives the export a temporary storage directory of its own.
+	for _, export := range ft.Exports {
+		if export.FederationPrefix == "/data" {
+			dataDir = export.StoragePrefix
+		}
+	}
+	require.NotEmpty(t, dataDir, "the /data export should have a storage directory")
+
+	// testuser's own directory, which its tokens may write to, and another
+	// user's file, which they must not be able to read.  The file exists so
+	// that a wrongly authorized GET would return 200, not 404.
+	require.NoError(t, os.MkdirAll(filepath.Join(dataDir, "testuser"), 0755))
+	require.NoError(t, os.MkdirAll(filepath.Join(dataDir, "otheruser"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "otheruser", "secret.txt"), []byte("top secret"), 0644))
 	return
+}
+
+// assertTokenScopedToTestUser checks at the origin that token, issued to
+// testuser, is refused for another user's file under /data.  The positive
+// half -- that it is accepted under /data/testuser -- is up to each caller,
+// since what the token may do there depends on the scopes it was issued.
+func assertTokenScopedToTestUser(t *testing.T, httpClient *http.Client, token, what string) {
+	t.Helper()
+	status, _ := originDataRequest(t, httpClient, http.MethodGet, "/data/otheruser/secret.txt", token, nil)
+	assertDenied(t, status, "GET of another user's file with "+what)
+	status, _ = originDataRequest(t, httpClient, http.MethodPut, "/data/otheruser/intruder.txt", token, []byte("should not land"))
+	assertDenied(t, status, "PUT into another user's directory with "+what)
 }
 
 // simulateUserApproval logs in as testuser and approves the given device user_code.
@@ -401,7 +407,7 @@ func simulateUserApproval(t *testing.T, serverURL, namespace, userCode, password
 // extracts the user_code, and simulates user approval via HTTP.
 func TestClientAcquireTokenE2E(t *testing.T) {
 	test_utils.SkipIfShort(t, "device-code flow with long waits on a full federation")
-	_, testUserPassword, _ := setupFedAndUsers(t)
+	_, testUserPassword, dataDir := setupFedAndUsers(t)
 
 	serverURL := param.Server_ExternalWebUrl.GetString()
 	discoveryURL := param.Federation_DiscoveryUrl.GetString()
@@ -420,6 +426,7 @@ func TestClientAcquireTokenE2E(t *testing.T) {
 
 	// Launch: pelican object put <localfile> <pelican-url>
 	// No --token flag ⇒ the client must acquire one via OAuth2.
+	credentialFile := filepath.Join(localTmpDir, "client-credentials.pem")
 	cmd := exec.Command(cliPath, "object", "put", localFile, uploadURL)
 	cmd.Env = append(os.Environ(),
 		"PELICAN_FEDERATION_DISCOVERYURL="+discoveryURL,
@@ -429,7 +436,11 @@ func TestClientAcquireTokenE2E(t *testing.T) {
 		// Point the client credential file at a fresh temp location so the
 		// subprocess doesn't pick up (and try to decrypt) a pre-existing
 		// encrypted credential file from the user's home directory.
-		"PELICAN_CLIENT_CREDENTIALFILE="+filepath.Join(localTmpDir, "client-credentials.pem"),
+		"PELICAN_CLIENT_CREDENTIALFILE="+credentialFile,
+		// With no terminal to ask for a wallet password, store the wallet
+		// unencrypted so the client keeps the tokens it acquires and the
+		// test can read them back.
+		"PELICAN_CLIENT_NOPASSWORD=1",
 	)
 
 	stderrPipe, err := cmd.StderrPipe()
@@ -471,6 +482,7 @@ func TestClientAcquireTokenE2E(t *testing.T) {
 
 	approvalTimeout := time.After(120 * time.Second)
 	approvedCount := 0
+	exited := false
 	for {
 		select {
 		case userCode, ok := <-userCodeCh:
@@ -481,6 +493,7 @@ func TestClientAcquireTokenE2E(t *testing.T) {
 			t.Logf("Intercepted user_code #%d from CLI stderr: %s", approvedCount, userCode)
 			simulateUserApproval(t, serverURL, "/data", userCode, testUserPassword)
 		case err = <-cmdDone:
+			exited = true
 			goto done
 		case <-approvalTimeout:
 			_ = cmd.Process.Kill()
@@ -488,33 +501,132 @@ func TestClientAcquireTokenE2E(t *testing.T) {
 		}
 	}
 done:
+	// stderr reaches EOF when the subprocess exits, which can be before
+	// cmd.Wait reports how it exited.
+	if !exited {
+		select {
+		case err = <-cmdDone:
+		case <-approvalTimeout:
+			_ = cmd.Process.Kill()
+			t.Fatal("Timed out waiting for CLI to exit")
+		}
+	}
 	require.True(t, approvedCount > 0, "expected at least one user_code to approve")
 	require.NoError(t, err, "pelican object put should succeed via the OAuth2 device code flow")
 	t.Logf("CLI subprocess completed successfully — approved %d device code(s)", approvedCount)
 
-	// Verify the file is actually present by downloading it with a server-generated token.
-	issuer, err := config.GetServerIssuerURL()
-	require.NoError(t, err)
-	tokConf := token.NewWLCGToken()
-	tokConf.Lifetime = time.Minute
-	tokConf.Issuer = issuer
-	tokConf.Subject = "test"
-	tokConf.AddAudienceAny()
-	tokConf.AddResourceScopes(token_scopes.NewResourceScope(token_scopes.Wlcg_Storage_Read, "/data/testuser"))
-	readToken, err := tokConf.CreateToken()
-	require.NoError(t, err)
-
-	downloadFile := filepath.Join(localTmpDir, "acquire_down.txt")
-	downloadURL := fmt.Sprintf("pelican://%s:%d/data/testuser/acquire_test.txt", hostname, port)
-	_, err = client.DoGet(context.Background(), downloadURL, downloadFile, false,
-		client.WithToken(readToken))
-	require.NoError(t, err, "DoGet should succeed for the uploaded file")
-
-	content, err := os.ReadFile(downloadFile)
-	require.NoError(t, err)
+	// The upload landed in testuser's directory.
+	content, err := os.ReadFile(filepath.Join(dataDir, "testuser", "acquire_test.txt"))
+	require.NoError(t, err, "the uploaded file should exist at the origin")
 	assert.Equal(t, "AcquireToken E2E content", string(content),
-		"Downloaded content must match the uploaded content")
-	t.Log("Upload content verified via download — full CLI device code E2E passed")
+		"Uploaded content must match the local file")
+
+	// The tokens the client acquired, read back from its wallet, are what
+	// authorize testuser's path, and nothing outside it.  The subprocess
+	// cannot mint its own token (it has no access to the server's issuer
+	// key), but the origin is checked directly anyway so the claim does not
+	// rest on that.
+	httpClient := &http.Client{Transport: config.GetTransport()}
+	nsIssuer := serverURL + "/api/v1.0/issuer/ns/data"
+	acquired := clientWalletAccessTokens(t, credentialFile)
+	require.NotEmpty(t, acquired, "the client should have stored the tokens it acquired")
+	createChecked := false
+	for i, tok := range acquired {
+		claims := decodeJWTClaims(t, tok)
+		assert.Equal(t, "testuser", claims["sub"], "acquired token %d should be issued to testuser", i)
+		assert.Equal(t, nsIssuer, claims["iss"], "acquired token %d should come from the /data issuer", i)
+		scopes := strings.Fields(extractScopeString(claims))
+		t.Logf("Acquired token %d scopes: %v", i, scopes)
+		what := fmt.Sprintf("the client-acquired token %d", i)
+		for _, scope := range scopes {
+			if !strings.HasPrefix(scope, "storage.") {
+				continue
+			}
+			assert.True(t, strings.HasSuffix(scope, ":/testuser") || strings.Contains(scope, ":/testuser/"),
+				"%s should only carry scopes under /testuser, got %q", what, scope)
+			switch {
+			case strings.HasPrefix(scope, "storage.create:"):
+				name := fmt.Sprintf("acquired_token_%d.txt", i)
+				status, body := originDataRequest(t, httpClient, http.MethodPut,
+					"/data/testuser/"+name, tok, []byte(what))
+				requireWriteAccepted(t, status, body, "PUT to /data/testuser with "+what)
+				written, err := os.ReadFile(filepath.Join(dataDir, "testuser", name))
+				require.NoError(t, err)
+				assert.Equal(t, what, string(written))
+				createChecked = true
+			case strings.HasPrefix(scope, "storage.read:"):
+				status, body := originDataRequest(t, httpClient, http.MethodGet,
+					"/data/testuser/acquire_test.txt", tok, nil)
+				require.Equal(t, http.StatusOK, status, "GET of the uploaded file with %s: %s", what, body)
+				assert.Equal(t, "AcquireToken E2E content", body)
+			}
+		}
+		assertTokenScopedToTestUser(t, httpClient, tok, what)
+	}
+	assert.True(t, createChecked, "the client should have acquired a token with a storage.create scope for its upload")
+	t.Log("Client-acquired tokens verified at the origin — full CLI device code E2E passed")
+}
+
+// clientWalletAccessTokens returns every access token in the unencrypted
+// client credential wallet at path, as the CLI writes it when
+// PELICAN_CLIENT_NOPASSWORD is set.
+func clientWalletAccessTokens(t *testing.T, path string) []string {
+	t.Helper()
+	contents, err := os.ReadFile(path)
+	require.NoError(t, err, "the client should have written its credential wallet")
+
+	var key ed25519.PrivateKey
+	var sealed []byte
+	for rest := contents; ; {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		switch block.Type {
+		case "PRIVATE KEY":
+			parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+			require.NoError(t, err)
+			var ok bool
+			key, ok = parsed.(ed25519.PrivateKey)
+			require.True(t, ok, "wallet key should be ed25519, got %T", parsed)
+		case "ENCRYPTED PRIVATE KEY":
+			t.Fatal("the wallet is password-protected; expected it to be stored unencrypted")
+		case "ENCRYPTED CONFIG":
+			sealed = block.Bytes
+		}
+	}
+	require.NotNil(t, key, "wallet should contain its key")
+	require.NotNil(t, sealed, "wallet should contain its sealed config")
+
+	sk := config.ConvertX25519Key(key)
+	pkSlice, err := curve25519.X25519(sk[:], curve25519.Basepoint)
+	require.NoError(t, err)
+	var pk [32]byte
+	copy(pk[:], pkSlice)
+	opened, ok := box.OpenAnonymous(nil, sealed, &pk, &sk)
+	require.True(t, ok, "failed to open the wallet's sealed config")
+
+	var creds config.CredentialConfig
+	require.NoError(t, yaml.Unmarshal(opened, &creds))
+	feds := []*config.FederationCredentials{&creds.OSDF}
+	for _, fed := range creds.Federation {
+		feds = append(feds, fed)
+	}
+	var tokens []string
+	for _, fed := range feds {
+		if fed == nil {
+			continue
+		}
+		for _, entry := range fed.OauthClient {
+			for _, tok := range entry.Tokens {
+				if tok.AccessToken != "" {
+					tokens = append(tokens, tok.AccessToken)
+				}
+			}
+		}
+	}
+	return tokens
 }
 
 // TestClientAcquireTokenScopeE2E verifies that the scope computation in
@@ -607,16 +719,15 @@ func TestClientAcquireTokenScopeE2E(t *testing.T) {
 		"Token should have storage.read:/testuser scope from joined scope format")
 	t.Log("Joined scope format test passed")
 
-	// Use token for transfer
-	hostname := param.Server_Hostname.GetString()
-	port := param.Server_WebPort.GetInt()
-	localTmpDir := t.TempDir()
-	localFile := filepath.Join(localTmpDir, "scope_test.txt")
-	require.NoError(t, os.WriteFile(localFile, []byte("scope test content"), 0644))
-	uploadURL := fmt.Sprintf("pelican://%s:%d/data/testuser/scope_test.txt", hostname, port)
-
-	_, err = client.DoPut(ft.Ctx, localFile, uploadURL, false,
-		client.WithToken(accessToken))
-	require.NoError(t, err, "DoPut with joined-scope token should succeed")
-	t.Log("Joined-scope token accepted for transfer")
+	// Check what the token authorizes with raw requests to the origin; the
+	// in-process client would mint its own token if this one fell short.
+	status, body := originDataRequest(t, httpClient, http.MethodPut,
+		"/data/testuser/scope_test.txt", accessToken, []byte("scope test content"))
+	requireWriteAccepted(t, status, body, "PUT to /data/testuser with the joined-scope token")
+	status, body = originDataRequest(t, httpClient, http.MethodGet,
+		"/data/testuser/scope_test.txt", accessToken, nil)
+	require.Equal(t, http.StatusOK, status, "GET from /data/testuser with the joined-scope token: %s", body)
+	assert.Equal(t, "scope test content", body)
+	assertTokenScopedToTestUser(t, httpClient, accessToken, "the joined-scope token")
+	t.Log("Joined-scope token accepted by the origin for /data/testuser only")
 }

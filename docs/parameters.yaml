@@ -1177,6 +1177,11 @@ description: |+
       world-writable. The file is re-read at most once every few seconds, is
       not read past 1 MiB, and if it is ever unreadable or unparsable the
       last version that loaded successfully continues to be served.
+  - ExternalIssuers: [OPTIONAL] Trusted external issuers whose tokens may be exchanged
+      at this namespace's embedded issuer.
+      When set, the global `Issuer.ExternalIssuers` list is ignored for this namespace.
+      An empty list (`ExternalIssuers: []`) trusts no external issuer for this namespace.
+      The format is the same as `Issuer.ExternalIssuers`.
 
     Example:
 
@@ -5617,6 +5622,73 @@ description: |+
   - create /projects/dept_a
   - read /data/dept_a
   - read /data/dept_b
+type: object
+default: []
+components: ["origin"]
+---
+name: Issuer.DisableExternalTokenExchange
+description: |+
+  Refuse to exchange tokens from trusted external issuers, even when some are configured.
+
+  This is a kill switch: when true, the embedded issuer's token-exchange grant accepts only tokens
+  this server issued, and the admin dry-run reports every external token as refused.
+  Trusted issuers are configured with `Issuer.ExternalIssuers` and `Origin.Exports[*].ExternalIssuers`;
+  with none configured, this setting has no effect.
+type: bool
+default: false
+components: ["origin"]
+---
+name: Issuer.ExternalIssuers
+description: |+
+  Trusted external OAuth2/OIDC issuers whose access tokens may be exchanged (RFC 8693) at this
+  origin's embedded issuer for Pelican tokens.
+  This is the global list; an export's own `ExternalIssuers` under `Origin.Exports` replaces it
+  for that namespace.
+
+  The exchanged token's permissions come from this server's own rules for the account the
+  external identity maps to, never from the external token's scopes.
+  Only OIDC clients explicitly allowed to exchange external tokens may do so.
+
+  Each entry describes one issuer:
+
+  - `Name`: short label, used in the default group prefix. Required.
+  - `IssuerURL`: matched against the token's `iss` claim. Required.
+  - `JWKSURL`: where to fetch the signing keys; found by OIDC discovery when unset.
+    Discovery requires the issuer's discovery document to name the issuer itself and an https
+    `jwks_uri`; neither the document nor the keys may redirect.
+  - `RequiredAudiences`: the token must carry one of these. Required, unless
+    `AllowAnyAudience: true` is set.
+  - `RequiredScopes`: scopes the token must carry.
+  - `RequiredClaims`: a list of `{Claim, Value}` pairs the token must carry exactly.
+  - `AllowedAlgorithms`: accepted signing algorithms (default RS256, ES256, PS256; asymmetric only).
+  - `SubjectClaim` (default "sub"): the claim that identifies the person.
+    With any other claim, the identity is distinct from the one this person gets by signing in to
+    the web UI through the same issuer.
+  - `UsernameClaims`: claims tried, in order, for a new account's username.
+  - `UsernamePrefix` (default "<Name>-"): put in front of every username `AutoEnroll` creates, so "alice" at issuer "keycloak" becomes "keycloak-alice".
+    Set it to "" to use the claimed names unchanged.
+    It must start with a letter or digit, use only letters, digits, ".", "_", "@" and "-", and be at most 32 characters.
+  - `AutoEnroll` (default true): create an account for an identity seen for the first time.
+    Otherwise, an administrator must link the identity to an account first.
+    A username that configuration grants authority to by name (one in `Server.UIAdminUsers`, `Server.UserAdminUsers` or `Server.CollectionAdminUsers`, one in an authorization template's `users` list, or `root`) is not given out; the account is named `<Name>-<username>` instead.
+  - `GroupMode`: "claim" (default; the token's groups, prefixed), "mapped" (only groups listed in
+    `GroupMappings`, renamed to local groups), or "ignore".
+  - `GroupClaim` (default "groups"), `GroupAllowPatterns` (regular expressions; a group is kept only if one of them matches its whole name).
+  - `GroupPrefix` (default "<Name>:"): prepended to each group in "claim" mode.
+    It must contain a character local group names cannot (such as ":" or "/"), so that no local
+    group can take the same name, unless `AllowFlatGroups: true` acknowledges the overlap; an empty
+    prefix also needs `AllowFlatGroups`.
+  - `GroupMappings`: a list of `{External, Local}` pairs for "mapped" mode.
+    Each local group should be one administrators manage.
+  - `IncludeLocalGroups` (default true): also count the account's own group memberships.
+  - `AllowRefresh` (default false): issue refresh tokens.
+    A refresh token stops working once its account is deactivated or deleted, the issuer is
+    removed or disabled, or `Issuer.DisableExternalTokenExchange` is set.
+  - `MaxTokenLifetimeSeconds`: cap on the issued token's lifetime.
+    A token never outlives the external token it was exchanged for.
+
+  Groups from an external token count toward authorization templates and collection sharing, but
+  never toward administrator roles or transfer access.
 type: object
 default: []
 components: ["origin"]

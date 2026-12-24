@@ -2110,7 +2110,7 @@ func handleAddUserIdentity(ctx *gin.Context) {
 			// owner, and taking it is a deliberate second step.
 			ctx.JSON(http.StatusConflict, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,
-				Msg:    err.Error(),
+				Msg:    err.Error() + "; use POST /users/{id}/identities/adopt to move it",
 			})
 		case errors.Is(err, database.ErrIdentityAlreadyLinked), errors.Is(err, database.ErrIssuerAlreadyLinked),
 			errors.Is(err, database.ErrBuiltinAdminProtected):
@@ -2133,6 +2133,106 @@ func handleAddUserIdentity(ctx *gin.Context) {
 	}
 
 	ctx.JSON(http.StatusCreated, identity)
+}
+
+// AdoptUserIdentityReq is the body for POST /users/:id/identities/adopt.
+type AdoptUserIdentityReq struct {
+	Sub    string `json:"sub"`
+	Issuer string `json:"issuer"`
+}
+
+// handleAdoptUserIdentity moves an existing (sub, issuer) identity from
+// whichever account currently holds it onto the target user. It is the
+// correction path for a mis-enrollment — most often an account that
+// auto-enrolled from an external issuer when it should have been a link to a
+// person's existing account — and is a single-row update rather than a delete,
+// so anything the losing account owns is preserved.
+//
+// Authorization: system admins only (AdminAuthHandler on the route), like
+// adding or removing an identity. Moving an identity onto an account lets
+// whoever holds that identity at its issuer sign in as the account, so it is
+// at least as sensitive as adding one.
+func handleAdoptUserIdentity(ctx *gin.Context) {
+	// The route middleware checks who the caller is, not what the token
+	// allows; like its sibling identity handlers, this one requires a token
+	// scoped for the web UI, so an admin's storage or transfer token cannot
+	// move identities.
+	authOption := token.AuthOption{
+		Sources: []token.TokenSource{token.Cookie, token.Header},
+		Issuers: []token.TokenIssuer{token.LocalIssuer, token.APITokenIssuer},
+		Scopes:  []token_scopes.TokenScope{token_scopes.WebUi_Access},
+	}
+	if status, ok, err := token.Verify(ctx, authOption); !ok {
+		ctx.JSON(status, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    err.Error(),
+		})
+		return
+	}
+
+	id := ctx.Param("id")
+	if id == "" {
+		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "user id is required",
+		})
+		return
+	}
+
+	var req AdoptUserIdentityReq
+	if err := ctx.ShouldBindJSON(&req); err != nil {
+		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "Invalid request body",
+		})
+		return
+	}
+	if req.Sub == "" || req.Issuer == "" {
+		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "sub and issuer are required",
+		})
+		return
+	}
+
+	// Capture the current holder up front, for the post-move stranded-account
+	// warning.
+	var sourceID string
+	if prev, lookupErr := database.GetUserByIdentity(database.ServerDatabase, req.Sub, req.Issuer); lookupErr == nil {
+		sourceID = prev.ID
+	}
+
+	identity, err := database.AdoptUserIdentity(database.ServerDatabase, id, req.Sub, req.Issuer)
+	if err != nil {
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
+				Status: server_structs.RespFailed,
+				Msg:    "no such user, or no account holds that identity",
+			})
+		case errors.Is(err, database.ErrIssuerAlreadyLinked), errors.Is(err, database.ErrBuiltinAdminProtected):
+			ctx.JSON(http.StatusConflict, server_structs.SimpleApiResp{
+				Status: server_structs.RespFailed,
+				Msg:    err.Error(),
+			})
+		default:
+			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+				Status: server_structs.RespFailed,
+				Msg:    fmt.Sprintf("Failed to adopt identity: %v", err),
+			})
+		}
+		return
+	}
+
+	log.Infof("Admin moved identity (%s @ %s) to user %s", req.Sub, req.Issuer, id)
+	if sourceID != "" && sourceID != id {
+		if remaining, cErr := database.ListUserIdentities(database.ServerDatabase, sourceID); cErr == nil && len(remaining) == 0 {
+			if src, gErr := database.GetUserByID(database.ServerDatabase, sourceID); gErr == nil && !src.HasLocalPassword() {
+				log.Warnf("Account %s has no identities and no password after the adoption; it can no longer sign in — delete it or link a new identity", sourceID)
+			}
+		}
+	}
+	ctx.JSON(http.StatusOK, identity)
 }
 
 func handleDeleteUserIdentity(ctx *gin.Context) {

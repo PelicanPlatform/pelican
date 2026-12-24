@@ -78,6 +78,13 @@ type OIDCProvider struct {
 	// public keys are merged into the per-namespace JWKS endpoint alongside
 	// the server's exported public key set (see config.GetIssuerPublicJWKS).
 	ExtraJwksPath string
+	// externalIssuers is the namespace's trusted external issuers, parsed and
+	// validated from configuration at startup (never from the database). The
+	// exchange path resolves a subject token's iss against this list.
+	externalIssuers []ExternalIssuerDetail
+	// externalKeys caches the external issuers' signing keys; nil until
+	// SetExternalIssuers is first called.
+	externalKeys *externalKeyCache
 
 	// DeviceCodeHandler handles RFC 8628 device authorization grant.
 	DeviceCodeHandler *DeviceCodeHandler
@@ -294,6 +301,15 @@ type WLCGSession struct {
 	ExpiresAt  map[fosite.TokenType]time.Time `json:"expires_at"`
 	Username   string                         `json:"username"`
 	Subject    string                         `json:"subject"`
+
+	// AccountID is the users-table ID of the account the grant was made to.
+	// It is stored with the session, never put in a token, so that a refresh
+	// can check the account is still active, whichever issuer signed it.
+	AccountID string `json:"account_id,omitempty"`
+	// ExternalIssuer names the trusted external issuer whose token this grant
+	// was exchanged for, if any, so that a refresh stops once the issuer is
+	// no longer trusted.
+	ExternalIssuer string `json:"external_issuer,omitempty"`
 }
 
 // GetJWTClaims implements oauth2.JWTSessionContainer for access tokens.
@@ -430,7 +446,11 @@ const userIDClaim = "user_id"
 // those tokens. A namespace issuer's tokens go to caches and origins, which
 // have no use for an internal ID.
 func (s *WLCGSession) setUserID(userID string) {
-	if userID == "" || s.JWTClaims == nil || s.JWTClaims.Issuer != config.GetLocalIssuerUrl() {
+	if userID == "" {
+		return
+	}
+	s.AccountID = userID
+	if s.JWTClaims == nil || s.JWTClaims.Issuer != config.GetLocalIssuerUrl() {
 		return
 	}
 	if s.JWTClaims.Extra == nil {
@@ -440,14 +460,71 @@ func (s *WLCGSession) setUserID(userID string) {
 }
 
 // userIDFromSession returns the account ID a session was issued with, or ""
-// when it has none.
+// when it has none. Sessions stored before AccountID existed carry the ID only
+// in the user_id claim, and only for the local issuer.
 func userIDFromSession(session fosite.Session) string {
 	ws, ok := session.(*WLCGSession)
-	if !ok || ws.JWTClaims == nil {
+	if !ok {
+		return ""
+	}
+	if ws.AccountID != "" {
+		return ws.AccountID
+	}
+	if ws.JWTClaims == nil {
 		return ""
 	}
 	id, _ := ws.JWTClaims.Extra[userIDClaim].(string)
 	return id
+}
+
+// externalIssuerFromSession returns the external issuer a session's grant was
+// exchanged from, or "".
+func externalIssuerFromSession(session fosite.Session) string {
+	if ws, ok := session.(*WLCGSession); ok {
+		return ws.ExternalIssuer
+	}
+	return ""
+}
+
+// errRefreshNoLongerAllowed is why a refresh token stops working before it
+// expires.
+var errRefreshNoLongerAllowed = errors.New("refresh no longer allowed")
+
+// checkRefreshStillAllowed re-checks, at refresh time, what the original grant
+// relied on and could since have been withdrawn: the account must still exist
+// and be active, and a grant exchanged from an external issuer's token needs
+// that issuer still trusted and external exchange still enabled. A session
+// stored without an account (one issued before accounts were recorded) is
+// not checked.
+func (p *OIDCProvider) checkRefreshStillAllowed(session fosite.Session) error {
+	if name := externalIssuerFromSession(session); name != "" {
+		if param.Issuer_DisableExternalTokenExchange.GetBool() {
+			return fmt.Errorf("%w: external token exchange is disabled", errRefreshNoLongerAllowed)
+		}
+		detail := ExternalIssuerByName(p.ExternalIssuers(), name)
+		if detail == nil || !detail.Enabled {
+			return fmt.Errorf("%w: external issuer %q is no longer trusted", errRefreshNoLongerAllowed, name)
+		}
+	}
+	id := userIDFromSession(session)
+	if id == "" {
+		return nil
+	}
+	db := database.ServerDatabase
+	if db == nil {
+		db = p.storage.db
+	}
+	user, err := database.GetUserByID(db, id)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return fmt.Errorf("%w: the account no longer exists", errRefreshNoLongerAllowed)
+	}
+	if err != nil {
+		return err
+	}
+	if user.Status != database.UserStatusActive {
+		return fmt.Errorf("%w: the account is not active", errRefreshNoLongerAllowed)
+	}
+	return nil
 }
 
 // EnsureClient registers a default client if absent.
@@ -487,6 +564,21 @@ func (p *OIDCProvider) EnsureClient(ctx context.Context, clientID, secret string
 // compiled by oa4mp.InitAuthzRules().
 func (p *OIDCProvider) SetAuthzRules(rules []*oa4mp.CompiledAuthz) {
 	p.AuthzRules = rules
+}
+
+// SetExternalIssuers stores the namespace's configured trusted external
+// issuers. The first call also creates the cache of their signing keys, whose
+// background refresh stops when ctx (the server's context) is cancelled.
+func (p *OIDCProvider) SetExternalIssuers(ctx context.Context, issuers []ExternalIssuerDetail) {
+	if p.externalKeys == nil {
+		p.externalKeys = newExternalKeyCache(ctx)
+	}
+	p.externalIssuers = issuers
+}
+
+// ExternalIssuers returns the namespace's configured trusted external issuers.
+func (p *OIDCProvider) ExternalIssuers() []ExternalIssuerDetail {
+	return p.externalIssuers
 }
 
 // Issuer returns the canonical issuer URL ("iss" claim / discovery base) for

@@ -119,6 +119,9 @@ func setupIntegrationAt(t *testing.T, issuerURLFn func() string) (*OIDCProvider,
 	t.Cleanup(func() { sqlDB.Close() })
 	require.NoError(t, dbutils.MigrateDB(sqlDB, database.EmbedUniversalMigrations, "universal_migrations"))
 	require.NoError(t, dbutils.MigrateServerSpecificDB(sqlDB, database.EmbedOriginMigrations, "origin_migrations", "origin"))
+	// The middleware below signs requests in as testUserID, so that account
+	// must exist: a refresh checks the account is still active.
+	require.NoError(t, db.Create(&database.User{ID: testUserID, Username: testUser, Status: database.UserStatusActive}).Error)
 
 	gracePeriod := 5 * time.Minute
 	issuerURL := issuerURLFn()

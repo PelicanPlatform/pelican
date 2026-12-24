@@ -142,6 +142,22 @@ func CalculateAllowedScopes(user string, userId string, groupsList []string) ([]
 	return CalculateAllowedScopesWithRules(compiledAuthzRules, user, userId, groupsList)
 }
 
+// TemplateUsernames returns every username an authorization template names in
+// its users list. rules defaults to the global Issuer.AuthorizationTemplates
+// when empty, as in CalculateAllowedScopesWithRules.
+func TemplateUsernames(rules []*CompiledAuthz) []string {
+	if len(rules) == 0 {
+		rules = compiledAuthzRules
+	}
+	var out []string
+	for _, rule := range rules {
+		for name := range rule.UserSet {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 // CalculateAllowedScopesWithRules determines which scopes the user is allowed
 // based on the given set of compiled authorization rules.  This is the
 // per-namespace variant; CalculateAllowedScopes delegates here using the
@@ -351,12 +367,21 @@ func CalculateAllowedScopesWithRules(rules []*CompiledAuthz, user string, userId
 // minted token. Pass empty when the caller has no User row — the
 // function then falls back to the cookie-asserted list alone.
 func GetUserCollectionScopes(db *gorm.DB, user, userID string, groupsList []string, issuerNamespace string) (scopes []string, matchedGroups []string, err error) {
+	return GetUserCollectionScopesWithAuthority(db, user, userID, groupsList, groupsList, issuerNamespace)
+}
+
+// GetUserCollectionScopesWithAuthority is GetUserCollectionScopes for a caller
+// whose groups are not all equally trusted. groupsList drives the collection
+// ACLs, as usual; only authorityGroups may make the caller a collection admin.
+// Token exchange passes the account's own memberships there, so a group that a
+// foreign issuer asserts can never confer an administrative role.
+func GetUserCollectionScopesWithAuthority(db *gorm.DB, user, userID string, groupsList, authorityGroups []string, issuerNamespace string) (scopes []string, matchedGroups []string, err error) {
 	scopes = make([]string, 0)
 	matchedGroupSet := make(map[string]struct{})
 
 	// collection.create is a collection-admin capability; the create
 	// endpoint re-checks the role, so this only reflects who holds it.
-	identity := web_ui.UserIdentity{Username: user, ID: userID, Groups: groupsList}
+	identity := web_ui.UserIdentity{Username: user, ID: userID, Groups: authorityGroups}
 	if isCollectionAdmin, _ := web_ui.CheckCollectionAdmin(identity); isCollectionAdmin {
 		scopes = append(scopes, token_scopes.Collection_Create.String()+":/")
 	}
