@@ -42,6 +42,7 @@ This is the recommended setup.
 The origin starts the plugin when it starts, and stops it when it shuts down.
 If the plugin exits, the origin restarts it, waiting longer between attempts if it keeps exiting, up to 30 seconds.
 While the plugin is not running, clients get a `503` error instead of waiting.
+The metric `pelican_origin_storage_plugin_up` is 1 while the plugin runs and 0 while it does not, and `pelican_origin_storage_plugin_restarts_total` counts the times it exited and was restarted.
 
 If the origin starts as root and [Server.DropPrivileges](/parameters#Server-DropPrivileges) is set, the plugin runs as [Server.UnprivilegedUser](/parameters#Server-UnprivilegedUser).
 Otherwise it runs as the same user as the origin.
