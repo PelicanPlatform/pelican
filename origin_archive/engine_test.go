@@ -312,6 +312,13 @@ func newTestDB(t *testing.T) *gorm.DB {
 func newEngineFixture(t *testing.T, adjust func(*Settings, *Config)) *engineFixture {
 	t.Helper()
 	verifyNoLeaks(t)
+	return buildEngineFixture(t, adjust)
+}
+
+// buildEngineFixture is newEngineFixture for a test that already checks for
+// leaks, from a fixture whose cleanups must run before the check.
+func buildEngineFixture(t *testing.T, adjust func(*Settings, *Config)) *engineFixture {
+	t.Helper()
 	f := &engineFixture{
 		db:      newTestDB(t),
 		backend: newFakeBackend(),

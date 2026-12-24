@@ -63,6 +63,7 @@ type tapeFixture struct {
 
 func newTapeFixture(t *testing.T, adjust func(*taperesttest.Server, *TapeRESTBackendOptions)) *tapeFixture {
 	t.Helper()
+	verifyNoLeaks(t)
 	f := &tapeFixture{
 		fake:     taperesttest.New(),
 		clock:    &testClock{now: time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)},
@@ -493,11 +494,7 @@ func TestTapeRESTBackendUnderTheEngine(t *testing.T) {
 	tf := newTapeFixture(t, nil)
 	tf.put("/cold", 10, archive.LocalityNearline)
 	tf.put("/warm", 10, archive.LocalityOnlineNearline)
-	f := newEngineFixture(t, nil)
-	f.clock = tf.clock
-	f.cfg.Now = tf.clock.Now
-	f.export = &Export{FederationPrefix: "/tape", Backend: tf.backend, Settings: f.export.Settings}
-	f.engine = NewEngine(f.db, []*Export{f.export}, f.cfg)
+	f := tapeEngine(t, tf)
 	alice := f.user(t, "alice")
 
 	s := f.submit(t, alice, "/tape/cold", "/tape/warm")
@@ -535,9 +532,11 @@ func TestTapeRESTBackendUnderTheEngine(t *testing.T) {
 	assert.Len(t, asked, 1, "both objects went in one batch: %v", asked)
 }
 
-// tapeEngine runs an engine over the fixture's backend.
+// tapeEngine runs an engine over the fixture's backend.  The tape fixture
+// checks for leaks, after its server is closed.
 func tapeEngine(t *testing.T, tf *tapeFixture) *engineFixture {
-	f := newEngineFixture(t, nil)
+	t.Helper()
+	f := buildEngineFixture(t, nil)
 	f.clock = tf.clock
 	f.cfg.Now = tf.clock.Now
 	f.export = &Export{FederationPrefix: "/tape", Backend: tf.backend, Settings: f.export.Settings}
