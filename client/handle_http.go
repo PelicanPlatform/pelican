@@ -419,6 +419,7 @@ type (
 		prestageAPIMutex   sync.RWMutex    // Protects the prestageAPISupport map
 		scheduler          *TagScheduler   // Optional fair-scheduler; when set, admits before te.files
 		fileRedirects      *fileRedirector // What this engine needs to follow file:// redirects
+		noTokenAcquisition bool            // See WithoutTokenAcquisition
 	}
 
 	TransferCallbackFunc = func(path string, downloaded int64, totalSize int64, completed bool)
@@ -972,8 +973,9 @@ func (tr TransferResults) ID() string {
 // transferEngineConfig collects the settings assembled from the
 // TransferEngineOption arguments handed to NewTransferEngine.
 type transferEngineConfig struct {
-	workerCount int
-	scheduler   *TagScheduler
+	workerCount        int
+	scheduler          *TagScheduler
+	noTokenAcquisition bool
 }
 
 // TransferEngineOption customizes the engine returned by NewTransferEngine.
@@ -1005,6 +1007,24 @@ func WithWorkerCount(workerCount int) TransferEngineOption {
 func WithScheduler(scheduler *TagScheduler) TransferEngineOption {
 	return func(cfg *transferEngineConfig) {
 		cfg.scheduler = scheduler
+	}
+}
+
+// WithoutTokenAcquisition makes the engine use only the credentials its caller
+// hands it with each operation.  Nothing run through the engine will acquire a
+// token from an issuer, whatever per-operation options say.
+//
+// Acquisition is a command-line client's behavior: it registers an OAuth2
+// client with the namespace's issuer and runs a device-code flow for a person
+// at a terminal.  A server embedding the client (the cache, for one) has no
+// such person, and lets the client library act on behalf of many requesters;
+// were it to acquire, each anonymous request for a protected object would
+// register a fresh OAuth2 client with that namespace's issuer.  Such servers
+// pass this option once rather than WithAcquireToken(false) at every call,
+// so a new call site cannot reintroduce the registrations by omission.
+func WithoutTokenAcquisition() TransferEngineOption {
+	return func(cfg *transferEngineConfig) {
+		cfg.noTokenAcquisition = true
 	}
 }
 
@@ -1074,6 +1094,7 @@ func NewTransferEngine(ctx context.Context, opts ...TransferEngineOption) (te *T
 		})
 	}
 	te.workersActive = cfg.workerCount
+	te.noTokenAcquisition = cfg.noTokenAcquisition
 	egrp.Go(te.runMux)
 	egrp.Go(te.runJobHandler)
 
@@ -1839,6 +1860,9 @@ func (te *TransferEngine) NewClient(options ...TransferOption) (client *Transfer
 			// Skip it here; it will be processed in NewTransferJob/NewPrestageJob
 		}
 	}
+	if te.noTokenAcquisition {
+		client.skipAcquire = true
+	}
 	func() {
 		te.clientLock.Lock()
 		defer te.clientLock.Unlock()
@@ -2284,7 +2308,7 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 		xferType:          transferTypeDownload,
 		uuid:              id,
 		project:           project,
-		token:             newTokenGenerator(&copyUrl, nil, operation, !tc.skipAcquire),
+		token:             tc.engine.restrictTokenGenerator(newTokenGenerator(&copyUrl, nil, operation, !tc.skipAcquire)),
 		inPlace:           false, // Default to using temporary files (rsync-style)
 	}
 	if upload {
@@ -2519,7 +2543,7 @@ func (tc *TransferClient) NewPrestageJob(ctx context.Context, remoteUrl *url.URL
 		xferType:       transferTypePrestage,
 		uuid:           id,
 		project:        project,
-		token:          NewTokenGenerator(&copyUrl, nil, config.TokenRead, !tc.skipAcquire),
+		token:          tc.engine.restrictTokenGenerator(NewTokenGenerator(&copyUrl, nil, config.TokenRead, !tc.skipAcquire)),
 	}
 	if tc.token != "" {
 		tj.token.SetToken(tc.token)
@@ -2650,12 +2674,12 @@ func (tc *TransferClient) NewCopyJob(ctx context.Context, src *url.URL, dest *ur
 		xferType:          transferTypeCopy,
 		uuid:              id,
 		project:           project,
-		token:             NewTokenGenerator(&copyDestUrl, nil, copyDestinationTokenOperation, !tc.skipAcquire),
+		token:             tc.engine.restrictTokenGenerator(NewTokenGenerator(&copyDestUrl, nil, copyDestinationTokenOperation, !tc.skipAcquire)),
 	}
 	tj.fedToken = tc.fedToken
 	tj.cacheMode = tc.cacheMode
 	tj.srcURL = src
-	tj.srcToken = NewTokenGenerator(&copySrcUrl, nil, copySourceTokenOperation, !tc.skipAcquire)
+	tj.srcToken = tc.engine.restrictTokenGenerator(NewTokenGenerator(&copySrcUrl, nil, copySourceTokenOperation, !tc.skipAcquire))
 	if tc.token != "" {
 		tj.token.SetToken(tc.token)
 		tj.srcToken.SetToken(tc.token)
@@ -2789,15 +2813,12 @@ func (tc *TransferClient) CacheInfo(ctx context.Context, remoteUrl *url.URL, opt
 	}
 
 	var prefObjServers []*url.URL
-	token := NewTokenGenerator(pelicanURL, nil, config.TokenRead, true)
+	token := tc.engine.restrictTokenGenerator(NewTokenGenerator(pelicanURL, nil, config.TokenRead, !tc.skipAcquire))
 	if tc.token != "" {
 		token.SetToken(tc.token)
 	}
 	if tc.tokenLocation != "" {
 		token.SetTokenLocation(tc.tokenLocation)
-	}
-	if tc.skipAcquire {
-		token.EnableAcquire = !tc.skipAcquire
 	}
 	for _, option := range options {
 		switch option.Ident() {
