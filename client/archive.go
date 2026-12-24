@@ -252,7 +252,7 @@ func (ac *ArchiveClient) token(g *archiveGroup, operation config.TokenOperation)
 			dest.Path = path.Dir(dest.Path)
 		}
 	}
-	tg := NewTokenGenerator(&dest, &g.dirResp, operation, true)
+	tg := ac.te.restrictTokenGenerator(NewTokenGenerator(&dest, &g.dirResp, operation, true))
 	applyTokenOptions(tg, nil, false, ac.options)
 	return tg.Get()
 }
@@ -414,12 +414,12 @@ func (ac *ArchiveClient) credential(ctx context.Context, req ArchiveRequest) (st
 	}
 
 	// The options are read as for a download, as in ac.token.
-	named := newTokenGenerator(nil, nil, config.TokenRead, true)
+	named := ac.te.restrictTokenGenerator(newTokenGenerator(nil, nil, config.TokenRead, true))
 	applyTokenOptions(named, nil, false, ac.options)
 	if info := named.Token.Load(); info != nil && info.Contents != "" {
 		return info.Contents, nil
 	}
-	if named.TokenLocation == "" && named.EnableAcquire {
+	if named.TokenLocation == "" && named.mayAcquire() {
 		if tg := ac.requestTokenGenerator(ctx, req.URL); tg != nil {
 			token, err := tg.Get()
 			if err == nil && token != "" {
@@ -471,7 +471,7 @@ func (ac *ArchiveClient) requestTokenGenerator(ctx context.Context, reqURL strin
 			if err != nil || endpoint == nil || !strings.HasPrefix(reqURL, endpoint.uri+"/") {
 				continue
 			}
-			tg := newTokenGenerator(pUrl, &dirResp, config.TokenRead, true)
+			tg := ac.te.restrictTokenGenerator(newTokenGenerator(pUrl, &dirResp, config.TokenRead, true))
 			applyTokenOptions(tg, nil, false, ac.options)
 			ac.requestTokens[endpoint.uri] = tg
 			return tg
