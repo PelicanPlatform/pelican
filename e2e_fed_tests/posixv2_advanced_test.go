@@ -169,7 +169,7 @@ func TestPosixv2OriginListingHTTP(t *testing.T) {
 		},
 	}
 
-	err := origin_serve.InitializeHandlers(t.Context(), nil, exports)
+	archiveSvc, err := origin_serve.InitializeHandlers(t.Context(), nil, exports)
 	require.NoError(t, err)
 
 	// Initialize auth config (required by auth middleware)
@@ -183,7 +183,7 @@ func TestPosixv2OriginListingHTTP(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	// Register handlers
-	err = origin_serve.RegisterHandlers(engine, false)
+	err = origin_serve.RegisterHandlers(engine, false, archiveSvc)
 	require.NoError(t, err)
 
 	// Test listing root directory with PROPFIND

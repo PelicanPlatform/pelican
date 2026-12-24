@@ -105,7 +105,8 @@ func TestE2E_InitializeHandlers_EventualPublish(t *testing.T) {
 	t.Cleanup(ResetHandlers)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	if err := InitializeHandlers(ctx, nil, exports); err != nil {
+	archiveSvc, err := InitializeHandlers(ctx, nil, exports)
+	if err != nil {
 		t.Fatalf("InitializeHandlers: %v", err)
 	}
 
@@ -116,7 +117,7 @@ func TestE2E_InitializeHandlers_EventualPublish(t *testing.T) {
 
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	if err := RegisterHandlers(router, false); err != nil {
+	if err := RegisterHandlers(router, false, archiveSvc); err != nil {
 		t.Fatalf("RegisterHandlers: %v", err)
 	}
 	srv := httptest.NewServer(router)
@@ -205,7 +206,8 @@ func TestE2E_InitializeHandlers_LifecycleEvents(t *testing.T) {
 	t.Cleanup(ResetHandlers)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	if err := InitializeHandlers(ctx, nil, exports); err != nil {
+	archiveSvc, err := InitializeHandlers(ctx, nil, exports)
+	if err != nil {
 		t.Fatalf("InitializeHandlers: %v", err)
 	}
 	egrp := &errgroup.Group{}
@@ -214,7 +216,7 @@ func TestE2E_InitializeHandlers_LifecycleEvents(t *testing.T) {
 	}
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	if err := RegisterHandlers(router, false); err != nil {
+	if err := RegisterHandlers(router, false, archiveSvc); err != nil {
 		t.Fatalf("RegisterHandlers: %v", err)
 	}
 	srv := httptest.NewServer(router)

@@ -118,7 +118,7 @@ func setupE2ETestServer(t *testing.T) (*httptest.Server, string, func()) {
 	}
 
 	// Initialize handlers
-	err = InitializeHandlers(t.Context(), nil, exports)
+	archiveSvc, err := InitializeHandlers(t.Context(), nil, exports)
 	require.NoError(t, err)
 
 	// Initialize auth config for the test (required even for public reads)
@@ -134,7 +134,7 @@ func setupE2ETestServer(t *testing.T) (*httptest.Server, string, func()) {
 	router := gin.New()
 
 	// Register handlers
-	err = RegisterHandlers(router, false)
+	err = RegisterHandlers(router, false, archiveSvc)
 	require.NoError(t, err)
 
 	// Add Prometheus metrics endpoint
@@ -283,7 +283,8 @@ func TestMetricsRecordedForAuthRejection(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, InitializeHandlers(context.Background(), nil, exports))
+	archiveSvc2, err := InitializeHandlers(context.Background(), nil, exports)
+	require.NoError(t, err)
 
 	ac := &authConfig{}
 	ac.exports.Store(&exports)
@@ -293,7 +294,7 @@ func TestMetricsRecordedForAuthRejection(t *testing.T) {
 
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	require.NoError(t, RegisterHandlers(router, false))
+	require.NoError(t, RegisterHandlers(router, false, archiveSvc2))
 
 	// Request without a token — authMiddleware will abort with 401
 	req := httptest.NewRequest("GET", "/protected/secret.txt", nil)

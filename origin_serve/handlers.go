@@ -98,10 +98,6 @@ var (
 	// objectMetaAccess is the origin-wide atime debouncer. Same
 	// nil-when-disabled rule as objectMetaDAO.
 	objectMetaAccess *accessDebouncer
-
-	// archiveSvc is the archive service: stage requests and the Tape REST
-	// API.  nil when no export has an Archive block.
-	archiveSvc *origin_archive.Service
 )
 
 const (
@@ -258,10 +254,6 @@ func ResetHandlers() {
 	if metadataCtl != nil {
 		metadataCtl.Stop()
 		metadataCtl = nil
-	}
-	if archiveSvc != nil {
-		archiveSvc.Stop()
-		archiveSvc = nil
 	}
 	if objectMetaPruner != nil {
 		objectMetaPruner.Stop()
@@ -681,7 +673,20 @@ func xrdMonitoringMiddleware() gin.HandlerFunc {
 // owns any background task the handlers start (currently the storage cache's)
 // so it is awaited at shutdown; it may be nil in tests that do not
 // exercise those tasks.
-func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []server_utils.OriginExport) error {
+//
+// It returns the origin's archive service, behind stage requests, the Tape
+// REST API and recalls on read, running until ctx ends; or nil when no export
+// has an Archive block.  Pass it to RegisterHandlers.  The caller holds it:
+// nothing in this package keeps it.
+func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []server_utils.OriginExport) (*origin_archive.Service, error) {
+	var archiveSvc *origin_archive.Service
+	err := initializeHandlers(ctx, egrp, exports, &archiveSvc)
+	return archiveSvc, err
+}
+
+// initializeHandlers is InitializeHandlers, leaving the archive service in
+// *archiveOut.
+func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []server_utils.OriginExport, archiveOut **origin_archive.Service) error {
 	// Validate that if DisableDirectClients is enabled, no exports have DirectReads
 	if param.Origin_DisableDirectClients.GetBool() {
 		for _, export := range exports {
@@ -1238,8 +1243,8 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 		if err != nil {
 			return err
 		}
-		archiveSvc = svc
-		archiveSvc.Start(ctx)
+		svc.Start(ctx)
+		*archiveOut = svc
 	}
 
 	return nil
@@ -1483,8 +1488,10 @@ func registerRootOptions(engine *gin.Engine) {
 // When the director is also running in the same server, handlers are registered
 // under /api/v1.0/origin/<prefix> so the director can distinguish between its routing
 // and the origin's file serving. Otherwise, handlers are registered directly at the
-// federation prefix for standalone origins.
-func RegisterHandlers(engine *gin.Engine, directorEnabled bool) error {
+// federation prefix for standalone origins.  archiveSvc is the archive service
+// InitializeHandlers returned, or nil: its Tape REST API is mounted too, and
+// the exports' handlers are given it for recalls on read.
+func RegisterHandlers(engine *gin.Engine, directorEnabled bool, archiveSvc *origin_archive.Service) error {
 	// Prevent double registration when both director and POSIXv2 origin are running
 	if handlersRegistered {
 		log.Debug("POSIXv2 handlers already registered, skipping")
@@ -1516,6 +1523,9 @@ func RegisterHandlers(engine *gin.Engine, directorEnabled bool) error {
 		group.Use(authMiddleware())
 		group.Use(xrdMonitoringMiddleware())
 		group.Use(listingModeMiddleware())
+		if archiveSvc != nil {
+			group.Use(withArchiveService(archiveSvc))
+		}
 
 		// Create a handler function for all requests
 		handleRequest := exportRequestHandler(backend, handler, prefix, routePrefix)

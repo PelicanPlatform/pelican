@@ -95,18 +95,12 @@ func newRecallFixture(t *testing.T, http2 bool, cfg server_utils.OriginExportArc
 		Config:      origin_archive.Config{BatchWindow: time.Millisecond, PollInterval: time.Millisecond},
 		KeepAlive:   20 * time.Millisecond,
 	})
-	archiveSvc = svc
-	t.Cleanup(func() {
-		svc.Stop()
-		if archiveSvc == svc {
-			archiveSvc = nil
-		}
-	})
+	t.Cleanup(svc.Stop)
 	svc.Start(context.Background())
 
 	engine := gin.New()
 	handler := &webdav.Handler{FileSystem: be.FileSystem(), LockSystem: webdav.NewMemLS(), Prefix: "/archive"}
-	engine.Group("/archive", httpMetricsMiddleware()).Any("/*path", exportRequestHandler(be, handler, "/archive", "/archive"))
+	engine.Group("/archive", httpMetricsMiddleware(), withArchiveService(svc)).Any("/*path", exportRequestHandler(be, handler, "/archive", "/archive"))
 	f := &recallFixture{fake: fake, db: db, srv: httptest.NewUnstartedServer(engine)}
 	f.srv.EnableHTTP2 = http2
 	f.srv.StartTLS()

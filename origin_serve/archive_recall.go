@@ -47,6 +47,28 @@ type recallOnRead struct {
 
 type recallOnReadKey struct{}
 
+// archiveServiceKey is where withArchiveService leaves the archive service in
+// a request's gin context.
+const archiveServiceKey = "origin_serve.archiveService"
+
+// withArchiveService gives the handlers of an export's requests the origin's
+// archive service.  The service is the handlers' own, given to them when they
+// are mounted, so a request never looks for it anywhere shared.
+func withArchiveService(svc *origin_archive.Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Set(archiveServiceKey, svc)
+		c.Next()
+	}
+}
+
+// archiveService returns the archive service withArchiveService gave a
+// request's handlers, or nil.
+func archiveService(c *gin.Context) *origin_archive.Service {
+	v, _ := c.Get(archiveServiceKey)
+	svc, _ := v.(*origin_archive.Service)
+	return svc
+}
+
 // checkRecallHeader looks for archive.RecallHeader on a GET of fedPath.  It
 // returns the request to carry on with, or false if it has refused the GET:
 // one that asks for a recall it may not have is refused even if the object
@@ -56,7 +78,8 @@ type recallOnReadKey struct{}
 // does not allow it; a GET of a nearline object then gets the usual 409.
 func checkRecallHeader(c *gin.Context, req *http.Request, fedPath string) (*http.Request, bool) {
 	values := c.Request.Header.Values(archive.RecallHeader)
-	if len(values) == 0 || archiveSvc == nil || !archiveSvc.RecallsOnRead(fedPath) {
+	svc := archiveService(c)
+	if len(values) == 0 || svc == nil || !svc.RecallsOnRead(fedPath) {
 		return req, true
 	}
 	opts, err := archive.ParseRecallOptions(values)
@@ -66,12 +89,12 @@ func checkRecallHeader(c *gin.Context, req *http.Request, fedPath string) (*http
 		})
 		return nil, false
 	}
-	reader, err := archiveSvc.AuthorizeReader(extractTokens(c.Request), fedPath)
+	reader, err := svc.AuthorizeReader(extractTokens(c.Request), fedPath)
 	if err != nil {
 		writeRecallError(c.Writer, err)
 		return nil, false
 	}
-	rc := &recallOnRead{svc: archiveSvc, reader: reader, opts: opts, url: requestURL(c.Request)}
+	rc := &recallOnRead{svc: svc, reader: reader, opts: opts, url: requestURL(c.Request)}
 	return req.WithContext(context.WithValue(req.Context(), recallOnReadKey{}, rc)), true
 }
 

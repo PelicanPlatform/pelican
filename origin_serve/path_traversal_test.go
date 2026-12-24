@@ -331,7 +331,7 @@ func TestPathTraversal_HandleRequest(t *testing.T) {
 
 	// --- register the real handlers ----------------------------------------
 	engine := gin.New()
-	require.NoError(t, RegisterHandlers(engine, false))
+	require.NoError(t, RegisterHandlers(engine, false, nil))
 
 	// --- test cases --------------------------------------------------------
 	tests := []struct {

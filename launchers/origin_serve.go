@@ -321,7 +321,8 @@ func OriginServeFinish(ctx context.Context, egrp *errgroup.Group, engine *gin.En
 			return errors.Wrap(err, "failed to initialize origin_serve auth config")
 		}
 
-		if err := origin_serve.InitializeHandlers(ctx, egrp, originExports); err != nil {
+		archiveSvc, err := origin_serve.InitializeHandlers(ctx, egrp, originExports)
+		if err != nil {
 			return errors.Wrap(err, "failed to initialize origin_serve handlers")
 		}
 		if stop := origin_serve.StoragePluginStopper(); stop != nil {
@@ -355,7 +356,7 @@ func OriginServeFinish(ctx context.Context, egrp *errgroup.Group, engine *gin.En
 		// exports stay mounted at their federation prefix -- an object is served
 		// from the URL a client already knows, with nothing to redirect through.
 		directorEnabled := modules.IsEnabled(server_structs.DirectorType)
-		if err := origin_serve.RegisterHandlers(engine, directorEnabled); err != nil {
+		if err := origin_serve.RegisterHandlers(engine, directorEnabled, archiveSvc); err != nil {
 			return errors.Wrap(err, "failed to register origin_serve handlers")
 		}
 
