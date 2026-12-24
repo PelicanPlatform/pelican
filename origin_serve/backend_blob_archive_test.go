@@ -331,6 +331,7 @@ func newArchiveBlobBackend(t *testing.T, serviceURL string, reportLocality bool)
 }
 
 func newArchiveTestEngine(t *testing.T) (*gin.Engine, *fakeGlacier) {
+	verifyNoLeaks(t)
 	gin.SetMode(gin.TestMode)
 	fake, srv := newSeededFakeGlacier(t)
 

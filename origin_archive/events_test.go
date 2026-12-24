@@ -26,6 +26,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -64,12 +65,20 @@ func (f *apiFixture) openEvents(t *testing.T, id, token, lastEventID string) *ev
 	}
 	resp, err := srv.Client().Do(req)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = resp.Body.Close() })
+	// The reader below returns once the body is closed or, should the
+	// test have stopped reading, once stop is closed.
+	stop, read := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() {
+		close(stop)
+		_ = resp.Body.Close()
+		<-read
+	})
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, "text/event-stream", resp.Header.Get("Content-Type"))
 
 	s := &eventStream{t: t, resp: resp, events: make(chan sseEvent, 1000)}
 	go func() {
+		defer close(read)
 		defer close(s.events)
 		var ev sseEvent
 		lines := bufio.NewScanner(resp.Body)
@@ -87,7 +96,11 @@ func (f *apiFixture) openEvents(t *testing.T, id, token, lastEventID string) *ev
 					ev.Comment = value
 					continue
 				}
-				s.events <- ev
+				select {
+				case s.events <- ev:
+				case <-stop:
+					return
+				}
 				ev = sseEvent{}
 			}
 		}
@@ -367,24 +380,26 @@ func TestWatcherWokenByAChangeReadsWhatFollowsIt(t *testing.T) {
 	key, ok := f.engine.watchers.progressKey(resp.RequestID, 0)
 	require.True(t, ok)
 	inFlight, release := make(chan struct{}), make(chan struct{})
+	var wg sync.WaitGroup
+	defer wg.Wait() // after release is closed, which ends both goroutines
 	defer close(release)
-	go func() {
+	wg.Go(func() {
 		_, _, _ = f.engine.watchers.reads.Do(key, func() (any, error) {
 			close(inFlight)
 			<-release
 			return &requestProgress{Seq: -1}, nil
 		})
-	}()
+	})
 	<-inFlight
 
 	f.settle(t)
 	<-changed
 	got := make(chan *requestProgress, 1)
-	go func() {
+	wg.Go(func() {
 		p, err := f.engine.progress(resp.RequestID, 0)
 		assert.NoError(t, err)
 		got <- p
-	}()
+	})
 	select {
 	case p := <-got:
 		require.NotNil(t, p)

@@ -75,6 +75,7 @@ type recallFixture struct {
 // reads pass through the same response writers as in production.
 func newRecallFixture(t *testing.T, http2 bool, cfg server_utils.OriginExportArchive) *recallFixture {
 	gin.SetMode(gin.TestMode)
+	verifyNoLeaks(t)
 	fake, s3 := newSeededFakeGlacier(t)
 	be := newArchiveBlobBackend(t, s3.URL, true)
 

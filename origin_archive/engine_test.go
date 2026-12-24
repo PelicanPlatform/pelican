@@ -311,6 +311,7 @@ func newTestDB(t *testing.T) *gorm.DB {
 // the caller may adjust before the engine sees them.
 func newEngineFixture(t *testing.T, adjust func(*Settings, *Config)) *engineFixture {
 	t.Helper()
+	verifyNoLeaks(t)
 	f := &engineFixture{
 		db:      newTestDB(t),
 		backend: newFakeBackend(),

@@ -111,6 +111,7 @@ func newAPIFixture(t *testing.T) *apiFixture {
 		Authorizer:  authz,
 		Config:      f.cfg,
 	})
+	t.Cleanup(svc.Stop) // for tests that start it, and for work in the background
 	// The service's engine replaces the fixture's, so that steps drive it.
 	f.engine = svc.engine
 	router := gin.New()
