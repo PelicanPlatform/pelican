@@ -25,11 +25,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/lestrrat-go/jwx/v2/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -60,7 +62,12 @@ func (a *fakeAuthorizer) User(token string, create bool) (string, error) {
 	if !ok {
 		return "", ErrNoIdentity
 	}
-	u, err := database.UserForIdentity(a.db, t.subject, fakeIssuer, create)
+	// Resolved as every service resolves a token, account status included.
+	tok, err := jwt.NewBuilder().Issuer(fakeIssuer).Subject(t.subject).Build()
+	if err != nil {
+		return "", err
+	}
+	u, err := database.ResolveTokenUser(a.db, tok, create)
 	if err != nil || u == nil {
 		return "", err
 	}
@@ -104,6 +111,7 @@ func newAPIFixture(t *testing.T) *apiFixture {
 		"bob-jwt":     {subject: "bob", stage: []string{"/tape"}, read: []string{"/tape"}},
 		"reader-jwt":  {subject: "reader", read: []string{"/tape"}},
 		"partial-jwt": {subject: "partial", stage: []string{"/tape/cold"}},
+		"wide-jwt":    {subject: "newcomer", stage: []string{"/plain", "/other", "/tape"}},
 	}}
 	svc := NewService(f.db, []*Export{f.export}, ServiceOptions{
 		Sitename:    "TEST_ORIGIN",
@@ -111,6 +119,7 @@ func newAPIFixture(t *testing.T) *apiFixture {
 		Authorizer:  authz,
 		Config:      f.cfg,
 	})
+	t.Cleanup(svc.Stop) // for tests that start it, and for work in the background
 	// The service's engine replaces the fixture's, so that steps drive it.
 	f.engine = svc.engine
 	router := gin.New()
@@ -261,10 +270,61 @@ func TestAPIStatusAccess(t *testing.T) {
 	otherStatus, err := archive.StatusCapability(other.Capability)
 	require.NoError(t, err)
 	assertProblem(t, f.do(t, http.MethodGet, target, "", nil), http.StatusUnauthorized)
-	assertProblem(t, f.do(t, http.MethodGet, target, "bob-jwt", nil), http.StatusForbidden)
-	assertProblem(t, f.do(t, http.MethodGet, target, other.Capability, nil), http.StatusForbidden)
-	assertProblem(t, f.do(t, http.MethodGet, target, otherStatus, nil), http.StatusForbidden)
+	// A request the caller may not see is answered as one that does not
+	// exist, and a token that is not valid here is refused before the
+	// request is looked up, so neither tells whether the ID is in use.
+	assertProblem(t, f.do(t, http.MethodGet, target, "bob-jwt", nil), http.StatusNotFound)
+	assertProblem(t, f.do(t, http.MethodGet, target, other.Capability, nil), http.StatusNotFound)
+	assertProblem(t, f.do(t, http.MethodGet, target, otherStatus, nil), http.StatusNotFound)
 	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/no-such-request", "alice-jwt", nil), http.StatusNotFound)
+	assertProblem(t, f.do(t, http.MethodGet, target, "garbage", nil), http.StatusUnauthorized)
+	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/no-such-request", "garbage", nil), http.StatusUnauthorized)
+}
+
+// The API takes credentials as every service that takes tokens does: the
+// Authorization header may list several, and the access_token and authz query
+// parameters may carry more; the first that works is used.
+func TestAPITakesTokensAsReadsDo(t *testing.T) {
+	f := newAPIFixture(t)
+	body := archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape/cold"}}}
+	encoded, err := json.Marshal(body)
+	require.NoError(t, err)
+	send := func(method, target string, header string, body []byte) *httptest.ResponseRecorder {
+		var r *http.Request
+		if body != nil {
+			r = httptest.NewRequest(method, target, strings.NewReader(string(body)))
+		} else {
+			r = httptest.NewRequest(method, target, nil)
+		}
+		if header != "" {
+			r.Header.Set("Authorization", header)
+		}
+		rec := httptest.NewRecorder()
+		f.router.ServeHTTP(rec, r)
+		return rec
+	}
+
+	// A token that names no one, one that may only read, then one that may
+	// stage: the last stages.
+	rec := send(http.MethodPost, APIPath+"/stage", "Bearer garbage, Bearer reader-jwt, Bearer alice-jwt", encoded)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var resp archive.StageResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assertProblem(t, send(http.MethodPost, APIPath+"/stage", "Bearer garbage, Bearer reader-jwt", encoded), http.StatusForbidden)
+	assertProblem(t, send(http.MethodPost, APIPath+"/stage", "Bearer garbage", encoded), http.StatusUnauthorized)
+
+	target := APIPath + "/stage/" + resp.RequestID
+	assert.Equal(t, http.StatusOK, send(http.MethodGet, target, "Bearer bob-jwt, Bearer alice-jwt", nil).Code)
+	assert.Equal(t, http.StatusOK, send(http.MethodGet, target+"?access_token="+url.QueryEscape(resp.Capability), "", nil).Code)
+	status, err := archive.StatusCapability(resp.Capability)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, send(http.MethodGet, target+"?authz=Bearer%20"+url.QueryEscape(status), "", nil).Code)
+	assertProblem(t, send(http.MethodDelete, target+"?access_token="+url.QueryEscape(status), "", nil), http.StatusForbidden)
+
+	info := `{"paths": ["/tape/cold"]}`
+	rec = send(http.MethodPost, APIPath+"/archiveinfo", "Bearer garbage, Bearer reader-jwt", []byte(info))
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "permission denied", "the second token may read the path")
 }
 
 func TestAPICancelReleaseDelete(t *testing.T) {
@@ -275,7 +335,7 @@ func TestAPICancelReleaseDelete(t *testing.T) {
 	paths := archive.PathsRequest{Paths: []string{"/tape/cold"}}
 
 	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage/"+resp.RequestID+"/cancel", status, paths), http.StatusForbidden)
-	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage/"+resp.RequestID+"/cancel", "bob-jwt", paths), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage/"+resp.RequestID+"/cancel", "bob-jwt", paths), http.StatusNotFound)
 	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage/"+resp.RequestID+"/cancel", resp.Capability,
 		archive.PathsRequest{Paths: []string{"/tape/elsewhere"}}), http.StatusBadRequest)
 
@@ -367,11 +427,45 @@ func TestAPIAuthorizesTheCleanedPath(t *testing.T) {
 	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "partial-jwt", body), http.StatusForbidden)
 }
 
+// An inactive account's tokens are refused, and so are the capabilities of
+// its requests, which act for it; both work again once it is reactivated.
 func TestAPIInactiveAccountIsRefused(t *testing.T) {
 	f := newAPIFixture(t)
 	resp := f.stage(t, "/tape/cold")
-	require.NoError(t, f.db.Model(&database.User{}).Where("username = ?", "alice").Update("status", database.UserStatusInactive).Error)
+	status, err := archive.StatusCapability(resp.Capability)
+	require.NoError(t, err)
+	setStatus := func(st database.UserStatus) {
+		require.NoError(t, f.db.Model(&database.User{}).Where("username = ?", "alice").Update("status", st).Error)
+	}
+	setStatus(database.UserStatusInactive)
 	body := archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape/cold"}}}
 	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "alice-jwt", body), http.StatusForbidden)
 	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID, "alice-jwt", nil), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID, resp.Capability, nil), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID, status, nil), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodDelete, APIPath+"/stage/"+resp.RequestID, resp.Capability, nil), http.StatusForbidden)
+
+	setStatus(database.UserStatusActive)
+	assert.Equal(t, http.StatusOK, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID, "alice-jwt", nil).Code)
+	assert.Equal(t, http.StatusOK, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID, status, nil).Code)
+}
+
+// A token's identity is given an account only by a request that stages
+// something: one with no path in an export with archival storage is refused,
+// and leaves no account behind.
+func TestAPIStageMakesAnAccountOnlyForAnArchiveRequest(t *testing.T) {
+	f := newAPIFixture(t)
+	hasAccount := func() bool {
+		u, err := database.UserForIdentity(f.db, "newcomer", fakeIssuer, false)
+		require.NoError(t, err)
+		return u != nil
+	}
+	plain := archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/plain/x"}, {Path: "/other/y"}}}
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage", "wide-jwt", plain), http.StatusBadRequest)
+	assert.False(t, hasAccount(), "a request that stages nothing makes no account")
+
+	mixed := archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/plain/x"}, {Path: "/tape/cold"}}}
+	rec := f.do(t, http.MethodPost, APIPath+"/stage", "wide-jwt", mixed)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	assert.True(t, hasAccount())
 }

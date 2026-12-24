@@ -12,6 +12,7 @@ This document describes the custom HTTP headers used throughout the Pelican plat
   - [X-Transfer-Status](#x-transfer-status)
   - [X-Pelican-Object-Metadata](#x-pelican-object-metadata)
   - [X-Pelican-Accept-Redirect](#x-pelican-accept-redirect)
+  - [X-Pelican-Recall](#x-pelican-recall)
 - [Response Headers](#response-headers)
   - [X-Pelican-Authorization](#x-pelican-authorization)
   - [X-Pelican-Token-Generation](#x-pelican-token-generation)
@@ -23,6 +24,8 @@ This document describes the custom HTTP headers used throughout the Pelican plat
   - [X-Pelican-Metadata-Query-Url / X-Pelican-Metadata-Manage-Url](#x-pelican-metadata-query-url--x-pelican-metadata-manage-url)
   - [X-Pelican-File-Target](#x-pelican-file-target)
   - [X-Pelican-Locality](#x-pelican-locality)
+  - [X-Pelican-Recall-Status](#x-pelican-recall-status)
+  - [X-Pelican-Request-Capability](#x-pelican-request-capability)
 - [Metadata Webhook Headers (Origin → External Catalog)](#metadata-webhook-headers-origin--external-catalog)
   - [X-Pelican-Idempotency-Key](#x-pelican-idempotency-key)
 - [Storage Plugin Headers (Origin ↔ Storage Plugin)](#storage-plugin-headers-origin--storage-plugin)
@@ -216,6 +219,29 @@ X-Pelican-Accept-Redirect: file-verified
 - A cache sends a `file://` redirect only to a client that advertises `file-verified`; a bare `file` is not enough. Whoever can rearrange a directory above the cache's could rename it away and put their own in its place, and a client that did not check would read their files.
 - This is an assertion by the client about itself and cannot be verified by the cache, which is why it is required rather than inferred: a cache must never direct a client to read an unrelated local file.
 - Enabling it grants the cache a say in which local paths the client reads, so it is off by default. See `Client.FileRedirectRoots` for the full rationale.
+
+### X-Pelican-Recall
+
+**Direction:** Client → Origin (on `GET`)
+
+**Purpose:** Asks the origin to stage the object from archival storage if it is not online.
+
+**Format:** An RFC 9651 dictionary, which may be empty: `lifetime`, a whole number of seconds the object should stay online once staged, which the origin caps. Other keys are ignored, including the `wait` of earlier versions.
+
+**Description:** Needs a token with the `storage.stage` scope for the object as well as permission to read it; without it the answer is `403 Forbidden`, whether or not the object is online. If the object is online it is returned; otherwise the origin starts staging it, or joins the client's staging of it already under way, and answers at once with `409 Conflict`, carrying [`X-Pelican-Recall-Status`](#x-pelican-recall-status), `Retry-After` (seconds to wait before reading again) and `Location` (the URL to read again). The client reads again until it gets the object, or follows the stage request.
+
+**Example:**
+
+```
+X-Pelican-Recall: lifetime=3600
+```
+
+**Notes:**
+
+- See [X-Pelican-Recall-Status](#x-pelican-recall-status) and [X-Pelican-Request-Capability](#x-pelican-request-capability) for what the origin sends back.
+- The origin ignores this header on exports without an `Archive` block, and where `DisableRecallOnRead` is set.
+- The read and the stage may be allowed by different tokens; the stage request then belongs to the account of the token that allows the stage.
+- Caches never send it, and do not pass it on.
 
 ---
 
@@ -501,6 +527,38 @@ X-Pelican-Locality: online, nearline
 - An origin sends this header only for exports configured with an `Archive` block (see `Origin.Exports`).
 - A `GET` of an object that is only `nearline` is refused with `409 Conflict` and an `application/problem+json` body whose `type` is `https://pelicanplatform.org/errors/object-nearline`. That response always carries `X-Pelican-Locality: nearline`, on any export that can tell a nearline object (today, `s3v2`), so a client can tell it from other conflicts.
 - A `HEAD` of a nearline object succeeds and reports the object's size and other metadata.
+
+### X-Pelican-Recall-Status
+
+**Direction:** Origin → Client (on responses to a `GET` with [`X-Pelican-Recall`](#x-pelican-recall))
+
+**Purpose:** Says how the recall of the object is going, and where to follow it.
+
+**Format:** An RFC 9651 dictionary with two strings: `state`, the object's state in the stage request (`SUBMITTED`, `STARTED`, `COMPLETED`, `FAILED` or `CANCELLED`), and `request`, the stage request's URL.
+
+**Description:** Sent on the `409 Conflict` that says the object is still nearline.
+
+**Example:**
+
+```
+X-Pelican-Recall-Status: state="STARTED", request="https://origin.example.org:8443/api/v1.0/archive/stage/5f0c8a4e-…"
+```
+
+### X-Pelican-Request-Capability
+
+**Direction:** Origin → Client (on responses to a `GET` with [`X-Pelican-Recall`](#x-pelican-recall))
+
+**Purpose:** Gives the client the manage capability of the stage request its `GET` created.
+
+**Format:** A secret, to be presented as a bearer token.
+
+**Description:** The capability by itself authorizes following, cancelling, releasing and deleting that one stage request, as the `capability` in the answer to a stage request does. It is sent on the `409 Conflict` that answers the `GET` that made the request. A `GET` that joined a recall already under way does not receive one.
+
+**Example:**
+
+```
+X-Pelican-Request-Capability: pelican-stage-v1.manage.Zm9v…
+```
 
 ---
 

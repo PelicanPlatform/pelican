@@ -98,10 +98,6 @@ var (
 	// objectMetaAccess is the origin-wide atime debouncer. Same
 	// nil-when-disabled rule as objectMetaDAO.
 	objectMetaAccess *accessDebouncer
-
-	// archiveSvc is the archive service: stage requests and the Tape REST
-	// API.  nil when no export has an Archive block.
-	archiveSvc *origin_archive.Service
 )
 
 const (
@@ -166,6 +162,9 @@ func (mrw *metricsResponseWriter) WriteString(s string) (int, error) {
 	}
 	return n, err
 }
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (mrw *metricsResponseWriter) Unwrap() http.ResponseWriter { return mrw.ResponseWriter }
 
 // metricsRequestReader wraps http.Request.Body to track bytes read
 type metricsRequestReader struct {
@@ -256,10 +255,6 @@ func ResetHandlers() {
 		metadataCtl.Stop()
 		metadataCtl = nil
 	}
-	if archiveSvc != nil {
-		archiveSvc.Stop()
-		archiveSvc = nil
-	}
 	if objectMetaPruner != nil {
 		objectMetaPruner.Stop()
 		objectMetaPruner = nil
@@ -288,54 +283,10 @@ func ResetHandlers() {
 	}
 }
 
-// Up to this many tokens are looked at per request. XRootD's SciTokens plugin
-// uses the same limit.
-const maxTokensPerRequest = 10
-
-// extractTokens extracts bearer tokens from the request
-// Tokens can come from:
-//  1. Authorization header (may have multiple comma-separated tokens)
-//  2. Query parameter "access_token" (standard)
-//  3. Query parameter "authz" (non-standard)
-//
-// Each source may hold several tokens separated by commas. In the header every
-// token must carry the "Bearer" scheme. In the query parameters the scheme is
-// optional: an XRootD cache forwards the client's Authorization header as
-// "?authz=Bearer%20<jwt>", commas included, so a comma-joined header arrives
-// as one query value (see token.CutBearerPrefix).
+// extractTokens extracts the bearer tokens of a request, as token.FromRequest
+// describes.
 func extractTokens(r *http.Request) []string {
-	tokens := make([]string, 0)
-
-	// Check Authorization header; entries with any other scheme are ignored
-	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
-		// Split by comma to handle multiple tokens
-		for _, part := range strings.Split(authHeader, ",") {
-			// Only leading space is trimmed here: the scheme check needs the space after "Bearer"
-			if tok, found := token.CutBearerPrefix(strings.TrimLeft(part, " \t")); found && tok != "" {
-				tokens = append(tokens, tok)
-			}
-		}
-	}
-
-	// Check query parameters; each may repeat, and each value may be comma-joined
-	query := r.URL.Query()
-	for _, key := range []string{"access_token", "authz"} {
-		for _, val := range query[key] {
-			for _, part := range strings.Split(val, ",") {
-				tok := strings.TrimSpace(token.StripBearerPrefix(strings.TrimLeft(part, " \t")))
-				if tok != "" {
-					tokens = append(tokens, tok)
-				}
-			}
-		}
-	}
-
-	if len(tokens) > maxTokensPerRequest {
-		log.Warningf("Request for %s carried %d tokens, more than the %d allowed; treating it as having none", r.URL.Path, len(tokens), maxTokensPerRequest)
-		return []string{}
-	}
-
-	return tokens
+	return token.FromRequest(r)
 }
 
 // getActionFromMethod determines the token scope action from HTTP method.
@@ -722,7 +673,20 @@ func xrdMonitoringMiddleware() gin.HandlerFunc {
 // owns any background task the handlers start (currently the storage cache's)
 // so it is awaited at shutdown; it may be nil in tests that do not
 // exercise those tasks.
-func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []server_utils.OriginExport) error {
+//
+// It returns the origin's archive service, behind stage requests, the Tape
+// REST API and recalls on read, running until ctx ends; or nil when no export
+// has an Archive block.  Pass it to RegisterHandlers.  The caller holds it:
+// nothing in this package keeps it.
+func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []server_utils.OriginExport) (*origin_archive.Service, error) {
+	var archiveSvc *origin_archive.Service
+	err := initializeHandlers(ctx, egrp, exports, &archiveSvc)
+	return archiveSvc, err
+}
+
+// initializeHandlers is InitializeHandlers, leaving the archive service in
+// *archiveOut.
+func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []server_utils.OriginExport, archiveOut **origin_archive.Service) error {
 	// Validate that if DisableDirectClients is enabled, no exports have DirectReads
 	if param.Origin_DisableDirectClients.GetBool() {
 		for _, export := range exports {
@@ -1279,8 +1243,8 @@ func InitializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 		if err != nil {
 			return err
 		}
-		archiveSvc = svc
-		archiveSvc.Start(ctx)
+		svc.Start(ctx)
+		*archiveOut = svc
 	}
 
 	return nil
@@ -1412,8 +1376,13 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 			// method that is not marked as reading only metadata, and
 			// serveObjectGet turns that into a 409.
 			modifiedReq = modifiedReq.WithContext(contextWithObjectHeaders(modifiedReq.Context(), c.Writer.Header()))
+			var ok bool
+			if modifiedReq, ok = checkRecallHeader(c, modifiedReq, path.Join(federationPrefix, newPath)); !ok {
+				return
+			}
 			// For GET requests, add ETag header based on file metadata
 			handleGetWithETag(c, handler, modifiedReq, relPath, backend, exportPrefixMap[federationPrefix])
+			countNearlineRefusal(c, federationPrefix)
 		} else if c.Request.Method == http.MethodPut {
 			// Refuse a PUT that cannot fit before the client streams a
 			// body the backend would only discard.  A mid-stream write
@@ -1520,8 +1489,10 @@ func registerRootOptions(engine *gin.Engine) {
 // When the director is also running in the same server, handlers are registered
 // under /api/v1.0/origin/<prefix> so the director can distinguish between its routing
 // and the origin's file serving. Otherwise, handlers are registered directly at the
-// federation prefix for standalone origins.
-func RegisterHandlers(engine *gin.Engine, directorEnabled bool) error {
+// federation prefix for standalone origins.  archiveSvc is the archive service
+// InitializeHandlers returned, or nil: its Tape REST API is mounted too, and
+// the exports' handlers are given it for recalls on read.
+func RegisterHandlers(engine *gin.Engine, directorEnabled bool, archiveSvc *origin_archive.Service) error {
 	// Prevent double registration when both director and POSIXv2 origin are running
 	if handlersRegistered {
 		log.Debug("POSIXv2 handlers already registered, skipping")
@@ -1553,6 +1524,9 @@ func RegisterHandlers(engine *gin.Engine, directorEnabled bool) error {
 		group.Use(authMiddleware())
 		group.Use(xrdMonitoringMiddleware())
 		group.Use(listingModeMiddleware())
+		if archiveSvc != nil {
+			group.Use(withArchiveService(archiveSvc))
+		}
 
 		// Create a handler function for all requests
 		handleRequest := exportRequestHandler(backend, handler, prefix, routePrefix)

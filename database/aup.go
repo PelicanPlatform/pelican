@@ -36,6 +36,8 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+
+	"github.com/pelicanplatform/pelican/database/utils"
 )
 
 // AUPDocument mirrors a row in the aup_documents table.
@@ -119,7 +121,7 @@ func SaveActiveAUPDocument(db *gorm.DB, content, lastUpdatedLabel string, creato
 	now := time.Now()
 
 	var result AUPDocument
-	err := db.Transaction(func(tx *gorm.DB) error {
+	err := utils.WriteTx(db, func(tx *gorm.DB) error {
 		// Step 1 — deactivate whichever row is currently active. This
 		// must happen first so the partial unique index on (is_active)
 		// stays satisfied when we flip the new row to active below.

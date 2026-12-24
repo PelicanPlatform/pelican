@@ -62,6 +62,14 @@ type fakeBackend struct {
 	batches      [][]RecallSpec
 	cancelled    []string
 	released     []string
+	// hangStat makes Stat wait for its context to end; hanging counts the
+	// calls waiting.
+	hangStat bool
+	hanging  int
+	// statGate, if set, holds Stat until it is closed.
+	statGate chan struct{}
+	// releaseGate, if set, holds Release until it is closed.
+	releaseGate chan struct{}
 }
 
 func newFakeBackend() *fakeBackend {
@@ -117,6 +125,12 @@ func (b *fakeBackend) setProgress(p string, pr RecallProgress) {
 	b.progress[p] = pr
 }
 
+func (b *fakeBackend) hangingStats() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.hanging
+}
+
 func (b *fakeBackend) submitted() [][]RecallSpec {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -130,6 +144,22 @@ func (b *fakeBackend) Stat(ctx context.Context, p string) (ObjectInfo, error) {
 		return ObjectInfo{}, err
 	}
 	b.mu.Lock()
+	if b.hangStat {
+		b.hanging++
+		b.mu.Unlock()
+		<-ctx.Done()
+		b.set(func() { b.hanging-- })
+		return ObjectInfo{}, ctx.Err()
+	}
+	if gate := b.statGate; gate != nil {
+		b.mu.Unlock()
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ObjectInfo{}, ctx.Err()
+		}
+		b.mu.Lock()
+	}
 	defer b.mu.Unlock()
 	if err := b.statErr[p]; err != nil {
 		return ObjectInfo{}, err
@@ -194,6 +224,12 @@ func (b *fakeBackend) CancelRecalls(_ context.Context, ref string, paths []strin
 }
 
 func (b *fakeBackend) Release(_ context.Context, paths []string) error {
+	b.mu.Lock()
+	gate := b.releaseGate
+	b.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.released = append(b.released, paths...)
@@ -275,6 +311,7 @@ func newTestDB(t *testing.T) *gorm.DB {
 // the caller may adjust before the engine sees them.
 func newEngineFixture(t *testing.T, adjust func(*Settings, *Config)) *engineFixture {
 	t.Helper()
+	verifyNoLeaks(t)
 	f := &engineFixture{
 		db:      newTestDB(t),
 		backend: newFakeBackend(),
@@ -1386,9 +1423,10 @@ func TestExportHints(t *testing.T) {
 	ex, err := NewExport("/tape", backend, &server_utils.OriginExportArchive{Hints: map[string]string{"pelican.restoretier": "Standard", "family": "raw"}})
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{HintRestoreTier: "Standard", "family": "raw"}, ex.Settings.Hints)
-	hints, err := mergeHints(ex, map[string]string{"Pelican.RestoreTier": "Bulk"})
+	// The administrator's hints win; a request may only add others.
+	hints, err := mergeHints(ex, map[string]string{"Pelican.RestoreTier": "Bulk", "Family": "cooked", "activity": "t0"})
 	require.NoError(t, err)
-	assert.Equal(t, map[string]string{HintRestoreTier: "Bulk", "family": "raw"}, hints)
+	assert.Equal(t, map[string]string{HintRestoreTier: "Standard", "family": "raw", "activity": "t0"}, hints)
 
 	for _, bad := range []string{"pelican.restoreteir", "site.forbidden"} {
 		_, err = NewExport("/tape", backend, &server_utils.OriginExportArchive{Hints: map[string]string{bad: "x"}})

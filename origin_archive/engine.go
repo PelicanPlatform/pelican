@@ -38,6 +38,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/archive"
+	dbutils "github.com/pelicanplatform/pelican/database/utils"
 	"github.com/pelicanplatform/pelican/server_utils"
 )
 
@@ -57,7 +58,17 @@ type Settings struct {
 	MaxPinnedBytesPerUser   uint64
 	MaxPinnedObjectsPerUser int64
 	MaxPinnedBytes          uint64
+	DisableRecallOnRead     bool
 	Hints                   map[string]string
+}
+
+// pinLifetime is the lifetime a pin gets when the request asks for this one,
+// zero meaning it did not say.
+func (s Settings) pinLifetime(asked time.Duration) time.Duration {
+	if asked == 0 {
+		asked = s.DefaultPinLifetime
+	}
+	return min(asked, s.MaxPinLifetime)
 }
 
 // SettingsFromConfig fills in the defaults for an export's Archive block.
@@ -69,6 +80,7 @@ func SettingsFromConfig(cfg *server_utils.OriginExportArchive) Settings {
 		MaxPinnedBytesPerUser:   uint64(cfg.MaxPinnedBytesPerUser),
 		MaxPinnedObjectsPerUser: cfg.MaxPinnedObjectsPerUser,
 		MaxPinnedBytes:          uint64(cfg.MaxPinnedBytes),
+		DisableRecallOnRead:     cfg.DisableRecallOnRead,
 		Hints:                   cfg.Hints,
 	}
 	if s.DefaultPinLifetime <= 0 {
@@ -164,6 +176,8 @@ const (
 // about with a specific status.
 type RequestError struct {
 	Status int
+	// Type is the problem type, if the error has one of its own.
+	Type   string
 	Title  string
 	Detail string
 }
@@ -173,6 +187,11 @@ func (e *RequestError) Error() string {
 		return e.Title
 	}
 	return e.Title + ": " + e.Detail
+}
+
+// Problem is the error as a problem document.
+func (e *RequestError) Problem() archive.Problem {
+	return archive.Problem{Type: e.Type, Title: e.Title, Status: e.Status, Detail: e.Detail}
 }
 
 func badRequest(format string, args ...any) error {
@@ -208,6 +227,8 @@ type Engine struct {
 	// infoSlots bounds the lookups all archive info requests make at once,
 	// since anyone who may read can make them.
 	infoSlots chan struct{}
+
+	watchers watchers
 }
 
 // backoff spaces out tries of something that is failing.
@@ -255,23 +276,8 @@ func NewEngine(db *gorm.DB, exports []*Export, cfg Config) *Engine {
 		retry:    map[string]*backoff{},
 
 		infoSlots: make(chan struct{}, 2*statConcurrency),
+		watchers:  watchers{limits: defaultWatchLimits},
 	}
-}
-
-// update changes the database in one transaction, with the engine's lock held.
-// fn names in touched the requests whose files it changes, and update marks
-// finished any of them with nothing left to do.  Every change to a file's
-// state goes through here.
-func (e *Engine) update(now time.Time, fn func(tx *gorm.DB, touched map[string]bool) error) error {
-	touched := map[string]bool{}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.db.Transaction(func(tx *gorm.DB) error {
-		if err := fn(tx, touched); err != nil {
-			return err
-		}
-		return completeRequests(tx, keys(touched), now)
-	})
 }
 
 func (e *Engine) now() time.Time { return e.cfg.Now().UTC() }
@@ -389,6 +395,21 @@ func (e *Engine) maxFiles() int {
 // Submit creates a stage request for userID.  The caller has already checked
 // that userID may stage every path.
 func (e *Engine) Submit(ctx context.Context, userID string, files []SubmitFile) (*Submitted, error) {
+	return e.submit(ctx, func() (string, error) { return userID, nil }, files, false)
+}
+
+// SubmitAs is Submit for a caller who may have no account yet.  owner returns
+// the caller's account ID, creating the account if need be; it is called only
+// once the request has been found valid and some file in it is in an export
+// with archival storage, so that a request that could stage nothing leaves no
+// account behind.
+func (e *Engine) SubmitAs(ctx context.Context, owner func() (string, error), files []SubmitFile) (*Submitted, error) {
+	return e.submit(ctx, owner, files, false)
+}
+
+// submit is SubmitAs; onRead marks a request that a read of its one file
+// made.
+func (e *Engine) submit(ctx context.Context, owner func() (string, error), files []SubmitFile, onRead bool) (*Submitted, error) {
 	if len(files) == 0 {
 		return nil, badRequest("a stage request needs at least one file")
 	}
@@ -445,17 +466,10 @@ func (e *Engine) Submit(ctx context.Context, userID string, files []SubmitFile) 
 		}
 		row.Hints = string(encoded)
 
-		lifetime := f.PinLifetime
-		if lifetime < 0 {
+		if f.PinLifetime < 0 {
 			return nil, badRequest("the pin lifetime of %q is negative", f.Path)
 		}
-		if lifetime == 0 {
-			lifetime = ex.Settings.DefaultPinLifetime
-		}
-		if lifetime > ex.Settings.MaxPinLifetime {
-			lifetime = ex.Settings.MaxPinLifetime
-		}
-		row.PinLifetimeSeconds = int64(math.Ceil(lifetime.Seconds()))
+		row.PinLifetimeSeconds = int64(math.Ceil(ex.Settings.pinLifetime(f.PinLifetime).Seconds()))
 
 		eg.Go(func() error {
 			callCtx, end := e.limit(egCtx, 1)
@@ -489,6 +503,17 @@ func (e *Engine) Submit(ctx context.Context, userID string, files []SubmitFile) 
 	if err := e.checkCouldFit(rows); err != nil {
 		return nil, err
 	}
+	archived := false
+	for i := range rows {
+		archived = archived || rows[i].Export != ""
+	}
+	if !archived {
+		return nil, badRequest("no path in the request is in an export with archival storage")
+	}
+	userID, err := owner()
+	if err != nil {
+		return nil, err
+	}
 
 	manage, err := archive.NewManageCapability()
 	if err != nil {
@@ -504,6 +529,7 @@ func (e *Engine) Submit(ctx context.Context, userID string, files []SubmitFile) 
 		CreatedAt:     now,
 		ManageCapHash: archive.HashCapability(manage),
 		StatusCapHash: archive.HashCapability(status),
+		OnRead:        onRead,
 	}
 	waits := 0
 	for i := range rows {
@@ -601,16 +627,22 @@ func (e *Engine) failRow(row *stageFile, msg string, now time.Time) {
 	row.FinishedAt = &now
 }
 
-// mergeHints overlays a request's hints on its export's and validates them.
+// mergeHints adds a request's hints to its export's and validates them.  The
+// export's hints are the administrator's, so they win: a request may add
+// hints the export does not set, but not change one it does, in any case of
+// its name, since configuration keys arrive in lower case.
 func mergeHints(ex *Export, requested map[string]string) (map[string]string, error) {
 	hints, err := CanonicalHints(requested)
 	if err != nil {
 		return nil, badRequest("%v", err)
 	}
 	for k, v := range ex.Settings.Hints {
-		if _, ok := hints[k]; !ok {
-			hints[k] = v
+		for asked := range hints {
+			if strings.EqualFold(asked, k) {
+				delete(hints, asked)
+			}
 		}
+		hints[k] = v
 	}
 	if err := ex.Backend.ValidateHints(hints); err != nil {
 		return nil, badRequest("%v", err)
@@ -1396,7 +1428,7 @@ func completeRequests(tx *gorm.DB, ids []string, now time.Time) error {
 // endFile), so the end of the last charge is when the request stops mattering.
 func (e *Engine) forgetOld(now time.Time) error {
 	cutoff := now.Add(-e.cfg.Retention)
-	return e.db.Transaction(func(tx *gorm.DB) error {
+	return dbutils.WriteTx(e.db, func(tx *gorm.DB) error {
 		return purge(tx, now, tx.Where("deleted_at IS NOT NULL").
 			Or("completed_at IS NOT NULL AND completed_at < ? AND NOT EXISTS ("+
 				"SELECT 1 FROM archive_stage_files f WHERE f.request_id = archive_stage_requests.id AND f.charged_until > ?)",
@@ -1458,31 +1490,11 @@ func (e *Engine) Lookup(id string) (*Request, error) {
 
 // Status reports a request in Tape REST's shape.
 func (e *Engine) Status(id string) (*archive.StageStatus, error) {
-	r, err := findRequest(e.db, id)
+	p, err := e.progress(id, -1)
 	if err != nil {
 		return nil, err
 	}
-	var files []stageFile
-	if err := e.db.Where("request_id = ?", id).Order("ordinal").Find(&files).Error; err != nil {
-		return nil, err
-	}
-	st := &archive.StageStatus{
-		ID:          r.ID,
-		CreatedAt:   r.CreatedAt.Unix(),
-		StartedAt:   unixPtr(r.StartedAt),
-		CompletedAt: unixPtr(r.CompletedAt),
-		Files:       make([]archive.StageFileStatus, len(files)),
-	}
-	for i, f := range files {
-		st.Files[i] = archive.StageFileStatus{
-			Path:       f.Path,
-			State:      f.State,
-			Error:      f.Error,
-			StartedAt:  unixPtr(f.StartedAt),
-			FinishedAt: unixPtr(f.FinishedAt),
-		}
-	}
-	return st, nil
+	return &p.Status, nil
 }
 
 // Cancel cancels the named files of a request.  Files already in a final

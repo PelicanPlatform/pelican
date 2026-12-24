@@ -67,14 +67,12 @@ type (
 
 	// cachedTokenInfo stores authorization scopes, user info, and issuer for
 	// a token.  Verified says whether the token's signature and claims were
-	// checked.  UserID is the Pelican account the token's identity belongs
-	// to, once tokenUser has found it.
+	// checked.
 	cachedTokenInfo struct {
 		Scopes   []token_scopes.ResourceScope
 		UserInfo *userInfo
 		Issuer   string
 		Verified bool
-		UserID   string
 	}
 
 	acls []token_scopes.ResourceScope
@@ -472,25 +470,18 @@ func (ac *authConfig) loader(cache *ttlcache.Cache[string, cachedTokenInfo], tok
 
 // tokenUser returns the ID of the Pelican account a token was issued to, as
 // database.ResolveTokenUser finds it for every service that takes tokens.
-// The account is looked up in db the first time and kept with the token's
-// authorization after that.  With create,
-// an identity that has no account is given one; without, the ID is "".
-// identified is false for a token this origin did not verify, or that
-// names no one.
+// The account is looked up on every call, not kept with the token's
+// authorization, so that an account deleted or made inactive stops its
+// tokens at once.  With create, an identity that has no account is given one;
+// without, the ID is "".  identified is false for a token this origin did not
+// verify, or that names no one.
 func (ac *authConfig) tokenUser(db *gorm.DB, tokenStr string, create bool) (userID string, identified bool, err error) {
 	if tokenStr == "" || db == nil {
 		return "", false, nil
 	}
 	item := ac.tokenAuthz.Get(tokenStr)
-	if item == nil {
+	if item == nil || !item.Value().Verified {
 		return "", false, nil
-	}
-	info := item.Value()
-	if !info.Verified {
-		return "", false, nil
-	}
-	if info.UserID != "" {
-		return info.UserID, true, nil
 	}
 	// Verified when the token was cached, so its claims can be trusted.
 	tok, err := token.UnsafeParseClaims(tokenStr)
@@ -502,13 +493,7 @@ func (ac *authConfig) tokenUser(db *gorm.DB, tokenStr string, create bool) (user
 		return "", true, errors.Wrap(err, "failed to look up the token's account")
 	}
 	if user == nil {
-		// Not remembered: the account may be made later, through another
-		// token of the same identity.
 		return "", true, nil
-	}
-	info.UserID = user.ID
-	if ttl := time.Until(item.ExpiresAt()); ttl > 0 {
-		ac.tokenAuthz.Set(tokenStr, info, ttl)
 	}
 	return user.ID, true, nil
 }

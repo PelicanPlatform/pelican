@@ -125,12 +125,13 @@ func newServedOrigin(t *testing.T, exports []server_utils.OriginExport, storageD
 		_ = egrp.Wait()
 	})
 
-	require.NoError(t, InitializeHandlers(ctx, nil, exports))
+	archiveSvc, err := InitializeHandlers(ctx, nil, exports)
+	require.NoError(t, err)
 	require.NoError(t, InitAuthConfig(ctx, egrp, exports))
 
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
-	require.NoError(t, RegisterHandlers(engine, false))
+	require.NoError(t, RegisterHandlers(engine, false, archiveSvc))
 
 	o := &servedOrigin{engine: engine, key: generateTestKey(t)}
 

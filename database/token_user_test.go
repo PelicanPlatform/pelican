@@ -245,3 +245,47 @@ func TestRenameUserStampsUsernameAssignedAt(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, got.UsernameAssignedAt.After(past))
 }
+
+// An inactive account is refused however a token names it, and is let through
+// again once it is reactivated.
+func TestResolveTokenUserRefusesInactiveAccounts(t *testing.T) {
+	db := setupTokenUserTest(t)
+	alice, err := GetOrCreateLocalUser(db, "alice", CreatorSelf())
+	require.NoError(t, err)
+	fed, err := CreateUser(db, "fed", "fed-sub", tokenTestIdP, CreatorSelf())
+	require.NoError(t, err)
+	tokens := map[string]jwt.Token{
+		"user_id":  claimsToken(t, tokenTestLocalIssuer, "alice", time.Now(), alice.ID),
+		"username": claimsToken(t, tokenTestLocalIssuer, "alice", time.Now(), ""),
+		"identity": claimsToken(t, tokenTestIdP, "fed-sub", time.Now(), ""),
+	}
+	owner := map[string]string{"user_id": alice.ID, "username": alice.ID, "identity": fed.ID}
+	setStatus := func(st UserStatus) {
+		require.NoError(t, db.Model(&User{}).Where("id IN ?", []string{alice.ID, fed.ID}).Update("status", st).Error)
+	}
+
+	setStatus(UserStatusInactive)
+	for how, tok := range tokens {
+		_, err := ResolveTokenUser(db, tok, true)
+		assert.ErrorIs(t, err, ErrAccountInactive, how)
+		assert.ErrorIs(t, err, ErrTokenUserRejected, "%s: an inactive account is one of the refusals", how)
+		active, err := UserIsActive(db, owner[how])
+		require.NoError(t, err)
+		assert.False(t, active, how)
+	}
+
+	setStatus(UserStatusActive)
+	for how, tok := range tokens {
+		got, err := ResolveTokenUser(db, tok, false)
+		require.NoError(t, err, how)
+		assert.Equal(t, owner[how], got.ID, how)
+		active, err := UserIsActive(db, owner[how])
+		require.NoError(t, err)
+		assert.True(t, active, how)
+	}
+
+	require.NoError(t, DeleteUser(db, fed.ID, "", true))
+	active, err := UserIsActive(db, fed.ID)
+	require.NoError(t, err)
+	assert.False(t, active, "a deleted account is not active")
+}

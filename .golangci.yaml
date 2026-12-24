@@ -36,9 +36,23 @@ run:
 
 linters:
   enable:
+    - forbidigo
     - misspell
   disable:
     - staticcheck
+  settings:
+    forbidigo:
+      # Match methods by their receiver's type, not by how a call spells it.
+      analyze-types: true
+      forbid:
+        # A transaction says whether it writes: dbutils.WriteTx takes
+        # SQLite's write lock up front (BEGIN IMMEDIATE), and
+        # dbutils.ReadTx runs beside writers.  A bare Transaction says
+        # neither, and a deferred read that later writes can fail at once
+        # with "database is locked".
+        - pattern: ^gorm\.DB\.Transaction$
+          pkg: ^gorm\.io/gorm$
+          msg: use dbutils.WriteTx or dbutils.ReadTx (database/utils), which say whether the transaction writes
   exclusions:
     generated: lax
     presets:
@@ -46,6 +60,12 @@ linters:
       - common-false-positives
       - legacy
       - std-error-handling
+    rules:
+      # database/utils defines WriteTx and ReadTx over Transaction.
+      # lotman/core is built without importing any Pelican package.
+      - path: ^(database/utils|lotman/core)/
+        linters:
+          - forbidigo
     paths:
       - third_party$
       - builtin$

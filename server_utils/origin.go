@@ -105,6 +105,8 @@ type (
 		// MaxPinnedBytes caps the bytes pinned by all users together,
 		// counting an object several users pin once.
 		MaxPinnedBytes ByteSize `json:"maxPinnedBytes,omitempty" mapstructure:"maxpinnedbytes" yaml:"MaxPinnedBytes"`
+		// DisableRecallOnRead ignores a GET's request to recall its object.
+		DisableRecallOnRead bool `json:"disableRecallOnRead,omitempty" mapstructure:"disablerecallonread" yaml:"DisableRecallOnRead"`
 		// Hints are passed to the backend with every recall, beneath any
 		// the request supplies.  The S3 backend acts only on
 		// pelican.restoreTier and ignores the rest.

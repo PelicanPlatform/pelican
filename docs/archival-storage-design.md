@@ -24,7 +24,7 @@ What Pelican does today with such storage is undefined. A `GET` for an object th
 1. **Visible locality.** Any reader can see whether an object is online, nearline, or both, from `HEAD`, `PROPFIND` and a bulk query, without starting a recall.
 1. **Archive confirmation for writes.** A client can learn when an object it wrote has reached the archive.
 1. **Online reads are unchanged.** Once an object is staged, a plain `GET` through the federation, caches included, works as it does for any other origin.
-1. **Reading never implies staging.** A `GET` for a nearline object fails at once unless it explicitly asks for a recall *and* carries `storage.stage` for the object. A client that asks may wait for the recall on the same request.
+1. **Reading never implies staging.** A `GET` for a nearline object fails at once, and starts a recall only if it explicitly asks for one *and* carries `storage.stage` for the object.
 1. **Requests manageable without identity.** Submitting a stage request returns a capability that alone can follow, cancel and release it.
 1. **Archives without Pelican code.** A site with a one-off archive can back an origin with an out-of-process plugin, extending the storage plugin protocol of [PR #4088](https://github.com/PelicanPlatform/pelican/pull/4088); a script-driven plugin ships with Pelican.
 1. **A standard front door.** The bulk API is the WLCG Tape REST API v1, wire-compatible, so FTS, gfal2 and Rucio can drive a Pelican origin as they drive dCache, EOS+CTA and StoRM.
@@ -183,7 +183,7 @@ The origin serves `GET /.well-known/wlcg-tape-rest-api` on its data URL (`Origin
 
 Under `uri` it implements `stage`, `stage/{id}`, `stage/{id}/cancel`, `DELETE stage/{id}`, `release/{id}` and `archiveinfo` exactly as specified. Specifics for Pelican:
 
-- **Paths are federation paths**, such as `/ligo/frames/O4/H-H1-1400000000-4096.gwf`, the same strings clients use everywhere else. The origin maps them to storage paths through the export, as it does for `GET`. A path outside every archive-enabled export fails that file.
+- **Paths are federation paths**, such as `/ligo/frames/O4/H-H1-1400000000-4096.gwf`, the same strings clients use everywhere else. The origin maps them to storage paths through the export, as it does for `GET`. A path outside every archive-enabled export fails that file, and a request with no path in one gets `400`; only a request that has something to stage gives a token's identity an account.
 - **Per-file progress uses `state`**, never `onDisk`, because `state` also reports failure and cancellation. The specification requires clients to accept either.
 - **Request IDs** are random UUIDs.
 - **Errors** use the RFC 7807 shape the specification requires, rather than Pelican's usual API error format.
@@ -203,7 +203,7 @@ Content-Type: application/json
 {"requestId": "5f0c…", "capability": "pelican-stage-v1.manage.Zm9v…"}
 ```
 
-- It is presented as `Authorization: Bearer <capability>`, so any HTTP tool that can send a token can use it. The origin recognizes the `pelican-stage-v1.` prefix and checks the value against the request; it never parses it as a JWT.
+- It is presented as `Authorization: Bearer <capability>`, so any HTTP tool that can send a token can use it, or in the `access_token` query parameter, which is all a browser's `EventSource` can send. The origin recognizes the `pelican-stage-v1.` prefix and checks the value against the request; it never parses it as a JWT.
 - A **manage** capability allows `GET`, events, `cancel`, `release` and `DELETE` on its request, and nothing else. It cannot add files, read data, or lengthen pins, so it can only reduce what the request costs.
 - A **status** capability, which allows only `GET` and events, is derived from the manage capability by the holder, offline: `HMAC-SHA256(manage, "status")`, with the `status` prefix. A user can hand a monitor read-only access without asking the server for anything.
 - The origin stores only hashes of both, and both die with the request (`DELETE`, or the retention period of §9.1).
@@ -227,12 +227,14 @@ data: {"path":"/ligo/frames/…","state":"COMPLETED","startedAt":…,"finishedAt
 
 : keepalive
 
+id: 43
 event: complete
 data: {"completedAt":…}
 ```
 
 - The stream opens with a `snapshot` of the whole request, then sends one `file` event per state change, and ends with `complete` once every file is terminal.
-- Event IDs are a per-request sequence number stored with each file's state (§9.1). A client reconnecting with `Last-Event-ID` gets only later changes, so a dropped connection loses nothing and repeats nothing.
+- Event IDs are a per-request sequence number stored with each file's state (§9.1). A client reconnecting with `Last-Event-ID` gets only later changes, in place of the snapshot, so a dropped connection loses nothing and repeats nothing. An ID the request never issued gets a snapshot. The `complete` event's ID is one past the last file event's, so a client that missed only `complete` gets it on reconnecting, and one that saw it gets `204 No Content`, which is what stops an `EventSource` from reconnecting for ever.
+- Each `file` event gives the file's current state, so two changes in quick succession may appear as one event.
 - A `: keepalive` comment is sent every 15 seconds so idle connections are not cut by intermediaries.
 - Authorization is the same as for `GET stage/{id}`: the submitting user, an administrator (once implemented, §8), or a capability.
 
@@ -257,45 +259,49 @@ Content-Type: application/problem+json
  "title": "Object is nearline", "detail": "Stage it before reading it, or retry with X-Pelican-Recall."}
 ```
 
-The refusal comes before preconditions are evaluated, so a conditional `GET` of a nearline object also gets `409`, never `304`, as RFC 9110 allows for a request whose unconditional answer would not be a success. A cache revalidating bytes it already holds is therefore told the object is nearline rather than that its copy is current.
+The refusal comes before preconditions are evaluated, so a conditional `GET` of a nearline object without `X-Pelican-Recall` also gets `409`, never `304`, as RFC 9110 allows for a request whose unconditional answer would not be a success. A cache revalidating bytes it already holds is therefore told the object is nearline rather than that its copy is current.
 
 `409` matches what the two big clouds do (S3's `403 InvalidObjectState`, Azure's `409 BlobArchived`), and it states the problem accurately: the request is fine, the object is in the wrong state. `503` would tell caches and clients to retry a server that is healthy, and would affect the director's view of origin health. The error gets its own entry in `docs/error_codes.yaml`, and `lost` and `unavailable` objects get their own problem types.
 
-**A `GET` may ask for a recall** with the `X-Pelican-Recall` request header, an RFC 9651 Structured Fields dictionary:
+**A `GET` may ask for a recall** with the `X-Pelican-Recall` request header, an RFC 9651 Structured Fields dictionary, which may be empty:
 
 ```
-X-Pelican-Recall: wait=21600, lifetime=3600
+X-Pelican-Recall: lifetime=3600
 ```
 
-- `wait` is how many seconds the client will hold the request open for the recall (default 0, capped per export).
 - `lifetime` is the pin lifetime to request, as in a stage request.
+- Keys the origin does not know are ignored, so more can be defined. Among them is `wait`, which an earlier design used to hold the `GET` open for the recall (see below); a client that sends it gets the immediate answer.
 
 The origin then requires `storage.stage` for the object **in addition to** read authorization. Read authorization alone never starts a recall, whatever headers the request carries; a request with `X-Pelican-Recall` but without `storage.stage` gets `403` with a problem type that says which scope is missing.
 
-With both, the origin creates an ordinary one-file stage request owned by the caller, which counts against the caller's quota and is visible through every API above. If the object is online already, the `GET` is served normally. Otherwise:
+With both, the origin creates an ordinary one-file stage request owned by the caller, which counts against the caller's quota and is visible through every API above. If the object is online already, the `GET` is served normally. Otherwise the answer comes at once: the `409` above, plus
 
-- **`wait=0`:** the answer is the `409` above, plus the new request's URL and manage capability, so the client can follow it by events and read when it completes.
+```http
+X-Pelican-Recall-Status: state="SUBMITTED", request="https://origin…/api/v1.0/archive/stage/5f0c…"
+X-Pelican-Request-Capability: pelican-stage-v1.manage.Zm9v…
+Location: https://origin…/archive/run1.tar
+Retry-After: 60
+Cache-Control: no-store
+```
 
-- **`wait>0`:** the origin holds the request and, every 15 seconds until the object is online, sends an **interim `102 Processing` response**:
+`Location` is the `GET`'s own URL, less any token in its query, and `Retry-After` is how often the origin checks on recalls in flight, a minute: reading again sooner learns nothing new. The capability goes only to the read that created the request. A plain HTTP client therefore needs nothing but a loop: `GET` with `X-Pelican-Recall`; on `409`, wait `Retry-After` and `GET` again, or follow the request's events with the capability (§6.3) and `GET` once it completes. If the recall has already failed, the answer says why instead: `502` with `recall-failed`, or `410 Gone` with `object-lost`. Starting a recall is bounded in time (30 seconds, well inside common proxies' idle timeouts); a read that outlasts it gets `503`, and the start carries on, so the next read joins the request it makes. A read whose client leaves stops waiting for the start, which carries on for other reads. A read with conditions or a range that the object could never meet is answered from the object's metadata with `304`, `412` or `416`, and recalls nothing.
 
-  ```http
-  HTTP/1.1 102 Processing
-  X-Pelican-Recall-Status: state="STARTED", request="https://origin…/api/v1.0/archive/stage/5f0c…"
-  X-Pelican-Request-Capability: pelican-stage-v1.manage.Zm9v…
-  ```
+- **Reads by the same user share a recall.** A client that retries, or that reads ranges in parallel, joins its own recall of the object while that is under way, unless it asks for a longer lifetime. Otherwise each retry would leave another request behind, until the client reached its limit on waiting files (§9.4). Only requests made by reading are shared, so finishing a read never releases what a user staged explicitly. The capability goes only to the read that created the request, even among reads that arrive together.
 
-  The capability is sent only in the first interim response. When the recall completes, the final response is the ordinary `200` (or `206`) with the data, and the origin releases the request's pin once the body has been sent in full. If the recall fails, the final response is an error status with a problem type that says why (`recall-failed`, `object-lost`). If `wait` runs out first, the final response is the `409` with the request's URL; the recall carries on, and the client can follow it by events.
+- **A finished read releases the pin.** A user's reads of an object with the header are counted from before any looks for a request until each ends, whether or not the object needed a recall; when the last ends, and every one of them read the whole object, the user's requests made by reading for that object are released, which cancels any of them still waiting for the object. The release runs in the background, so that the end of the body is not held up. After a `206` the pin keeps its lifetime, because the client is probably coming back for other ranges. A read that begins while that release is under way waits for it, so the release never takes a pin from a read that has begun. So the read that ends the loop above releases the pin.
 
-- **Disconnect** does not cancel the recall: other readers may be waiting on it and the tape may already be mounted. The pin expires with its lifetime, or the client cancels with the capability it was given.
+- **Disconnect** does not cancel the recall: other readers may share it and the tape may already be mounted. The pin expires with its lifetime, or the client cancels with the capability it was given.
 
-**Why interim responses** rather than a `200` followed by empty chunks:
+**Why the `GET` is not held open.** An earlier design let a client ask (`wait=N`) for the origin to hold the `GET` for the recall, sending interim `102 Processing` responses with the request's status until it could answer with the data. It was dropped before release:
 
-- A `200` commits the status before the outcome is known, so a failed recall could only be reported in a trailer (as `X-Transfer-Status` does for failures mid-transfer). Interim responses come *before* the final status, so the final status is always truthful.
-- Headers cannot accompany chunks. HTTP/1.1 chunk extensions (`<size>;name=value`) could carry per-chunk metadata in principle, but Go's chunked reader discards them, Go's `ResponseWriter` cannot emit them, and HTTP/2 has no chunks at all. Trailers exist only after the last chunk.
-- Interim 1xx responses carry headers, any number of them may precede the final response, and they work on HTTP/1.1 and HTTP/2. Go's server sends them immediately on `WriteHeader(102)`, and Go's client reports them through `httptrace.ClientTrace.Got1xxResponse`. A Go client that does not install that hook still works, but every interim response's headers then count against `Transport.MaxResponseHeaderBytes`, which the Pelican client must account for. curl and other clients skip interim responses they do not care about.
-- `102 Processing` was defined by RFC 2518 for exactly this, a long operation that is still running. RFC 4918 dropped it for lack of implementations, but it remains registered and Go has `http.StatusProcessing`. The alternative `103 Early Hints` already has a meaning for browsers.
+- `102` was dropped from the standard by RFC 4918 for lack of implementations. Python's `http.client` takes it for the final response; other clients and proxies vary.
+- A request that sends nothing final for hours meets the idle timeouts of proxies and load balancers.
+- Answering `202 Accepted` instead would not help: a `2xx` to a `GET` is taken for the object, and `curl -o` and the like would save the problem document as the data.
+- Nothing used it: the Pelican client stages through the API and follows events.
 
-A recall-on-read `GET` goes from the client directly to the origin, as a `PUT` does (§10.3). The origin's HTTP server sets no write or idle timeout today, so a long wait is not cut short on the origin's side; front-end proxies in some deployments may need their timeouts raised (§12).
+The immediate `409` with `Location` and `Retry-After` gives a client without Pelican code the same result with a loop, and the event stream gives Pelican's own client prompt notice without polling.
+
+A recall-on-read `GET` goes from the client directly to the origin, as a `PUT` does (§10.3).
 
 ### 6.6 Writes and archive hints
 
@@ -310,7 +316,7 @@ X-Pelican-Archive-Hints: family="raw-o4", activity="t0_export"
 - The header is an RFC 9651 Structured Fields dictionary, like `X-Pelican-Object-Metadata`, so values keep their types.
 - Hints are **opaque** to Pelican. The origin passes them to the backend verbatim; what they mean is between the client and that archive.
 - **Keys beginning with `pelican.` are reserved** for hints Pelican defines in the future. The origin rejects a request carrying a `pelican.` key it does not know with `400`, so no client comes to depend on a reserved key's meaning before Pelican gives it one.
-- The export's `Archive.Hints` (§11) supply defaults; a client's value for the same key replaces the default.
+- The export's `Archive.Hints` (§11) are the administrator's and win: a client may add keys the export does not set, but its value for a key the export sets, in any case, is dropped. So an administrator can fix a placement, such as a tape family, that no writer can redirect.
 - The same rules apply to a stage request's `targetedMetadata` entry for this origin, which is how hints reach the backend on recalls. For example, `pelican.restoreTier` is the first Pelican-defined key (§7.3).
 
 ## 7. Backends
@@ -458,8 +464,10 @@ Lustre HSM, GPFS with Spectrum Archive, ScoutFS without the Versity gateway, and
 
 - **Reading never stages.** No read scope, public export or cache credential can start a recall. Only `storage.stage` can, and it is never implied by anything else.
 - A stage request that is not authorized for every path is rejected whole with `403`, without per-file detail, so that a request cannot probe which paths exist. The specification prefers per-file errors for *data* problems, and allows a request-level `403`.
+- Likewise for request IDs: tokens are checked before the request is looked up, and a request the caller may not see is answered `404`, as one that does not exist is.
+- Credentials are taken as for reading data: the `Authorization` header may list several tokens, and the `access_token` and `authz` query parameters may carry more. The first that is authorized for the operation is used.
 - Access for origin administrators is not implemented yet.
-- A token is resolved to the Pelican account it was issued to, by the rule every service that takes tokens shares (see [Tokens and accounts](user-group-design.md#tokens-and-accounts)), and requests, pins and quotas belong to that account. A token that names no account is given one at its first stage request. An FTS service token is one user, and FTS keeps its own per-user bookkeeping, as it does at every tape site.
+- A token is resolved to the Pelican account it was issued to, by the rule every service that takes tokens shares (see [Tokens and accounts](user-group-design.md#tokens-and-accounts)), and requests, pins and quotas belong to that account. A token that names no account is given one at its first stage request. An inactive account's tokens are refused by the same rule, and so are the capabilities of its requests, which act for it. An FTS service token is one user, and FTS keeps its own per-user bookkeeping, as it does at every tape site.
 - Staging spends drive time or money, so it is never anonymous, and it is bounded by the quotas of §9.3.
 
 ## 9. Origin internals
@@ -518,7 +526,8 @@ Pins are what an archive's online tier, or an S3 restore bill, is made of, so th
 - Per export: maximum files per request. Per user: maximum files waiting, which is ten times the largest per-request maximum of any export.
 - A recall that the archive does not accept, or stops answering about, is given up after three days.
 - Per origin: maximum concurrent backend recalls and flushes.
-- Metrics: requests by state, recalls in flight, recall latency, pinned bytes and objects per export, flush backlog (bytes and oldest age), recall failures by reason, and waiting recall-on-read `GET`s.
+- Event streams, each of which holds a connection for as long as hours: at most 64 at once on one request, 1,000 that a user opens with their own tokens on their requests, and 10,000 on the origin. Streams opened with a capability count toward the first and the last only, so that those a user hands a capability to cannot keep the user from following. Beyond the first two an event stream gets `429`, and beyond the last `503`. The watchers one change wakes share one read of the request.
+- Metrics: `pelican_origin_archive_nearline_refusals_total` counts the GETs refused because the object is nearline, labelled by export. To come with the operations work: requests by state, recalls in flight, recall latency, pinned bytes and objects per export, flush backlog (bytes and oldest age), and recall failures by reason.
 
 ## 10. Federation integration
 
@@ -539,7 +548,7 @@ Pins are what an archive's online tier, or an S3 restore bill, is made of, so th
 ### 10.3 Client
 
 - A new command group, `pelican archive`, with `stage` (`--lifetime`, `--wait`, `--hint`), `status` (following the event stream), `cancel`, `release`, `info` and `usage`. It is separate from `pelican object prestage`, which warms caches, so the two are not confused. `stage` prints the request ID and capability; `status`, `cancel` and `release` accept either.
-- `pelican object get --stage` sends its `GET` directly to the origin with `X-Pelican-Recall` and a `wait`, shows progress from the interim responses, and downloads when the data arrives. If the wait runs out it continues on the event stream.
+- `pelican object get --stage` sends its `GET` directly to the origin with `X-Pelican-Recall`, follows the event stream of the request named in the `409`, and reads again once it completes.
 - `pelican object put --hint key=value` sends archive hints.
 - `pelican object stat` and `ls -l` show locality.
 
@@ -565,7 +574,6 @@ Origin:
         MaxPinnedBytesPerUser: 10TB
         MaxPinnedObjectsPerUser: 100000
         MaxPinnedBytes: 200TB
-        MaxRecallWait: 6h            # cap on X-Pelican-Recall's wait
         DisableRecallOnRead: false   # X-Pelican-Recall is available unless disabled
         Hints:                       # defaults, passed to the backend
           family: raw-o4
@@ -578,8 +586,7 @@ Origin-wide settings are few: `Origin.ArchiveBatchWindow` and `Origin.ArchiveReq
 
 ## 12. Open questions
 
-1. **Proxies in front of origins.** Some deployments put HAProxy or nginx in front of an origin. Do they pass `102` interim responses through, and what idle timeouts do they apply to a request that sends only interim responses for hours? If a common one mangles `102`, the fallback is the `wait=0` path: `409` with the request, then events.
-1. **The final status of a failed recall-on-read.** Proposed: `502` for a backend failure and `410 Gone` for a lost object, each with its problem type.
+1. **Proxies in front of origins.** Some deployments put HAProxy or nginx in front of an origin. No request waits on a recall any more, so their idle timeouts matter only for event streams, which send a comment every 15 seconds. Whether a common proxy buffers `text/event-stream` responses, delaying events, is still to be checked.
 1. **Capability transport.** `Authorization: Bearer` lets any token-capable tool use a capability, but it means the origin's token middleware must recognize capabilities before trying to parse a JWT. The alternative is a dedicated header, which is cleaner to parse and less convenient to use.
 1. **Versity archive confirmation.** Is an upstream change that exposes ScoutAM's archive state worth proposing, or should Versity sites that need archive confirmation use a ScoutAM plugin?
 1. **Charging shared pins.** Charging every requester for a shared object is simple and never undercounts; is overcounting acceptable for, say, a popular calibration file that hundreds of jobs stage?
@@ -587,7 +594,7 @@ Origin-wide settings are few: `Origin.ArchiveBatchWindow` and `Origin.ArchiveReq
 ## 13. Phasing
 
 1. **Locality.** The vocabulary, `X-Pelican-Locality`, the `PROPFIND` property, the fail-fast `409`, and S3 archive-class and Versity detection. On its own this turns today's opaque error into a clear answer for clients that read from the origin directly; a read through a cache still fails opaquely until caches pass the `409` through (phase 5).
-1. **Staging.** The request engine, tables, capabilities, event streams, pin quotas and the Tape REST facade; `storage.stage` enforcement; recall-on-read with interim responses; `pelican archive`; and the S3 (with Versity) and upstream Tape REST backends. Test against a real dCache with the harness in the cache tiering work.
+1. **Staging.** The request engine, tables, capabilities, event streams, pin quotas and the Tape REST facade; `storage.stage` enforcement; recall-on-read; `pelican archive`; and the S3 (with Versity) and upstream Tape REST backends. Test against a real dCache with the harness in the cache tiering work.
 1. **Plugins.** Archive support in the plugin protocol and the script archive plugin, which also becomes the CI backend for everything above.
 1. **Origin-buffered exports**: flushes, dirty pins, archive confirmation for writes, and another origin as the archive.
 1. **Federation.** Director advertisement, cache pass-through, and stage-then-copy in the transfer server.
@@ -595,7 +602,7 @@ Origin-wide settings are few: `Origin.ArchiveBatchWindow` and `Origin.ArchiveReq
 ## 14. Alternatives considered
 
 - **A new server type** (§4): it would duplicate authorization, registration and the online tier's integration with the server that serves it, for no new capability.
-- **Blocking reads by default**, POSIX-HSM style: one held connection per pending recall at every hop, and no batch for the backend to order. Waiting is available, but only on an explicit, authorized request straight to the origin.
+- **Blocking reads by default**, POSIX-HSM style: one held connection per pending recall at every hop, and no batch for the backend to order. A read asks for a recall only explicitly, with authorization, straight to the origin, and is answered at once.
 - **Recall on any read**: every cache miss, scanner and mistaken job would start a recall.
 - **`200` and empty chunks as a keepalive while recalling**: the status would be committed before the outcome is known (§6.5).
 - **Chunk extensions for progress**: discarded by Go's reader, not writable through Go's `ResponseWriter`, and absent from HTTP/2.
@@ -610,7 +617,7 @@ Origin-wide settings are few: `Origin.ArchiveBatchWindow` and `Origin.ArchiveReq
 
 - WLCG Tape REST API v1 reference document: <https://github.com/wlcg-storage/wlcg-tape-rest-api>
 - WLCG common JWT profile (`storage.stage`): <https://github.com/WLCG-AuthZ-WG/common-jwt-profile/blob/master/profile.md>
-- RFC 9110 §15.2 (informational 1xx responses); RFC 2518 §10.1 (`102 Processing`); RFC 9651 (Structured Fields)
+- RFC 9110 §10.2.3 (`Retry-After`); RFC 2518 §10.1 and RFC 4918 Appendix F.3 (`102 Processing`, and why it was dropped); RFC 9651 (Structured Fields)
 - Server-sent events: <https://html.spec.whatwg.org/multipage/server-sent-events.html>
 - Amazon S3 `RestoreObject`: <https://docs.aws.amazon.com/AmazonS3/latest/API/API_RestoreObject.html>
 - Amazon S3 Batch Operations restore: <https://docs.aws.amazon.com/AmazonS3/latest/userguide/batch-ops-initiate-restore-object.html>

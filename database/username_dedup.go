@@ -280,7 +280,7 @@ func bindOrClearAPIKeys(tx *gorm.DB, username string, kept *liveUserRow, retired
 // the number of rows soft-deleted.
 func dedupLiveUsernames(db *gorm.DB, localIssuer string) (int, error) {
 	deleted := 0
-	err := db.Transaction(func(tx *gorm.DB) error {
+	err := utils.WriteTx(db, func(tx *gorm.DB) error {
 		now := time.Now().UTC()
 
 		retired, err := settleBuiltinAdmin(tx, localIssuer, now)

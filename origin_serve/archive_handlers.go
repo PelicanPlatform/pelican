@@ -19,34 +19,42 @@
 package origin_serve
 
 import (
-	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 
+	"github.com/gin-gonic/gin"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/net/webdav"
 
 	"github.com/pelicanplatform/pelican/archive"
+	"github.com/pelicanplatform/pelican/metrics"
 )
 
-// problemDetails is an RFC 9457 problem document.
-type problemDetails struct {
-	Type   string `json:"type"`
-	Title  string `json:"title"`
-	Status int    `json:"status"`
-	Detail string `json:"detail,omitempty"`
+// serveObjectGet runs the WebDAV handler for a GET of a backend that may hold
+// nearline objects.  If the object's data must be recalled before it can be
+// read, it has that done if the client asked for it and may, and otherwise
+// answers 409 Conflict with a problem document.
+func serveObjectGet(w http.ResponseWriter, handler *webdav.Handler, req *http.Request) {
+	if recall := recallFromContext(req.Context()); recall != nil {
+		recall.serve(w, handler, req)
+		return
+	}
+	if refused := tryObjectGet(w, handler, req); refused {
+		writeNearlineProblem(w)
+	}
 }
 
-// serveObjectGet runs the WebDAV handler for a GET of a backend that may hold
-// nearline objects, answering 409 Conflict with a problem document when the
-// object's data must be recalled before it can be read.
+// tryObjectGet runs the WebDAV handler for a GET, unless the object proves to
+// be nearline, in which case it returns true having sent nothing and left the
+// response headers as they were.
 //
 // webdav.Handler reports any failure to open the object as 404 and hands the
 // real error only to its Logger, after it has written the status.  Statuses of
 // 400 and above are therefore held until the handler returns, when the error
 // is known; everything else streams straight through, so a successful GET is
 // not buffered.
-func serveObjectGet(w http.ResponseWriter, handler *webdav.Handler, req *http.Request) {
+func tryObjectGet(w http.ResponseWriter, handler *webdav.Handler, req *http.Request) (nearline bool) {
 	var captured error
 	perRequest := *handler
 	perRequest.Logger = func(r *http.Request, err error) {
@@ -58,17 +66,28 @@ func serveObjectGet(w http.ResponseWriter, handler *webdav.Handler, req *http.Re
 		}
 	}
 
+	before := maps.Clone(w.Header())
 	hw := &errorHoldingWriter{ResponseWriter: w}
 	perRequest.ServeHTTP(hw, req)
 	if hw.held == 0 {
-		return
+		return false
 	}
 	if errors.Is(captured, archive.ErrNearline) {
 		log.Debugf("Refusing GET of %s: %v", req.URL.Path, captured)
-		writeNearlineProblem(w)
-		return
+		clear(w.Header())
+		maps.Copy(w.Header(), before)
+		return true
 	}
 	hw.release()
+	return false
+}
+
+// countNearlineRefusal counts a GET of an export that was answered with the
+// nearline problem, whichever way the handlers came to it.
+func countNearlineRefusal(c *gin.Context, export string) {
+	if c.Writer.Status() == http.StatusConflict && c.Writer.Header().Get(archive.LocalityHeader) == archive.LocalityNearline.String() {
+		metrics.OriginArchiveNearlineRefusals.WithLabelValues(export).Inc()
+	}
 }
 
 // writeNearlineProblem answers a read of an object whose data is not online.
@@ -76,14 +95,8 @@ func serveObjectGet(w http.ResponseWriter, handler *webdav.Handler, req *http.Re
 // The locality header goes on this response whether or not the export reports
 // locality otherwise: it is how a client tells this 409 from any other.
 func writeNearlineProblem(w http.ResponseWriter) {
-	h := w.Header()
-	h.Del("Content-Length")
-	h.Del("ETag")
-	h.Del("Last-Modified")
-	h.Set("Content-Type", "application/problem+json")
-	h.Set(archive.LocalityHeader, archive.LocalityNearline.String())
-	w.WriteHeader(http.StatusConflict)
-	_ = json.NewEncoder(w).Encode(problemDetails{
+	w.Header().Set(archive.LocalityHeader, archive.LocalityNearline.String())
+	archive.WriteProblem(w, archive.Problem{
 		Type:   archive.ProblemNearline,
 		Title:  "Object is nearline",
 		Status: http.StatusConflict,

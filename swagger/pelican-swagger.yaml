@@ -9727,8 +9727,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -9759,8 +9760,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -9793,8 +9795,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -9829,8 +9832,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -9874,8 +9878,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
             Also returned when `Transfer.EnableOAuth2Clients` is false
@@ -9909,8 +9914,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
             Also returned when `Transfer.EnableOAuth2Clients` is false
@@ -9946,8 +9952,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
             Also returned when `Transfer.EnableOAuth2Clients` is false
@@ -9995,8 +10002,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -10042,8 +10050,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -10090,8 +10099,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -10181,8 +10191,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -10226,8 +10237,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
             Also returned when a transfer's source or destination is outside
@@ -10275,8 +10287,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -10310,8 +10323,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -10346,8 +10360,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -10387,8 +10402,9 @@ paths:
           description: >-
             The transfer API refused the caller. The request carries no token
             with the `pelican.transfer` scope from an accepted issuer, whether
-            none was presented or it failed verification (`code`
-            `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
+            none was presented or it failed verification, or the token's
+            account is inactive, deleted, or not one the token can be shown to
+            belong to (`code` `UNAUTHORIZED`); the token lacks an `iss` or `sub` claim
             (`INVALID_TOKEN`); or it is a web-UI session whose user is in none
             of the groups listed in `Transfer.EnabledGroups` (`FORBIDDEN`).
           schema:
@@ -10526,7 +10542,10 @@ paths:
         `Authentication Required`. Needs a token with the `storage.stage` scope covering
         every path, even on exports with public reads; a request with any path the token
         does not cover is refused whole. A file that cannot be staged fails individually.
-        Capabilities are not accepted here.
+        Capabilities are not accepted here. Credentials are taken as for reading data: the
+        `Authorization` header may list several tokens, each with the `Bearer` scheme, and
+        the `access_token` and `authz` query parameters may carry more; the first token
+        that grants `storage.stage` on every path is used.
       security:
         - Bearer: []
       parameters:
@@ -10538,23 +10557,29 @@ paths:
       responses:
         "201":
           description: Created; the `Location` header names the request.
+          headers:
+            Location:
+              type: string
+              description: The request's URL, under `/archive/stage/`.
           schema:
             $ref: "#/definitions/ArchiveStageResponse"
         "400":
-          description: Malformed request, or more files than the export allows
+          description: >-
+            Malformed request, more files than the export allows, or no path in an export
+            with archival storage
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "401":
           description: >-
-            No valid token, or a token whose account cannot be trusted to be the one it was
-            issued to: one this server issued for an account since deleted, or for a username
-            that has passed to another account since
+            No token valid at this origin, or only tokens whose account cannot be trusted to
+            be the one they were issued to: one this server issued for an account since
+            deleted, or for a username that has passed to another account since
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "403":
           description: >-
-            The token does not grant `storage.stage` on every path, or the submitter's
-            account is not active
+            No token grants `storage.stage` on every path, or the submitter's account is
+            inactive
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "429":
@@ -10583,7 +10608,9 @@ paths:
       summary: Read a stage request
       description: >-
         `Authentication Required`. Allowed to the submitter, and to the request's manage or
-        status capability.
+        status capability. Credentials are taken as for `POST /archive/stage`; a capability
+        may also be given in the `access_token` query parameter. A capability stops working
+        while the account that made the request is inactive.
       security:
         - Bearer: []
       responses:
@@ -10592,15 +10619,21 @@ paths:
           schema:
             $ref: "#/definitions/ArchiveStageStatus"
         "401":
-          description: No credential, or a token or capability that is not valid at this origin
+          description: >-
+            No credential, or only tokens that are not valid at this origin. Tokens are
+            checked before the request is looked up.
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "403":
-          description: The credential does not allow reading this request
+          description: >-
+            The caller's account is inactive, or the credential is a capability of a
+            request whose account is inactive or deleted
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "404":
-          description: No such request
+          description: >-
+            No such request, or one the credentials do not grant access to: the two are
+            answered alike, so that no credential tells whether a request exists
           schema:
             $ref: "#/definitions/ArchiveProblem"
     delete:
@@ -10609,22 +10642,103 @@ paths:
       summary: Cancel a stage request and forget it
       description: >-
         `Authentication Required`. Allowed to the submitter and to the request's manage
-        capability. Its pins and capabilities end with it.
+        capability, taken as for `GET /archive/stage/{id}`. Its pins and capabilities end with it.
       security:
         - Bearer: []
       responses:
         "200":
           description: Deleted
         "401":
-          description: No credential, or a token or capability that is not valid at this origin
+          description: >-
+            No credential, or only tokens that are not valid at this origin. Tokens are
+            checked before the request is looked up.
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "403":
-          description: The credential does not allow managing this request
+          description: >-
+            The credential is the request's status capability, which allows only reading
+            it; or the caller's account is inactive, or the credential is a capability of a
+            request whose account is inactive or deleted
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "404":
-          description: No such request
+          description: >-
+            No such request, or one the credentials do not grant access to: the two are
+            answered alike, so that no credential tells whether a request exists
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /archive/stage/{id}/events:
+    get:
+      tags:
+        - archive
+      summary: Follow a stage request as server-sent events
+      description: >-
+        `Authentication Required`. Allowed to the submitter, and to the request's manage or
+        status capability. The stream opens with a `snapshot` event holding the request
+        (ArchiveStageStatus), then sends a `file` event (one element of its `files`) as each
+        file changes, and ends with a `complete` event once no file will change further.
+        Comments are sent while there is nothing to report.
+      security:
+        - Bearer: []
+      produces:
+        - text/event-stream
+      parameters:
+        - in: path
+          name: id
+          type: string
+          required: true
+        - in: header
+          name: Last-Event-ID
+          type: string
+          required: false
+          description: >-
+            The ID of the last event received on an earlier connection. The stream then
+            starts with later changes in place of the snapshot.
+      responses:
+        "200":
+          description: A stream of events
+          schema:
+            type: string
+        "204":
+          description: >-
+            Last-Event-ID is that of the `complete` event, so there is nothing more to send.
+            This is what stops an EventSource from reconnecting.
+        "429":
+          description: >-
+            The request has as many event streams as it may, or its owner, following with
+            their own tokens, has as many on their requests together as they may; streams
+            opened with a capability count only toward the request's limit and the
+            origin's. Poll the request's status instead.
+          headers:
+            Retry-After:
+              type: integer
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "503":
+          description: >-
+            The origin has as many event streams as it may; poll the request's status
+            instead.
+          headers:
+            Retry-After:
+              type: integer
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "401":
+          description: >-
+            No credential, or only tokens that are not valid at this origin. Tokens are
+            checked before the request is looked up.
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "403":
+          description: >-
+            The caller's account is inactive, or the credential is a capability of a
+            request whose account is inactive or deleted
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "404":
+          description: >-
+            No such request, or one the credentials do not grant access to: the two are
+            answered alike, so that no credential tells whether a request exists
           schema:
             $ref: "#/definitions/ArchiveProblem"
   /archive/stage/{id}/cancel:
@@ -10634,7 +10748,7 @@ paths:
       summary: Cancel files of a stage request
       description: >-
         `Authentication Required`. Allowed to the submitter and to the request's manage
-        capability. Files already finished are left as they are.
+        capability, taken as for `GET /archive/stage/{id}`. Files already finished are left as they are.
       security:
         - Bearer: []
       parameters:
@@ -10657,15 +10771,22 @@ paths:
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "401":
-          description: No credential, or a token or capability that is not valid at this origin
+          description: >-
+            No credential, or only tokens that are not valid at this origin. Tokens are
+            checked before the request is looked up.
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "403":
-          description: The credential does not allow managing this request
+          description: >-
+            The credential is the request's status capability, which allows only reading
+            it; or the caller's account is inactive, or the credential is a capability of a
+            request whose account is inactive or deleted
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "404":
-          description: No such request
+          description: >-
+            No such request, or one the credentials do not grant access to: the two are
+            answered alike, so that no credential tells whether a request exists
           schema:
             $ref: "#/definitions/ArchiveProblem"
   /archive/release/{id}:
@@ -10675,7 +10796,7 @@ paths:
       summary: Release staged files of a request
       description: >-
         `Authentication Required`. Allowed to the submitter and to the request's manage
-        capability. Ends the request's pins on the files; a file not yet staged is
+        capability, taken as for `GET /archive/stage/{id}`. Ends the request's pins on the files; a file not yet staged is
         cancelled.
       security:
         - Bearer: []
@@ -10699,15 +10820,22 @@ paths:
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "401":
-          description: No credential, or a token or capability that is not valid at this origin
+          description: >-
+            No credential, or only tokens that are not valid at this origin. Tokens are
+            checked before the request is looked up.
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "403":
-          description: The credential does not allow managing this request
+          description: >-
+            The credential is the request's status capability, which allows only reading
+            it; or the caller's account is inactive, or the credential is a capability of a
+            request whose account is inactive or deleted
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "404":
-          description: No such request
+          description: >-
+            No such request, or one the credentials do not grant access to: the two are
+            answered alike, so that no credential tells whether a request exists
           schema:
             $ref: "#/definitions/ArchiveProblem"
   /archive/archiveinfo:
@@ -10717,8 +10845,10 @@ paths:
       summary: Report where objects' data is
       description: >-
         Each path needs read access, which public exports grant without a token; a path
-        the caller may not read gets a per-path error. Localities use the Tape REST
-        vocabulary.
+        the caller may not read gets a per-path error, as does one outside every export
+        with archival storage. Any token the request carries, taken as for
+        `POST /archive/stage`, may grant reading a path; a capability is ignored, as if no
+        token were given. Localities use the Tape REST vocabulary.
       security:
         - Bearer: []
       parameters:

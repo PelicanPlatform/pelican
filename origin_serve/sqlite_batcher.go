@@ -51,6 +51,8 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
+
+	dbutils "github.com/pelicanplatform/pelican/database/utils"
 )
 
 // batchStmt is a single SQL statement to be executed.
@@ -655,7 +657,7 @@ func (b *sqliteBatcher) runBatchTx(batch []*batchOp, execErrs []error) error {
 		txCtx, cancelTx = context.WithTimeout(context.Background(), b.txTimeout)
 		defer cancelTx()
 	}
-	return b.db.WithContext(txCtx).Transaction(func(tx *gorm.DB) error {
+	return dbutils.WriteTx(b.db.WithContext(txCtx), func(tx *gorm.DB) error {
 		for i, op := range batch {
 			for _, s := range op.stmts {
 				if err := tx.Exec(s.sql, s.args...).Error; err != nil {

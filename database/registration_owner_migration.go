@@ -26,6 +26,8 @@ import (
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
+
+	"github.com/pelicanplatform/pelican/database/utils"
 )
 
 // This file serves as the db migration for v26.0 and could be removed later.
@@ -131,7 +133,7 @@ func migrateLegacyRegistrationOwners(db *gorm.DB) error {
 	}
 
 	rewritten, unresolved, skippedAmbiguous := 0, 0, 0
-	if err := db.Transaction(func(tx *gorm.DB) error {
+	if err := utils.WriteTx(db, func(tx *gorm.DB) error {
 		for _, c := range candidates {
 			if ambiguous[c.sub] {
 				skippedAmbiguous++

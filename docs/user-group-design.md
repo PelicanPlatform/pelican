@@ -41,6 +41,7 @@ Every service that takes tokens (the web UI, the transfer API, and the origin's 
 - A token this server issued names its account by ID, in its `user_id` claim. The ID never changes, so the token stays with the account through a rename, and is refused once the account is deleted.
 - A token this server issued without a `user_id`, such as one minted with `pelican-server origin token create --subject <name>`, names its account by username. Because a username can pass to another account, by a rename or by deleting one account and enrolling another, such a token is honored only if it was issued after the account took the name. A token minted for one person is refused, rather than becoming whoever holds the name next.
 - Only this server's issuer may say which account a token belongs to through `user_id`. Some identity providers let users assert claims of their own, so the claim is ignored on any other issuer's token.
+- However a token names its account, an account an administrator has marked inactive is refused, so deactivating an account stops its tokens at every service at once. The origin's archive service also refuses the capabilities of such an account's stage requests, which act for it.
 
 # Groups
 

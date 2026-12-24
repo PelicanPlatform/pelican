@@ -53,7 +53,8 @@ Every setting is optional; `Archive: {}` enables archive support with the defaul
 | `MaxPinnedBytesPerUser`       | none    | Bytes one user may have online or waiting to come online.                                                   |
 | `MaxPinnedObjectsPerUser`     | none    | The same limit, in objects.                                                                                 |
 | `MaxPinnedBytes`              | none    | Bytes all users together may have online or waiting to come online.                                         |
-| `Hints`                       | none    | Hints for every recall from this export; see [Hints](#hints).                                               |
+| `DisableRecallOnRead`         | `false` | Turns off [staging by reading](#staging-by-reading).                                                        |
+| `Hints`                       | none    | Hints for every recall from this export, which requests cannot change; see [Hints](#hints).                 |
 | `S3.RestoreTier`              | `Bulk`  | The S3 restore tier used when a request names none: `Bulk`, `Standard` or `Expedited`.                      |
 | `S3.AllowedRestoreTiers`      | none    | Further tiers a request may ask for. Faster tiers cost more, so by default only `RestoreTier` is allowed. |
 
@@ -130,6 +131,36 @@ Once a request is accepted, a file whose object the archive cannot reach for the
 A file also fails if the archive repeatedly stops recalling its object without bringing it online.
 Once a file is `COMPLETED`, its object can be read until its pin lifetime ends.
 
+Rather than ask repeatedly, a client can have changes sent to it as [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html):
+
+```bash copy
+curl -N -H "Authorization: Bearer $TOKEN" \
+  https://origin.example.org:8443/api/v1.0/archive/stage/5f0c8a4e-…/events
+```
+
+```
+id: 0
+event: snapshot
+data: {"id":"5f0c8a4e-…","createdAt":1797700000,"files":[{"path":"/lab/archive/run1.tar","state":"SUBMITTED"}]}
+
+id: 1
+event: file
+data: {"path":"/lab/archive/run1.tar","state":"STARTED","startedAt":1797700030}
+
+id: 2
+event: file
+data: {"path":"/lab/archive/run1.tar","state":"COMPLETED","startedAt":1797700030,"finishedAt":1797714000}
+
+id: 3
+event: complete
+data: {"completedAt":1797714000}
+```
+
+The stream ends after `complete`.
+A client that loses its connection can reconnect with the last `id` it saw in a `Last-Event-ID` header, and gets only what changed since; if that was the `id` of `complete`, the answer is `204 No Content`, which tells a browser's `EventSource` to stop reconnecting.
+The Origin accepts a limited number of event streams at once for each request, and for all of one user's requests together, however the streams are authorized; beyond that, the answer is `429 Too Many Requests`, and the client should poll instead.
+When the Origin has as many event streams as it accepts in all, the answer is `503 Service Unavailable`.
+
 ### Cancelling, releasing and deleting
 
 ```bash
@@ -155,10 +186,65 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 One request answers for at most as many paths as the Origin's largest `MaxFilesPerRequest`; the answer leaves out any paths after those, so ask for them in another request.
 This needs only read access, and answers in the Tape REST vocabulary: `TAPE` for `nearline`, `DISK` for `online`, and `DISK_AND_TAPE` for `online, nearline`.
 
+## Staging by reading
+
+A client that wants a single object can ask for it to be staged as part of reading it, with the `X-Pelican-Recall` header:
+
+```bash copy
+curl -o run1.tar -H "Authorization: Bearer $TOKEN" -H 'X-Pelican-Recall: lifetime=3600' \
+  https://origin.example.org:8443/lab/archive/run1.tar
+```
+
+- `lifetime` is how many seconds the object should stay online once staged. It defaults to the export's `DefaultPinLifetime`.
+- The header may be empty; other keys, such as the `wait` of earlier versions, are ignored.
+
+The token must grant `storage.stage` on the object as well as permission to read it; otherwise the answer is `403 Forbidden`.
+A read without the header never stages anything.
+
+If the object is online, it is returned as usual.
+Otherwise the Origin makes an ordinary stage request for it, or joins the one this client's earlier reads made, which counts against the client's quota, and answers at once:
+
+| What happens                                                           | Answer                                                                                   |
+| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| The object is being staged                                             | `409 Conflict`, with problem type `https://pelicanplatform.org/errors/object-nearline`.  |
+| The object cannot be staged                                            | `502 Bad Gateway`, with problem type `https://pelicanplatform.org/errors/recall-failed`. |
+| No recoverable copy of the object exists                               | `410 Gone`, with problem type `https://pelicanplatform.org/errors/object-lost`.          |
+| The object is larger than a quota allows                               | `507 Insufficient Storage`.                                                              |
+| The client has too many files waiting                                  | `429 Too Many Requests`.                                                                 |
+| The archive is unavailable or too slow, or the Origin is shutting down | `503 Service Unavailable`. Staging may still start; reading again joins it.              |
+
+The `409` says how to carry on:
+
+- `Retry-After` is how many seconds to wait before reading again, and `Location` is the URL to read.
+- `X-Pelican-Recall-Status` names the stage request, so the client can [follow it](#following-a-request) with its own token.
+- If this read made the request, `X-Pelican-Request-Capability` gives the request's [capability](#request-capabilities); a read that joins a request already under way does not get it.
+
+So a client needs only a loop: read with the header, and on `409` wait `Retry-After` seconds, or follow the request until it completes, and read again.
+Reading again with the header joins the same request rather than making another.
+For example, with curl, stopping at any answer other than `409`:
+
+```bash copy
+while [ "$(curl -s -o run1.tar -w '%{http_code}' -H "Authorization: Bearer $TOKEN" \
+    -H 'X-Pelican-Recall: lifetime=3600' https://origin.example.org:8443/lab/archive/run1.tar)" = 409 ]; do
+  sleep 60
+done
+```
+
+Check the last status: on an error, `run1.tar` holds the problem document rather than the object.
+
+A read with conditions or a range that the object could never meet, such as a `Range` past its end, is answered at once with `304`, `412` or `416`, and stages nothing.
+
+A read with the header that receives the whole object releases what was staged for that client's reads of it, even if it was staged before this read, and stops any such staging still under way; a read of part of the object leaves it online for its lifetime.
+Disconnecting early does not stop the staging.
+
+<Callout type="info">
+Send these reads to the Origin, not a cache: caches never stage objects.
+</Callout>
+
 ## Request capabilities
 
 The `capability` in the answer to a stage request is a secret that by itself allows reading, cancelling, releasing and deleting that one request.
-Present it as a bearer token in place of your own:
+Present it as a bearer token in place of your own, or in the `access_token` query parameter where no header can be set, as with a browser's `EventSource`:
 
 ```bash copy
 curl -H "Authorization: Bearer $CAPABILITY" \
@@ -176,7 +262,8 @@ printf 'pelican-stage-v1.status.%s\n' \
 ```
 
 A status capability allows only reading the request.
-Both capabilities stop working when the request is deleted or expires.
+Both capabilities stop working when the request is deleted or expires, and while the account that made it is inactive.
+A request that a credential does not grant access to is answered `404 Not Found`, as one that does not exist is.
 Treat them like tokens: anyone who has one can use it.
 
 ## Pin quotas
@@ -211,6 +298,8 @@ Pelican currently defines one:
 | --------------------- | ------------------------------------------------------------------------------------------- |
 | `pelican.restoreTier` | The S3 restore tier for this file. It must be the default tier or one of the allowed tiers. |
 
+The `Hints` setting is yours to enforce: a request may add hints of its own, but a hint the setting names, in any case, keeps the setting's value.
+To let users choose an S3 restore tier, set `S3.RestoreTier` and `S3.AllowedRestoreTiers` instead of `pelican.restoreTier` in `Hints`.
 The names of hints in the `Hints` setting reach the archive in lower case, except for those Pelican defines.
 The S3 backend acts only on `pelican.restoreTier` and passes no other hint to S3, so on an S3 export other hints, such as the `project` hint in the example above, have no effect.
 

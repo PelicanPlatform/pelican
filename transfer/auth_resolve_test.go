@@ -149,3 +149,25 @@ func TestTransferAuthResolvesUserIDClaim(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, w.Code, "Body: %s", w.Body.String())
 	assert.Contains(t, w.Body.String(), `"UNAUTHORIZED"`)
 }
+
+// An account made inactive cannot use the transfer API, whichever way its
+// token names it, until it is reactivated.
+func TestTransferAuthRefusesInactiveAccounts(t *testing.T) {
+	engine, db := setupTestEnvironment(t)
+	user, err := database.CreateUser(db, "paused-user", "idp-sub-paused", testIdP, database.CreatorSelf())
+	require.NoError(t, err)
+	job := addOwnedJob(t, db, user.ID)
+	byID := generateTransferTokenForUser(t, "paused-user", user.ID)
+	byName := generateTransferToken(t, "paused-user")
+
+	require.NoError(t, db.Model(&database.User{}).Where("id = ?", user.ID).Update("status", database.UserStatusInactive).Error)
+	for _, tok := range []string{byID, byName} {
+		w := doRequest(t, engine, "GET", "/api/v1.0/transfer/jobs", nil, tok)
+		assert.Equal(t, http.StatusForbidden, w.Code, "Body: %s", w.Body.String())
+		assert.Contains(t, w.Body.String(), "inactive")
+	}
+
+	require.NoError(t, db.Model(&database.User{}).Where("id = ?", user.ID).Update("status", database.UserStatusActive).Error)
+	assert.Equal(t, []string{job}, listedJobIDs(t, engine, byID))
+	assert.Equal(t, []string{job}, listedJobIDs(t, engine, byName))
+}
