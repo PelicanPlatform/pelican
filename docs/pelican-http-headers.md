@@ -560,6 +560,22 @@ X-Pelican-Recall-Status: state="STARTED", request="https://origin.example.org:84
 X-Pelican-Request-Capability: pelican-stage-v1.manage.Zm9v…
 ```
 
+### X-Pelican-TPC-Source-Status
+
+**Direction:** Origin → Client (on the failed response to a third-party `COPY`)
+
+**Purpose:** Says that the copy failed because its source refused the destination's read, and with what status.
+
+**Format:** An HTTP status code.
+
+**Description:** Sent when the destination's `GET` of the source failed before the copy began. The destination answers `409 Conflict` with the nearline problem and [`X-Pelican-Locality`](#x-pelican-locality) if the source object is nearline, `424 Failed Dependency` if the source refused in a way it would repeat (another `4xx`), and `502 Bad Gateway` if the failure may pass (`5xx`, `408` or `429`). The Pelican client reports such a failure as the source's.
+
+**Example:**
+
+```
+X-Pelican-TPC-Source-Status: 404
+```
+
 ---
 
 ## Metadata Webhook Headers (Origin → External Catalog)
