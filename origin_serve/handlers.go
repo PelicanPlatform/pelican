@@ -1411,7 +1411,7 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 			// The backend records what it learns about the object on the
 			// response.  Opening a nearline object fails, as for every
 			// method that is not marked as reading only metadata, and
-			// serveObjectGet turns that into a 409.
+			// serveWebDAVStreaming turns that into a 409.
 			modifiedReq = modifiedReq.WithContext(contextWithObjectHeaders(modifiedReq.Context(), c.Writer.Header()))
 			// For GET requests, add ETag header based on file metadata
 			handleGetWithETag(c, handler, modifiedReq, relPath, backend, exportPrefixMap[federationPrefix])
@@ -1659,21 +1659,19 @@ func checkCopyMoveDestination(c *gin.Context, routePrefix, federationPrefix stri
 // serveWebDAVMethod runs the WebDAV handler for a method other than GET, HEAD,
 // or PUT, correcting the status where the handler's own mapping is wrong.
 //
-// The correction is only applied to methods whose response body is small and
-// bounded. PROPFIND can enumerate an entire subtree and GET streams object
-// data, and neither can be buffered to hold the status open.
+// Methods whose response body is small and bounded are held whole.  PROPFIND
+// can enumerate an entire subtree, so for it and the rest only an error
+// response is held (see serveWebDAVStreaming).
 func serveWebDAVMethod(c *gin.Context, handler *webdav.Handler, req *http.Request) {
 	switch req.Method {
 	case http.MethodDelete, "COPY", "MOVE", "MKCOL":
 		dw := &deferredHeaderWriter{ResponseWriter: c.Writer}
 		serveWebDAV(dw, handler, req, false)
 		dw.Flush()
-	case http.MethodPost:
+	default:
 		// webdav serves a POST as it does a GET, so it is refused a
 		// nearline object the same way.
-		serveObjectGet(c.Writer, handler, req)
-	default:
-		handler.ServeHTTP(c.Writer, req)
+		serveWebDAVStreaming(c.Writer, handler, req)
 	}
 }
 
@@ -1719,6 +1717,8 @@ func serveWebDAV(dw *deferredHeaderWriter, handler *webdav.Handler, req *http.Re
 	log.Debugf("Reporting %d rather than the WebDAV handler's %d for %s %s: %v",
 		status, dw.code, req.Method, req.URL.Path, captured)
 	dw.code = status
+	dw.Header().Del("Content-Length")
+	setRetryAfter(dw.Header(), retryAfterForBackendError(captured))
 	// The handler wrote StatusText for the status it chose, which is now the
 	// wrong text for the wrong code.
 	dw.buf = []byte(http.StatusText(status))
@@ -1789,7 +1789,7 @@ func handleHeadWithChecksum(c *gin.Context, handler *webdav.Handler, req *http.R
 	}
 
 	// Now let the WebDAV handler process the HEAD request
-	handler.ServeHTTP(c.Writer, req)
+	serveWebDAVStreaming(c.Writer, handler, req)
 }
 
 // checkBackendCapacity refuses a PUT the backend has already said will not
@@ -1929,7 +1929,7 @@ func handleGetWithETag(c *gin.Context, handler *webdav.Handler, req *http.Reques
 	root, err := openLocalStorageRoot(backend, storagePrefix)
 	if err != nil {
 		log.Debugf("Not serving %s from a host-filesystem root: %v", relativePath, err)
-		serveObjectGet(c.Writer, handler, req)
+		serveWebDAVStreaming(c.Writer, handler, req)
 		return
 	}
 	defer root.Close()
@@ -1948,7 +1948,7 @@ func handleGetWithETag(c *gin.Context, handler *webdav.Handler, req *http.Reques
 	info, err := root.Stat(normalizedPath)
 	if err != nil {
 		// File doesn't exist or can't be accessed, let WebDAV handle the error
-		handler.ServeHTTP(c.Writer, req)
+		serveWebDAVStreaming(c.Writer, handler, req)
 		return
 	}
 
@@ -1960,7 +1960,7 @@ func handleGetWithETag(c *gin.Context, handler *webdav.Handler, req *http.Reques
 			return
 		}
 		// Non-browser clients get the standard WebDAV response (405 Method Not Allowed)
-		handler.ServeHTTP(c.Writer, req)
+		serveWebDAVStreaming(c.Writer, handler, req)
 		return
 	}
 
@@ -2035,7 +2035,7 @@ func handleGetWithETag(c *gin.Context, handler *webdav.Handler, req *http.Reques
 	}
 
 	// Let WebDAV handler serve the content with our wrapped writer
-	handler.ServeHTTP(wrapper, req)
+	serveWebDAVStreaming(wrapper, handler, req)
 }
 
 // buildTransferEvent constructs a TransferEvent from the current request context.

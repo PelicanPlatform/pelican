@@ -181,6 +181,10 @@ type httpsFileSystem struct {
 	// the plugin may answer with a file descriptor or a pointer to the
 	// bytes instead of the bytes themselves.  See backend_plugin.go.
 	pluginReads *pluginReader
+
+	// unreachableStatus is what a client is told when a request gets no
+	// answer from the upstream server at all; 0 means 502 Bad Gateway.
+	unreachableStatus int
 }
 
 // probeBackendMode issues an OPTIONS request against the upstream root and
@@ -299,12 +303,22 @@ func (fs *httpsFileSystem) getOAuth2Token(ctx context.Context) string {
 }
 
 // doRequest creates and executes an HTTP request to the upstream server.
+// A request that gets no answer fails with an upstreamStatusError, so a
+// client is not told the object does not exist.
 func (fs *httpsFileSystem) doRequest(ctx context.Context, method, urlStr string, body io.Reader, extraHeaders map[string]string) (*http.Response, error) {
 	req, err := fs.newRequest(ctx, method, urlStr, body, extraHeaders)
 	if err != nil {
 		return nil, err
 	}
-	return fs.httpClient.Do(req)
+	resp, err := fs.httpClient.Do(req)
+	if err != nil {
+		status := fs.unreachableStatus
+		if status == 0 {
+			status = http.StatusBadGateway
+		}
+		return nil, upstreamTransportError(status, err)
+	}
+	return resp, nil
 }
 
 // newRequest builds a request to the upstream server with the backend's
@@ -451,7 +465,7 @@ func (fs *httpsFileSystem) OpenFile(ctx context.Context, name string, flag int, 
 		if err == nil && info.IsDir() {
 			children, dirErr := client.ReadDir(davP)
 			if dirErr != nil {
-				return nil, dirErr
+				return nil, davError(dirErr)
 			}
 			return &httpsReadDirFile{name: name, entries: children}, nil
 		}
@@ -471,7 +485,9 @@ func (fs *httpsFileSystem) OpenFile(ctx context.Context, name string, flag int, 
 				etag:          etag,
 			}, nil
 		}
-		// Stat failed for a non-404 reason — fall through to HEAD.
+		// Stat failed for a non-404 reason — fall through to HEAD, whose
+		// answer says why with headers gowebdav does not keep, such as
+		// Retry-After.
 	}
 
 	urlStr := fs.upstreamURL(name)
@@ -489,7 +505,7 @@ func (fs *httpsFileSystem) OpenFile(ctx context.Context, name string, flag int, 
 		return nil, os.ErrNotExist
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("https head failed with status %d", resp.StatusCode)
+		return nil, upstreamResponseError(resp, "https head")
 	}
 
 	return &httpsReadFile{
@@ -535,18 +551,21 @@ func (fs *httpsFileSystem) Stat(ctx context.Context, name string) (os.FileInfo, 
 	if fs.backendMode == BackendModeWebDAV {
 		client := fs.getDavClient(ctx)
 		info, err := client.Stat(fs.davPath(name))
-		if err != nil {
-			if gowebdav.IsErrNotFound(err) {
-				return nil, os.ErrNotExist
+		if err == nil {
+			if info.IsDir() {
+				return info, nil
 			}
-			return nil, err
+			// Carry the server's entity tag as the files OpenFile opens do,
+			// so that a stat says what a client is given (see
+			// clientEntityTag).
+			return davFileInfo{FileInfo: info, etag: davETag(info)}, nil
 		}
-		if info.IsDir() {
-			return info, nil
+		if gowebdav.IsErrNotFound(err) {
+			return nil, os.ErrNotExist
 		}
-		// Carry the server's entity tag as the files OpenFile opens do, so
-		// that a stat says what a client is given (see clientEntityTag).
-		return davFileInfo{FileInfo: info, etag: davETag(info)}, nil
+		// Failed for another reason: fall through to HEAD, as OpenFile
+		// does, whose answer says why with headers gowebdav does not keep,
+		// such as Retry-After.
 	}
 
 	// HTTP-only: use HEAD.
@@ -561,7 +580,7 @@ func (fs *httpsFileSystem) Stat(ctx context.Context, name string) (os.FileInfo, 
 		return nil, os.ErrNotExist
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("https head failed with status %d", resp.StatusCode)
+		return nil, upstreamResponseError(resp, "https head")
 	}
 
 	return &httpsFileInfo{
@@ -614,7 +633,7 @@ func (fs *httpsFileSystem) ReadVersionRange(ctx context.Context, name string, w 
 	case http.StatusPreconditionFailed, http.StatusNotFound:
 		return fmt.Errorf("https range get of %s: %w", name, local_cache.ErrSourceVersionChanged)
 	default:
-		return fmt.Errorf("https range get of %s failed with status %d", name, resp.StatusCode)
+		return upstreamResponseError(resp, "https range get of "+name)
 	}
 	// A server that does not evaluate If-Match still says which version
 	// it sent.
@@ -882,7 +901,7 @@ func checkRangeResponse(resp *http.Response, offset int64) error {
 	case resp.StatusCode == http.StatusOK:
 		return fmt.Errorf("upstream ignored the Range header for a read at offset %d", offset)
 	}
-	return fmt.Errorf("https range get failed with status %d", resp.StatusCode)
+	return upstreamResponseError(resp, "https range get")
 }
 
 func (f *httpsReadFile) Seek(offset int64, whence int) (int64, error) {

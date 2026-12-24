@@ -182,6 +182,32 @@ Rules both sides follow:
 
 In Go, implementing `storage_plugin.FDReader` is enough; `ReadFD` is called with the object's name and the read's starting offset.
 
+### 4.7 Failures
+
+A plugin answers a request it cannot serve with a status that says why. The status matters because of what sits in front of the origin: a cache remembers a `404` as "no such object", so a rate limit or an outage reported as a `404` outlives the rate limit or the outage.
+
+| The storage                     | Plugin answers                | Client sees                  |
+| ------------------------------- | ----------------------------- | ---------------------------- |
+| does not have the object        | `404`                         | `404`                        |
+| refuses access (`401` or `403`) | `403`                         | `403`                        |
+| is rate-limiting the plugin     | `429` or `503`, `Retry-After` | the same, with `Retry-After` |
+| is down or overloaded           | `503`, `Retry-After` if known | `503`, with `Retry-After`    |
+| fails in some other way         | `500`                         | `502`                        |
+
+The origin passes on `403`, `429` and `503`, and `Retry-After` with them, whatever method failed: a `PROPFIND` or `HEAD` that stats the object as well as the `GET` that reads it. It answers `401` as `403`, since the client's own credentials were already accepted, and any other `5xx` as `502`. A plugin that does not answer at all is a `503`. Other statuses get the origin's WebDAV handler's default, which for a failed read is usually `404`; so a plugin must not answer, say, `400` for a transient failure.
+
+`golang.org/x/net/webdav` picks a failure's status itself: `404` for any error opening a file, and `404` or `405` for any error from a stat. A Go plugin built on `storage_plugin.NewHandler` chooses the status instead by returning a `*storage_plugin.StatusError` (possibly wrapped) from any method of its filesystem or of the extension interfaces:
+
+```go
+return nil, &storage_plugin.StatusError{
+	Code:       http.StatusServiceUnavailable,
+	RetryAfter: 30 * time.Second,
+	Err:        err,
+}
+```
+
+An error that wraps `os.ErrPermission` gets a `403` without one. The handler holds back an error status until the WebDAV handler has returned, then replaces it with the one the error asks for; a successful response streams as before.
+
 ## 5. Process lifecycle
 
 ### 5.1 The socket belongs to the origin
@@ -253,7 +279,7 @@ type myFS struct{ /* client for the storage API */ }
 func (fs *myFS) DelegateRead(ctx context.Context, name string) (*storage_plugin.DelegatedRead, error) {
 	url, key, err := fs.signedObjectURL(ctx, name)
 	if err != nil {
-		return nil, err // wrap os.ErrNotExist for a 404
+		return nil, err // wrap os.ErrNotExist for a 404; see §4.7 for the rest
 	}
 	return &storage_plugin.DelegatedRead{URL: url, Header: map[string]string{"X-Api-Key": key}}, nil
 }
@@ -312,4 +338,5 @@ Supporting only regular files was also considered. It would be simpler, since a 
 
 - The `httpsv2` backend's read path now treats a `200` answer to a `Range: bytes=N-` request with `N > 0` as an error. It used to accept it, and served the object from its start at the wrong offset.
 - The read path shared by `httpsv2` and plugins keeps the first 512 bytes of a read that starts at offset 0, and a seek moves the stream only when the next read needs it. `http.ServeContent` reads those bytes to guess a content type, seeks to the end to learn the size, and seeks back; each of those used to open a new upstream request, and now none does. For a pipe a plugin passed, it used to run the plugin's producer twice.
+- The `httpsv2`, `globusv2` and `s3v2` backends report a failed read of their storage with the statuses in §4.7, instead of the `404` (or `405`) the origin's WebDAV handler gave any failed open or stat; so does the `posixv2` backend for a file the origin may not read (`403`). The origin's storage cache passes these through and remembers none of them. A write the storage refuses keeps its earlier status.
 - The `httpsv2` backend probes its upstream with `OPTIONS` on every request. The plugin backend probes until it gets an answer and then keeps the result; the `httpsv2` behavior is unchanged here.
