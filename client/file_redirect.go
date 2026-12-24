@@ -34,6 +34,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 
+	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/utils"
@@ -562,6 +563,8 @@ func (fr *fileRedirector) httpClient(base *http.Client) *http.Client {
 	}
 	cloned := transport.Clone()
 	cloned.RegisterProtocol("file", fileRedirectTransport{fr: fr})
+	// A clone drops the routing that honors TLS key pins
+	config.RouteTLSKeyPins(cloned)
 	derived := &http.Client{
 		Transport:     cloned,
 		CheckRedirect: base.CheckRedirect,
