@@ -29,6 +29,7 @@ import (
 
 	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/metrics"
+	"github.com/pelicanplatform/pelican/origin_archive"
 )
 
 // serveObjectGet runs the WebDAV handler for a GET of a backend that may hold
@@ -77,6 +78,19 @@ func tryObjectGet(w http.ResponseWriter, handler *webdav.Handler, req *http.Requ
 		clear(w.Header())
 		maps.Copy(w.Header(), before)
 		return true
+	}
+	if errors.Is(captured, origin_archive.ErrUnavailable) {
+		// The archive could not say whether the object is online, so it
+		// is not read: the webdav handler's 404 would be a lie.
+		log.Warningf("Refusing GET of %s: %v", req.URL.Path, captured)
+		clear(w.Header())
+		maps.Copy(w.Header(), before)
+		archive.WriteProblem(w, archive.Problem{
+			Title:  "Archive unavailable",
+			Status: http.StatusServiceUnavailable,
+			Detail: "The archive cannot say whether the object can be read now; try again later.",
+		})
+		return false
 	}
 	hw.release()
 	return false

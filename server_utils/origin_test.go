@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -1219,6 +1220,97 @@ Origin:
 			}
 		})
 	}
+
+	// An httpsv2 export with an Archive.TapeREST block stages through its
+	// upstream's own Tape REST API, with the origin's own credential, and
+	// needs no storage cache.
+	const tapeTemplate = `
+Origin:
+  StorageType: %s
+  HttpServiceUrl: "https://door.example.org:2880/data"
+  S3ServiceUrl: "https://example.com"
+%s  Exports:
+    - StoragePrefix: /archive
+      S3Bucket: "archive-bucket"
+      FederationPrefix: /archive
+      Capabilities: ["PublicReads"]
+      Archive:
+        TapeREST:
+%s`
+	const tokenFile = "  HttpAuthTokenFile: SHOULD-OVERRIDE-TEMPFILE\n"
+	for _, tc := range []struct {
+		name, storage, auth, tape string
+		fail                      bool
+	}{
+		{"TapeREST accepted on httpsv2", "httpsv2", tokenFile, "          PathPrefix: /pnfs/example.org/data/archive\n", false},
+		{"TapeREST accepted with only defaults", "httpsv2", "  HttpAuthOAuth2ClientID: pelican-origin\n", "          {}\n", false},
+		{"TapeREST refused without a credential", "httpsv2", "", "          {}\n", true},
+		{"TapeREST refused with passthrough tokens", "httpsv2", tokenFile + "  HttpAuthTokenPassthrough: true\n", "          {}\n", true},
+		{"TapeREST refused with a bad discovery URL", "httpsv2", tokenFile, "          DiscoveryUrl: ftp://door.example.org/\n", true},
+		{"TapeREST refused on s3v2", "s3v2", tokenFile, "          {}\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ResetTestState()
+			defer ResetTestState()
+			exports := setup(t, fmt.Sprintf(tapeTemplate, tc.storage, tc.auth, tc.tape), tc.fail)
+			if tc.fail {
+				return
+			}
+			require.Len(t, exports, 1)
+			e := &exports[0]
+			require.NotNil(t, e.Archive)
+			require.NotNil(t, e.Archive.TapeREST)
+			assert.False(t, ArchiveIsOriginBuffered(server_structs.OriginStorageHTTPSv2, e.Archive))
+			assert.True(t, ArchiveUsesTapeREST(server_structs.OriginStorageHTTPSv2, e.Archive))
+			discovery, err := TapeRESTDiscoveryURL(e.Archive.TapeREST)
+			require.NoError(t, err)
+			assert.Equal(t, "https://door.example.org:2880/.well-known/wlcg-tape-rest-api", discovery)
+			if e.Archive.TapeREST.PathPrefix != "" {
+				assert.Equal(t, "/pnfs/example.org/data/archive", TapeRESTPathPrefix(e))
+			} else {
+				assert.Equal(t, "/data/archive", TapeRESTPathPrefix(e), "objects' paths in their URLs")
+			}
+		})
+	}
+	// A separate staging credential lets reads use one without
+	// storage.stage, or none at all.
+	stagingToken := filepath.Join(t.TempDir(), "staging.token")
+	require.NoError(t, os.WriteFile(stagingToken, []byte("token\n"), 0600))
+	for _, tc := range []struct {
+		name, auth, tape string
+		fail             bool
+	}{
+		{"staging token file with a read token", tokenFile, "          TokenFile: " + stagingToken + "\n", false},
+		{"staging token file with anonymous reads", "", "          TokenFile: " + stagingToken + "\n", false},
+		{"staging OAuth2 client", "", "          OAuth2ClientID: stager\n          OAuth2ClientSecretFile: " + stagingToken + "\n          OAuth2Issuer: https://issuer.example.org\n", false},
+		{"staging token file that does not exist", tokenFile, "          TokenFile: " + stagingToken + ".missing\n", true},
+		{"staging OAuth2 client without a secret", "", "          OAuth2ClientID: stager\n          OAuth2Issuer: https://issuer.example.org\n", true},
+		{"staging OAuth2 client without an issuer", "", "          OAuth2ClientID: stager\n          OAuth2ClientSecretFile: " + stagingToken + "\n", true},
+		{"both a staging token file and OAuth2 client", "", "          TokenFile: " + stagingToken + "\n          OAuth2ClientID: stager\n          OAuth2ClientSecretFile: " + stagingToken + "\n          OAuth2Issuer: https://issuer.example.org\n", true},
+		{"staging credential with passthrough reads", "  HttpAuthTokenPassthrough: true\n", "          TokenFile: " + stagingToken + "\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ResetTestState()
+			defer ResetTestState()
+			exports := setup(t, fmt.Sprintf(tapeTemplate, "httpsv2", tc.auth, tc.tape), tc.fail)
+			if tc.fail {
+				return
+			}
+			require.Len(t, exports, 1)
+			assert.True(t, exports[0].Archive.TapeREST.HasStagingCredential())
+		})
+	}
+	assert.False(t, (&OriginExportArchiveTapeREST{}).HasStagingCredential())
+
+	t.Run("an httpsv2 Archive block without TapeREST is origin-buffered", func(t *testing.T) {
+		a := &OriginExportArchive{}
+		assert.True(t, ArchiveIsOriginBuffered(server_structs.OriginStorageHTTPSv2, a))
+		assert.False(t, ArchiveUsesTapeREST(server_structs.OriginStorageHTTPSv2, a))
+		assert.False(t, ArchiveIsOriginBuffered(server_structs.OriginStorageHTTPSv2, nil))
+		discovery, err := TapeRESTDiscoveryURL(&OriginExportArchiveTapeREST{DiscoveryUrl: "https://frontend.example.org:3880/.well-known/wlcg-tape-rest-api"})
+		require.NoError(t, err)
+		assert.Equal(t, "https://frontend.example.org:3880/.well-known/wlcg-tape-rest-api", discovery)
+	})
 
 	// The refusal above must be for the Archive block and nothing else.
 	t.Run("same xrootd s3 config is valid without it", func(t *testing.T) {

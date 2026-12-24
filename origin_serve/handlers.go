@@ -1008,7 +1008,7 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 				staticTokenFile = param.Origin_HttpAuthTokenFile.GetString()
 			}
 
-			backend = newHTTPSBackend(HTTPSBackendOptions{
+			hb := newHTTPSBackend(HTTPSBackendOptions{
 				ServiceURL:      httpServiceURL,
 				StoragePrefix:   export.StoragePrefix,
 				TokenMode:       tokenMode,
@@ -1017,7 +1017,17 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 				OAuth2Token:     oauth2Tok,
 				EnableAutoMkdir: true,
 			})
+			backend = hb
 			log.Infof("Initialized native HTTPS backend for %s (upstream: %s, token mode: %d)", export.FederationPrefix, httpServiceURL, tokenMode)
+			if server_utils.ArchiveUsesTapeREST(storageType, export.Archive) {
+				ae, guarded, err := newTapeRESTArchiveExport(ctx, egrp, export, hb)
+				if err != nil {
+					return err
+				}
+				backend = guarded
+				archiveExports = append(archiveExports, ae)
+				log.Infof("Archive of %s is the upstream's Tape REST API", export.FederationPrefix)
+			}
 
 		case server_structs.OriginStoragePlugin:
 			// Out-of-process storage plugin on a Unix socket.  All exports
@@ -1206,9 +1216,13 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 		// that changes which bytes a given object path resolves to, so
 		// repointing an export at other storage cannot serve entries cached
 		// from the previous one.
-		if storageCacheMgr != nil {
+		if storageCacheMgr != nil && server_utils.ArchiveUsesTapeREST(storageType, export.Archive) {
+			// A cache fill reads the upstream, which a read of a nearline
+			// object must never do.
+			log.Infof("Not layering the storage cache over %s, whose archive is the upstream's own", export.FederationPrefix)
+		} else if storageCacheMgr != nil {
 			backendID := storageCacheBackendID(storageType, export)
-			buffered := export.Archive != nil && server_utils.ArchiveIsOriginBuffered(storageType)
+			buffered := server_utils.ArchiveIsOriginBuffered(storageType, export.Archive)
 			var layer *storageCacheFS
 			var tier *cacheOnlineTier
 			var err error
@@ -1232,7 +1246,7 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 				bufferedPinnedBytes += uint64(export.Archive.MaxPinnedBytes)
 				log.Infof("Storage cache is the online tier of the archive behind %s", export.FederationPrefix)
 			}
-		} else if export.Archive != nil && server_utils.ArchiveIsOriginBuffered(storageType) {
+		} else if server_utils.ArchiveIsOriginBuffered(storageType, export.Archive) {
 			return fmt.Errorf("export %s has an Archive block, which needs the origin storage cache (Origin.StorageCacheLocation) as its online tier", export.FederationPrefix)
 		}
 

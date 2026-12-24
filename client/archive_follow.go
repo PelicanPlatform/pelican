@@ -19,12 +19,7 @@
 package client
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -75,254 +70,22 @@ func (p *StageProgress) Add(st *archive.StageStatus) {
 	}
 }
 
+// errBadEvents reports a stream that makes no sense.
+var errBadEvents = archive.ErrBadEvents
+
 // Follow waits until no file of a stage request will change further, and
 // returns its final status.  It calls changed, if that is not nil, when it
 // first learns the request's state and at each change; the status it passes is
 // valid only during the call.
 //
-// It rides out lost connections and restarts of the origin.
+// It follows the request's event stream, or polls an origin that offers
+// none, and rides out lost connections and restarts of the origin.
 func (ac *ArchiveClient) Follow(ctx context.Context, req ArchiveRequest, changed func(*archive.StageStatus)) (*archive.StageStatus, error) {
-	if changed == nil {
-		changed = func(*archive.StageStatus) {}
-	}
-	s := &eventStream{ac: ac, req: req, changed: changed}
-	delay := ac.reconnectDelay
-	lastHeard := time.Now()
-	for {
-		heard, status, err := s.read(ctx)
-		if s.complete {
-			return s.status, nil
-		}
-		if ctx.Err() != nil {
-			return s.status, ctx.Err()
-		}
-		switch {
-		case errors.Is(err, errBadEvents), errors.Is(err, errCannotFollow):
-			// Connecting again would only bring the same.
-			return s.status, err
-		case heard:
-			delay = ac.reconnectDelay
-			lastHeard = time.Now()
-		case s.status == nil && (status == http.StatusNotFound || status == http.StatusMethodNotAllowed):
-			// Either there is no such request, or the origin does not
-			// offer events.  Asking for the request's status tells which.
-			return ac.poll(ctx, req, changed)
-		case status == http.StatusTooManyRequests || status == http.StatusNoContent:
-			// The request has as many watchers as it may, or has no
-			// more events to send; either way, its status says the rest.
-			return ac.poll(ctx, req, changed)
-		case status != http.StatusOK && !transientFailure(status, err):
-			// A stream that was answered with http.StatusOK broke off.
-			return s.status, errors.Wrap(err, "failed to follow the stage request")
-		case time.Since(lastHeard) > followGiveUp:
-			return s.status, errors.Wrap(err, "gave up following the stage request")
-		}
-		log.Debugf("Archival storage: reconnecting to the events of %s in %s: %v", req.URL, delay, err)
-		if err := sleep(ctx, delay); err != nil {
-			return s.status, err
-		}
-		delay = min(2*delay, maxReconnectDelay)
-	}
-}
-
-// poll is Follow for an origin that does not offer events.  Like Follow, it
-// rides out lost connections and restarts of the origin, trying again sooner
-// than it would poll, until it has heard nothing for followGiveUp.
-func (ac *ArchiveClient) poll(ctx context.Context, req ArchiveRequest, changed func(*archive.StageStatus)) (*archive.StageStatus, error) {
-	var last *StageProgress
-	lastHeard := time.Now()
-	delay := ac.reconnectDelay
-	for {
-		st, transient, err := ac.status(ctx, req)
-		wait := ac.pollInterval
-		switch {
-		case err == nil:
-			lastHeard = time.Now()
-			delay = ac.reconnectDelay
-			var p StageProgress
-			p.Add(st)
-			if last == nil || p != *last {
-				changed(st)
-				last = &p
-			}
-			if p.Waiting() == 0 {
-				return st, nil
-			}
-		case ctx.Err() != nil:
-			return nil, ctx.Err()
-		case !transient:
-			return nil, err
-		case time.Since(lastHeard) > followGiveUp:
-			return nil, errors.Wrap(err, "gave up following the stage request")
-		default:
-			log.Debugf("Archival storage: asking again about %s in %s: %v", req.URL, delay, err)
-			wait = min(delay, wait)
-			delay = min(2*delay, maxReconnectDelay)
-		}
-		if err := sleep(ctx, wait); err != nil {
-			return nil, err
-		}
-	}
-}
-
-func sleep(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-// eventStream reads a stage request's events, over as many connections as it
-// takes, and keeps the request's state up to date with them.
-type eventStream struct {
-	ac      *ArchiveClient
-	req     ArchiveRequest
-	changed func(*archive.StageStatus)
-
-	status   *archive.StageStatus
-	index    map[string]int // of each path in status.Files
-	lastID   string
-	complete bool
-}
-
-var (
-	// errBadEvents reports a stream that makes no sense.
-	errBadEvents = errors.New("the origin sent events this client cannot use")
-	// errCannotFollow reports that there is no credential to follow with.
-	errCannotFollow = errors.New("cannot follow the stage request")
-)
-
-// read connects and reads events until the stream ends.  heard is true if any
-// of the stream arrived, and otherwise status is the origin's answer, if any.
-func (s *eventStream) read(ctx context.Context) (heard bool, status int, err error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	header := map[string]string{"Accept": "text/event-stream"}
-	if s.lastID != "" {
-		header["Last-Event-ID"] = s.lastID
-	}
-	// A token, unlike a capability, may have expired since the last time.
-	credential, err := s.ac.credential(ctx, s.req)
+	tc, id, err := ac.managing(req)
 	if err != nil {
-		return false, 0, fmt.Errorf("%w: %w", errCannotFollow, err)
+		return nil, err
 	}
-	resp, err := s.ac.send(ctx, http.MethodGet, s.req.URL+"/events", credential, nil, header)
-	if err != nil {
-		return false, 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return false, resp.StatusCode, archiveError(resp)
-	}
-
-	// The origin sends a comment now and then when it has nothing else to
-	// say, so silence means the connection is dead.
-	idle := time.AfterFunc(s.ac.idleTimeout, cancel)
-	defer idle.Stop()
-
-	r := bufio.NewReader(resp.Body)
-	var event, id string
-	var data strings.Builder
-	for {
-		line, err := readLine(r, maxEventSize-data.Len())
-		if err != nil {
-			return heard, resp.StatusCode, err
-		}
-		heard = true
-		idle.Reset(s.ac.idleTimeout)
-		if line == "" {
-			if data.Len() > 0 {
-				if err := s.apply(event, data.String()); err != nil {
-					return true, resp.StatusCode, err
-				}
-				if id != "" {
-					s.lastID = id
-				}
-				if s.complete {
-					return true, resp.StatusCode, nil
-				}
-			}
-			event, id = "", ""
-			data.Reset()
-			continue
-		}
-		field, value, _ := strings.Cut(line, ":")
-		value = strings.TrimPrefix(value, " ")
-		switch field {
-		case "event":
-			event = value
-		case "id":
-			id = value
-		case "data":
-			if data.Len() > 0 {
-				data.WriteByte('\n')
-			}
-			data.WriteString(value)
-		}
-	}
-}
-
-// readLine reads a line of at most limit bytes, without its ending.
-func readLine(r *bufio.Reader, limit int) (string, error) {
-	var line []byte
-	for {
-		part, err := r.ReadSlice('\n')
-		line = append(line, part...)
-		if len(line) > limit {
-			return "", errors.Wrap(errBadEvents, "an event is too large")
-		}
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				err = io.ErrUnexpectedEOF
-			}
-			return "", err
-		}
-		return strings.TrimRight(string(line), "\r\n"), nil
-	}
-}
-
-// apply brings the request's state up to date with an event.
-func (s *eventStream) apply(event, data string) error {
-	switch event {
-	case archive.EventSnapshot:
-		var st archive.StageStatus
-		if err := json.Unmarshal([]byte(data), &st); err != nil {
-			return errors.Wrap(errBadEvents, err.Error())
-		}
-		s.status = &st
-		s.index = make(map[string]int, len(st.Files))
-		for i, f := range st.Files {
-			s.index[f.Path] = i
-		}
-		s.changed(s.status)
-	case archive.EventFile:
-		var f archive.StageFileStatus
-		if err := json.Unmarshal([]byte(data), &f); err != nil {
-			return errors.Wrap(errBadEvents, err.Error())
-		}
-		if i, ok := s.index[f.Path]; ok {
-			s.status.Files[i] = f
-			s.changed(s.status)
-		}
-	case archive.EventComplete:
-		var c archive.StageComplete
-		if err := json.Unmarshal([]byte(data), &c); err != nil {
-			return errors.Wrap(errBadEvents, err.Error())
-		}
-		if s.status == nil {
-			return errors.Wrap(errBadEvents, "it ended a request it had not described")
-		}
-		s.status.CompletedAt = &c.CompletedAt
-		s.complete = true
-	}
-	return nil
+	return tc.Follow(ctx, id, changed)
 }
 
 // FollowAll follows several stage requests at once and returns their final

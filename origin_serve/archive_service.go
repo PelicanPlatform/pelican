@@ -117,6 +117,28 @@ func newBufferedArchiveExport(ctx context.Context, egrp *errgroup.Group, export 
 	return ae, nil
 }
 
+// newTapeRESTArchiveExport builds the archive of an httpsv2 export whose
+// upstream stages through its own Tape REST API, and returns it with the
+// export's backend, guarded so that no read of a nearline object reaches the
+// upstream.  The archive stops following the upstream when ctx ends.
+func newTapeRESTArchiveExport(ctx context.Context, egrp *errgroup.Group, export server_utils.OriginExport, hb *httpsBackend) (*origin_archive.Export, server_utils.OriginBackend, error) {
+	be, guarded, err := newTapeRESTArchive(export, hb)
+	if err != nil {
+		return nil, nil, fmt.Errorf("archive settings of export %s: %w", export.FederationPrefix, err)
+	}
+	ae, err := origin_archive.NewExport(export.FederationPrefix, be, export.Archive)
+	if err != nil {
+		be.Close()
+		return nil, nil, fmt.Errorf("archive settings of export %s: %w", export.FederationPrefix, err)
+	}
+	egrp.Go(func() error {
+		<-ctx.Done()
+		be.Close()
+		return nil
+	})
+	return ae, guarded, nil
+}
+
 // newArchiveService returns the archive service over the given exports.
 func newArchiveService(exports []*origin_archive.Export) (*origin_archive.Service, error) {
 	if database.ServerDatabase == nil {
