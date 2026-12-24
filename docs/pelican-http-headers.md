@@ -12,6 +12,8 @@ This document describes the custom HTTP headers used throughout the Pelican plat
   - [X-Transfer-Status](#x-transfer-status)
   - [X-Pelican-Object-Metadata](#x-pelican-object-metadata)
   - [X-Pelican-Accept-Redirect](#x-pelican-accept-redirect)
+  - [X-Pelican-Coordinate](#x-pelican-coordinate)
+  - [X-Pelican-Client-Location](#x-pelican-client-location)
 - [Response Headers](#response-headers)
   - [X-Pelican-Authorization](#x-pelican-authorization)
   - [X-Pelican-Token-Generation](#x-pelican-token-generation)
@@ -23,6 +25,7 @@ This document describes the custom HTTP headers used throughout the Pelican plat
   - [X-Pelican-Metadata-Query-Url / X-Pelican-Metadata-Manage-Url](#x-pelican-metadata-query-url--x-pelican-metadata-manage-url)
   - [X-Pelican-File-Target](#x-pelican-file-target)
   - [X-Pelican-Locality](#x-pelican-locality)
+  - [X-Pelican-Client-Location-Applied](#x-pelican-client-location-applied)
 - [Metadata Webhook Headers (Origin → External Catalog)](#metadata-webhook-headers-origin--external-catalog)
   - [X-Pelican-Idempotency-Key](#x-pelican-idempotency-key)
 - [Storage Plugin Headers (Origin ↔ Storage Plugin)](#storage-plugin-headers-origin--storage-plugin)
@@ -216,6 +219,51 @@ X-Pelican-Accept-Redirect: file-verified
 - A cache sends a `file://` redirect only to a client that advertises `file-verified`; a bare `file` is not enough. Whoever can rearrange a directory above the cache's could rename it away and put their own in its place, and a client that did not check would read their files.
 - This is an assertion by the client about itself and cannot be verified by the cache, which is why it is required rather than inferred: a cache must never direct a client to read an unrelated local file.
 - Enabling it grants the cache a say in which local paths the client reads, so it is off by default. See `Client.FileRedirectRoots` for the full rationale.
+
+---
+
+### X-Pelican-Coordinate
+
+**Direction:** Client → Director
+
+**Purpose:** Declares the client's own location for the director's sort of origins and caches.
+
+**Format:** `lat=<degrees>,long=<degrees>`, in decimal degrees.
+
+**Description:** The Pelican client sends this header when `GeoLocation` is set in its configuration. The director places the client at these coordinates instead of looking up its address. A malformed value is ignored.
+
+**Example:**
+
+```
+X-Pelican-Coordinate: lat=43.0739,long=-89.3848
+```
+
+---
+
+### X-Pelican-Client-Location
+
+**Direction:** Client → Director
+
+**Purpose:** Asks the director to sort origins and caches for another location than the one the request comes from.
+
+**Format:** Either `ip=<address>`, an IPv4 or IPv6 address without a zone, or `lat=<degrees>,long=<degrees>`, in decimal degrees. Keys are lowercase and appear once; the two forms cannot be mixed.
+
+**Description:** A service asking on behalf of another host sends this header, for example an access point choosing caches for the execution point a job will run on. The director locates an `ip=` address the way it locates a client's own address, including `GeoIPOverrides`, and uses `lat=`/`long=` coordinates as they are. The header outranks `X-Pelican-Coordinate`.
+
+The location is used only to sort. Logs, metrics and every other use of the client's address still see the address the request came from; with `X-Pelican-Debug`, the decision information reports that address as `ipAddr` and the header's value as `locationHint`.
+
+A malformed value is answered with `400 Bad Request`. A director with `Director.EnableClientLocationHint` set to false ignores the header. A director that sorted for the location says so in the [`X-Pelican-Client-Location-Applied`](#x-pelican-client-location-applied) response header.
+
+**Example:**
+
+```
+X-Pelican-Client-Location: ip=203.0.113.7
+X-Pelican-Client-Location: lat=43.07,long=-89.40
+```
+
+**Related Code:**
+
+- Go callers set it with `client.WithDirectorClientLocation`.
 
 ---
 
@@ -501,6 +549,25 @@ X-Pelican-Locality: online, nearline
 - An origin sends this header only for exports configured with an `Archive` block (see `Origin.Exports`).
 - A `GET` of an object that is only `nearline` is refused with `409 Conflict` and an `application/problem+json` body whose `type` is `https://pelicanplatform.org/errors/object-nearline`. That response always carries `X-Pelican-Locality: nearline`, on any export that can tell a nearline object (today, `s3v2`), so a client can tell it from other conflicts.
 - A `HEAD` of a nearline object succeeds and reports the object's size and other metadata.
+
+---
+
+### X-Pelican-Client-Location-Applied
+
+**Direction:** Director → Client
+
+**Purpose:** Reports that the director sorted origins and caches for the location named in the request's [`X-Pelican-Client-Location`](#x-pelican-client-location) header.
+
+**Format:** The canonical form of that header's value: `ip=<address>` or `lat=<degrees>,long=<degrees>`.
+
+**Description:** The director sets this header on a response whose servers it sorted for the hinted location: object and origin redirects and the `Link` header listing the servers. It is absent when the request carried no hint, when `Director.EnableClientLocationHint` is false, and when the configured sort does not use the client's location (`random`). A caller can use it to tell a director that honors the hint from one that predates it, without `X-Pelican-Debug`.
+
+**Example:**
+
+```
+X-Pelican-Client-Location-Applied: ip=203.0.113.7
+X-Pelican-Client-Location-Applied: lat=43.07,long=-89.4
+```
 
 ---
 

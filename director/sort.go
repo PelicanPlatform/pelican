@@ -44,7 +44,10 @@ type (
 	// Holds all the stuff, minus a few globals, needed to perform a given sort
 	// alg that aren't a part of the server ads themselves.
 	SortContext struct {
-		Ctx        context.Context
+		Ctx context.Context
+		// ClientAddr is the address the request came from. A location hint
+		// in GinCtx's X-Pelican-Client-Location header, when honored, decides
+		// where the client is placed instead (see getClientCoordinate).
 		ClientAddr netip.Addr
 		// AvailabilityMap is an optional override for the availability map. In production,
 		// this is left nil and AdaptiveSort generates the map internally after truncating to
@@ -136,6 +139,17 @@ func sortServerAds(ctx context.Context, ginCtx *gin.Context, clientAddr netip.Ad
 	}
 
 	return truncateAds(sortedAds, sourceServerAdsLimit), nil
+}
+
+// newRedirectInfo starts the record of a request's sort: the address the
+// request came from and, when the sort honors one, the location hint it was
+// given in that address's place.
+func newRedirectInfo(ctx *gin.Context) *server_structs.RedirectInfo {
+	redirectInfo := server_structs.NewRedirectInfoFromIP(utils.ClientIPAddr(ctx).String())
+	if hint, ok, _ := clientLocationHint(ctx); ok {
+		redirectInfo.ClientInfo.LocationHint = hint.String()
+	}
+	return redirectInfo
 }
 
 // Given a request path, find all the ads that express willingness to work with
@@ -458,7 +472,7 @@ func sortCachesHoldingObject(ctx *gin.Context, requestId uuid.UUID, reqPath stri
 	// Closest caches first, and only the working set is asked, as the adaptive
 	// sort does on the normal path
 	clientAddr := utils.ClientIPAddr(ctx)
-	redirectInfo := server_structs.NewRedirectInfoFromIP(clientAddr.String())
+	redirectInfo := newRedirectInfo(ctx)
 	redirectInfo.DirectorSortMethod = server_structs.DistanceType.String()
 	redirectInfo.ClientInfo.IpAddr = clientAddr.String()
 	sortCtx := SortContext{
@@ -473,6 +487,7 @@ func sortCachesHoldingObject(ctx *gin.Context, requestId uuid.UUID, reqPath stri
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to sort the caches by distance")
 	}
+	setClientLocationAppliedHeader(ctx)
 	if ctx.GetHeader("X-Pelican-Debug") == "true" {
 		ctx.Set("redirectInfo", redirectInfo)
 	}
@@ -697,7 +712,7 @@ func getSortedAds(ctx *gin.Context, requestId uuid.UUID) (sortedOrigins, sortedC
 		utils.ExtractProjectFromUserAgent(ctx.Request.Header.Values("User-Agent")))
 	var wg sync.WaitGroup
 	var lastError error
-	redirectInfo := server_structs.NewRedirectInfoFromIP(utils.ClientIPAddr(ctx).String())
+	redirectInfo := newRedirectInfo(ctx)
 	if shouldSortOrigins {
 		log.Tracef("Sorting origins for request %s for path %s", requestId.String(), reqPath)
 		wg.Add(1)
@@ -757,6 +772,7 @@ func getSortedAds(ctx *gin.Context, requestId uuid.UUID) (sortedOrigins, sortedC
 	if lastError != nil {
 		return nil, nil, server_structs.NamespaceAd{}, lastError
 	}
+	setClientLocationAppliedHeader(ctx)
 
 	// Provide redirect debugging info if asked to. This gets set in the context and should be retrieved
 	// by redirectTo{Cache/Origin}
