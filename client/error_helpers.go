@@ -79,10 +79,20 @@ func nearlineErrorFromResponse(resp *http.Response) error {
 	if err != nil || loc.Online || !loc.Nearline {
 		return nil
 	}
-	sce := StatusCodeError(resp.StatusCode)
+	return newNearlineError(resp.StatusCode, "request failed (HTTP status 409): the object is nearline")
+}
+
+// nearlineHint tells the user what to do about a nearline object.  Both
+// `object get` and `object copy` take --stage.
+const nearlineHint = "its data must be staged from archival storage before it can be read; rerun with --stage to stage it first"
+
+// newNearlineError is the error for a refusal, with the given status, to read
+// a nearline object; what says what was refused.
+func newNearlineError(code int, what string) error {
+	sce := StatusCodeError(code)
 	return &HttpErrResp{
-		Code: resp.StatusCode,
-		Str:  "request failed (HTTP status 409): the object is nearline; its data must be staged from archival storage before it can be downloaded",
+		Code: code,
+		Str:  what + "; " + nearlineHint,
 		Err:  error_codes.NewSpecification_FileNearlineError(&sce),
 	}
 }
