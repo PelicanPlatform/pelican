@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/webdav"
@@ -38,6 +39,7 @@ import (
 	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/database"
 	dbutils "github.com/pelicanplatform/pelican/database/utils"
+	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/origin_archive"
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/token_scopes"
@@ -207,6 +209,26 @@ func TestRecallOnReadIgnoresWait(t *testing.T) {
 	assert.NotEmpty(t, res.Header.Get("Location"))
 	made, _ := f.requests(t)
 	assert.EqualValues(t, 1, made, "the read still starts a recall")
+}
+
+// Every GET refused because its object is nearline is counted, whether or
+// not it asked for a recall; a GET served is not.
+func TestNearlineRefusalsAreCounted(t *testing.T) {
+	f := newRecallFixture(t, false, server_utils.OriginExportArchive{})
+	refusals := metrics.OriginArchiveNearlineRefusals.WithLabelValues("/archive")
+	before := testutil.ToFloat64(refusals)
+	f.get(t, "cold", "reader", nil).wantProblem(t, http.StatusConflict, archive.ProblemNearline)
+	assert.Equal(t, before+1, testutil.ToFloat64(refusals))
+	f.get(t, "cold", "stager", ask).wantProblem(t, http.StatusConflict, archive.ProblemNearline)
+	assert.Equal(t, before+2, testutil.ToFloat64(refusals))
+
+	require.Eventually(t, func() bool { return f.fake.finishRestore("cold") }, 10*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		return f.get(t, "cold", "reader", nil).StatusCode == http.StatusOK
+	}, 10*time.Second, 10*time.Millisecond)
+	served := testutil.ToFloat64(refusals)
+	require.Equal(t, http.StatusOK, f.get(t, "cold", "reader", nil).StatusCode)
+	assert.Equal(t, served, testutil.ToFloat64(refusals), "a GET served is not a refusal")
 }
 
 func TestRequestURLLeavesOutTokens(t *testing.T) {

@@ -1382,6 +1382,7 @@ func exportRequestHandler(backend server_utils.OriginBackend, handler *webdav.Ha
 			}
 			// For GET requests, add ETag header based on file metadata
 			handleGetWithETag(c, handler, modifiedReq, relPath, backend, exportPrefixMap[federationPrefix])
+			countNearlineRefusal(c, federationPrefix)
 		} else if c.Request.Method == http.MethodPut {
 			// Refuse a PUT that cannot fit before the client streams a
 			// body the backend would only discard.  A mid-stream write

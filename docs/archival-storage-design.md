@@ -527,7 +527,7 @@ Pins are what an archive's online tier, or an S3 restore bill, is made of, so th
 - A recall that the archive does not accept, or stops answering about, is given up after three days.
 - Per origin: maximum concurrent backend recalls and flushes.
 - Event streams, each of which holds a connection for as long as hours: at most 64 at once on one request, 1,000 that a user opens with their own tokens on their requests, and 10,000 on the origin. Streams opened with a capability count toward the first and the last only, so that those a user hands a capability to cannot keep the user from following. Beyond the first two an event stream gets `429`, and beyond the last `503`. The watchers one change wakes share one read of the request.
-- Metrics (to come with the operations work; none exist yet): requests by state, recalls in flight, recall latency, pinned bytes and objects per export, flush backlog (bytes and oldest age), and recall failures by reason.
+- Metrics: `pelican_origin_archive_nearline_refusals_total` counts the GETs refused because the object is nearline, labelled by export. To come with the operations work: requests by state, recalls in flight, recall latency, pinned bytes and objects per export, flush backlog (bytes and oldest age), and recall failures by reason.
 
 ## 10. Federation integration
 

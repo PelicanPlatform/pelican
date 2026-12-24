@@ -23,10 +23,12 @@ import (
 	"maps"
 	"net/http"
 
+	"github.com/gin-gonic/gin"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/net/webdav"
 
 	"github.com/pelicanplatform/pelican/archive"
+	"github.com/pelicanplatform/pelican/metrics"
 )
 
 // serveObjectGet runs the WebDAV handler for a GET of a backend that may hold
@@ -78,6 +80,14 @@ func tryObjectGet(w http.ResponseWriter, handler *webdav.Handler, req *http.Requ
 	}
 	hw.release()
 	return false
+}
+
+// countNearlineRefusal counts a GET of an export that was answered with the
+// nearline problem, whichever way the handlers came to it.
+func countNearlineRefusal(c *gin.Context, export string) {
+	if c.Writer.Status() == http.StatusConflict && c.Writer.Header().Get(archive.LocalityHeader) == archive.LocalityNearline.String() {
+		metrics.OriginArchiveNearlineRefusals.WithLabelValues(export).Inc()
+	}
 }
 
 // writeNearlineProblem answers a read of an object whose data is not online.
