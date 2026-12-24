@@ -192,6 +192,9 @@ func TestTLSKeyPins(t *testing.T) {
 	ca := newTestCert(t, nil, true, past, nil)
 	caSigned := newTestCert(t, []string{"127.0.0.1"}, false, future, ca)
 	notCaSigned := newTestCert(t, []string{"127.0.0.1"}, false, future, nil)
+	// Currently valid and right for the host, so an untrusted issuer is the
+	// only reason to refuse it
+	untrusted := newTestCert(t, []string{"127.0.0.1"}, false, future, nil)
 
 	clients := map[string]*http.Client{
 		"client":         GetClient(),
@@ -298,7 +301,7 @@ func TestTLSKeyPins(t *testing.T) {
 	})
 
 	t.Run("a-redirect-from-a-pinned-server-is-verified-as-usual", func(t *testing.T) {
-		unpinned := startTLSServer(t, expired)
+		unpinned := startTLSServer(t, untrusted)
 		pinned := httptest.NewUnstartedServer(http.RedirectHandler(unpinned.URL+"/object", http.StatusTemporaryRedirect))
 		pinned.Config.ErrorLog = log.New(io.Discard, "", 0)
 		pinned.TLS = &tls.Config{Certificates: []tls.Certificate{{
@@ -306,7 +309,7 @@ func TestTLSKeyPins(t *testing.T) {
 		}}}
 		pinned.StartTLS()
 		t.Cleanup(pinned.Close)
-		SetTLSKeyPins(pinsFor(t, hostPortOf(t, pinned.URL), TLSKeyPinOf(selfSigned.cert), TLSKeyPinOf(expired.cert)))
+		SetTLSKeyPins(pinsFor(t, hostPortOf(t, pinned.URL), TLSKeyPinOf(selfSigned.cert), TLSKeyPinOf(untrusted.cert)))
 		t.Cleanup(func() { SetTLSKeyPins(nil) })
 		err := get(GetClient(), pinned.URL)
 		require.Error(t, err)
