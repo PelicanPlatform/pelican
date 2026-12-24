@@ -2085,7 +2085,7 @@ components: ["origin"]
 name: Origin.StorageCacheLocation
 description: |+
   A directory on local disk where the origin keeps copies of objects it reads from remote storage
-  (storage types `s3v2`, `httpsv2` and `globusv2`).  The directory must be empty or hold an earlier
+  (storage types `s3v2`, `httpsv2`, `globusv2` and `plugin`).  The directory must be empty or hold an earlier
   storage cache.  Leaving it unset disables the storage cache.
 
   See [Caching Remote Storage at an Origin](https://docs.pelicanplatform.org/federating-your-data/storage-cache).

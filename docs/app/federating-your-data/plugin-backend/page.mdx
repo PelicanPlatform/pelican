@@ -101,6 +101,12 @@ Which of an export's `Capabilities` work depends on the plugin.
 A plugin that does not support writes or listings rejects those requests even if the export allows them.
 Set only the capabilities the plugin supports, so clients and the federation get an accurate picture of the namespace.
 
+## Caching at the Origin
+
+An origin with a storage plugin can keep copies of the objects it reads on its local disk, so that repeated reads do not reach the plugin or the storage behind it.
+See [Caching Remote Storage at an Origin](/federating-your-data/storage-cache).
+Only objects for which the plugin reports a strong entity tag are cached; check the plugin's documentation.
+
 ## Platform Support
 
 Linux and macOS support both setups.

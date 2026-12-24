@@ -25,6 +25,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -45,6 +46,7 @@ import (
 	"github.com/pelicanplatform/pelican/fed_test_utils"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_utils"
+	"github.com/pelicanplatform/pelican/storage_plugin"
 	"github.com/pelicanplatform/pelican/test_utils"
 )
 
@@ -343,5 +345,93 @@ func TestOriginStorageCacheS3(t *testing.T) {
 		},
 		etag:     func(*testing.T, string) string { return "" },
 		writable: true,
+	})
+}
+
+// countingFS counts the reads of object data a plugin serves.
+type countingFS struct {
+	webdav.FileSystem
+	mu    sync.Mutex
+	reads int
+}
+
+func (c *countingFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	f, err := c.FileSystem.OpenFile(ctx, name, flag, perm)
+	if err != nil {
+		return nil, err
+	}
+	return &countingFile{File: f, fs: c}, nil
+}
+
+func (c *countingFS) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.reads
+}
+
+type countingFile struct {
+	webdav.File
+	fs *countingFS
+}
+
+func (f *countingFile) Read(p []byte) (int, error) {
+	n, err := f.File.Read(p)
+	if n > 0 {
+		f.fs.mu.Lock()
+		f.fs.reads++
+		f.fs.mu.Unlock()
+	}
+	return n, err
+}
+
+// TestOriginStorageCachePlugin covers a storage plugin origin.  The plugin
+// runs in this process, on a socket the origin connects to, so the test can
+// count the data it serves.
+func TestOriginStorageCachePlugin(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
+
+	root := t.TempDir()
+	plugin := &countingFS{FileSystem: webdav.Dir(root)}
+	// Unix socket paths are limited to about 100 bytes, which a test's
+	// temporary directory can exceed on macOS.
+	sockDir, err := os.MkdirTemp("", "scplug")
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
+	socket := filepath.Join(sockDir, "p.sock")
+	l, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	pluginCtx, stopPlugin := context.WithCancel(context.Background())
+	pluginDone := make(chan error, 1)
+	go func() { pluginDone <- storage_plugin.ServeListener(pluginCtx, l, plugin) }()
+	t.Cleanup(func() {
+		stopPlugin()
+		require.NoError(t, <-pluginDone)
+	})
+
+	pluginClient := &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		},
+	}}
+	var prefix string
+	testStorageCache(t, storageCacheBackend{
+		config: storageCacheConfig(t, fmt.Sprintf("  StorageType: plugin\n  StoragePluginSocket: %q", socket)),
+		setup: func(storagePrefix string) {
+			prefix = storagePrefix
+			require.NoError(t, os.MkdirAll(filepath.Join(root, prefix), 0755))
+		},
+		put: func(t *testing.T, name, content string) {
+			require.NoError(t, os.WriteFile(filepath.Join(root, prefix, name), []byte(content), 0644))
+		},
+		etag: func(t *testing.T, name string) string {
+			resp, err := pluginClient.Head("http://storage-plugin" + path.Join(prefix, name))
+			require.NoError(t, err)
+			resp.Body.Close()
+			return resp.Header.Get("ETag")
+		},
+		dataReads: plugin.count,
+		writable:  true,
 	})
 }

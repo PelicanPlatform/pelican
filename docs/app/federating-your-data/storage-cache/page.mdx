@@ -4,7 +4,7 @@ An Origin that serves a remote storage provider reads every object from the prov
 If the Origin runs outside the provider, each of those reads may be billed as egress.
 A **storage cache** keeps copies of the objects the Origin reads on its local disk, so that repeated reads are served from there.
 
-The storage cache works with the `s3v2`, `httpsv2` and `globusv2` storage types.
+The storage cache works with the `s3v2`, `httpsv2`, `globusv2` and `plugin` storage types.
 Other storage types ignore it.
 
 ## Enabling the Storage Cache
@@ -49,6 +49,8 @@ How long a copy is fresh depends on the `Cache-Control` the provider sends for t
 
 For S3, `Cache-Control` is part of an object's metadata.
 For an HTTPS backend, it is a response header.
+A [storage plugin](/federating-your-data/plugin-backend) cannot send one, so its copies are fresh for `Origin.StorageCacheDefaultMaxAge`.
+If the plugin serves objects that never change, such as published datasets, raise it to check with the plugin less often.
 
 Objects for which the provider reports no strong `ETag` are not cached.
 
