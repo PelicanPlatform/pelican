@@ -82,8 +82,9 @@ type UserUsage struct {
 type AdminExportUsage struct {
 	Path   string       `json:"path"`
 	Limits ExportLimits `json:"limits"`
-	// Usage is the sum over users; an object pinned by two counts
-	// twice, as the quota does.
+	// Usage is the export's: its pinned bytes and objects count an object
+	// pinned for several users once, as MaxPinnedBytes does, while its
+	// held bytes and objects are summed over users.
 	Usage
 	Users []UserUsage `json:"users"`
 }

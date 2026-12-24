@@ -253,7 +253,7 @@ curl -H "Authorization: Bearer $TOKEN" https://origin.example.org:8443/api/v1.0/
 curl -H "Authorization: Bearer $TOKEN" 'https://origin.example.org:8443/api/v1.0/archive/requests?active=true'
 ```
 
-`usage` gives, for each export with archival storage, your pinned bytes and objects, what is not yet admitted against the quotas, the export's limits, and what everyone together has pinned.
+`usage` gives, for each export with archival storage, your pinned bytes and objects, what is not yet admitted against the quotas, the export's limits, and what everyone together has pinned, each object counted once; every user sees that total.
 `requests` lists your requests newest first, with their files counted by state, up to `limit` at a time (100 by default, at most 1000); when there are more, the answer's `next`, passed as `before`, fetches them.
 
 ## Staging by reading
@@ -399,7 +399,7 @@ The Origin reports these metrics, labelled by export where it says so:
 | ------ | ------- |
 | `pelican_origin_archive_files` | Files of stage requests, by export and state. |
 | `pelican_origin_archive_recalls` | Objects being brought online, by export and state: `checking`, `queued`, `submitting` or `submitted`. |
-| `pelican_origin_archive_pinned_bytes`, `pelican_origin_archive_pinned_objects` | What counts against the export's quotas, summed over users.      |
+| `pelican_origin_archive_pinned_bytes`, `pelican_origin_archive_pinned_objects` | What counts against the export's `MaxPinnedBytes`: each object once, however many users pin it. |
 | `pelican_origin_archive_pinned_bytes_limit` | The export's `MaxPinnedBytes`, if it has one. |
 | `pelican_origin_archive_files_submitted_total` | Files submitted, by export and source: `api` or `read`. |
 | `pelican_origin_archive_recalls_completed_total`, `pelican_origin_archive_recall_duration_seconds` | Recalls the archive finished, and how long they took from the archive accepting them. |

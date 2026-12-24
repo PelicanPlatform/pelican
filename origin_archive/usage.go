@@ -42,7 +42,8 @@ func (u exportUsage) of(user string) *archive.Usage {
 	return u[user]
 }
 
-// total sums the usage of every user.
+// total sums the usage of every user.  An object pinned for several users is
+// in each one's pinned usage, so the sum counts it as many times.
 func (u exportUsage) total() archive.Usage {
 	var sum archive.Usage
 	for _, v := range u {
@@ -67,15 +68,19 @@ func (e *Engine) chargedObjects(now time.Time, userID string) *gorm.DB {
 	return q.Group("archive_stage_files.export, archive_stage_requests.user_id, archive_stage_files.path")
 }
 
-// exportPinned sums, by export, what every user together counts against the
-// quotas.
+// exportPinned sums, by export, what counts against MaxPinnedBytes: each
+// object once, however many users are charged for it, since it is recalled
+// and kept online once.  Admission counts it so (userCharges.total).
 func (e *Engine) exportPinned(now time.Time) (map[string]pinCharge, error) {
 	var rows []struct {
 		Export  string
 		Objects int64
 		Bytes   int64
 	}
-	if err := e.db.Table("(?) AS c", e.chargedObjects(now, "")).
+	objects := e.db.Table("(?) AS c", e.chargedObjects(now, "")).
+		Select("export, path, MAX(size) AS size").
+		Group("export, path")
+	if err := e.db.Table("(?) AS o", objects).
 		Select("export, COUNT(*) AS objects, COALESCE(SUM(size), 0) AS bytes").
 		Group("export").Scan(&rows).Error; err != nil {
 		return nil, err
@@ -200,7 +205,12 @@ func (e *Engine) Usage(userID string) (*archive.UsageResponse, error) {
 
 // AdminUsage reports every user's usage of every export.
 func (e *Engine) AdminUsage() (*archive.AdminUsageResponse, error) {
-	all, err := e.usage(e.now(), "")
+	now := e.now()
+	all, err := e.usage(now, "")
+	if err != nil {
+		return nil, err
+	}
+	pinned, err := e.exportPinned(now)
 	if err != nil {
 		return nil, err
 	}
@@ -217,10 +227,12 @@ func (e *Engine) AdminUsage() (*archive.AdminUsageResponse, error) {
 	resp := &archive.AdminUsageResponse{Exports: []archive.AdminExportUsage{}}
 	for _, ex := range e.sortedExports() {
 		u := all[ex.FederationPrefix]
+		total := u.total()
+		total.PinnedBytes, total.PinnedObjects = pinned[ex.FederationPrefix].Bytes, pinned[ex.FederationPrefix].Objects
 		eu := archive.AdminExportUsage{
 			Path:   ex.FederationPrefix,
 			Limits: ex.Settings.limits(),
-			Usage:  u.total(),
+			Usage:  total,
 			Users:  []archive.UserUsage{},
 		}
 		for id, v := range u {

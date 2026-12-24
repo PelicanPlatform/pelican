@@ -89,12 +89,12 @@ var (
 
 	OriginArchivePinnedBytes = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "pelican_origin_archive_pinned_bytes",
-		Help: "Bytes counted against the export's pin quota: objects pinned or being recalled, counted once for each user that asked for them.",
+		Help: "Bytes counted against the export's MaxPinnedBytes: objects pinned or being recalled, each counted once however many users asked for it.",
 	}, []string{"export"})
 
 	OriginArchivePinnedObjects = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "pelican_origin_archive_pinned_objects",
-		Help: "Objects counted against the export's pin quotas, counted once for each user that asked for them.",
+		Help: "Objects pinned or being recalled on the export, each counted once however many users asked for it.",
 	}, []string{"export"})
 
 	OriginArchivePinnedBytesLimit = promauto.NewGaugeVec(prometheus.GaugeOpts{

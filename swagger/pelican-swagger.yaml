@@ -3430,7 +3430,9 @@ definitions:
                   $ref: "#/definitions/ArchiveExportLimits"
                 exportPinnedBytes:
                   type: integer
-                  description: What all users together count against maxPinnedBytes.
+                  description: >-
+                    What all users together count against maxPinnedBytes: each object once,
+                    however many users pin it. Every user may see it.
       filesWaiting:
         type: integer
         description: >-
@@ -3457,6 +3459,9 @@ definitions:
           allOf:
             - $ref: "#/definitions/ArchiveUsage"
             - type: object
+              description: >-
+                The export's usage: pinnedBytes and pinnedObjects count an object pinned for several
+                users once, as maxPinnedBytes does; heldBytes and heldObjects are summed over users.
               properties:
                 path:
                   type: string

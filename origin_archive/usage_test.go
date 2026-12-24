@@ -71,7 +71,7 @@ func TestUsageCountsWhatQuotasCount(t *testing.T) {
 	assert.Equal(t, archive.ExportLimits{MaxPinnedBytesPerUser: 15, MaxPinnedBytes: 100}, e.Limits)
 	assert.Equal(t, archive.Usage{PinnedBytes: 10, PinnedObjects: 1, HeldBytes: 10, HeldObjects: 1}, e.Usage,
 		"one object fits the quota; the other waits for room")
-	assert.Equal(t, uint64(20), e.ExportPinnedBytes, "alice's and bob's copies of /tape/cold each count")
+	assert.Equal(t, uint64(10), e.ExportPinnedBytes, "/tape/cold counts once, though alice and bob both pin it")
 	assert.Equal(t, int64(2), u.FilesWaiting)
 	assert.Equal(t, int64(maxWaitingRequests*100), u.MaxFilesWaiting)
 
@@ -79,19 +79,26 @@ func TestUsageCountsWhatQuotasCount(t *testing.T) {
 	u, err = f.engine.Usage("")
 	require.NoError(t, err)
 	assert.Equal(t, archive.Usage{}, u.Exports[0].Usage)
-	assert.Equal(t, uint64(20), u.Exports[0].ExportPinnedBytes)
+	assert.Equal(t, uint64(10), u.Exports[0].ExportPinnedBytes)
 	assert.Zero(t, u.FilesWaiting)
 
 	admin, err := f.engine.AdminUsage()
 	require.NoError(t, err)
 	require.Len(t, admin.Exports, 1)
 	ae := admin.Exports[0]
-	assert.Equal(t, archive.Usage{PinnedBytes: 20, PinnedObjects: 2, HeldBytes: 10, HeldObjects: 1}, ae.Usage)
+	assert.Equal(t, archive.Usage{PinnedBytes: 10, PinnedObjects: 1, HeldBytes: 10, HeldObjects: 1}, ae.Usage,
+		"the export's total counts /tape/cold once, as MaxPinnedBytes does")
 	require.Len(t, ae.Users, 2)
 	assert.Equal(t, archive.User{UserID: alice, Username: "alice"}, ae.Users[0].User,
 		"heaviest first: alice pins as much as bob, and has more waiting")
 	assert.Equal(t, archive.Usage{PinnedBytes: 10, PinnedObjects: 1}, ae.Users[1].Usage)
 	assert.Equal(t, "bob", ae.Users[1].Username)
+
+	// The gauges beside MaxPinnedBytes count as it does.
+	require.NoError(t, f.engine.publishMetrics(f.clock.Now()))
+	t.Cleanup(f.engine.withdrawMetrics)
+	assert.Equal(t, 10.0, testutil.ToFloat64(metrics.OriginArchivePinnedBytes.WithLabelValues("/tape")))
+	assert.Equal(t, 1.0, testutil.ToFloat64(metrics.OriginArchivePinnedObjects.WithLabelValues("/tape")))
 }
 
 // A user's usage is read from that user's files alone, since anyone with an
@@ -116,7 +123,7 @@ func TestUsageReadsOnlyTheCallersFiles(t *testing.T) {
 
 	totals, err := f.engine.exportPinned(f.clock.Now())
 	require.NoError(t, err)
-	assert.Equal(t, map[string]pinCharge{"/tape": {Bytes: 20, Objects: 2}}, totals)
+	assert.Equal(t, map[string]pinCharge{"/tape": {Bytes: 10, Objects: 1}}, totals)
 }
 
 // An object held for room is counted once however many of a user's requests
