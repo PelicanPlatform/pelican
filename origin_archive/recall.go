@@ -93,7 +93,6 @@ type ReadRecall struct {
 	// id is the stage request, once Recall has found or made one, and
 	// userID the reader's user, who owns it.
 	id, userID string
-	wait       time.Duration
 	// state is the object's last known state in the request.
 	state archive.FileState
 }
@@ -129,29 +128,29 @@ type startedRecall struct {
 // recallStartTimeout bounds the archive lookups that starting a recall makes.
 const recallStartTimeout = time.Minute
 
-// minStartWait is the least a read waits for its recall to start, even one
-// that asked not to wait: without a request, it has nothing to follow.
-const minStartWait = 30 * time.Second
+// startWait is how long a read waits for its recall to start: without a
+// request, it has nothing to follow.  It is well inside the idle timeouts
+// of common proxies, since the read sends nothing meanwhile.
+const startWait = 30 * time.Second
 
 // startLimits bound how long starting a recall may take.
 type startLimits struct {
+	// timeout bounds the start itself, which reads share.
 	timeout time.Duration
-	minWait time.Duration
+	// wait bounds how long one read waits for it.
+	wait time.Duration
 }
 
 // Recall has the object recalled.  The result is an ordinary stage request
 // owned by the reader, which the reader's other reads of the object share
-// while it is under way.  The time this takes counts against the read's wait.
+// while it is under way.
 //
-// Starting the recall can take a while.  If the read is to wait at all,
-// Recall calls keepAlive regularly meanwhile, so that the read can show it is
-// still alive before it has anything to report.
-func (r *ReadRecall) Recall(ctx context.Context, opts archive.RecallOptions, keepAlive func()) error {
+// Starting the recall can take a while.  A read that has waited startWait
+// for it is told that the archive is slow; the start goes on, and a later
+// read joins the request it makes.
+func (r *ReadRecall) Recall(ctx context.Context, opts archive.RecallOptions) error {
 	s := r.svc
-	begun := time.Now()
-	settings := r.reader.settings
-	r.wait = min(opts.Wait, settings.MaxRecallWait)
-	lifetime := settings.pinLifetime(opts.Lifetime)
+	lifetime := r.reader.settings.pinLifetime(opts.Lifetime)
 	// Reads that arrive together, such as a client's parallel ranges, must
 	// find each other's request.
 	key := fmt.Sprintf("%s\x00%s\x00%d", r.key.userID, r.key.path, lifetime)
@@ -174,31 +173,20 @@ func (r *ReadRecall) Recall(ctx context.Context, opts archive.RecallOptions, kee
 		}
 		return &startedRecall{userID: r.key.userID, sub: sub}, nil
 	})
-	slow := time.NewTimer(max(r.wait, s.readers.limits.minWait))
+	slow := time.NewTimer(s.readers.limits.wait)
 	defer slow.Stop()
-	var alive <-chan time.Time
-	if r.wait > 0 {
-		t := time.NewTicker(s.opts.KeepAlive)
-		defer t.Stop()
-		alive = t.C
-	}
 	var res singleflight.Result
-	for waiting := true; waiting; {
-		select {
-		case res = <-started:
-			waiting = false
-		case <-alive:
-			keepAlive()
-		case <-ctx.Done():
-			return ctx.Err() // the start carries on for any other read
-		case <-s.done:
-			return errShuttingDown
-		case <-slow.C:
-			// The start goes on, and may yet make a request, which a
-			// later read joins.
-			return &RequestError{Status: http.StatusServiceUnavailable, Title: "Archive is slow to answer",
-				Detail: "The archive is slow to answer the lookups that start staging the object; staging may still start, and reading again later joins it."}
-		}
+	select {
+	case res = <-started:
+	case <-ctx.Done():
+		return ctx.Err() // the start carries on for any other read
+	case <-s.done:
+		return errShuttingDown
+	case <-slow.C:
+		// The start goes on, and may yet make a request, which a
+		// later read joins.
+		return &RequestError{Status: http.StatusServiceUnavailable, Title: "Archive is slow to answer",
+			Detail: "The archive is slow to answer the lookups that start staging the object; staging may still start, and reading again later joins it."}
 	}
 	if res.Err != nil {
 		return res.Err
@@ -208,7 +196,6 @@ func (r *ReadRecall) Recall(ctx context.Context, opts archive.RecallOptions, kee
 	if st.claimed.CompareAndSwap(false, true) {
 		r.Capability = st.sub.ManageCapability
 	}
-	r.wait -= time.Since(begun)
 	return nil
 }
 
@@ -239,61 +226,38 @@ func (e *Engine) recallForRead(ctx context.Context, userID, fedPath string, life
 	return e.submit(ctx, userID, []SubmitFile{{Path: fedPath, PinLifetime: lifetime}}, true)
 }
 
-// Await waits for the object to come online, for as long as the read asked and
-// its export allows.  It calls report, if the read is to wait at all, at once
-// and then regularly, and at each change of state.
-//
-// It returns nil once the object is online, the context's error if that ends
-// first, and otherwise a *RequestError to answer the read with.
-func (r *ReadRecall) Await(ctx context.Context, report func(archive.RecallStatus)) error {
-	changed, stop, err := r.svc.engine.Watch(r.id, r.userID)
-	if err == nil {
-		defer stop()
-	} else {
-		// Enough are waiting already; this read is told how things
-		// stand, and may follow the request.
-		r.wait = 0
+// Check looks once at how the read's recall stands, without waiting.  It
+// returns nil if the object is online, and otherwise a *RequestError to
+// answer the read with: the nearline problem while staging is under way,
+// for the client to follow the request or read again later.
+func (r *ReadRecall) Check(ctx context.Context) error {
+	st, err := r.svc.engine.Status(r.id)
+	if errors.Is(err, ErrRequestNotFound) {
+		r.state = archive.StateCancelled
+		return nearlineError("The request to stage the object was deleted.")
 	}
-	deadline := time.NewTimer(max(r.wait, 0))
-	defer deadline.Stop()
-	keepAlive := time.NewTicker(r.svc.opts.KeepAlive)
-	defer keepAlive.Stop()
+	if err != nil {
+		return err
+	}
+	f := st.Files[0]
+	r.state = f.State
+	switch f.State {
+	case archive.StateCompleted:
+		return nil
+	case archive.StateCancelled:
+		return nearlineError("The request to stage the object was cancelled.")
+	case archive.StateFailed:
+		return r.svc.engine.recallFailure(ctx, r.key.path, f.Error)
+	}
+	return nearlineError("The object is being staged; read it again once that completes.")
+}
 
-	for {
-		st, err := r.svc.engine.Status(r.id)
-		if errors.Is(err, ErrRequestNotFound) {
-			r.state = archive.StateCancelled
-			return nearlineError("The request to stage the object was deleted.")
-		}
-		if err != nil {
-			return err
-		}
-		f := st.Files[0]
-		r.state = f.State
-		switch f.State {
-		case archive.StateCompleted:
-			return nil
-		case archive.StateCancelled:
-			return nearlineError("The request to stage the object was cancelled.")
-		case archive.StateFailed:
-			return r.svc.engine.recallFailure(ctx, r.key.path, f.Error)
-		}
-		if r.wait <= 0 {
-			return nearlineError("The object is being staged; read it again once that completes.")
-		}
-		status, _ := r.Status()
-		report(status)
-		select {
-		case <-changed:
-		case <-keepAlive.C:
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-r.svc.done:
-			return nearlineError("The origin is shutting down; staging continues when it restarts.")
-		case <-deadline.C:
-			return nearlineError("The object was not staged in the time allowed for waiting; staging continues.")
-		}
-	}
+// RetryAfter is how long a client whose read was refused while its object is
+// staged should wait before reading again: the origin learns how recalls in
+// flight are going once per poll interval, so reading sooner finds nothing
+// new.  It is at least a second.
+func (s *Service) RetryAfter() time.Duration {
+	return max(s.engine.cfg.PollInterval.Round(time.Second), time.Second)
 }
 
 // nearlineError refuses a read of an object that is still nearline.

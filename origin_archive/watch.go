@@ -54,7 +54,7 @@ func (e *Engine) update(now time.Time, fn func(tx *gorm.DB, touched map[string]b
 	return err
 }
 
-// Bounds on the event streams and waiting reads open at once, each of which
+// Bounds on the event streams open at once, each of which
 // holds a connection, possibly for hours.  A user may have many requests, and
 // many may follow each with its capability, so bounding each request is not
 // enough.
@@ -157,13 +157,13 @@ func (e *Engine) Watch(id, owner string) (changed <-chan struct{}, stop func(), 
 	switch {
 	case w.total >= w.limits.total:
 		return nil, nil, &RequestError{Status: http.StatusServiceUnavailable, Title: "Too many watchers",
-			Detail: "The origin has as many event streams and waiting reads open as it may; poll the request's status instead."}
+			Detail: "The origin has as many event streams open as it may; poll the request's status instead."}
 	case w.byUser[owner] >= w.limits.perUser:
 		return nil, nil, &RequestError{Status: http.StatusTooManyRequests, Title: "Too many watchers",
-			Detail: "The requests of this request's owner have as many event streams and waiting reads open as they may; poll the request's status instead."}
+			Detail: "The requests of this request's owner have as many event streams open as they may; poll the request's status instead."}
 	case rw != nil && len(rw.chans) >= w.limits.perRequest:
 		return nil, nil, &RequestError{Status: http.StatusTooManyRequests, Title: "Too many watchers",
-			Detail: "This request has as many event streams and waiting reads as it may; poll its status instead."}
+			Detail: "This request has as many event streams as it may; poll its status instead."}
 	}
 	w.total++
 	w.byUser[owner]++

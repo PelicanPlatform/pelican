@@ -320,7 +320,6 @@ func newEngineFixture(t *testing.T, adjust func(*Settings, *Config)) *engineFixt
 		DefaultPinLifetime: time.Hour,
 		MaxPinLifetime:     24 * time.Hour,
 		MaxFilesPerRequest: 100,
-		MaxRecallWait:      time.Hour,
 	}
 	f.cfg = Config{
 		BatchWindow:  30 * time.Second,

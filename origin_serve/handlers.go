@@ -167,8 +167,7 @@ func (mrw *metricsResponseWriter) WriteString(s string) (int, error) {
 	return n, err
 }
 
-// Unwrap lets http.ResponseController, and sendInterim, reach the underlying
-// writer.
+// Unwrap lets http.ResponseController reach the underlying writer.
 func (mrw *metricsResponseWriter) Unwrap() http.ResponseWriter { return mrw.ResponseWriter }
 
 // metricsRequestReader wraps http.Request.Body to track bytes read

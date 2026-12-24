@@ -97,7 +97,7 @@ type Service struct {
 
 	cancel context.CancelFunc
 	// life ends when the service stops; done is its Done channel, which ends
-	// event streams and waiting reads.
+	// event streams and reads waiting for a recall to start.
 	life context.Context
 	done <-chan struct{}
 	wg   sync.WaitGroup
@@ -121,7 +121,7 @@ func NewService(db *gorm.DB, exports []*Export, opts ServiceOptions) *Service {
 		db:      db,
 		opts:    opts,
 		life:    context.Background(),
-		readers: readers{limits: startLimits{timeout: recallStartTimeout, minWait: minStartWait}},
+		readers: readers{limits: startLimits{timeout: recallStartTimeout, wait: startWait}},
 	}
 }
 

@@ -31,9 +31,9 @@ const (
 	// RecallHeader on a GET asks the origin to recall the object if it is
 	// nearline.  It holds a RecallOptions.
 	RecallHeader = "X-Pelican-Recall"
-	// RecallStatusHeader tells the client of such a GET how its recall is
-	// going, on the 409 that ends a wait too soon and on interim responses,
-	// where it is left out if nothing has changed.  It holds a RecallStatus.
+	// RecallStatusHeader tells the client of such a GET, on the 409 that
+	// refuses it while the object is staged, how its recall stands.  It
+	// holds a RecallStatus.
 	RecallStatusHeader = "X-Pelican-Recall-Status"
 	// RequestCapabilityHeader carries the manage capability of the stage
 	// request a GET created; see NewManageCapability.
@@ -51,47 +51,37 @@ const (
 )
 
 // RecallOptions is the value of RecallHeader, an RFC 9651 dictionary such as
-// "wait=21600, lifetime=3600", in seconds.
+// "lifetime=3600", in seconds.  The header may be empty.
 type RecallOptions struct {
-	// Wait is how long the client will hold its GET open for the recall.
-	Wait time.Duration
 	// Lifetime is how long to keep the object online once recalled; zero
 	// leaves it to the origin.
 	Lifetime time.Duration
 }
 
 // ParseRecallOptions parses the values of RecallHeader.  Keys it does not know
-// are ignored, so that more can be defined.
+// are ignored, so that more can be defined; among them is "wait", which once
+// asked the origin to hold the GET open for the recall.
 func ParseRecallOptions(values []string) (RecallOptions, error) {
 	var o RecallOptions
 	dict, err := httpsfv.UnmarshalDictionary(values)
 	if err != nil {
 		return o, fmt.Errorf("invalid %s header: %w", RecallHeader, err)
 	}
-	for _, f := range []struct {
-		key string
-		min int64
-		to  *time.Duration
-	}{{"wait", 0, &o.Wait}, {"lifetime", 1, &o.Lifetime}} {
-		member, ok := dict.Get(f.key)
-		if !ok {
-			continue
-		}
+	if member, ok := dict.Get("lifetime"); ok {
 		item, _ := member.(httpsfv.Item)
 		secs, ok := item.Value.(int64)
-		if !ok || secs < f.min {
-			return o, fmt.Errorf("invalid %s header: %s is not a whole number of seconds, %d or more", RecallHeader, f.key, f.min)
+		if !ok || secs < 1 {
+			return o, fmt.Errorf("invalid %s header: lifetime is not a whole number of seconds, 1 or more", RecallHeader)
 		}
-		*f.to = time.Duration(min(secs, math.MaxInt64/int64(time.Second))) * time.Second
+		o.Lifetime = time.Duration(min(secs, math.MaxInt64/int64(time.Second))) * time.Second
 	}
 	return o, nil
 }
 
 // String formats the options as the value of RecallHeader, rounding up to
-// whole seconds.
+// whole seconds.  Options that leave everything to the origin are "".
 func (o RecallOptions) String() string {
 	dict := httpsfv.NewDictionary()
-	dict.Add("wait", httpsfv.NewItem(int64(math.Ceil(o.Wait.Seconds()))))
 	if o.Lifetime > 0 {
 		dict.Add("lifetime", httpsfv.NewItem(int64(math.Ceil(o.Lifetime.Seconds()))))
 	}

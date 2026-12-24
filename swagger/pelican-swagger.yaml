@@ -10538,6 +10538,10 @@ paths:
       responses:
         "201":
           description: Created; the `Location` header names the request.
+          headers:
+            Location:
+              type: string
+              description: The request's URL, under `/archive/stage/`.
           schema:
             $ref: "#/definitions/ArchiveStageResponse"
         "400":
@@ -10665,9 +10669,8 @@ paths:
             This is what stops an EventSource from reconnecting.
         "429":
           description: >-
-            The request, or its owner's requests together, have as many event streams and
-            waiting reads as they may, however these were authorized; poll the request's
-            status instead.
+            The request, or its owner's requests together, have as many event streams as
+            they may, however these were authorized; poll the request's status instead.
           headers:
             Retry-After:
               type: integer
@@ -10675,8 +10678,8 @@ paths:
             $ref: "#/definitions/ArchiveProblem"
         "503":
           description: >-
-            The origin has as many event streams and waiting reads as it may; poll the
-            request's status instead.
+            The origin has as many event streams as it may; poll the request's status
+            instead.
           headers:
             Retry-After:
               type: integer

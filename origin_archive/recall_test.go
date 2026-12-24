@@ -37,7 +37,7 @@ func (f *apiFixture) startRecall(t *testing.T, token, fedPath string, opts archi
 	reader, err := f.service.AuthorizeReader([]string{token}, fedPath)
 	require.NoError(t, err)
 	r := f.service.BeginRead(reader)
-	require.NoError(t, r.Recall(context.Background(), opts, noKeepAlive))
+	require.NoError(t, r.Recall(context.Background(), opts))
 	return r
 }
 
@@ -54,10 +54,6 @@ func requireProblem(t *testing.T, err error, status int, problemType string) {
 	assert.Equal(t, status, re.Status)
 	assert.Equal(t, problemType, re.Type)
 }
-
-func noReport(archive.RecallStatus) {}
-
-func noKeepAlive() {}
 
 func (f *apiFixture) released(t *testing.T, id string) bool {
 	t.Helper()
@@ -106,7 +102,7 @@ func TestReadsShareARecallUnderWay(t *testing.T) {
 	for i := range recalls {
 		wg.Go(func() {
 			r := f.service.BeginRead(reader)
-			if assert.NoError(t, r.Recall(context.Background(), hour, noKeepAlive)) {
+			if assert.NoError(t, r.Recall(context.Background(), hour)) {
 				recalls[i] = r
 			}
 		})
@@ -140,64 +136,37 @@ func TestReadsShareARecallUnderWay(t *testing.T) {
 	assert.NotEqual(t, staged.RequestID, read.id)
 }
 
-func TestAwaitRecall(t *testing.T) {
-	wait := archive.RecallOptions{Wait: time.Hour}
+func TestCheckRecall(t *testing.T) {
+	t.Run("under way", func(t *testing.T) {
+		f := newAPIFixture(t)
+		r := f.startRecall(t, "alice-jwt", "/tape/cold", archive.RecallOptions{})
+		requireProblem(t, r.Check(context.Background()), http.StatusConflict, archive.ProblemNearline)
+		url := "https://origin.example:8443/api/v1.0/archive/stage/" + r.id
+		status, ok := r.Status()
+		require.True(t, ok)
+		assert.Equal(t, archive.RecallStatus{State: archive.StateSubmitted, RequestURL: url}, status)
+		f.settle(t)
+		requireProblem(t, r.Check(context.Background()), http.StatusConflict, archive.ProblemNearline)
+		status, _ = r.Status()
+		assert.Equal(t, archive.StateStarted, status.State)
+	})
 
 	t.Run("comes online", func(t *testing.T) {
 		f := newAPIFixture(t)
-		r := f.startRecall(t, "alice-jwt", "/tape/cold", wait)
-		reports := make(chan archive.RecallStatus, 100)
-		done := make(chan error, 1)
-		go func() {
-			done <- r.Await(context.Background(), func(s archive.RecallStatus) { reports <- s })
-			close(reports) // so that a missing report cannot hang the test
-		}()
-		url := "https://origin.example:8443/api/v1.0/archive/stage/" + r.id
-		assert.Equal(t, archive.RecallStatus{State: archive.StateSubmitted, RequestURL: url}, <-reports)
-		f.settle(t)
-		assert.Equal(t, archive.RecallStatus{State: archive.StateStarted, RequestURL: url}, <-reports)
 		f.backend.setProgress("/cold", RecallOnline)
-		f.settle(t)
-		require.NoError(t, <-done)
-	})
-
-	t.Run("reports regularly", func(t *testing.T) {
-		f := newAPIFixture(t)
-		f.service.opts.KeepAlive = time.Millisecond
-		r := f.startRecall(t, "alice-jwt", "/tape/cold", wait)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		n := 0
-		err := r.Await(ctx, func(archive.RecallStatus) {
-			if n++; n == 5 {
-				cancel()
-			}
-		})
-		assert.ErrorIs(t, err, context.Canceled)
-		assert.Equal(t, archive.StateSubmitted, f.states(t, r.id)["/tape/cold"], "a client's leaving does not cancel the recall")
-	})
-
-	t.Run("no wait", func(t *testing.T) {
-		f := newAPIFixture(t)
 		r := f.startRecall(t, "alice-jwt", "/tape/cold", archive.RecallOptions{})
-		err := r.Await(context.Background(), func(archive.RecallStatus) { t.Error("nothing to report") })
-		requireProblem(t, err, http.StatusConflict, archive.ProblemNearline)
-	})
-
-	t.Run("wait is capped", func(t *testing.T) {
-		f := newAPIFixture(t)
-		f.export.Settings.MaxRecallWait = time.Millisecond
-		r := f.startRecall(t, "alice-jwt", "/tape/cold", wait)
-		requireProblem(t, r.Await(context.Background(), noReport), http.StatusConflict, archive.ProblemNearline)
-		assert.Equal(t, archive.StateSubmitted, f.states(t, r.id)["/tape/cold"], "staging continues")
+		f.settle(t)
+		f.clock.advance(f.cfg.PollInterval)
+		f.step(t)
+		require.NoError(t, r.Check(context.Background()))
 	})
 
 	t.Run("fails", func(t *testing.T) {
 		f := newAPIFixture(t)
 		f.backend.refuse["/cold"] = "the robot dropped it"
-		r := f.startRecall(t, "alice-jwt", "/tape/cold", wait)
+		r := f.startRecall(t, "alice-jwt", "/tape/cold", archive.RecallOptions{})
 		f.settle(t)
-		err := r.Await(context.Background(), noReport)
+		err := r.Check(context.Background())
 		requireProblem(t, err, http.StatusBadGateway, archive.ProblemRecallFailed)
 		assert.ErrorContains(t, err, "the robot dropped it")
 	})
@@ -205,17 +174,17 @@ func TestAwaitRecall(t *testing.T) {
 	t.Run("is lost", func(t *testing.T) {
 		f := newAPIFixture(t)
 		f.backend.put("/cold", 10, archive.Locality{Condition: archive.ConditionLost})
-		r := f.startRecall(t, "alice-jwt", "/tape/cold", wait)
-		requireProblem(t, r.Await(context.Background(), noReport), http.StatusGone, archive.ProblemObjectLost)
+		r := f.startRecall(t, "alice-jwt", "/tape/cold", archive.RecallOptions{})
+		requireProblem(t, r.Check(context.Background()), http.StatusGone, archive.ProblemObjectLost)
 	})
 
 	t.Run("is cancelled or deleted", func(t *testing.T) {
 		f := newAPIFixture(t)
-		r := f.startRecall(t, "alice-jwt", "/tape/cold", wait)
+		r := f.startRecall(t, "alice-jwt", "/tape/cold", archive.RecallOptions{})
 		require.NoError(t, f.engine.Cancel(context.Background(), r.id, []string{"/tape/cold"}))
-		requireProblem(t, r.Await(context.Background(), noReport), http.StatusConflict, archive.ProblemNearline)
+		requireProblem(t, r.Check(context.Background()), http.StatusConflict, archive.ProblemNearline)
 		require.NoError(t, f.engine.Delete(context.Background(), r.id))
-		requireProblem(t, r.Await(context.Background(), noReport), http.StatusConflict, archive.ProblemNearline)
+		requireProblem(t, r.Check(context.Background()), http.StatusConflict, archive.ProblemNearline)
 	})
 
 	t.Run("can never fit the quota", func(t *testing.T) {
@@ -223,9 +192,17 @@ func TestAwaitRecall(t *testing.T) {
 		f.export.Settings.MaxPinnedBytes = 5
 		reader, err := f.service.AuthorizeReader([]string{"alice-jwt"}, "/tape/cold")
 		require.NoError(t, err)
-		err = f.service.BeginRead(reader).Recall(context.Background(), wait, noKeepAlive)
+		err = f.service.BeginRead(reader).Recall(context.Background(), archive.RecallOptions{})
 		requireProblem(t, err, http.StatusInsufficientStorage, "")
 	})
+}
+
+func TestRetryAfterFollowsThePollInterval(t *testing.T) {
+	f := newAPIFixture(t)
+	f.engine.cfg.PollInterval = 90 * time.Second
+	assert.Equal(t, 90*time.Second, f.service.RetryAfter())
+	f.engine.cfg.PollInterval = time.Millisecond
+	assert.Equal(t, time.Second, f.service.RetryAfter(), "never less than a second")
 }
 
 func TestFinishedReadReleasesItsPin(t *testing.T) {
@@ -348,34 +325,34 @@ func TestReleaseAfterReadDoesNotHoldTheRead(t *testing.T) {
 
 func TestRecallStartIsBounded(t *testing.T) {
 	f := newAPIFixture(t)
-	f.service.readers.limits = startLimits{timeout: 200 * time.Millisecond, minWait: 10 * time.Millisecond}
+	f.service.readers.limits = startLimits{timeout: 200 * time.Millisecond, wait: 10 * time.Millisecond}
 	f.backend.hangStat = true
 
 	// A read whose client has gone stops waiting for the start.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := f.beginRead(t, "/tape/cold").Recall(ctx, archive.RecallOptions{Wait: time.Hour}, noKeepAlive)
+	err := f.beginRead(t, "/tape/cold").Recall(ctx, archive.RecallOptions{})
 	assert.ErrorIs(t, err, context.Canceled)
 
-	// A read that will not wait is told the archive is slow.
-	err = f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{}, noKeepAlive)
+	// A read is told the archive is slow.
+	err = f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{})
 	requireProblem(t, err, http.StatusServiceUnavailable, "")
 
 	// And the start itself ends.  Waiting for it is bounded only by the
 	// start's own timeout; this one fails the test should that be lost.
 	ctx, cancel = context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	err = f.beginRead(t, "/tape/cold").Recall(ctx, archive.RecallOptions{Wait: time.Hour}, noKeepAlive)
+	err = f.beginRead(t, "/tape/cold").Recall(ctx, archive.RecallOptions{})
 	requireProblem(t, err, http.StatusServiceUnavailable, "")
 }
 
 func TestReadAfterASlowStartJoinsIt(t *testing.T) {
 	f := newAPIFixture(t)
-	f.service.readers.limits = startLimits{timeout: time.Hour, minWait: 10 * time.Millisecond}
+	f.service.readers.limits = startLimits{timeout: time.Hour, wait: 10 * time.Millisecond}
 	gate := make(chan struct{})
 	f.backend.set(func() { f.backend.statGate = gate })
 
-	err := f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{}, noKeepAlive)
+	err := f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{})
 	requireProblem(t, err, http.StatusServiceUnavailable, "")
 	assert.ErrorContains(t, err, "may still start", "the read is not told that nothing was staged")
 
@@ -389,39 +366,14 @@ func TestReadAfterASlowStartJoinsIt(t *testing.T) {
 	assert.Equal(t, id, r.id)
 }
 
-func TestTooManyWaitingReadsAreAnsweredAtOnce(t *testing.T) {
-	// A read that waited after all would fail with its context's error.
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	t.Run("on one request", func(t *testing.T) {
-		f := newAPIFixture(t)
-		r := f.startRecall(t, "alice-jwt", "/tape/cold", archive.RecallOptions{Wait: time.Hour})
-		for range maxWatchersPerRequest {
-			f.watch(t, r.id)
-		}
-		requireProblem(t, r.Await(ctx, func(archive.RecallStatus) { t.Error("this read does not wait") }),
-			http.StatusConflict, archive.ProblemNearline)
-	})
-	t.Run("for one user", func(t *testing.T) {
-		f := newAPIFixture(t)
-		f.engine.watchers.limits.perUser = 1
-		f.watch(t, f.stageAs(t, "alice-jwt", "/tape/other"))
-		r := f.startRecall(t, "alice-jwt", "/tape/cold", archive.RecallOptions{Wait: time.Hour})
-		requireProblem(t, r.Await(ctx, func(archive.RecallStatus) { t.Error("this read does not wait") }),
-			http.StatusConflict, archive.ProblemNearline)
-		_, ok := r.Status()
-		assert.True(t, ok, "the read is told how to follow the request")
-	})
-}
-
 func TestStopEndsRecallStarts(t *testing.T) {
 	f := newAPIFixture(t)
-	f.service.readers.limits = startLimits{timeout: time.Hour, minWait: time.Hour}
+	f.service.readers.limits = startLimits{timeout: time.Hour, wait: time.Hour}
 	f.backend.hangStat = true
 	f.service.Start(context.Background())
 	r := f.beginRead(t, "/tape/cold")
 	done := make(chan error, 1)
-	go func() { done <- r.Recall(context.Background(), archive.RecallOptions{Wait: time.Hour}, noKeepAlive) }()
+	go func() { done <- r.Recall(context.Background(), archive.RecallOptions{}) }()
 	require.Eventually(t, func() bool { return f.backend.hangingStats() == 1 }, 20*time.Second, time.Millisecond)
 
 	f.service.Stop()
@@ -431,33 +383,6 @@ func TestStopEndsRecallStarts(t *testing.T) {
 	_, ok := r.Status()
 	assert.False(t, ok)
 
-	err := f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{Wait: time.Hour}, noKeepAlive)
-	requireProblem(t, err, http.StatusServiceUnavailable, "")
-}
-
-func TestRecallStartKeepsTheReadAlive(t *testing.T) {
-	f := newAPIFixture(t)
-	f.service.opts.KeepAlive = time.Millisecond
-	f.service.readers.limits = startLimits{timeout: time.Hour, minWait: 50 * time.Millisecond}
-	f.backend.hangStat = true
-	f.service.Start(context.Background())
-	t.Cleanup(f.service.Stop)
-
-	// The timeout, should nothing keep the read alive, fails the test.
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	n := 0
-	err := f.beginRead(t, "/tape/cold").Recall(ctx, archive.RecallOptions{Wait: time.Hour}, func() {
-		if n++; n == 3 {
-			cancel()
-		}
-	})
-	assert.ErrorIs(t, err, context.Canceled)
-
-	// A read that will not wait is sent nothing it might take for its
-	// answer.
-	err = f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{}, func() {
-		t.Error("a read that will not wait was kept alive")
-	})
+	err := f.beginRead(t, "/tape/cold").Recall(context.Background(), archive.RecallOptions{})
 	requireProblem(t, err, http.StatusServiceUnavailable, "")
 }

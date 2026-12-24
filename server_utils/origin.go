@@ -105,9 +105,6 @@ type (
 		// MaxPinnedBytes caps the bytes pinned by all users together,
 		// counting an object several users pin once.
 		MaxPinnedBytes ByteSize `json:"maxPinnedBytes,omitempty" mapstructure:"maxpinnedbytes" yaml:"MaxPinnedBytes"`
-		// MaxRecallWait caps how long a GET may be held open while its
-		// object is recalled.
-		MaxRecallWait time.Duration `json:"maxRecallWait,omitempty" mapstructure:"maxrecallwait" yaml:"MaxRecallWait"`
 		// DisableRecallOnRead ignores a GET's request to recall its object.
 		DisableRecallOnRead bool `json:"disableRecallOnRead,omitempty" mapstructure:"disablerecallonread" yaml:"DisableRecallOnRead"`
 		// Hints are passed to the backend with every recall, beneath any

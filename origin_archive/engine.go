@@ -46,7 +46,6 @@ const (
 	DefaultPinLifetime        = 24 * time.Hour
 	DefaultMaxPinLifetime     = 7 * 24 * time.Hour
 	DefaultMaxFilesPerRequest = 10000
-	DefaultMaxRecallWait      = 6 * time.Hour
 )
 
 // Settings are an export's archive limits; see server_utils.OriginExportArchive.
@@ -58,7 +57,6 @@ type Settings struct {
 	MaxPinnedBytesPerUser   uint64
 	MaxPinnedObjectsPerUser int64
 	MaxPinnedBytes          uint64
-	MaxRecallWait           time.Duration
 	DisableRecallOnRead     bool
 	Hints                   map[string]string
 }
@@ -81,7 +79,6 @@ func SettingsFromConfig(cfg *server_utils.OriginExportArchive) Settings {
 		MaxPinnedBytesPerUser:   uint64(cfg.MaxPinnedBytesPerUser),
 		MaxPinnedObjectsPerUser: cfg.MaxPinnedObjectsPerUser,
 		MaxPinnedBytes:          uint64(cfg.MaxPinnedBytes),
-		MaxRecallWait:           cfg.MaxRecallWait,
 		DisableRecallOnRead:     cfg.DisableRecallOnRead,
 		Hints:                   cfg.Hints,
 	}
@@ -96,9 +93,6 @@ func SettingsFromConfig(cfg *server_utils.OriginExportArchive) Settings {
 	}
 	if s.MaxFilesPerRequest <= 0 {
 		s.MaxFilesPerRequest = DefaultMaxFilesPerRequest
-	}
-	if s.MaxRecallWait <= 0 {
-		s.MaxRecallWait = DefaultMaxRecallWait
 	}
 	return s
 }

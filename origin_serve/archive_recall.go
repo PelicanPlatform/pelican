@@ -23,6 +23,7 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -40,6 +41,8 @@ type recallOnRead struct {
 	svc    *origin_archive.Service
 	reader *origin_archive.Reader
 	opts   archive.RecallOptions
+	// url is the GET's own URL, for the client to read again.
+	url string
 }
 
 type recallOnReadKey struct{}
@@ -68,7 +71,7 @@ func checkRecallHeader(c *gin.Context, req *http.Request, fedPath string) (*http
 		writeRecallError(c.Writer, err)
 		return nil, false
 	}
-	rc := &recallOnRead{svc: archiveSvc, reader: reader, opts: opts}
+	rc := &recallOnRead{svc: archiveSvc, reader: reader, opts: opts, url: requestURL(c.Request)}
 	return req.WithContext(context.WithValue(req.Context(), recallOnReadKey{}, rc)), true
 }
 
@@ -79,11 +82,11 @@ func recallFromContext(ctx context.Context) *recallOnRead {
 }
 
 // serve answers a GET that may recall its object: with the object if it is
-// online, or once it has been recalled if the client waits long enough.
-//
-// While the client waits it gets interim 102 responses.  They keep the
-// connection alive and say how the recall is going, and they leave the status
-// of the final response to be decided by how the recall ends.
+// online, and otherwise by starting or joining the reader's recall of it and
+// refusing the GET at once with the nearline problem.  The refusal names the
+// request, carries its manage capability for the read that created it, and
+// says when to read again, so that a client may poll by reading, or follow
+// the request's events and read once it completes.
 func (rr *recallOnRead) serve(w http.ResponseWriter, handler *webdav.Handler, req *http.Request) {
 	// Even a read of an online object counts: one that reads it whole
 	// releases what was recalled for it.
@@ -100,33 +103,16 @@ func (rr *recallOnRead) serve(w http.ResponseWriter, handler *webdav.Handler, re
 		return
 	}
 
-	// Until there is a request to report on, interim responses only keep
-	// the connection alive.
-	err := read.Recall(req.Context(), rr.opts, func() { sendInterim(w, req, http.Header{}) })
+	err := read.Recall(req.Context(), rr.opts)
 	if err == nil {
-		// Clients limit the total size of a response's headers, interim
-		// ones included -- curl, to 300 KB -- so over a wait of hours
-		// every byte counts.  Headers are therefore sent only when they
-		// say something new.
-		capability := read.Capability
-		var last archive.RecallStatus
-		err = read.Await(req.Context(), func(status archive.RecallStatus) {
-			h := http.Header{}
-			if status != last {
-				h.Set(archive.RecallStatusHeader, status.String())
-				last = status
-			}
-			if capability != "" {
-				h.Set(archive.RequestCapabilityHeader, capability)
-				capability = ""
-			}
-			sendInterim(w, req, h)
-		})
+		err = read.Check(req.Context())
 	}
 	if req.Context().Err() != nil {
 		return // the client has gone; the recall carries on
 	}
 	if err == nil {
+		// Online already, as an object the archive had just brought
+		// back for another request may be.
 		cw := &countingWriter{ResponseWriter: w}
 		if refused := tryObjectGet(cw, handler, req); !refused {
 			finished = cw.sentWholeObject()
@@ -141,19 +127,37 @@ func (rr *recallOnRead) serve(w http.ResponseWriter, handler *webdav.Handler, re
 
 	var re *origin_archive.RequestError
 	if errors.As(err, &re) && re.Type == archive.ProblemNearline {
-		// Tell the client how to follow the request, if there is one.
-		// The capability goes here as well as on the interim response,
-		// since many clients discard those.
+		// Tell the client how to follow the request, if there is one,
+		// and when reading again might find the object online.
 		if status, ok := read.Status(); ok {
 			w.Header().Set(archive.RecallStatusHeader, status.String())
 			if read.Capability != "" {
 				w.Header().Set(archive.RequestCapabilityHeader, read.Capability)
 				w.Header().Set("Cache-Control", "no-store")
 			}
+			w.Header().Set("Location", rr.url)
+			w.Header().Set("Retry-After", strconv.FormatInt(int64(rr.svc.RetryAfter()/time.Second), 10))
 		}
 		w.Header().Set(archive.LocalityHeader, archive.LocalityNearline.String())
 	}
 	writeRecallError(w, err)
+}
+
+// requestURL is the absolute URL a request was made to, less any token in
+// its query: a response header is no place for a credential, and the client
+// has its own.
+func requestURL(req *http.Request) string {
+	scheme := "https"
+	if req.TLS == nil {
+		scheme = "http"
+	}
+	u := &url.URL{Scheme: scheme, Host: req.Host, Path: req.URL.Path, RawPath: req.URL.RawPath}
+	if q := req.URL.Query(); len(q) > 0 {
+		q.Del("authz")
+		q.Del("access_token")
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
 }
 
 // answeredFromMetadata answers a GET of a nearline object whose conditions or
@@ -213,38 +217,6 @@ func writeRecallError(w http.ResponseWriter, err error) {
 	}
 	log.Errorf("Recalling an object to read it: %v", err)
 	archive.WriteProblem(w, archive.Problem{Title: "Internal error", Status: http.StatusInternalServerError})
-}
-
-// sendInterim sends a 102 Processing response with the given headers and no
-// others.
-//
-// It goes to the server's own ResponseWriter, because wrappers such as gin's
-// take any status to be the final one.
-func sendInterim(w http.ResponseWriter, req *http.Request, h http.Header) {
-	if !req.ProtoAtLeast(1, 1) {
-		return // HTTP/1.0 has no interim responses
-	}
-	for {
-		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
-		if !ok {
-			break
-		}
-		w = u.Unwrap()
-	}
-	// net/http sends whatever is in the header map, and the final
-	// response's headers do not belong here.
-	live := w.Header()
-	final := maps.Clone(live)
-	clear(live)
-	maps.Copy(live, h)
-	// Not flushed: a flush before the final status would send a 200.
-	// net/http sends a 1xx at once anyway.
-	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Now().Add(origin_archive.WriteTimeout))
-	w.WriteHeader(http.StatusProcessing)
-	_ = rc.SetWriteDeadline(time.Time{})
-	clear(live)
-	maps.Copy(live, final)
 }
 
 // countingWriter notes the status and length of a response.

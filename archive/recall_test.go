@@ -33,31 +33,33 @@ func TestParseRecallOptions(t *testing.T) {
 		in   []string
 		want RecallOptions
 	}{
-		{[]string{"wait=21600, lifetime=3600"}, RecallOptions{Wait: 6 * time.Hour, Lifetime: time.Hour}},
-		{[]string{"wait=5", "lifetime=7"}, RecallOptions{Wait: 5 * time.Second, Lifetime: 7 * time.Second}},
-		{[]string{"wait=0"}, RecallOptions{}},
+		{[]string{"lifetime=3600"}, RecallOptions{Lifetime: time.Hour}},
 		{[]string{""}, RecallOptions{}},
-		{[]string{"wait=1, colour=blue"}, RecallOptions{Wait: time.Second}},
+		// An old client's wait is ignored like any other unknown key: the
+		// origin answers at once.
+		{[]string{"wait=21600, lifetime=3600"}, RecallOptions{Lifetime: time.Hour}},
+		{[]string{"wait=5", "lifetime=7"}, RecallOptions{Lifetime: 7 * time.Second}},
+		{[]string{"wait=-1, colour=blue"}, RecallOptions{}},
 	} {
 		got, err := ParseRecallOptions(tc.in)
 		require.NoError(t, err, tc.in)
 		assert.Equal(t, tc.want, got, tc.in)
 	}
 
-	got, err := ParseRecallOptions([]string{"wait=999999999999999"})
+	got, err := ParseRecallOptions([]string{"lifetime=999999999999999"})
 	require.NoError(t, err)
-	assert.Positive(t, got.Wait, "a wait too long for a Duration does not wrap around")
+	assert.Positive(t, got.Lifetime, "a lifetime too long for a Duration does not wrap around")
 
-	for _, bad := range []string{"wait", "wait=-1", "wait=1.5", `wait="1"`, "wait=(1 2)", "lifetime=0", "wait=1,,", "WAIT=1"} {
+	for _, bad := range []string{"lifetime", "lifetime=0", "lifetime=-1", "lifetime=1.5", `lifetime="1"`, "lifetime=(1 2)", "lifetime=1,,"} {
 		_, err := ParseRecallOptions([]string{bad})
 		assert.Error(t, err, bad)
 	}
 }
 
 func TestRecallHeadersRoundTrip(t *testing.T) {
-	o := RecallOptions{Wait: 90 * time.Second, Lifetime: 1500 * time.Millisecond}
-	assert.Equal(t, "wait=90, lifetime=2", o.String())
-	assert.Equal(t, "wait=0", RecallOptions{}.String())
+	o := RecallOptions{Lifetime: 1500 * time.Millisecond}
+	assert.Equal(t, "lifetime=2", o.String())
+	assert.Empty(t, RecallOptions{}.String())
 
 	s := RecallStatus{State: StateStarted, RequestURL: "https://origin.example:8443/api/v1.0/archive/stage/x"}
 	assert.Equal(t, `state="STARTED", request="https://origin.example:8443/api/v1.0/archive/stage/x"`, s.String())
