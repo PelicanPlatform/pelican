@@ -363,8 +363,36 @@ func TestEventsAccess(t *testing.T) {
 	resp := f.stage(t, "/tape/cold")
 	target := APIPath + "/stage/" + resp.RequestID + "/events"
 	assertProblem(t, f.do(t, http.MethodGet, target, "", nil), http.StatusUnauthorized)
-	assertProblem(t, f.do(t, http.MethodGet, target, "bob-jwt", nil), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodGet, target, "bob-jwt", nil), http.StatusNotFound)
 	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/no-such-request/events", "alice-jwt", nil), http.StatusNotFound)
+}
+
+// Streams opened with a capability count against the request's and the
+// origin's limits, but not against the owner's share, so a capability holder
+// cannot keep the owner from following.
+func TestEventsByCapabilityAreNotChargedToTheOwner(t *testing.T) {
+	f := newAPIFixture(t)
+	resp := f.stage(t, "/tape/cold")
+	req, err := f.engine.Lookup(resp.RequestID)
+	require.NoError(t, err)
+	f.engine.watchers.limits.perUser = 1
+	f.engine.watchers.limits.perRequest = 3
+
+	status, err := archive.StatusCapability(resp.Capability)
+	require.NoError(t, err)
+	f.openEvents(t, resp.RequestID, resp.Capability, "").wantSnapshot("0")
+	f.openEvents(t, resp.RequestID, status, "").wantSnapshot("0")
+	f.engine.watchers.mu.Lock()
+	assert.Zero(t, f.engine.watchers.byUser[req.UserID], "capability streams are not the owner's")
+	f.engine.watchers.mu.Unlock()
+
+	f.openEvents(t, resp.RequestID, "alice-jwt", "").wantSnapshot("0")
+	f.engine.watchers.mu.Lock()
+	assert.Equal(t, 1, f.engine.watchers.byUser[req.UserID])
+	f.engine.watchers.mu.Unlock()
+
+	// The request's own limit still holds for everyone.
+	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/"+resp.RequestID+"/events", resp.Capability, nil), http.StatusTooManyRequests)
 }
 
 func TestWatcherWokenByAChangeReadsWhatFollowsIt(t *testing.T) {

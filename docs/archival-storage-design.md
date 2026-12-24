@@ -203,7 +203,7 @@ Content-Type: application/json
 {"requestId": "5f0c…", "capability": "pelican-stage-v1.manage.Zm9v…"}
 ```
 
-- It is presented as `Authorization: Bearer <capability>`, so any HTTP tool that can send a token can use it. The origin recognizes the `pelican-stage-v1.` prefix and checks the value against the request; it never parses it as a JWT.
+- It is presented as `Authorization: Bearer <capability>`, so any HTTP tool that can send a token can use it, or in the `access_token` query parameter, which is all a browser's `EventSource` can send. The origin recognizes the `pelican-stage-v1.` prefix and checks the value against the request; it never parses it as a JWT.
 - A **manage** capability allows `GET`, events, `cancel`, `release` and `DELETE` on its request, and nothing else. It cannot add files, read data, or lengthen pins, so it can only reduce what the request costs.
 - A **status** capability, which allows only `GET` and events, is derived from the manage capability by the holder, offline: `HMAC-SHA256(manage, "status")`, with the `status` prefix. A user can hand a monitor read-only access without asking the server for anything.
 - The origin stores only hashes of both, and both die with the request (`DELETE`, or the retention period of §9.1).
@@ -464,6 +464,8 @@ Lustre HSM, GPFS with Spectrum Archive, ScoutFS without the Versity gateway, and
 
 - **Reading never stages.** No read scope, public export or cache credential can start a recall. Only `storage.stage` can, and it is never implied by anything else.
 - A stage request that is not authorized for every path is rejected whole with `403`, without per-file detail, so that a request cannot probe which paths exist. The specification prefers per-file errors for *data* problems, and allows a request-level `403`.
+- Likewise for request IDs: tokens are checked before the request is looked up, and a request the caller may not see is answered `404`, as one that does not exist is.
+- Credentials are taken as for reading data: the `Authorization` header may list several tokens, and the `access_token` and `authz` query parameters may carry more. The first that is authorized for the operation is used.
 - Access for origin administrators is not implemented yet.
 - A token is resolved to the Pelican account it was issued to, by the rule every service that takes tokens shares (see [Tokens and accounts](user-group-design.md#tokens-and-accounts)), and requests, pins and quotas belong to that account. A token that names no account is given one at its first stage request. An inactive account's tokens are refused by the same rule, and so are the capabilities of its requests, which act for it. An FTS service token is one user, and FTS keeps its own per-user bookkeeping, as it does at every tape site.
 - Staging spends drive time or money, so it is never anonymous, and it is bounded by the quotas of §9.3.
@@ -524,7 +526,7 @@ Pins are what an archive's online tier, or an S3 restore bill, is made of, so th
 - Per export: maximum files per request. Per user: maximum files waiting, which is ten times the largest per-request maximum of any export.
 - A recall that the archive does not accept, or stops answering about, is given up after three days.
 - Per origin: maximum concurrent backend recalls and flushes.
-- Event streams, each of which holds a connection for as long as hours: at most 64 at once on one request, 1,000 on the requests of one user, however they were authorized, and 10,000 on the origin. Beyond the first two an event stream gets `429`, and beyond the last `503`. The watchers one change wakes share one read of the request.
+- Event streams, each of which holds a connection for as long as hours: at most 64 at once on one request, 1,000 that a user opens with their own tokens on their requests, and 10,000 on the origin. Streams opened with a capability count toward the first and the last only, so that those a user hands a capability to cannot keep the user from following. Beyond the first two an event stream gets `429`, and beyond the last `503`. The watchers one change wakes share one read of the request.
 - Metrics (to come with the operations work; none exist yet): requests by state, recalls in flight, recall latency, pinned bytes and objects per export, flush backlog (bytes and oldest age), and recall failures by reason.
 
 ## 10. Federation integration

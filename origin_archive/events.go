@@ -37,12 +37,18 @@ import (
 // that reconnects with Last-Event-ID gets what it missed in place of the
 // snapshot.
 func (s *Service) stageEvents(c *gin.Context) {
-	req, ok := s.authorizeRequest(c, accessStatus)
+	req, byOwner, ok := s.authorizeRequest(c, accessStatus)
 	if !ok {
 		return
 	}
+	// Only the owner's own streams count against the owner's share, so
+	// that those who follow with a capability cannot use it up.
+	charge := ""
+	if byOwner {
+		charge = req.UserID
+	}
 	// Watch before reading, so that no change falls between the two.
-	changed, stop, err := s.engine.Watch(req.ID, req.UserID)
+	changed, stop, err := s.engine.Watch(req.ID, charge)
 	if err != nil {
 		fail(c, err)
 		return

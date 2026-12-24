@@ -137,9 +137,11 @@ func (w *watchers) progressKey(id string, since int64) (string, bool) {
 }
 
 // Watch returns a channel that is signalled after each change to a request,
-// which owner made, and a function that ends the watch.  Changes close
-// together may share a signal.  To miss nothing, start the watch and then
-// read the request.
+// and a function that ends the watch.  Changes close together may share a
+// signal.  To miss nothing, start the watch and then read the request.  The
+// watch counts against owner's share of watchers, unless owner is "": a
+// watcher who is not the request's owner, such as one following with a
+// capability, counts only against the request's and the origin's.
 //
 // If the request, its owner or the origin already has as many watchers as it
 // may, Watch returns a *RequestError, of 429 or for the origin 503, and
@@ -158,7 +160,7 @@ func (e *Engine) Watch(id, owner string) (changed <-chan struct{}, stop func(), 
 	case w.total >= w.limits.total:
 		return nil, nil, &RequestError{Status: http.StatusServiceUnavailable, Title: "Too many watchers",
 			Detail: "The origin has as many event streams open as it may; poll the request's status instead."}
-	case w.byUser[owner] >= w.limits.perUser:
+	case owner != "" && w.byUser[owner] >= w.limits.perUser:
 		return nil, nil, &RequestError{Status: http.StatusTooManyRequests, Title: "Too many watchers",
 			Detail: "The requests of this request's owner have as many event streams open as they may; poll the request's status instead."}
 	case rw != nil && len(rw.chans) >= w.limits.perRequest:
@@ -166,7 +168,9 @@ func (e *Engine) Watch(id, owner string) (changed <-chan struct{}, stop func(), 
 			Detail: "This request has as many event streams as it may; poll its status instead."}
 	}
 	w.total++
-	w.byUser[owner]++
+	if owner != "" {
+		w.byUser[owner]++
+	}
 	if rw == nil {
 		// A number of its own, which no read begun earlier can have.
 		w.changes++
@@ -182,6 +186,9 @@ func (e *Engine) Watch(id, owner string) (changed <-chan struct{}, stop func(), 
 			delete(w.byReq, id)
 		}
 		w.total--
+		if owner == "" {
+			return
+		}
 		if w.byUser[owner]--; w.byUser[owner] == 0 {
 			delete(w.byUser, owner)
 		}

@@ -224,9 +224,57 @@ func fail(c *gin.Context, err error) {
 	problem(c, http.StatusInternalServerError, "Internal error", "")
 }
 
-func bearer(c *gin.Context) string {
-	t, _ := token.CutBearerPrefix(strings.TrimSpace(c.GetHeader("Authorization")))
-	return strings.TrimSpace(t)
+// tokens returns the credentials a request carries, as every service that
+// takes tokens reads them (token.FromRequest): the Authorization header, which
+// may list several, then the access_token and authz query parameters.  A
+// capability is presented the same way.
+func tokens(c *gin.Context) []string {
+	return token.FromRequest(c.Request)
+}
+
+// isCapability reports whether a credential is a request capability rather
+// than a token.
+func isCapability(cred string) bool {
+	return archive.ClassifyCapability(cred) != archive.CapabilityNone
+}
+
+// identified is a token that names an account at this origin.
+type identified struct {
+	token  string
+	userID string
+}
+
+// identify returns the tokens among creds that name an account, in order, and
+// the account IDs they name, leaving out capabilities and tokens that name no
+// one.  With none, it returns the error to answer with: the refusal of an
+// inactive account if a token named one, otherwise a 401.
+func (s *Service) identify(creds []string) ([]identified, error) {
+	var found []identified
+	var refusal error
+	for _, cred := range creds {
+		if isCapability(cred) {
+			continue
+		}
+		id, err := s.user(cred, false)
+		var re *RequestError
+		switch {
+		case err == nil:
+			found = append(found, identified{token: cred, userID: id})
+		case errors.As(err, &re) && re.Status == http.StatusUnauthorized:
+			// Names no one here; another token may.
+		case errors.As(err, &re):
+			refusal = err
+		default:
+			return nil, err
+		}
+	}
+	if len(found) > 0 {
+		return found, nil
+	}
+	if refusal != nil {
+		return nil, refusal
+	}
+	return nil, &RequestError{Status: http.StatusUnauthorized, Title: "Authentication required", Detail: "no token in the request is valid at this origin"}
 }
 
 func readJSON(c *gin.Context, v any) bool {
@@ -253,15 +301,39 @@ func (s *Service) user(token string, create bool) (string, error) {
 }
 
 func (s *Service) stage(c *gin.Context) {
-	token := bearer(c)
-	if token == "" || archive.ClassifyCapability(token) != archive.CapabilityNone {
+	creds := tokens(c)
+	if len(creds) == 0 {
 		problem(c, http.StatusUnauthorized, "Authentication required", "staging needs a token with the storage.stage scope")
 		return
 	}
-	// Checked before the request is, so that a token that names no one
-	// is told so; the account is made only for a valid request, below.
-	if _, err := s.user(token, false); err != nil {
-		fail(c, err)
+	// The tokens are checked before the request is read, so that a
+	// request with none valid here is told so at once.  An identity with
+	// no account yet is valid; it is given one only for a valid request,
+	// below.
+	var candidates []string
+	var refusal error
+	for _, cred := range creds {
+		if isCapability(cred) {
+			continue
+		}
+		_, err := s.user(cred, false)
+		var re *RequestError
+		switch {
+		case err == nil:
+			candidates = append(candidates, cred)
+		case errors.As(err, &re) && re.Status == http.StatusUnauthorized:
+		case errors.As(err, &re):
+			refusal = err
+		default:
+			fail(c, err)
+			return
+		}
+	}
+	if len(candidates) == 0 {
+		if refusal == nil {
+			refusal = &RequestError{Status: http.StatusUnauthorized, Title: "Authentication required", Detail: "staging needs a token with the storage.stage scope that is valid at this origin"}
+		}
+		fail(c, refusal)
 		return
 	}
 
@@ -299,13 +371,19 @@ func (s *Service) stage(c *gin.Context) {
 		}
 		files[i].Hints = hints
 	}
+	// The first token that grants storage.stage on every path stages them.
 	// Every path or nothing, and without saying which, so that a request
 	// cannot probe what exists.
-	for _, f := range files {
-		if !s.opts.Authorizer.Allowed(token, token_scopes.Wlcg_Storage_Stage, f.Path) {
-			problem(c, http.StatusForbidden, "Forbidden", "the token does not grant storage.stage on every path in the request")
-			return
+	token := ""
+	for _, cred := range candidates {
+		if s.allowedAll(cred, files) {
+			token = cred
+			break
 		}
+	}
+	if token == "" {
+		problem(c, http.StatusForbidden, "Forbidden", "no token in the request grants storage.stage on every path in the request")
+		return
 	}
 
 	userID, err := s.user(token, true)
@@ -320,6 +398,16 @@ func (s *Service) stage(c *gin.Context) {
 	}
 	c.Header("Location", s.requestURL(sub.ID))
 	c.JSON(http.StatusCreated, archive.StageResponse{RequestID: sub.ID, Capability: sub.ManageCapability})
+}
+
+// allowedAll reports whether a token grants storage.stage on every file.
+func (s *Service) allowedAll(token string, files []SubmitFile) bool {
+	for _, f := range files {
+		if !s.opts.Authorizer.Allowed(token, token_scopes.Wlcg_Storage_Stage, f.Path) {
+			return false
+		}
+	}
+	return true
 }
 
 // targetedHints extracts this endpoint's entry from a file's
@@ -356,57 +444,80 @@ const (
 )
 
 // authorizeRequest decides what the caller may do to the request named in the
-// URL, answering for it when the answer is less than need.
-func (s *Service) authorizeRequest(c *gin.Context, need access) (*Request, bool) {
-	token := bearer(c)
-	if token == "" {
+// URL, answering for it when the answer is less than need.  byOwner says that
+// the caller presented a token of the account that made the request, as
+// opposed to a capability.
+//
+// The credentials are checked before the request is looked up, and a request
+// the caller may not see is answered as one that does not exist, so that no
+// credential tells whether a request ID is in use.
+func (s *Service) authorizeRequest(c *gin.Context, need access) (req *Request, byOwner bool, ok bool) {
+	creds := tokens(c)
+	if len(creds) == 0 {
 		problem(c, http.StatusUnauthorized, "Authentication required", "")
-		return nil, false
+		return nil, false, false
 	}
-	req, err := s.engine.Lookup(c.Param("id"))
+	var capabilities []string
+	for _, cred := range creds {
+		if isCapability(cred) {
+			capabilities = append(capabilities, cred)
+		}
+	}
+	owners, err := s.identify(creds)
+	if err != nil && len(capabilities) == 0 {
+		fail(c, err)
+		return nil, false, false
+	}
+	req, err = s.engine.Lookup(c.Param("id"))
 	if err != nil {
 		fail(c, err)
-		return nil, false
+		return nil, false, false
 	}
 
 	granted := accessNone
-	switch archive.ClassifyCapability(token) {
-	case archive.CapabilityManage:
-		if hashEqual(archive.HashCapability(token), req.ManageCapHash) {
-			granted = accessManage
-		}
-	case archive.CapabilityStatus:
-		if hashEqual(archive.HashCapability(token), req.StatusCapHash) {
-			granted = accessStatus
-		}
-	default:
-		userID, err := s.user(token, false)
-		if err != nil {
-			fail(c, err)
-			return nil, false
-		}
-		if userID != "" && userID == req.UserID {
-			granted = accessManage
+	for _, o := range owners {
+		if o.userID == req.UserID {
+			granted, byOwner = accessManage, true
+			break
 		}
 	}
-	if granted != accessNone && archive.ClassifyCapability(token) != archive.CapabilityNone {
-		// A capability acts for the account that made the request, so it
-		// stops with that account, as the account's own tokens do.
-		active, err := database.UserIsActive(s.db, req.UserID)
-		if err != nil {
-			fail(c, err)
-			return nil, false
+	if !byOwner {
+		for _, cred := range capabilities {
+			switch archive.ClassifyCapability(cred) {
+			case archive.CapabilityManage:
+				if hashEqual(archive.HashCapability(cred), req.ManageCapHash) {
+					granted = accessManage
+				}
+			case archive.CapabilityStatus:
+				if hashEqual(archive.HashCapability(cred), req.StatusCapHash) && granted < accessStatus {
+					granted = accessStatus
+				}
+			}
 		}
-		if !active {
-			problem(c, http.StatusForbidden, "Forbidden", "the account that made the request is inactive or no longer exists")
-			return nil, false
+		if granted != accessNone {
+			// A capability acts for the account that made the request,
+			// so it stops with that account, as the account's own
+			// tokens do.
+			active, err := database.UserIsActive(s.db, req.UserID)
+			if err != nil {
+				fail(c, err)
+				return nil, false, false
+			}
+			if !active {
+				problem(c, http.StatusForbidden, "Forbidden", "the account that made the request is inactive or no longer exists")
+				return nil, false, false
+			}
 		}
 	}
-	if granted < need {
-		problem(c, http.StatusForbidden, "Forbidden", "the credential does not allow this on the request")
-		return nil, false
+	switch {
+	case granted == accessNone:
+		fail(c, ErrRequestNotFound)
+		return nil, false, false
+	case granted < need:
+		problem(c, http.StatusForbidden, "Forbidden", "the request's status capability allows only reading it")
+		return nil, false, false
 	}
-	return req, true
+	return req, byOwner, true
 }
 
 func hashEqual(a, b string) bool {
@@ -414,7 +525,7 @@ func hashEqual(a, b string) bool {
 }
 
 func (s *Service) stageStatus(c *gin.Context) {
-	req, ok := s.authorizeRequest(c, accessStatus)
+	req, _, ok := s.authorizeRequest(c, accessStatus)
 	if !ok {
 		return
 	}
@@ -427,7 +538,7 @@ func (s *Service) stageStatus(c *gin.Context) {
 }
 
 func (s *Service) endFiles(c *gin.Context, op func(ctx context.Context, id string, paths []string) error) {
-	req, ok := s.authorizeRequest(c, accessManage)
+	req, _, ok := s.authorizeRequest(c, accessManage)
 	if !ok {
 		return
 	}
@@ -447,7 +558,7 @@ func (s *Service) stageCancel(c *gin.Context) { s.endFiles(c, s.engine.Cancel) }
 func (s *Service) release(c *gin.Context) { s.endFiles(c, s.engine.Release) }
 
 func (s *Service) stageDelete(c *gin.Context) {
-	req, ok := s.authorizeRequest(c, accessManage)
+	req, _, ok := s.authorizeRequest(c, accessManage)
 	if !ok {
 		return
 	}
@@ -464,14 +575,26 @@ func (s *Service) archiveInfo(c *gin.Context) {
 		fail(c, badRequest("%v", err))
 		return
 	}
-	token := bearer(c)
-	if archive.ClassifyCapability(token) != archive.CapabilityNone {
-		token = ""
+	// Any token may grant reading a path; a capability is no token here.
+	// Without one, only public reads are allowed.
+	readers := []string{""}
+	for _, cred := range tokens(c) {
+		if !isCapability(cred) {
+			readers = append(readers, cred)
+		}
+	}
+	mayRead := func(fedPath string) bool {
+		for _, t := range readers {
+			if s.opts.Authorizer.Allowed(t, token_scopes.Wlcg_Storage_Read, fedPath) {
+				return true
+			}
+		}
+		return false
 	}
 	var allowed []string
 	denied := map[int]bool{}
 	for i, p := range paths {
-		if clean, err := CleanFederationPath(p); err == nil && !s.opts.Authorizer.Allowed(token, token_scopes.Wlcg_Storage_Read, clean) {
+		if clean, err := CleanFederationPath(p); err == nil && !mayRead(clean) {
 			denied[i] = true
 			continue
 		}

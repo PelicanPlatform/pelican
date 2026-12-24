@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -268,10 +269,61 @@ func TestAPIStatusAccess(t *testing.T) {
 	otherStatus, err := archive.StatusCapability(other.Capability)
 	require.NoError(t, err)
 	assertProblem(t, f.do(t, http.MethodGet, target, "", nil), http.StatusUnauthorized)
-	assertProblem(t, f.do(t, http.MethodGet, target, "bob-jwt", nil), http.StatusForbidden)
-	assertProblem(t, f.do(t, http.MethodGet, target, other.Capability, nil), http.StatusForbidden)
-	assertProblem(t, f.do(t, http.MethodGet, target, otherStatus, nil), http.StatusForbidden)
+	// A request the caller may not see is answered as one that does not
+	// exist, and a token that is not valid here is refused before the
+	// request is looked up, so neither tells whether the ID is in use.
+	assertProblem(t, f.do(t, http.MethodGet, target, "bob-jwt", nil), http.StatusNotFound)
+	assertProblem(t, f.do(t, http.MethodGet, target, other.Capability, nil), http.StatusNotFound)
+	assertProblem(t, f.do(t, http.MethodGet, target, otherStatus, nil), http.StatusNotFound)
 	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/no-such-request", "alice-jwt", nil), http.StatusNotFound)
+	assertProblem(t, f.do(t, http.MethodGet, target, "garbage", nil), http.StatusUnauthorized)
+	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/no-such-request", "garbage", nil), http.StatusUnauthorized)
+}
+
+// The API takes credentials as every service that takes tokens does: the
+// Authorization header may list several, and the access_token and authz query
+// parameters may carry more; the first that works is used.
+func TestAPITakesTokensAsReadsDo(t *testing.T) {
+	f := newAPIFixture(t)
+	body := archive.StageRequest{Files: []archive.StageRequestFile{{Path: "/tape/cold"}}}
+	encoded, err := json.Marshal(body)
+	require.NoError(t, err)
+	send := func(method, target string, header string, body []byte) *httptest.ResponseRecorder {
+		var r *http.Request
+		if body != nil {
+			r = httptest.NewRequest(method, target, strings.NewReader(string(body)))
+		} else {
+			r = httptest.NewRequest(method, target, nil)
+		}
+		if header != "" {
+			r.Header.Set("Authorization", header)
+		}
+		rec := httptest.NewRecorder()
+		f.router.ServeHTTP(rec, r)
+		return rec
+	}
+
+	// A token that names no one, one that may only read, then one that may
+	// stage: the last stages.
+	rec := send(http.MethodPost, APIPath+"/stage", "Bearer garbage, Bearer reader-jwt, Bearer alice-jwt", encoded)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var resp archive.StageResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assertProblem(t, send(http.MethodPost, APIPath+"/stage", "Bearer garbage, Bearer reader-jwt", encoded), http.StatusForbidden)
+	assertProblem(t, send(http.MethodPost, APIPath+"/stage", "Bearer garbage", encoded), http.StatusUnauthorized)
+
+	target := APIPath + "/stage/" + resp.RequestID
+	assert.Equal(t, http.StatusOK, send(http.MethodGet, target, "Bearer bob-jwt, Bearer alice-jwt", nil).Code)
+	assert.Equal(t, http.StatusOK, send(http.MethodGet, target+"?access_token="+url.QueryEscape(resp.Capability), "", nil).Code)
+	status, err := archive.StatusCapability(resp.Capability)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, send(http.MethodGet, target+"?authz=Bearer%20"+url.QueryEscape(status), "", nil).Code)
+	assertProblem(t, send(http.MethodDelete, target+"?access_token="+url.QueryEscape(status), "", nil), http.StatusForbidden)
+
+	info := `{"paths": ["/tape/cold"]}`
+	rec = send(http.MethodPost, APIPath+"/archiveinfo", "Bearer garbage, Bearer reader-jwt", []byte(info))
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "permission denied", "the second token may read the path")
 }
 
 func TestAPICancelReleaseDelete(t *testing.T) {
@@ -282,7 +334,7 @@ func TestAPICancelReleaseDelete(t *testing.T) {
 	paths := archive.PathsRequest{Paths: []string{"/tape/cold"}}
 
 	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage/"+resp.RequestID+"/cancel", status, paths), http.StatusForbidden)
-	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage/"+resp.RequestID+"/cancel", "bob-jwt", paths), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage/"+resp.RequestID+"/cancel", "bob-jwt", paths), http.StatusNotFound)
 	assertProblem(t, f.do(t, http.MethodPost, APIPath+"/stage/"+resp.RequestID+"/cancel", resp.Capability,
 		archive.PathsRequest{Paths: []string{"/tape/elsewhere"}}), http.StatusBadRequest)
 

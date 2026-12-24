@@ -244,7 +244,7 @@ Send these reads to the Origin, not a cache: caches never stage objects.
 ## Request capabilities
 
 The `capability` in the answer to a stage request is a secret that by itself allows reading, cancelling, releasing and deleting that one request.
-Present it as a bearer token in place of your own:
+Present it as a bearer token in place of your own, or in the `access_token` query parameter where no header can be set, as with a browser's `EventSource`:
 
 ```bash copy
 curl -H "Authorization: Bearer $CAPABILITY" \
@@ -262,7 +262,8 @@ printf 'pelican-stage-v1.status.%s\n' \
 ```
 
 A status capability allows only reading the request.
-Both capabilities stop working when the request is deleted or expires.
+Both capabilities stop working when the request is deleted or expires, and while the account that made it is inactive.
+A request that a credential does not grant access to is answered `404 Not Found`, as one that does not exist is.
 Treat them like tokens: anyone who has one can use it.
 
 ## Pin quotas

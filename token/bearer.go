@@ -18,7 +18,12 @@
 
 package token
 
-import "strings"
+import (
+	"net/http"
+	"strings"
+
+	log "github.com/sirupsen/logrus"
+)
 
 // CutBearerPrefix removes a leading "Bearer" scheme from a credential and
 // reports whether one was there.
@@ -44,4 +49,56 @@ func CutBearerPrefix(s string) (token string, found bool) {
 func StripBearerPrefix(s string) string {
 	token, _ := CutBearerPrefix(s)
 	return token
+}
+
+// Up to this many tokens are looked at per request. XRootD's SciTokens plugin
+// uses the same limit.
+const MaxTokensPerRequest = 10
+
+// FromRequest returns the bearer tokens a request carries, in the order a
+// service should try them.  Every service that takes tokens on a request reads
+// them this way, so that a client may present them however it can.  Tokens
+// can come from:
+//  1. Authorization header (may have multiple comma-separated tokens)
+//  2. Query parameter "access_token" (standard)
+//  3. Query parameter "authz" (non-standard)
+//
+// Each source may hold several tokens separated by commas. In the header every
+// token must carry the "Bearer" scheme. In the query parameters the scheme is
+// optional: an XRootD cache forwards the client's Authorization header as
+// "?authz=Bearer%20<jwt>", commas included, so a comma-joined header arrives
+// as one query value (see CutBearerPrefix).
+func FromRequest(r *http.Request) []string {
+	tokens := make([]string, 0)
+
+	// Check Authorization header; entries with any other scheme are ignored
+	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
+		// Split by comma to handle multiple tokens
+		for _, part := range strings.Split(authHeader, ",") {
+			// Only leading space is trimmed here: the scheme check needs the space after "Bearer"
+			if tok, found := CutBearerPrefix(strings.TrimLeft(part, " \t")); found && tok != "" {
+				tokens = append(tokens, tok)
+			}
+		}
+	}
+
+	// Check query parameters; each may repeat, and each value may be comma-joined
+	query := r.URL.Query()
+	for _, key := range []string{"access_token", "authz"} {
+		for _, val := range query[key] {
+			for _, part := range strings.Split(val, ",") {
+				tok := strings.TrimSpace(StripBearerPrefix(strings.TrimLeft(part, " \t")))
+				if tok != "" {
+					tokens = append(tokens, tok)
+				}
+			}
+		}
+	}
+
+	if len(tokens) > MaxTokensPerRequest {
+		log.Warningf("Request for %s carried %d tokens, more than the %d allowed; treating it as having none", r.URL.Path, len(tokens), MaxTokensPerRequest)
+		return []string{}
+	}
+
+	return tokens
 }

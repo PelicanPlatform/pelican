@@ -37,6 +37,7 @@ import (
 
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
+	"github.com/pelicanplatform/pelican/token"
 )
 
 // TestExtractTokens pins the token sources the origin accepts and, in
@@ -208,15 +209,15 @@ func TestExtractTokensCap(t *testing.T) {
 		return "/data/f?" + q.Encode(), want
 	}
 
-	target, want := repeated(maxTokensPerRequest)
+	target, want := repeated(token.MaxTokensPerRequest)
 	assert.Equal(t, want, get(target), "the limit itself is allowed")
 
-	target, _ = repeated(maxTokensPerRequest + 1)
+	target, _ = repeated(token.MaxTokensPerRequest + 1)
 	assert.Equal(t, []string{}, get(target), "one past the limit means no token at all")
 
 	// The limit counts tokens, not parameters: one comma-joined value can exceed it.
-	joined := make([]string, 0, maxTokensPerRequest+1)
-	for i := 0; i <= maxTokensPerRequest; i++ {
+	joined := make([]string, 0, token.MaxTokensPerRequest+1)
+	for i := 0; i <= token.MaxTokensPerRequest; i++ {
 		joined = append(joined, fmt.Sprintf("a%d.b.c", i))
 	}
 	assert.Equal(t, []string{}, get("/data/f?authz="+strings.Join(joined, ",")))
