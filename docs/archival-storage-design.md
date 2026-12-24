@@ -316,7 +316,7 @@ X-Pelican-Archive-Hints: family="raw-o4", activity="t0_export"
 - The header is an RFC 9651 Structured Fields dictionary, like `X-Pelican-Object-Metadata`, so values keep their types.
 - Hints are **opaque** to Pelican. The origin passes them to the backend verbatim; what they mean is between the client and that archive.
 - **Keys beginning with `pelican.` are reserved** for hints Pelican defines in the future. The origin rejects a request carrying a `pelican.` key it does not know with `400`, so no client comes to depend on a reserved key's meaning before Pelican gives it one.
-- The export's `Archive.Hints` (§11) supply defaults; a client's value for the same key replaces the default.
+- The export's `Archive.Hints` (§11) are the administrator's and win: a client may add keys the export does not set, but its value for a key the export sets, in any case, is dropped. So an administrator can fix a placement, such as a tape family, that no writer can redirect.
 - The same rules apply to a stage request's `targetedMetadata` entry for this origin, which is how hints reach the backend on recalls. For example, `pelican.restoreTier` is the first Pelican-defined key (§7.3).
 
 ## 7. Backends

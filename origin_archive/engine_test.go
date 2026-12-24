@@ -1423,9 +1423,10 @@ func TestExportHints(t *testing.T) {
 	ex, err := NewExport("/tape", backend, &server_utils.OriginExportArchive{Hints: map[string]string{"pelican.restoretier": "Standard", "family": "raw"}})
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{HintRestoreTier: "Standard", "family": "raw"}, ex.Settings.Hints)
-	hints, err := mergeHints(ex, map[string]string{"Pelican.RestoreTier": "Bulk"})
+	// The administrator's hints win; a request may only add others.
+	hints, err := mergeHints(ex, map[string]string{"Pelican.RestoreTier": "Bulk", "Family": "cooked", "activity": "t0"})
 	require.NoError(t, err)
-	assert.Equal(t, map[string]string{HintRestoreTier: "Bulk", "family": "raw"}, hints)
+	assert.Equal(t, map[string]string{HintRestoreTier: "Standard", "family": "raw", "activity": "t0"}, hints)
 
 	for _, bad := range []string{"pelican.restoreteir", "site.forbidden"} {
 		_, err = NewExport("/tape", backend, &server_utils.OriginExportArchive{Hints: map[string]string{bad: "x"}})

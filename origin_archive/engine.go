@@ -627,16 +627,22 @@ func (e *Engine) failRow(row *stageFile, msg string, now time.Time) {
 	row.FinishedAt = &now
 }
 
-// mergeHints overlays a request's hints on its export's and validates them.
+// mergeHints adds a request's hints to its export's and validates them.  The
+// export's hints are the administrator's, so they win: a request may add
+// hints the export does not set, but not change one it does, in any case of
+// its name, since configuration keys arrive in lower case.
 func mergeHints(ex *Export, requested map[string]string) (map[string]string, error) {
 	hints, err := CanonicalHints(requested)
 	if err != nil {
 		return nil, badRequest("%v", err)
 	}
 	for k, v := range ex.Settings.Hints {
-		if _, ok := hints[k]; !ok {
-			hints[k] = v
+		for asked := range hints {
+			if strings.EqualFold(asked, k) {
+				delete(hints, asked)
+			}
 		}
+		hints[k] = v
 	}
 	if err := ex.Backend.ValidateHints(hints); err != nil {
 		return nil, badRequest("%v", err)

@@ -54,7 +54,7 @@ Every setting is optional; `Archive: {}` enables archive support with the defaul
 | `MaxPinnedObjectsPerUser`     | none    | The same limit, in objects.                                                                                 |
 | `MaxPinnedBytes`              | none    | Bytes all users together may have online or waiting to come online.                                         |
 | `DisableRecallOnRead`         | `false` | Turns off [staging by reading](#staging-by-reading).                                                        |
-| `Hints`                       | none    | Hints for every recall from this export; see [Hints](#hints).                                               |
+| `Hints`                       | none    | Hints for every recall from this export, which requests cannot change; see [Hints](#hints).                 |
 | `S3.RestoreTier`              | `Bulk`  | The S3 restore tier used when a request names none: `Bulk`, `Standard` or `Expedited`.                      |
 | `S3.AllowedRestoreTiers`      | none    | Further tiers a request may ask for. Faster tiers cost more, so by default only `RestoreTier` is allowed. |
 
@@ -298,6 +298,8 @@ Pelican currently defines one:
 | --------------------- | ------------------------------------------------------------------------------------------- |
 | `pelican.restoreTier` | The S3 restore tier for this file. It must be the default tier or one of the allowed tiers. |
 
+The `Hints` setting is yours to enforce: a request may add hints of its own, but a hint the setting names, in any case, keeps the setting's value.
+To let users choose an S3 restore tier, set `S3.RestoreTier` and `S3.AllowedRestoreTiers` instead of `pelican.restoreTier` in `Hints`.
 The names of hints in the `Hints` setting reach the archive in lower case, except for those Pelican defines.
 The S3 backend acts only on `pelican.restoreTier` and passes no other hint to S3, so on an S3 export other hints, such as the `project` hint in the example above, have no effect.
 
