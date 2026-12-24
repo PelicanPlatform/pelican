@@ -13,6 +13,7 @@ This document describes the custom HTTP headers used throughout the Pelican plat
   - [X-Pelican-Object-Metadata](#x-pelican-object-metadata)
   - [X-Pelican-Accept-Redirect](#x-pelican-accept-redirect)
   - [X-Pelican-Recall](#x-pelican-recall)
+  - [X-Pelican-Archive-Hints](#x-pelican-archive-hints)
 - [Response Headers](#response-headers)
   - [X-Pelican-Authorization](#x-pelican-authorization)
   - [X-Pelican-Token-Generation](#x-pelican-token-generation)
@@ -34,6 +35,7 @@ This document describes the custom HTTP headers used throughout the Pelican plat
   - [X-Pelican-Fd-Accept](#x-pelican-fd-accept)
   - [X-Pelican-Fd](#x-pelican-fd)
   - [X-Pelican-Fd-Length](#x-pelican-fd-length)
+  - [X-Pelican-Archive](#x-pelican-archive)
 - [Other Headers](#other-headers)
   - [X-CSRF-Token](#x-csrf-token)
 
@@ -242,6 +244,28 @@ X-Pelican-Recall: lifetime=3600
 - The origin ignores this header on exports without an `Archive` block, and where `DisableRecallOnRead` is set.
 - The read and the stage may be allowed by different tokens; the stage request then belongs to the account of the token that allows the stage.
 - Caches never send it, and do not pass it on.
+
+---
+
+### X-Pelican-Archive-Hints
+
+**Direction:** Client → Origin → Storage Plugin (on `PUT`)
+
+**Purpose:** Tells archival storage how to store the object being written, such as the tape family it belongs to.
+
+**Format:** An RFC 9651 dictionary of hints. Each value is a string, token, number or boolean; inner lists and parameters are refused. Names starting with `pelican.` are reserved for hints Pelican defines.
+
+**Description:** On an export served by a storage plugin that fronts an archive, the origin merges the client's hints with the export's `Hints` setting and sends the result to the plugin in this header. Where both name a hint, the export's value wins. A header that cannot be parsed, or that names a `pelican.` hint Pelican does not define, is refused with `400 Bad Request` before any data is written. Other exports ignore the header.
+
+**Example:**
+
+```
+X-Pelican-Archive-Hints: family="raw-o4", copies=2
+```
+
+**Notes:**
+
+- Hint names arrive in lower case, as RFC 9651 requires; Pelican restores the spelling of its own.
 
 ---
 
@@ -705,6 +729,28 @@ Connection: close
 ```
 X-Pelican-Fd-Length: 1048576
 ```
+
+---
+
+### X-Pelican-Archive
+
+**Direction:** Storage Plugin → Origin (on `OPTIONS /`)
+
+**Purpose:** Declares that the plugin fronts archival storage, and what it can do.
+
+**Format:** A comma-separated list: first the shape, `backend-buffered` or `origin-buffered`, then capability tokens such as `locality-stat`, `locality-listing`, `locality-bulk`, `archive-confirmation`, `cancel`, `release` and `recall-lasts`.
+
+**Description:** The origin reads the declaration once, at startup. An export with an `Archive` block whose plugin sends no declaration, or declares `origin-buffered`, does not start. Unknown tokens are ignored; an unknown shape is an error.
+
+**Example:**
+
+```
+X-Pelican-Archive: backend-buffered, locality-listing, cancel, release
+```
+
+**Notes:**
+
+- The storage plugin design (`docs/storage-plugin-design.md`) says what each token means.
 
 ---
 
