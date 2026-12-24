@@ -232,20 +232,27 @@ func (r *pinnedRouter) transportFor(key, host string, pins *TLSKeyPins, hostPins
 		pt.transport.CloseIdleConnections()
 	}
 	t := r.template.Clone()
+	// This transport carries requests for this host and port only
+	t.TLSClientConfig = pinVerifiedTLSConfig(t.TLSClientConfig, host, hostPins)
+	r.byHost[key] = pinnedTransport{pins: pins, transport: t}
+	return t
+}
+
+// pinVerifiedTLSConfig returns a copy of base (which may be nil) that verifies
+// the server by its pinned keys, with verifyPinnedConnection, in place of the
+// chain check against the roots of trust.  The standard check is turned off
+// only here, together with the check that replaces it.
+func pinVerifiedTLSConfig(base *tls.Config, host string, hostPins []TLSKeyPin) *tls.Config {
 	var tlsConfig *tls.Config
-	if t.TLSClientConfig != nil {
-		tlsConfig = t.TLSClientConfig.Clone()
+	if base != nil {
+		tlsConfig = base.Clone()
 	} else {
 		tlsConfig = &tls.Config{}
 	}
-	// The pins replace the chain check, which VerifyConnection makes in its
-	// place; this transport carries requests for this host and port only
 	tlsConfig.InsecureSkipVerify = true
 	tlsConfig.VerifyPeerCertificate = nil
 	tlsConfig.VerifyConnection = verifyPinnedConnection(host, hostPins)
-	t.TLSClientConfig = tlsConfig
-	r.byHost[key] = pinnedTransport{pins: pins, transport: t}
-	return t
+	return tlsConfig
 }
 
 // verifyPinnedConnection accepts a server whose certificate is valid for host
