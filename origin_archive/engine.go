@@ -38,6 +38,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/archive"
+	dbutils "github.com/pelicanplatform/pelican/database/utils"
 	"github.com/pelicanplatform/pelican/server_utils"
 )
 
@@ -1400,7 +1401,7 @@ func completeRequests(tx *gorm.DB, ids []string, now time.Time) error {
 // endFile), so the end of the last charge is when the request stops mattering.
 func (e *Engine) forgetOld(now time.Time) error {
 	cutoff := now.Add(-e.cfg.Retention)
-	return e.db.Transaction(func(tx *gorm.DB) error {
+	return dbutils.WriteTx(e.db, func(tx *gorm.DB) error {
 		return purge(tx, now, tx.Where("deleted_at IS NOT NULL").
 			Or("completed_at IS NOT NULL AND completed_at < ? AND NOT EXISTS ("+
 				"SELECT 1 FROM archive_stage_files f WHERE f.request_id = archive_stage_requests.id AND f.charged_until > ?)",

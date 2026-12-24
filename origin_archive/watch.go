@@ -19,7 +19,6 @@
 package origin_archive
 
 import (
-	"database/sql"
 	"fmt"
 	"net/http"
 	"sync"
@@ -29,6 +28,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/archive"
+	dbutils "github.com/pelicanplatform/pelican/database/utils"
 )
 
 // update changes the database in one transaction, with the engine's lock held.
@@ -41,7 +41,7 @@ import (
 func (e *Engine) update(now time.Time, fn func(tx *gorm.DB, touched map[string]bool) error) error {
 	touched := map[string]bool{}
 	e.mu.Lock()
-	err := e.db.Transaction(func(tx *gorm.DB) error {
+	err := dbutils.WriteTx(e.db, func(tx *gorm.DB) error {
 		if err := fn(tx, touched); err != nil {
 			return err
 		}
@@ -228,7 +228,7 @@ func (e *Engine) readProgress(id string, since int64) (*requestProgress, error) 
 	var r *stageRequest
 	var files []stageFile
 	// One read-only transaction, so the request and its files agree.
-	err := e.db.Transaction(func(tx *gorm.DB) error {
+	err := dbutils.ReadTx(e.db, func(tx *gorm.DB) error {
 		var err error
 		if r, err = findRequest(tx, id); err != nil {
 			return err
@@ -240,7 +240,7 @@ func (e *Engine) readProgress(id string, since int64) (*requestProgress, error) 
 			q = q.Order("ordinal")
 		}
 		return q.Find(&files).Error
-	}, &sql.TxOptions{ReadOnly: true})
+	})
 	if err != nil {
 		return nil, err
 	}
