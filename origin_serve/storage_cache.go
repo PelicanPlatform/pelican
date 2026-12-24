@@ -134,6 +134,17 @@ type storageCache struct {
 	// origin-side write; see publish.
 	mu        sync.Mutex
 	mutations []*storageCacheMutation
+
+	// maxSize is the configured bound, or 0 when sized to the filesystem.
+	maxSize uint64
+
+	// tiers are the layers that are an archive's online tier, by scope,
+	// and scopes counts the layers of each scope; tiersKnown is set once
+	// every export has its layer.  See storage_cache_archive.go.
+	tiersMu    sync.Mutex
+	tiers      map[string]*cacheOnlineTier
+	scopes     map[string]int
+	tiersKnown bool
 }
 
 // storageCacheMutation records that a write through this origin is changing,
@@ -158,19 +169,7 @@ func (m *storageCacheMutation) covers(scope, p string) bool {
 // newStorageCache opens the cache.  It is closed when ctx is done; egrp runs
 // its background work.
 func newStorageCache(ctx context.Context, egrp *errgroup.Group, cfg storageCacheConfig) (*storageCache, error) {
-	store, err := local_cache.OpenSourcedCache(ctx, egrp, local_cache.SourcedCacheConfig{
-		Dir:     cfg.Dir,
-		MaxSize: cfg.MaxSize,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to open the storage cache in %s: %w", cfg.Dir, err)
-	}
-	egrp.Go(func() error {
-		<-ctx.Done()
-		return store.Close()
-	})
-	return &storageCache{
-		store: store,
+	c := &storageCache{
 		policy: cache_control.Policy{
 			DefaultMaxAge: cfg.DefaultMaxAge,
 			JitterPercent: cfg.JitterPercent,
@@ -179,7 +178,24 @@ func newStorageCache(ctx context.Context, egrp *errgroup.Group, cfg storageCache
 			MaxFreshness: cfg.DefaultMaxAge,
 		},
 		fetchSem: make(chan struct{}, max(cfg.MaxConcurrentFetches, 1)),
-	}, nil
+		maxSize:  cfg.MaxSize,
+	}
+	// The retainer is in place before eviction first runs, so that the
+	// pinned copies of online tiers survive a restart; see knowTiers.
+	store, err := local_cache.OpenSourcedCache(ctx, egrp, local_cache.SourcedCacheConfig{
+		Dir:      cfg.Dir,
+		MaxSize:  cfg.MaxSize,
+		Retainer: c.retains,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to open the storage cache in %s: %w", cfg.Dir, err)
+	}
+	egrp.Go(func() error {
+		<-ctx.Done()
+		return store.Close()
+	})
+	c.store = store
+	return c, nil
 }
 
 // isFresh reports whether a copy may be served without asking the backend.
@@ -263,25 +279,50 @@ func (c *storageCache) publish(scope, p, key, etag string, statSent time.Time) (
 // object is cached under: repointing an export at other storage cannot serve
 // copies made from the old, and exports of the same storage share its copies,
 // so that a write through one is seen through the other.
+//
+// An archive's online tier has a scope of its own; see newTierLayer.
 func (c *storageCache) newLayer(federationPrefix, backendID string, upstream webdav.FileSystem) (*storageCacheFS, error) {
+	return c.newScopedLayer(federationPrefix, backendID, upstream, false)
+}
+
+// newScopedLayer returns a layer whose scope is derived from scopeID; with
+// tier, the online tier of the export's archive (see newTierLayer), whose
+// scope may be shared with no other layer.
+func (c *storageCache) newScopedLayer(federationPrefix, scopeID string, upstream webdav.FileSystem, tier bool) (*storageCacheFS, error) {
 	ranger, ok := upstream.(versionRangeReader)
 	if !ok {
 		return nil, fmt.Errorf("the storage backend of %s cannot be cached", federationPrefix)
 	}
-	sum := sha256.Sum256([]byte(backendID))
+	sum := sha256.Sum256([]byte(scopeID))
 	scope := hex.EncodeToString(sum[:8])
+	if tier {
+		scope = tierScopePrefix + scope
+	}
+	c.tiersMu.Lock()
+	defer c.tiersMu.Unlock()
+	if c.tiers[scope] != nil || (tier && c.scopes[scope] > 0) {
+		return nil, fmt.Errorf("the storage cache of %s would share the online tier of an archive export", federationPrefix)
+	}
 	ns, err := c.store.Namespace(scope)
 	if err != nil {
 		return nil, err
 	}
-	return &storageCacheFS{
+	if c.scopes == nil {
+		c.scopes = map[string]int{}
+	}
+	c.scopes[scope]++
+	l := &storageCacheFS{
 		cache:     c,
 		upstream:  upstream,
 		ranger:    ranger,
 		scope:     scope,
 		namespace: ns,
 		showETag:  ranger.ShowsEntityTag(),
-	}, nil
+	}
+	if tier {
+		c.addTierLocked(l, federationPrefix)
+	}
+	return l, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +336,9 @@ type storageCacheFS struct {
 	scope     string
 	namespace local_cache.NamespaceID
 	showETag  bool // see versionRangeReader.ShowsEntityTag
+	// tier is set when the layer is an archive's online tier, which reads
+	// never fill; see storage_cache_archive.go.
+	tier *cacheOnlineTier
 }
 
 // key names an object in the cache.  It is a URL only because the store
@@ -520,6 +564,16 @@ func (l *storageCacheFS) enumerateSubtree(ctx context.Context, name string) ([]s
 // Results carry a Content-Type: without one, a PROPFIND opens every file it
 // lists and reads its first bytes to sniff one.
 func (l *storageCacheFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	info, err := l.stat(ctx, name)
+	if l.tier != nil && err == nil && info != nil && !info.IsDir() {
+		// An archive's object may be nearline, and cannot be read to
+		// guess its type.
+		return tierFileInfo{contentTypedInfo{info}}, nil
+	}
+	return info, err
+}
+
+func (l *storageCacheFS) stat(ctx context.Context, name string) (os.FileInfo, error) {
 	p := cleanObjectPath(name)
 	if _, meta := l.lookupFresh(p); meta != nil {
 		return l.fileInfo(p, meta), nil
@@ -532,7 +586,11 @@ func (l *storageCacheFS) Stat(ctx context.Context, name string) (os.FileInfo, er
 	cacheControl := upstreamCacheControl(info)
 	if !cache_control.Parse(cacheControl).ShouldStore() {
 		// no-store / private now: the copy, if any, must not be renewed.
-		l.forgetUnstorable(p)
+		// An online tier's copy was asked for by a stage request, which
+		// keeps it whatever the source says of caching it.
+		if l.tier == nil {
+			l.forgetUnstorable(p)
+		}
 	} else if etag, ok := sourceETag(info); ok {
 		if ih, meta, err := l.cache.store.Lookup(l.key(p)); err == nil && meta != nil && meta.ETag == etag && meta.ContentLength == info.Size() {
 			if err := l.cache.store.Revalidated(ih, cacheControl, statSent); err != nil {
@@ -573,6 +631,10 @@ func (l *storageCacheFS) OpenFile(ctx context.Context, name string, flag int, pe
 	// alone.  See utils.OpenReplacesObject.
 	if flag&os.O_RDWR != 0 {
 		return l.upstream.OpenFile(ctx, name, flag, perm)
+	}
+
+	if l.tier != nil {
+		return l.openOnline(ctx, name, flag, perm)
 	}
 
 	p := cleanObjectPath(name)
@@ -1061,6 +1123,11 @@ type cachedChecksummer struct {
 }
 
 func (c *cachedChecksummer) GetDigests(relativePath string, wantDigest string) ([]string, error) {
+	if c.layer.tier != nil {
+		// An archive's source may have to read a nearline object to digest
+		// it, which only a recall may do.
+		return nil, nil
+	}
 	if _, meta := c.layer.lookupFresh(cleanObjectPath(relativePath)); meta != nil {
 		return nil, nil
 	}

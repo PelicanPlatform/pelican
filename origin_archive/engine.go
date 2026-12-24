@@ -522,7 +522,7 @@ func (e *Engine) submit(ctx context.Context, owner func() (string, error), files
 
 		eg.Go(func() error {
 			callCtx, end := e.backendCall(egCtx, ex, metrics.ArchiveOpStat, 1)
-			info, err := ex.Backend.Stat(callCtx, rel)
+			info, err := statToStage(callCtx, ex.Backend, rel)
 			err = end(err)
 			if errors.Is(err, ErrUnavailable) || egCtx.Err() != nil {
 				return errors.Join(err, egCtx.Err())
@@ -1055,7 +1055,7 @@ func (e *Engine) checkOnline(ctx context.Context, ex *Export) error {
 	for i, rc := range rows {
 		eg.Go(func() error {
 			callCtx, end := e.backendCall(ctx, ex, metrics.ArchiveOpStat, 1)
-			infos[i], statErrs[i] = ex.Backend.Stat(callCtx, relPath(ex, rc.Path))
+			infos[i], statErrs[i] = statToStage(callCtx, ex.Backend, relPath(ex, rc.Path))
 			statErrs[i] = end(statErrs[i])
 			return nil
 		})
@@ -1159,6 +1159,7 @@ func (e *Engine) submitBatch(ctx context.Context, ex *Export) error {
 			spec := RecallSpec{Path: relPath(ex, rc.Path), Hints: waiting[0].hintMap()}
 			for _, f := range waiting {
 				spec.PinLifetimeSeconds = max(spec.PinLifetimeSeconds, f.PinLifetimeSeconds)
+				spec.AdmittedSize = max(spec.AdmittedSize, f.Size)
 			}
 			pins, err := pinsOn(tx, ex.FederationPrefix, rc.Path, now)
 			if err != nil {

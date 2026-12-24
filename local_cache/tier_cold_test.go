@@ -1900,7 +1900,7 @@ func TestColdTierReleasedCopyFreesItsTarget(t *testing.T) {
 	env.promoteForTest(t, hash)
 	require.Equal(t, empty-size, em.DirFree(env.tierID))
 	require.NoError(t, em.MarkPurgeFirst(hash))
-	_, count, _, _, err := em.evictFromNamespace(log.WithField("test", t.Name()), env.diskID, env.pc.getNamespaceID(t.Context(), purgedPath), 0, 0, true)
+	_, count, _, _, _, err := em.evictFromNamespace(log.WithField("test", t.Name()), env.diskID, env.pc.getNamespaceID(t.Context(), purgedPath), 0, 0, true, time.Now())
 	require.NoError(t, err)
 	require.Equal(t, 1, count)
 	assert.Equal(t, empty, em.DirFree(env.tierID), "a purged object's kept copy's room is free again")

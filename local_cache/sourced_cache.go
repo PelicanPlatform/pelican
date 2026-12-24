@@ -60,6 +60,9 @@ type SourcedCacheConfig struct {
 	// FillIdleTimeout is how long a background fill goes on once no reader
 	// of its object is open; 0 means LocalCache.PrefetchTimeout.
 	FillIdleTimeout time.Duration
+	// Retainer, when set, is in place from the start, before eviction
+	// first runs; see SetRetainer.
+	Retainer func(key string) bool
 }
 
 // SourceObject describes a version of an object as its source reports it.
@@ -153,7 +156,7 @@ func OpenSourcedCache(ctx context.Context, egrp *errgroup.Group, cfg SourcedCach
 				return nil, errors.Wrapf(err, "failed to size the cache in %s", cfg.Dir)
 			}
 		}
-		dirConfigs[id] = EvictionDirConfig{MaxSize: maxSize, HighWaterPercentage: 90, LowWaterPercentage: 80}
+		dirConfigs[id] = EvictionDirConfig{MaxSize: maxSize, HighWaterPercentage: SourcedCacheHighWaterPercentage, LowWaterPercentage: SourcedCacheLowWaterPercentage}
 	}
 	eviction := NewEvictionManager(db, storage, EvictionConfig{DirConfigs: dirConfigs})
 	storage.SetChooseDir(eviction.ChooseDiskStorage)
@@ -170,12 +173,24 @@ func OpenSourcedCache(ctx context.Context, egrp *errgroup.Group, cfg SourcedCach
 		prefetchSem:     make(chan struct{}, 1),
 	}
 	c.ctx, c.cancel = context.WithCancel(ctx)
+	if cfg.Retainer != nil {
+		c.SetRetainer(cfg.Retainer)
+	}
 	// The loops run on a group of the cache's own, so that Close can wait
 	// for them before it closes the database under them.
 	db.StartGC(c.ctx, &c.loops)
 	eviction.Start(c.ctx, &c.loops)
 	return c, nil
 }
+
+// A SourcedCache starts evicting once it holds SourcedCacheHighWaterPercentage
+// of its size, and evicts until it holds SourcedCacheLowWaterPercentage.
+// What it must never evict should therefore fit below the low-water mark, or
+// every pass would evict everything else.
+const (
+	SourcedCacheHighWaterPercentage = 90
+	SourcedCacheLowWaterPercentage  = 80
+)
 
 // claimSourcedCacheDir creates dir if need be and marks it as a
 // SourcedCache's, refusing a directory that holds anything else.
@@ -337,6 +352,35 @@ func (c *SourcedCache) Init(key string, namespace NamespaceID, obj SourceObject,
 		}
 	}
 	return instanceHash, meta, nil
+}
+
+// SetRetainer makes eviction keep every object whose key keep accepts,
+// whatever its age: an archive's pinned copies, which must stay online until
+// their pins end.  keep runs inside eviction (see
+// StorageManager.SetRetainer).  nil removes it.
+func (c *SourcedCache) SetRetainer(keep func(key string) bool) {
+	if keep == nil {
+		c.storage.SetRetainer(nil)
+		return
+	}
+	c.storage.SetRetainer(func(h InstanceHash) bool {
+		meta, err := c.storage.GetMetadata(h)
+		if err != nil || meta == nil {
+			return false
+		}
+		return keep(meta.SourceURL)
+	})
+}
+
+// Pin holds an object version as a reader would, so that neither eviction
+// nor Discard removes it, until the returned function is called.
+func (c *SourcedCache) Pin(instanceHash InstanceHash) func() {
+	return c.storage.PinObject(instanceHash)
+}
+
+// Held reports whether a reader or a Pin holds a version.
+func (c *SourcedCache) Held(instanceHash InstanceHash) bool {
+	return c.storage.pins.isPinned(instanceHash)
 }
 
 // Complete reports whether every block of a version is cached.

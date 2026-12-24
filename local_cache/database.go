@@ -3194,6 +3194,25 @@ type EvictOptions struct {
 	// under target.
 	Skip func(InstanceHash) bool
 
+	// Retain, when non-nil, is consulted for every candidate that Skip
+	// does not spare; returning true leaves the object in place for as
+	// long as the caller needs it, which may be days -- an archive's
+	// pinned copies, say.  Such objects would collect at the head of the
+	// LRU index and use up the skip budget on every pass, so the LRU walk
+	// instead gives a retained object the access time RetainedAt, which
+	// moves it behind the objects it was blocking, and counts it in
+	// EvictResult.Retained rather than against the skip budget.  At most
+	// evictionSkipBudget objects are moved per pass, so that a pass stays
+	// bounded.  A purge-first candidate that is retained is skipped.
+	Retain func(InstanceHash) bool
+
+	// RetainedAt is the access time the LRU walk gives a retained object.
+	// The walk ends at the first object last accessed at or after it, so
+	// that a caller who evicts in several passes with the same RetainedAt
+	// never walks the objects it has already moved.  It must be set when
+	// Retain is.
+	RetainedAt time.Time
+
 	// ColdTarget, when non-nil, reports whether a storage ID is a cold
 	// tiering target.  The LRU walk then demotes, rather than deletes, an
 	// object that was promoted from such a target and kept its copy there:
@@ -3225,6 +3244,9 @@ type EvictResult struct {
 	Evicted []evictedObject
 	// Skipped counts candidates left in place because they are protected.
 	Skipped int
+	// Retained counts candidates left in place because EvictOptions.Retain
+	// kept them, and moved behind the others in the LRU index.
+	Retained int
 	// Queued counts candidates handed to EvictOptions.Demote, and
 	// QueuedBytes what they hold on the storage being evicted; that space is
 	// freed once the upload finishes.
@@ -3319,11 +3341,18 @@ func (cdb *CacheDB) EvictByLRU(storageID StorageID, namespaceID NamespaceID, max
 	if opts == nil {
 		opts = &EvictOptions{}
 	}
+	if opts.Retain != nil && opts.RetainedAt.IsZero() {
+		withTime := *opts
+		withTime.RetainedAt = time.Now()
+		opts = &withTime
+	}
 
 	var res EvictResult
 	// lruSkipped counts skips charged against evictionSkipBudget; pfSkipped
 	// counts purge-first skips, which are reported but never end a pass.
-	var lruSkipped, pfSkipped int
+	// retained counts the objects moved behind the others; see
+	// EvictOptions.Retain.
+	var lruSkipped, pfSkipped, retained int
 	usageDeltas := make(map[StorageUsageKey]int64)
 	countDeltas := objectCountDeltas{}
 
@@ -3351,20 +3380,35 @@ func (cdb *CacheDB) EvictByLRU(storageID StorageID, namespaceID NamespaceID, max
 
 		// --- helper: returns true when the LRU walk should stop ---
 		limitReached := func() bool {
-			return lruSkipped >= skipBudget || quotaReached()
+			return lruSkipped >= skipBudget || retained >= skipBudget || quotaReached()
+		}
+
+		// --- helper: reports whether the LRU walk has reached the objects
+		// it moved, or that were used since; see EvictOptions.RetainedAt ---
+		walkedPast := func(accessed time.Time) bool {
+			return opts.Retain != nil && !accessed.Before(opts.RetainedAt)
 		}
 
 		// --- helper: remove one object by hash, record results ---
 		//
 		// known is the object's metadata when the caller has already read it,
 		// and nil when it has not — in which case the record is read here.
-		// allowDemote is false for purge-first candidates.
+		// allowDemote is false for purge-first candidates, which are not
+		// in the LRU walk.
 		evictOne := func(hash InstanceHash, known *CacheMetadata, skipCounter *int, allowDemote bool) error {
 			// Checked before the metadata read: a protected object is not
 			// going anywhere this pass, so there is nothing to learn about it.
 			if opts.Skip != nil && opts.Skip(hash) {
 				*skipCounter++
 				return nil
+			}
+			if opts.Retain != nil && opts.Retain(hash) {
+				if !allowDemote {
+					*skipCounter++
+					return nil
+				}
+				retained++
+				return touchInTxn(txn, hash, opts.RetainedAt)
 			}
 			// Objects with a recently issued pre-signed URL are protected the
 			// same way: a client may still be downloading directly from the
@@ -3513,9 +3557,12 @@ func (cdb *CacheDB) EvictByLRU(storageID StorageID, namespaceID NamespaceID, max
 			defer it.Close()
 
 			for it.Seek(lruPrefix); it.ValidForPrefix(lruPrefix); it.Next() {
-				_, _, _, hash, err := ParseLRUKey(it.Item().Key())
+				_, _, accessed, hash, err := ParseLRUKey(it.Item().Key())
 				if err != nil {
 					continue
+				}
+				if walkedPast(accessed) {
+					break
 				}
 				// This phase has no reason of its own to read the record:
 				// the LRU key already says the object's base chunk is in
@@ -3547,8 +3594,11 @@ func (cdb *CacheDB) EvictByLRU(storageID StorageID, namespaceID NamespaceID, max
 				if limitReached() {
 					break
 				}
-				lruSID, lruNS, _, hash, err := ParseLRUKey(it.Item().Key())
+				lruSID, lruNS, accessed, hash, err := ParseLRUKey(it.Item().Key())
 				if err != nil {
+					continue
+				}
+				if walkedPast(accessed) {
 					continue
 				}
 				// Skip the namespace we already scanned in Phase 2,
@@ -3600,7 +3650,31 @@ func (cdb *CacheDB) EvictByLRU(storageID StorageID, namespaceID NamespaceID, max
 	}
 
 	res.Skipped = lruSkipped + pfSkipped
+	res.Retained = retained
 	return res, err
+}
+
+// touchInTxn gives an object the access time at, moving its entry in the LRU
+// index to match.
+func touchInTxn(txn *badger.Txn, instanceHash InstanceHash, at time.Time) error {
+	meta, err := readMetadataInTxn(txn, instanceHash)
+	if err != nil || meta == nil {
+		return err
+	}
+	if !meta.LastAccessTime.IsZero() {
+		if err := txn.Delete(LRUKey(meta.StorageID, meta.NamespaceID, meta.LastAccessTime, instanceHash)); err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
+			return errors.Wrap(err, "failed to delete old LRU key")
+		}
+	}
+	if err := txn.Set(LRUKey(meta.StorageID, meta.NamespaceID, at, instanceHash), nil); err != nil {
+		return errors.Wrap(err, "failed to set new LRU key")
+	}
+	meta.LastAccessTime = at
+	data, err := msgpack.Marshal(meta)
+	if err != nil {
+		return errors.Wrap(err, "failed to marshal metadata")
+	}
+	return txn.Set(MetaKey(instanceHash), data)
 }
 
 // tryDemoteInTxn demotes an eviction candidate instead of deleting it, when

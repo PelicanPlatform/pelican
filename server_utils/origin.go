@@ -936,9 +936,20 @@ func NamespaceAdsFromExports(exports []OriginExport) ([]server_structs.Namespace
 
 // archiveStorageTypes are the storage types that can serve an export with an
 // Archive block: those whose backend can tell an online object from a
-// nearline one.
+// nearline one, and those the origin's storage cache can buffer.
 var archiveStorageTypes = []server_structs.OriginStorageType{
 	server_structs.OriginStorageS3v2,
+	server_structs.OriginStorageHTTPSv2,
+	server_structs.OriginStorageGlobusv2,
+}
+
+// ArchiveIsOriginBuffered reports whether an export of the storage type with
+// an Archive block keeps its online copies itself, in the origin's storage
+// cache, rather than relying on its storage's own online tier.  Such a
+// source can always produce an object's bytes, but slowly, distantly or at a
+// cost, so the origin copies an object only when it is staged.
+func ArchiveIsOriginBuffered(storageType server_structs.OriginStorageType) bool {
+	return storageType == server_structs.OriginStorageHTTPSv2 || storageType == server_structs.OriginStorageGlobusv2
 }
 
 // validateArchive rejects an Archive block on an export whose storage cannot
@@ -953,6 +964,24 @@ func validateArchive(e *OriginExport, storageType server_structs.OriginStorageTy
 		return errors.Wrapf(ErrInvalidOriginConfig,
 			"export %s has an Archive block, but storage type %q does not support archival storage (supported: %v)",
 			e.FederationPrefix, storageType, archiveStorageTypes)
+	}
+	if ArchiveIsOriginBuffered(storageType) {
+		// The storage cache is the online tier, and it must have room for
+		// everything pinned.
+		// The size's default, 0, sizes the cache to its filesystem, which
+		// cannot be checked against the pins.
+		size, err := utils.ParseBytes(param.Origin_StorageCacheSize.GetString())
+		if param.Origin_StorageCacheLocation.GetString() == "" || err != nil || size == 0 {
+			return errors.Wrapf(ErrInvalidOriginConfig,
+				"export %s has an Archive block, so its storage type %q needs the origin storage cache as its online tier; set Origin.StorageCacheLocation and a non-zero Origin.StorageCacheSize",
+				e.FederationPrefix, storageType)
+		}
+		if e.Archive.MaxPinnedBytes == 0 {
+			return errors.Wrapf(ErrInvalidOriginConfig,
+				"export %s has an Archive block with storage type %q, which needs Archive.MaxPinnedBytes, so that its pins cannot fill the storage cache",
+				e.FederationPrefix, storageType)
+		}
+		return nil
 	}
 	// An s3v2 origin can also reach Google Cloud Storage and Azure through
 	// Origin.ObjectProviderURL; only S3 archive classes are recognized.

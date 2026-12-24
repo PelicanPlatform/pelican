@@ -240,6 +240,7 @@ func TestAPIStage(t *testing.T) {
 		Path:               "/cold",
 		PinLifetimeSeconds: int64((2 * time.Hour).Seconds()),
 		Hints:              map[string]string{"family": "raw", "copies": "2"},
+		AdmittedSize:       10,
 	}, batches[0][0])
 }
 

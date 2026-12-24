@@ -531,6 +531,9 @@ func (e *Engine) publishMetrics(now time.Time) error {
 			waited = max(0, now.Sub(t).Seconds())
 		}
 		metrics.OriginArchiveOldestWaitingSeconds.WithLabelValues(p).Set(waited)
+		if h, ok := ex.Backend.(heldCopies); ok {
+			metrics.OriginArchiveTierHeldCopies.WithLabelValues(p).Set(float64(h.HeldCopies()))
+		}
 		if limit := ex.Settings.MaxPinnedBytes; limit > 0 {
 			metrics.OriginArchivePinnedBytesLimit.WithLabelValues(p).Set(float64(limit))
 		} else {
@@ -551,5 +554,11 @@ func (e *Engine) withdrawMetrics() {
 		metrics.OriginArchivePinnedObjects.DeleteLabelValues(p)
 		metrics.OriginArchivePinnedBytesLimit.DeleteLabelValues(p)
 		metrics.OriginArchiveOldestWaitingSeconds.DeleteLabelValues(p)
+		metrics.OriginArchiveTierHeldCopies.DeleteLabelValues(p)
 	}
+}
+
+// heldCopies is a backend that holds copies in an online tier.
+type heldCopies interface {
+	HeldCopies() int
 }

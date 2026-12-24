@@ -525,7 +525,7 @@ X-Pelican-Locality: online, nearline
 **Notes:**
 
 - An origin sends this header only for exports configured with an `Archive` block (see `Origin.Exports`).
-- A `GET` of an object that is only `nearline` is refused with `409 Conflict` and an `application/problem+json` body whose `type` is `https://pelicanplatform.org/errors/object-nearline`. That response always carries `X-Pelican-Locality: nearline`, on any export that can tell a nearline object (today, `s3v2`), so a client can tell it from other conflicts.
+- A `GET` of an object that is only `nearline` is refused with `409 Conflict` and an `application/problem+json` body whose `type` is `https://pelicanplatform.org/errors/object-nearline`. That response always carries `X-Pelican-Locality: nearline`, on any export that can tell a nearline object (an `s3v2` export, or any with an `Archive` block), so a client can tell it from other conflicts.
 - A `HEAD` of a nearline object succeeds and reports the object's size and other metadata.
 
 ### X-Pelican-Recall-Status
