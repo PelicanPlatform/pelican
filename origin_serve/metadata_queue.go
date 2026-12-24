@@ -34,6 +34,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/pelicanplatform/pelican/database"
+	dbutils "github.com/pelicanplatform/pelican/database/utils"
 )
 
 // MetadataPublishRow is the GORM-mapped persistence representation of
@@ -198,7 +199,7 @@ func (q *publishQueue) enqueueEventAtomic(ctx context.Context, e *ObjectCommitEv
 		// Direct path (tests + early-init). Run any extra statements and the
 		// INSERT in one transaction so the direct path preserves the same
 		// atomicity as the batched path.
-		if err := q.handle().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := dbutils.WriteTx(q.handle().WithContext(ctx), func(tx *gorm.DB) error {
 			for _, s := range extra {
 				if err := tx.Exec(s.SQL, s.Args...).Error; err != nil {
 					return err

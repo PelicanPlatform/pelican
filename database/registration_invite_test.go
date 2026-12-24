@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
+	"github.com/pelicanplatform/pelican/database/utils"
 	"github.com/pelicanplatform/pelican/server_structs"
 )
 
@@ -240,7 +241,7 @@ func TestSetRegistrationOwner(t *testing.T) {
 		require.NoError(t, db.First(&reg, "id = ?", regID).Error)
 		before := reg.AdminMetadata.UpdatedAt
 
-		require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		require.NoError(t, utils.WriteTx(db, func(tx *gorm.DB) error {
 			return SetRegistrationOwner(tx, &reg, "u-new-owner")
 		}))
 		assert.Equal(t, "u-new-owner", reg.AdminMetadata.UserID, "the in-memory copy mirrors the write")
