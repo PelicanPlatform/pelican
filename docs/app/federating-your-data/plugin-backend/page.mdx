@@ -15,8 +15,8 @@ This is useful when:
 - You want to support a new storage system without waiting for a Pelican release.
 
 <Callout type="info">
-Pelican does not ship plugins.
-A plugin comes from whoever supports the storage system, or you write one yourself.
+Pelican ships one plugin, the [script archive plugin](/federating-your-data/archival-storage#the-script-archive-plugin).
+Any other plugin comes from whoever supports the storage system, or you write one yourself.
 The [storage plugin design document](https://github.com/PelicanPlatform/pelican/blob/main/docs/storage-plugin-design.md) describes how to write one.
 </Callout>
 
@@ -42,6 +42,7 @@ This is the recommended setup.
 The origin starts the plugin when it starts, and stops it when it shuts down.
 If the plugin exits, the origin restarts it, waiting longer between attempts if it keeps exiting, up to 30 seconds.
 While the plugin is not running, clients get a `503` error instead of waiting.
+The metric `pelican_origin_storage_plugin_up` is 1 while the plugin runs and 0 while it does not, and `pelican_origin_storage_plugin_restarts_total` counts the times it exited and was restarted.
 
 If the origin starts as root and [Server.DropPrivileges](/parameters#Server-DropPrivileges) is set, the plugin runs as [Server.UnprivilegedUser](/parameters#Server-UnprivilegedUser).
 Otherwise it runs as the same user as the origin.
@@ -106,6 +107,14 @@ Set only the capabilities the plugin supports, so clients and the federation get
 An origin with a storage plugin can keep copies of the objects it reads on its local disk, so that repeated reads do not reach the plugin or the storage behind it.
 See [Caching Remote Storage at an Origin](/federating-your-data/storage-cache).
 Only objects for which the plugin reports a strong entity tag are cached; check the plugin's documentation.
+
+## Archival Storage
+
+A plugin can front an archive, whose objects must be brought back online before they can be read.
+Give such an export an `Archive` block, and the origin reports where each object is, refuses reads of objects that are not online, and lets clients stage them through the plugin.
+The origin refuses to start if the plugin does not say that it fronts an archive.
+The origin does not cache such an export: its plugin keeps the online copies.
+See [Archiving with a storage plugin](/federating-your-data/archival-storage#archiving-with-a-storage-plugin).
 
 ## Platform Support
 

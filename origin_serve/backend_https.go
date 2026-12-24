@@ -35,6 +35,7 @@ import (
 	"golang.org/x/net/webdav"
 	"golang.org/x/oauth2"
 
+	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/local_cache"
 	"github.com/pelicanplatform/pelican/server_utils"
@@ -181,6 +182,12 @@ type httpsFileSystem struct {
 	// the plugin may answer with a file descriptor or a pointer to the
 	// bytes instead of the bytes themselves.  See backend_plugin.go.
 	pluginReads *pluginReader
+
+	// archiveExport is set for an export with an Archive block served by a
+	// storage plugin that fronts archival storage: opens learn each
+	// object's locality, and writes carry archive hints.  See
+	// backend_plugin_archive.go.
+	archiveExport *pluginArchiveExport
 }
 
 // probeBackendMode issues an OPTIONS request against the upstream root and
@@ -441,6 +448,14 @@ func (fs *httpsFileSystem) OpenFile(ctx context.Context, name string, flag int, 
 			guard.register(f)
 		}
 		return f, nil
+	}
+
+	// An archive export learns whether the object is online before it
+	// opens it for reading.
+	if fs.archiveExport != nil && fs.backendMode == BackendModeWebDAV {
+		if f, handled, err := fs.openArchived(ctx, name); handled {
+			return f, err
+		}
 	}
 
 	// In WebDAV mode, check whether the path is a directory first.
@@ -794,6 +809,10 @@ type httpsReadFile struct {
 	// Once set, every read is served from it at the file's own offsets,
 	// and seeks never go back to the plugin.
 	local *os.File
+
+	// locality is where the object's data is, as an archive plugin
+	// reported it; the zero value when it did not.
+	locality archive.Locality
 }
 
 // rewindLimit is how much of the start of an object a read keeps for a
@@ -1046,6 +1065,9 @@ func (f *httpsWriteFile) ensureStarted() error {
 			if ph.Timeout != "" {
 				req.Header.Set("X-Pelican-Timeout", ph.Timeout)
 			}
+		}
+		if hints := archiveHintsFromContext(f.ctx); hints != "" && f.fs.archiveExport != nil {
+			req.Header.Set(archive.HintsHeader, hints)
 		}
 		// Honor a Content-Length hint from the request context so the wire
 		// stays non-chunked when the size is known up front. With no hint

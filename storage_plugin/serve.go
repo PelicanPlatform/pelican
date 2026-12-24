@@ -57,27 +57,64 @@ type ReadDelegator interface {
 
 // NewHandler returns the HTTP handler a plugin serves: a WebDAV server over
 // fs, plus the Pelican extensions fs opts into by implementing Digester,
-// FDReader or ReadDelegator.
+// FDReader, ReadDelegator or Archiver.
 //
 // For a read the origin can take either way, a descriptor is tried first,
 // then a delegation, then the bytes are streamed.  Descriptors are passed
 // only when the handler is served with ServeListener or Serve on a Unix
 // socket.
+//
+// The recalls of an Archiver run until the process exits; ServeListener
+// stops them when it returns.
 func NewHandler(fs webdav.FileSystem) http.Handler {
-	return &handler{
-		fs:  fs,
-		dav: &webdav.Handler{FileSystem: fs, LockSystem: webdav.NewMemLS()},
+	return newHandler(context.Background(), fs)
+}
+
+// newHandler returns NewHandler's handler, whose background work, such as
+// an Archiver's recalls, stops when ctx ends.
+func newHandler(ctx context.Context, fs webdav.FileSystem) *handler {
+	h := &handler{fs: fs}
+	davFS := fs
+	if a, ok := fs.(Archiver); ok {
+		h.archiver = a
+		h.archiveCaps = a.ArchiveCapabilities()
+		h.tape = newTapeServer(ctx, fs, a)
+		if pw, ok := fs.(PinWatcher); ok {
+			pw.SetPinned(h.tape.pinned)
+		}
+		davFS = &localityFS{FileSystem: fs, archiver: a}
 	}
+	h.dav = &webdav.Handler{FileSystem: davFS, LockSystem: webdav.NewMemLS()}
+	return h
 }
 
 type handler struct {
 	fs  webdav.FileSystem
 	dav *webdav.Handler
+
+	// archiver, archiveCaps and tape are set when fs is an Archiver.
+	archiver    Archiver
+	archiveCaps ArchiveCapabilities
+	tape        *tapeServer
+}
+
+// cleanName turns a request path into a name in the plugin's namespace.
+func cleanName(p string) string {
+	return path.Clean("/" + p)
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPut {
+		r = watchUpload(r)
+	}
+	if h.archiver != nil {
+		var answered bool
+		if r, answered = h.serveArchive(w, r); answered {
+			return
+		}
+	}
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		name := path.Clean("/" + r.URL.Path)
+		name := cleanName(r.URL.Path)
 		if d, ok := h.fs.(Digester); ok {
 			if algs := parseWantDigest(r.Header.Get("Want-Digest")); len(algs) > 0 {
 				if digests, err := d.Digests(r.Context(), name, algs); err == nil && len(digests) > 0 {
@@ -117,6 +154,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if w.Header().Get("Content-Type") == "" && mime.TypeByExtension(path.Ext(name)) == "" {
 			w.Header().Set("Content-Type", "application/octet-stream")
 		}
+	}
+	if rc := readCheckFrom(r.Context()); rc != nil {
+		w = &refusingWriter{ResponseWriter: w, check: rc}
 	}
 	h.dav.ServeHTTP(w, r)
 }
@@ -225,16 +265,17 @@ func watchParent(ctx context.Context, cancel context.CancelFunc, ppid int) {
 // ServeListener serves fs on l until ctx ends, then stops accepting
 // requests and waits briefly for those in flight.
 func ServeListener(ctx context.Context, l net.Listener, fs webdav.FileSystem) error {
+	// Ending the derived context on return also releases the goroutine
+	// below when Serve fails on its own, and stops the handler's
+	// background work.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	srv := &http.Server{
-		Handler:           NewHandler(fs),
+		Handler:           newHandler(ctx, fs),
 		ReadHeaderTimeout: time.Minute,
 		ConnContext:       connContext,
 	}
 	l = wrapFDListener(l)
-	// Ending the derived context on return also releases the goroutine
-	// below when Serve fails on its own.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)

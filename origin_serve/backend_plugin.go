@@ -34,6 +34,7 @@ import (
 
 	"golang.org/x/net/webdav"
 
+	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/storage_plugin"
@@ -279,6 +280,12 @@ func (d *pluginReader) open(f *httpsReadFile) (io.ReadCloser, error) {
 			return nil, fmt.Errorf("storage plugin passed a file descriptor with status %d", resp.StatusCode)
 		}
 		return acceptPluginFD(f, resp, fds)
+	}
+	if resp.StatusCode == http.StatusConflict && resp.Header.Get(archive.LocalityHeader) != "" {
+		// An archive plugin refused to read an object that went
+		// nearline after the origin opened it.
+		resp.Body.Close()
+		return nil, fmt.Errorf("%s: %w", f.name, archive.ErrNearline)
 	}
 	if !storage_plugin.IsDelegation(resp) {
 		if err := checkRangeResponse(resp, f.offset); err != nil {

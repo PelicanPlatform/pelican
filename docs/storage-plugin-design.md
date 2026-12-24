@@ -184,11 +184,58 @@ In Go, implementing `storage_plugin.FDReader` is enough; `ReadFD` is called with
 
 ### 4.7 Behind the origin's storage cache
 
-An origin with `Origin.StorageCacheLocation` set keeps local copies of what it reads from a plugin, as it does for remote backends. The cache stores an object only if the plugin's `PROPFIND` reports a strong `getetag` for it, and pins every copy to that tag, so a plugin that wants its objects cached must give tags that change whenever an object's bytes do. A Go plugin does this by implementing `webdav.ETager` on its file information; without that, `x/net/webdav` derives a tag from size and modification time, which is only as good as the modification times the plugin reports.
+An origin with `Origin.StorageCacheLocation` set keeps local copies of what it reads from a plugin, as it does for remote backends, except for an export with an `Archive` block (§4.8), whose plugin keeps the online copies. The cache stores an object only if the plugin's `PROPFIND` reports a strong `getetag` for it, and pins every copy to that tag, so a plugin that wants its objects cached must give tags that change whenever an object's bytes do. A Go plugin does this by implementing `webdav.ETager` on its file information; without that, `x/net/webdav` derives a tag from size and modification time, which is only as good as the modification times the plugin reports.
 
 The cache fills a copy with ranged `GET`s carrying `If-Match`, and without `X-Pelican-Delegate-Accept`, so the plugin streams those bytes itself (§9). It must answer `206` for the range asked, or `412` if the object has changed. `x/net/webdav` does both, given a file that seeks.
 
 A copy is fresh for `Origin.StorageCacheDefaultMaxAge`, after which the cache revalidates it with one `PROPFIND`.
+
+### 4.8 Archives
+
+A plugin may front an archive: storage whose objects must be recalled before they can be read, as described in `docs/archival-storage-design.md` (§7.5 there). An export with an `Archive` block may use the `plugin` storage type only if its plugin says it fronts one.
+
+**Declaration.** The plugin adds `X-Pelican-Archive` to its answer to `OPTIONS /`: a comma-separated list whose first element is the shape, `backend-buffered` (the plugin holds the online copies) or `origin-buffered` (the origin would), followed by capability tokens:
+
+| Token                  | Meaning                                                                     |
+| ---------------------- | --------------------------------------------------------------------------- |
+| `locality-stat`        | A depth-0 `PROPFIND` reports an object's locality.                          |
+| `locality-listing`     | A depth-1 `PROPFIND` reports every entry's locality.                        |
+| `locality-bulk`        | `archiveinfo` is cheaper than one `PROPFIND` per object.                    |
+| `archive-confirmation` | Locality tells an online object with an archive copy from one without.      |
+| `cancel`               | A recall in progress can be stopped.                                        |
+| `release`              | Releasing frees the online copy early; otherwise a release only drops pins. |
+| `recall-lasts`         | A recall's online copy lasts its whole pin lifetime, however soon released. |
+
+Unknown tokens are ignored, so tokens can be added later; an unknown shape is an error. The origin checks the declaration once, at startup, and refuses to start an export with an `Archive` block whose plugin declares nothing, declares `origin-buffered` (not supported yet), or does not speak WebDAV.
+
+**Locality.** The property `{https://pelicanplatform.org/webdav}locality` carries the locality vocabulary of the archival design (`online`, `nearline`, `online, nearline`, `lost`, `unavailable`, `empty`), and the `X-Pelican-Locality` header carries it on `HEAD` and `GET`. A `GET` of an object that is not readable is answered `409` with the nearline problem document (`410` for `lost`, `503` for `unavailable`). The origin asks for the property with every open, and never sends a `GET` for an object the plugin does not report readable; it passes the property and header through to clients.
+
+**Hints.** On a `PUT`, the origin sends `X-Pelican-Archive-Hints`, an RFC 9651 dictionary of the export's `Archive.Hints` and any others the client gives; where both name a hint, the export's value wins. On a stage, hints arrive as the `targetedMetadata` of each file under the site name `storage-plugin`.
+
+**Recalls** use the WLCG Tape REST API v1, served by the plugin on its socket: the discovery document at `/.well-known/wlcg-tape-rest-api`, and the API under `/api/v1/` (`stage`, `stage/{id}`, `stage/{id}/cancel`, `DELETE stage/{id}`, `release/{id}`, `archiveinfo`), plus the event stream `GET /api/v1/stage/{id}/events` of the archival design (§6.3 there). Paths are the plugin's own, that is, with the export's `StoragePrefix`. These paths are reserved: an archive plugin cannot serve objects at `/api/v1` and below, or at `/.well-known/wlcg-tape-rest-api`. The origin's archive service drives the API with the same client and backend it uses for an upstream tape system; it sends no credential, since the socket is the origin's alone. Requests and pins live only in the plugin's memory: after a plugin restart, the origin's pins are no longer known to the plugin.
+
+**In Go**, a `webdav.FileSystem` that also implements `storage_plugin.Archiver` gets all of the above from `storage_plugin.NewHandler`:
+
+```go
+type Archiver interface {
+	ArchiveCapabilities() ArchiveCapabilities
+	Locality(ctx context.Context, name string) (archive.Locality, error)
+	// Recall brings a batch online, calling done once per item; ctx ends when every
+	// item in the batch is cancelled.
+	Recall(ctx context.Context, batch []RecallItem, done func(name string, err error))
+	// Release says that a release or a deleted request left the objects with
+	// no pin; a pin that merely expires is not reported (see PinWatcher).
+	Release(ctx context.Context, names []string) error
+}
+```
+
+Optionally, `RecallCanceler` stops single items of a batch, and `PinWatcher` lets the plugin ask whether a stage request still holds an object before evicting it. `ArchiveHints(ctx)` gives a `PUT`'s hints to `OpenFile`. A `GET` of an object that leaves the online tier between the handler's locality check and its open is still refused with `409`, since nothing has been sent yet. The handler keeps the Tape REST bookkeeping: it stats each staged path, completes objects that are already readable at once, merges requests for the same object into one recall, calls `Recall` once per stage request, holds pins for the requested lifetime, and forgets finished requests after an hour.
+
+`pelican-server storage-plugin script-archive` is the plugin Pelican ships on this interface (§7.6 of the archival design).
+
+### 4.8 Aborted uploads
+
+`golang.org/x/net/webdav` closes the file it opened for a `PUT` whether or not the request's body arrived, so a filesystem cannot tell a finished upload from an aborted one by `Close` alone. The handler therefore watches every `PUT` body, and `storage_plugin.UploadComplete(ctx)` tells a filesystem, in `Close`, whether the body was read to its end without error and as long as its `Content-Length` said, and how long it was. A filesystem that must never replace an object with part of an upload commits only then; the script archive plugin does. It returns false for anything but a `PUT`, such as a WebDAV `COPY`, which such a filesystem therefore refuses.
 
 ## 5. Process lifecycle
 
@@ -255,8 +302,8 @@ import (
 type myFS struct{ /* client for the storage API */ }
 
 // webdav.FileSystem: Mkdir, OpenFile, RemoveAll, Rename, Stat.
-// Optionally storage_plugin.Digester, storage_plugin.ReadDelegator and
-// storage_plugin.FDReader.
+// Optionally storage_plugin.Digester, storage_plugin.ReadDelegator,
+// storage_plugin.FDReader and storage_plugin.Archiver (§4.8).
 
 func (fs *myFS) DelegateRead(ctx context.Context, name string) (*storage_plugin.DelegatedRead, error) {
 	url, key, err := fs.signedObjectURL(ctx, name)
@@ -275,7 +322,7 @@ func main() {
 }
 ```
 
-`storage_plugin` depends on nothing else in Pelican, so a plugin does not pull in the server's configuration machinery. A plugin in another language implements §4 directly; any WebDAV server library will do.
+`storage_plugin` depends on nothing else in Pelican but the leaf package `archive`, which holds the archival vocabulary and wire types, so a plugin does not pull in the server's configuration machinery. A plugin in another language implements §4 directly; any WebDAV server library will do.
 
 ## 8. Alternatives considered
 

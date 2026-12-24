@@ -422,6 +422,15 @@ The storage plugin protocol of PR #4088 (WebDAV over a Unix socket) gains archiv
 - Flushes for origin-buffered plugins are ordinary `PUT`s, which may be slow. The plugin reports the archive copy through locality, and the origin keeps its copy dirty until it does.
 - The `storage_plugin` Go package gains an `Archiver` interface and keeps the plugin-side request bookkeeping in memory. The plugin may forget everything on restart, because the origin resubmits (§7.1).
 
+Built for backend-buffered plugins; `docs/storage-plugin-design.md` (§4.8) specifies the protocol. Where it differs from the sketch above:
+
+- **The declaration** is a comma-separated list, shape first, then the tokens `locality-stat`, `locality-listing`, `locality-bulk`, `archive-confirmation`, `cancel`, `release` and `recall-lasts`. Unknown tokens are ignored and an unknown shape is an error. The origin checks it at startup and refuses an export whose plugin declares no archive, or declares `origin-buffered`: the origin-buffered half of this section is not built.
+- **Reads** ask the plugin for the locality property with every open, without caching, since the plugin is local; a `GET` is sent only for an object the plugin reports readable. An object the plugin evicts during a read yields a truncated `200`, since the response has started.
+- **The origin's storage cache** is not layered over an archive plugin's export, though it may be over other plugin exports: a cached copy would be served without the plugin's locality report, and would outlive the pins and releases that govern the plugin's copies.
+- **Recalls** go through the generic upstream Tape REST backend of §7.2, unchanged, over the plugin's socket and with no credential. Its rules apply: Pelican's own `pelican.` hints are refused for staging, and `recall-lasts` is declared but not yet used.
+- **Hints** on `PUT` are the export's `Archive.Hints` plus the client's, the export's winning where both name a hint, as an RFC 9651 dictionary; on stage they are `targetedMetadata` under the site name `storage-plugin`.
+- **The plugin-side bookkeeping** in `storage_plugin` admits each staged file by stat and locality, completes readable ones at once and fails missing, empty, `lost` and `unavailable` ones; merges requests for the same object into one recall; calls `Archiver.Recall` once per stage request; counts an object as pinned while it is being admitted or recalled and while any request's pin on it lasts; calls `Archiver.Release` when a release or a deleted request leaves an object with no pin (a pin that merely expires does not call it, so a plugin with an online tier asks `PinWatcher` before it evicts); and forgets finished requests after an hour. `/api/v1` and the discovery path are reserved in the plugin's namespace.
+
 ### 7.6 Script archive plugin
 
 Pelican ships a plugin whose archive operations are site scripts, in the tradition of dCache's HSM scripts and iRODS's `univMSS`. It is the smallest real archive backend, the conformance test for §7.5, and a demonstration that needs no tape:
@@ -451,6 +460,18 @@ MaxConcurrent: 4
 - A script's exit status decides success; its standard error becomes the per-file `error`.
 
 Uses: tests and CI (`sleep 30 && cp` is a fake tape), demos, and small sites whose archive is reachable with a command (`rclone` to a cloud archive tier, `hsi` to HPSS, `cp` to an LTFS mount).
+
+Built as package `storage_plugin/script_archive` and the command above; the user documentation is the archival storage page. Beyond the sketch:
+
+- **Layout.** `OnlineDirectory` holds `data/` (online copies), `records/` (one JSON record per object, with size, modification time, ETag, archive ID and upload hints; directories are directories) and `tmp/` (uploads and recalls in progress, cleared at start). Each online copy is named after its object and ETag, and a write puts the new copy in place before the record that names it, so a record and its data are replaced together or not at all. An upload replaces the object only if it arrived whole (the handler's `UploadComplete`); an aborted one leaves the object, its version and its archive copy untouched. A restart keeps what is archived and online, and drops online copies no record names. Names are cleaned to the namespace root and, on Windows, refused if they hold a backslash or a colon, as `webdav.Dir` does.
+- **Eviction.** `OnlineLowWater` is added, defaulting to 5 points below a percentage high water mark or 95% of a size. Only archived objects that nothing reads, archives, recalls or pins are evicted, least recently used first. A percentage needs `statfs`, so Linux and macOS only.
+- **Archiving** runs after each upload, retried every minute after a failure. Replacing or deleting an archived object runs `Remove` for the old copy, asynchronously; failures are logged.
+- **Recalls** write to a file in `tmp/` and are moved into place only if the object has not been replaced meanwhile. `per-file` mode cancels a single object's script (killing its process group); `batch` mode stops a batch only when all its objects are cancelled. An object is never recalled twice at once: staging it while a recall of it, even a cancelled one, still runs waits for that recall. Batch output is read to its end, however long its lines; a line over 1 MiB fails the object it names. Batch lines are `{"path", "archiveId", "onlineFile", "hints"}` in and `{"path"[, "error"]}` out; batch hints travel in the JSON, not the environment.
+- **`MaxConcurrent`** bounds `Recall`, `Archive` and `Remove` processes separately.
+- **Errors** are the last 4 KiB of a script's standard error, or the script's name and exit status if it printed none. Only the first 4 KiB of `Archive`'s standard output is kept.
+- **Scripts** must be absolute paths to executable files, checked at startup. Their environment is the plugin's without the storage plugin protocol's `STORAGE_PLUGIN_*` variables and without inherited `ARCHIVE_HINT_*` ones; hints whose names would map to the same variable are refused (with the upload, or for that object's recall).
+- **Shutdown** kills every running script's process group and waits for it before the plugin exits, well within the origin's grace period. A plugin killed outright (`SIGKILL`) still leaves its scripts running.
+- **Pins are not persistent**, as for every plugin: after a restart the plugin may evict an object that the origin still pins, which a read then reports as nearline.
 
 ### 7.7 Another origin as the archive
 
@@ -612,7 +633,7 @@ Origin-wide settings are few: `Origin.ArchiveBatchWindow` and `Origin.ArchiveReq
 
 1. **Locality.** The vocabulary, `X-Pelican-Locality`, the `PROPFIND` property, the fail-fast `409`, and S3 archive-class and Versity detection. On its own this turns today's opaque error into a clear answer for clients that read from the origin directly; a read through a cache still fails opaquely until caches pass the `409` through (phase 5).
 1. **Staging.** The request engine, tables, capabilities, event streams, pin quotas and the Tape REST facade; `storage.stage` enforcement; recall-on-read; `pelican archive`; and the S3 (with Versity) and upstream Tape REST backends (all built). Test against a real dCache with the harness in the cache tiering work.
-1. **Plugins.** Archive support in the plugin protocol and the script archive plugin, which also becomes the CI backend for everything above.
+1. **Plugins.** Archive support in the plugin protocol and the script archive plugin, which also becomes the CI backend for everything above (built for backend-buffered plugins; origin-buffered plugins remain).
 1. **Origin-buffered exports**: recalls into the origin storage cache as the online tier (built); then flushes, dirty pins, archive confirmation for writes, and a native `pelican://` source.
 1. **Federation.** Director advertisement, cache pass-through, and stage-then-copy in the transfer server.
 
