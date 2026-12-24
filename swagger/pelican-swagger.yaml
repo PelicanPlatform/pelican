@@ -11157,8 +11157,12 @@ paths:
             $ref: "#/definitions/ArchiveAdminUsageResponse"
         "401":
           description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
         "403":
           description: Not an administrator
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
   /origin_ui/archive/requests:
     get:
       tags:
@@ -11194,8 +11198,12 @@ paths:
             $ref: "#/definitions/ArchiveProblem"
         "401":
           description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
         "403":
           description: Not an administrator
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
   /origin_ui/archive/requests/{id}:
     parameters:
       - in: path
@@ -11215,8 +11223,12 @@ paths:
             $ref: "#/definitions/ArchiveStageStatus"
         "401":
           description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
         "403":
           description: Not an administrator
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
         "404":
           description: No such request
           schema:
@@ -11232,8 +11244,12 @@ paths:
           description: Deleted
         "401":
           description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
         "403":
           description: Not an administrator
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
         "404":
           description: No such request
           schema:
@@ -11264,14 +11280,24 @@ paths:
           description: The request had finished, and the client had seen its end
         "401":
           description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
         "403":
           description: Not an administrator
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
         "404":
           description: No such request
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "429":
-          description: The request, its owner or the origin has as many event streams as it may
+          description: >-
+            The request has as many event streams as it may. An administrator's streams do not
+            count toward its owner's.
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "503":
+          description: The origin has as many event streams open as it may
           schema:
             $ref: "#/definitions/ArchiveProblem"
   /origin_ui/archive/requests/{id}/cancel:
@@ -11296,13 +11322,19 @@ paths:
         "200":
           description: OK
         "400":
-          description: A path is not part of the request
+          description: >-
+            Malformed request: invalid JSON, no paths, an invalid path, or a path that is
+            not part of the request
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "401":
           description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
         "403":
           description: Not an administrator
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
         "404":
           description: No such request
           schema:
@@ -11333,13 +11365,19 @@ paths:
         "200":
           description: OK
         "400":
-          description: A path is not part of the request
+          description: >-
+            Malformed request: invalid JSON, no paths, an invalid path, or a path that is
+            not part of the request
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "401":
           description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
         "403":
           description: Not an administrator
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
         "404":
           description: No such request
           schema:
