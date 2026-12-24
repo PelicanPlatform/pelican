@@ -31,10 +31,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/server_utils"
 )
 
@@ -79,6 +81,9 @@ func TestPluginSupervisorRunsAndRestartsPlugin(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "survives a restart", string(got))
 
+	assert.Equal(t, 1.0, testutil.ToFloat64(metrics.OriginStoragePluginUp))
+	restarts := testutil.ToFloat64(metrics.OriginStoragePluginRestarts)
+
 	// Kill the plugin outright, as a crash would.
 	firstPID := sup.currentPID()
 	require.NotZero(t, firstPID)
@@ -90,6 +95,8 @@ func TestPluginSupervisorRunsAndRestartsPlugin(t *testing.T) {
 		pid := sup.currentPID()
 		return pid != 0 && pid != firstPID
 	}, 30*time.Second, 50*time.Millisecond, "the supervisor restarts a plugin that exits")
+	assert.Equal(t, restarts+1, testutil.ToFloat64(metrics.OriginStoragePluginRestarts))
+	assert.Equal(t, 1.0, testutil.ToFloat64(metrics.OriginStoragePluginUp))
 
 	// The socket survived the restart, so the backend reconnects to the new
 	// process without being told about it.
