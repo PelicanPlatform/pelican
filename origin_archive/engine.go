@@ -522,7 +522,6 @@ func (e *Engine) submit(ctx context.Context, owner func() (string, error), files
 		return nil, &RequestError{Status: http.StatusServiceUnavailable, Title: "Archival storage is unavailable", Detail: "Try again later."}
 	}
 	if err := e.checkCouldFit(rows); err != nil {
-		metrics.OriginArchiveRejections.WithLabelValues(metrics.ArchiveRejectQuota).Inc()
 		return nil, err
 	}
 	archived := false
@@ -561,9 +560,15 @@ func (e *Engine) submit(ctx context.Context, owner func() (string, error), files
 		}
 	}
 
+	// refused says the last attempt at the change was refused for the files
+	// already waiting, which is counted once, whatever attempts came before.
+	refused := false
 	err = e.update(now, func(tx *gorm.DB, touched map[string]bool) error {
 		touched[req.ID] = true
+		refused = false
 		if err := e.checkWaiting(tx, userID, waits); err != nil {
+			var re *RequestError
+			refused = errors.As(err, &re) && re.Status == http.StatusTooManyRequests
 			return err
 		}
 		if err := tx.Create(&req).Error; err != nil {
@@ -598,6 +603,10 @@ func (e *Engine) submit(ctx context.Context, owner func() (string, error), files
 		return nil
 	})
 	if err != nil {
+		if refused {
+			// Too many files waiting is a limit on a user, not an export.
+			metrics.OriginArchiveRejections.WithLabelValues("", metrics.ArchiveRejectWaiting).Inc()
+		}
 		return nil, err
 	}
 	e.kick()
@@ -620,7 +629,6 @@ func (e *Engine) checkWaiting(tx *gorm.DB, userID string, n int) error {
 		return err
 	}
 	if int(waiting)+n > limit {
-		metrics.OriginArchiveRejections.WithLabelValues(metrics.ArchiveRejectWaiting).Inc()
 		return &RequestError{
 			Status: http.StatusTooManyRequests,
 			Title:  "Too many files are waiting to be staged",
@@ -722,6 +730,7 @@ func (e *Engine) checkCouldFit(rows []stageFile) error {
 			limit = fmt.Sprintf("MaxPinnedBytes (%d bytes; the request needs %d)", s.MaxPinnedBytes, c.Bytes)
 		}
 		if limit != "" {
+			metrics.OriginArchiveRejections.WithLabelValues(ex.FederationPrefix, metrics.ArchiveRejectQuota).Inc()
 			return &RequestError{
 				Status: http.StatusInsufficientStorage,
 				Title:  "The request can never fit the export's pin quota",
@@ -928,7 +937,8 @@ func (e *Engine) admitExport(tx *gorm.DB, ex *Export, now time.Time, touched map
 			if err := failFile(tx, p, "the object is larger than the export's pin quota", now); err != nil {
 				return err
 			}
-			e.onCommit(func() { metrics.OriginArchiveRejections.WithLabelValues(metrics.ArchiveRejectQuota).Inc() })
+			export := ex.FederationPrefix
+			e.onCommit(func() { metrics.OriginArchiveRejections.WithLabelValues(export, metrics.ArchiveRejectQuota).Inc() })
 			continue
 		}
 		if held[owner] {

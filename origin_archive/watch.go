@@ -169,7 +169,8 @@ func (e *Engine) Watch(id, owner string) (changed <-chan struct{}, stop func(), 
 		w.byUser = map[string]int{}
 	}
 	rw := w.byReq[id]
-	reject := func() { metrics.OriginArchiveRejections.WithLabelValues(metrics.ArchiveRejectWatchers).Inc() }
+	// The limits on watchers are not an export's: a request may span several.
+	reject := func() { metrics.OriginArchiveRejections.WithLabelValues("", metrics.ArchiveRejectWatchers).Inc() }
 	switch {
 	case w.total >= w.limits.total:
 		reject()
