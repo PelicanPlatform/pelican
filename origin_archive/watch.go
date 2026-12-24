@@ -158,9 +158,8 @@ func (w *watchers) progressKey(id string, since int64) (string, bool) {
 //
 // If the request, its owner or the origin already has as many watchers as it
 // may, Watch returns a *RequestError, of 429 or for the origin 503, and
-// nothing to end.  kind says what is watching, for metrics: an event stream
-// or a waiting read.
-func (e *Engine) Watch(id, owner, kind string) (changed <-chan struct{}, stop func(), err error) {
+// nothing to end.
+func (e *Engine) Watch(id, owner string) (changed <-chan struct{}, stop func(), err error) {
 	w := &e.watchers
 	ch := make(chan struct{}, 1)
 	w.mu.Lock()
@@ -196,7 +195,7 @@ func (e *Engine) Watch(id, owner, kind string) (changed <-chan struct{}, stop fu
 		w.byReq[id] = rw
 	}
 	rw.chans[ch] = struct{}{}
-	gauge := metrics.OriginArchiveWatchers.WithLabelValues(kind)
+	gauge := metrics.OriginArchiveWatchers
 	gauge.Inc()
 	var once sync.Once
 	return ch, func() {

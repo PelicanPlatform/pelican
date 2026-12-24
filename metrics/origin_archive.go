@@ -61,18 +61,14 @@ const (
 	ArchiveRejectQuota = "quota"
 	// A user has too many files waiting (429).
 	ArchiveRejectWaiting = "waiting"
-	// A request has as many event streams and waiting reads as it may.
+	// A request, its owner or the origin has as many event streams as it may.
 	ArchiveRejectWatchers = "watchers"
 )
 
-// Label values for the `source` label of OriginArchiveFilesSubmitted and the
-// `kind` label of OriginArchiveWatchers.
+// Label values for the `source` label of OriginArchiveFilesSubmitted.
 const (
 	ArchiveSourceAPI  = "api"
 	ArchiveSourceRead = "read"
-
-	ArchiveWatcherEvents = "events"
-	ArchiveWatcherReads  = "reads"
 )
 
 var (
@@ -131,11 +127,11 @@ var (
 
 	OriginArchiveRejections = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "pelican_origin_archive_rejections_total",
-		Help: "Requests and files refused by a limit: quota (a pin quota), waiting (too many files waiting for one user), or watchers (too many event streams and waiting reads on one request).",
+		Help: "Requests and files refused by a limit: quota (a pin quota), waiting (too many files waiting for one user), or watchers (too many event streams on one request, for one user, or on the origin).",
 	}, []string{"reason"})
 
-	OriginArchiveWatchers = promauto.NewGaugeVec(prometheus.GaugeOpts{
+	OriginArchiveWatchers = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "pelican_origin_archive_watchers",
-		Help: "Open event streams (events) and reads waiting for a recall (reads).",
-	}, []string{"kind"})
+		Help: "Open event streams on stage requests.",
+	})
 )

@@ -488,16 +488,16 @@ func TestMetricsCountRejections(t *testing.T) {
 	assert.Equal(t, 1.0, counter(quota)-quotaBefore)
 
 	s := f.submit(t, alice, "/tape/cold")
-	gauge := metrics.OriginArchiveWatchers.WithLabelValues(metrics.ArchiveWatcherEvents)
+	gauge := metrics.OriginArchiveWatchers
 	open := counter(gauge)
 	var stops []func()
 	for range maxWatchersPerRequest {
-		_, stop, err := f.engine.Watch(s.ID, alice, metrics.ArchiveWatcherEvents)
+		_, stop, err := f.engine.Watch(s.ID, alice)
 		require.NoError(t, err)
 		stops = append(stops, stop)
 	}
 	assert.Equal(t, open+maxWatchersPerRequest, counter(gauge))
-	_, _, err = f.engine.Watch(s.ID, alice, metrics.ArchiveWatcherEvents)
+	_, _, err = f.engine.Watch(s.ID, alice)
 	assert.Error(t, err)
 	assert.Equal(t, 1.0, counter(watchers)-watchersBefore)
 	for _, stop := range stops {
