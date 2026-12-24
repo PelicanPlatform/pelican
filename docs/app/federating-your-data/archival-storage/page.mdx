@@ -397,18 +397,24 @@ The Origin reports these metrics, labelled by export where it says so:
 
 | Metric | Meaning |
 | ------ | ------- |
+| `pelican_origin_archive_nearline_refusals_total` | Reads refused because the object is nearline, by export. |
 | `pelican_origin_archive_files` | Files of stage requests, by export and state. |
+| `pelican_origin_archive_oldest_waiting_seconds` | How long the file that has waited longest to come online has waited, by export; 0 when none waits. |
 | `pelican_origin_archive_recalls` | Objects being brought online, by export and state: `checking`, `queued`, `submitting` or `submitted`. |
 | `pelican_origin_archive_pinned_bytes`, `pelican_origin_archive_pinned_objects` | What counts against the export's `MaxPinnedBytes`: each object once, however many users pin it. |
 | `pelican_origin_archive_pinned_bytes_limit` | The export's `MaxPinnedBytes`, if it has one. |
 | `pelican_origin_archive_files_submitted_total` | Files submitted, by export and source: `api` or `read`. |
 | `pelican_origin_archive_recalls_completed_total`, `pelican_origin_archive_recall_duration_seconds` | Recalls the archive finished, and how long they took from the archive accepting them. |
+| `pelican_origin_archive_recalled_bytes_total` | Bytes the archive brought online, by export. |
+| `pelican_origin_archive_stage_wait_seconds` | How long files waited from being submitted to being online, by export: what users see, quota waits and batching included. |
+| `pelican_origin_archive_backend_requests_total`, `pelican_origin_archive_backend_request_seconds` | What the Origin asked of each export's archive, and how long it took, by export and operation (`stat`, `submit`, `status`, `cancel` or `release`); the count also by result: `ok`, `not_found`, `unavailable` or `error`. |
 | `pelican_origin_archive_recall_failures_total` | Objects that could not be brought online, by export and reason: `refused`, `failed`, `stopped`, `unavailable`, `lost`, `not_stageable` or `error`. |
 | `pelican_origin_archive_rejections_total` | Requests and files refused by a limit: `quota`, `waiting` (too many files waiting for one user) or `watchers` (too many event streams on one request, for one user, or on the origin). Only `quota` names an export; the others are not limits of one. |
 | `pelican_origin_archive_watchers` | Open event streams on stage requests. |
 
 The gauges of files, recalls and pins are updated every 30 seconds.
-A growing number of `queued` or `submitted` recalls, or `pinned_bytes` near its limit, says that staging is falling behind.
+A growing number of `queued` or `submitted` recalls, a rising `oldest_waiting_seconds`, or `pinned_bytes` near its limit, says that staging is falling behind.
+Calls to the archive that are slow, or end `unavailable` or `error`, show trouble with the archive itself long before recalls fail for it.
 
 ## S3 specifics
 

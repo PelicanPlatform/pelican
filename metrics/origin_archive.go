@@ -71,6 +71,32 @@ const (
 	ArchiveSourceRead = "read"
 )
 
+// Label values for the `op` label of OriginArchiveBackendRequests and
+// OriginArchiveBackendRequestSeconds: what the origin asked of an export's
+// archive.
+const (
+	// Describe an object, which tells whether it is online.
+	ArchiveOpStat = "stat"
+	// Submit a batch of recalls.
+	ArchiveOpSubmit = "submit"
+	// Ask how submitted recalls are going.
+	ArchiveOpStatus = "status"
+	// Cancel recalls no request waits for.
+	ArchiveOpCancel = "cancel"
+	// Say that no pin holds objects online any more.
+	ArchiveOpRelease = "release"
+)
+
+// Label values for the `result` label of OriginArchiveBackendRequests.
+const (
+	ArchiveResultOK = "ok"
+	// The object does not exist; for stat, an answer like any other.
+	ArchiveResultNotFound = "not_found"
+	// The archive did not answer in time, or said to ask again later.
+	ArchiveResultUnavailable = "unavailable"
+	ArchiveResultError       = "error"
+)
+
 var (
 	OriginArchiveNearlineRefusals = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "pelican_origin_archive_nearline_refusals_total",
@@ -115,10 +141,37 @@ var (
 	OriginArchiveRecallSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Name: "pelican_origin_archive_recall_duration_seconds",
 		Help: "Time from the archive accepting a recall to the object being online.",
-		// One minute to four days: the span of disk caches, tape and the
-		// slowest cloud archive tiers.
-		Buckets: []float64{60, 300, 900, 1800, 3600, 2 * 3600, 4 * 3600, 8 * 3600, 12 * 3600, 24 * 3600, 48 * 3600, 96 * 3600},
+		// One second to four days: the span of disk caches, copies from
+		// another server, tape and the slowest cloud archive tiers.
+		Buckets: []float64{1, 5, 15, 30, 60, 300, 900, 1800, 3600, 2 * 3600, 4 * 3600, 8 * 3600, 12 * 3600, 24 * 3600, 48 * 3600, 96 * 3600},
 	}, []string{"export"})
+
+	OriginArchiveStageWaitSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "pelican_origin_archive_stage_wait_seconds",
+		Help:    "Time from a file being submitted for staging to it being online, as its user waits: through any wait for room under a quota, the batch window and the recall. A file whose object proves to be online already counts too, with the short wait its check took.",
+		Buckets: []float64{1, 5, 15, 30, 60, 300, 900, 1800, 3600, 2 * 3600, 4 * 3600, 8 * 3600, 12 * 3600, 24 * 3600, 48 * 3600, 96 * 3600},
+	}, []string{"export"})
+
+	OriginArchiveRecalledBytes = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "pelican_origin_archive_recalled_bytes_total",
+		Help: "Bytes of the objects the archive brought online, each counted once however many files asked for it.",
+	}, []string{"export"})
+
+	OriginArchiveOldestWaitingSeconds = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "pelican_origin_archive_oldest_waiting_seconds",
+		Help: "How long the file that has waited longest to come online, of those submitted and not yet online, failed or cancelled, has waited; 0 when none waits.",
+	}, []string{"export"})
+
+	OriginArchiveBackendRequests = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "pelican_origin_archive_backend_requests_total",
+		Help: "Calls the origin made of an export's archive, by export, op (stat, submit, status, cancel or release) and result (ok, not_found, unavailable or error).",
+	}, []string{"export", "op", "result"})
+
+	OriginArchiveBackendRequestSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "pelican_origin_archive_backend_request_seconds",
+		Help:    "How long the calls the origin made of an export's archive took, by export and op.",
+		Buckets: []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300},
+	}, []string{"export", "op"})
 
 	OriginArchiveRecallFailures = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "pelican_origin_archive_recall_failures_total",

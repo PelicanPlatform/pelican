@@ -484,6 +484,23 @@ func (e *Engine) publishMetrics(now time.Time) error {
 	if err != nil {
 		return err
 	}
+	oldest := map[string]time.Time{}
+	for _, ex := range e.exports {
+		// The oldest request with a file of the export still waiting.
+		var req stageRequest
+		err := e.db.Model(&stageRequest{}).
+			Select("archive_stage_requests.id, archive_stage_requests.created_at").
+			Joins("JOIN archive_stage_files ON archive_stage_files.request_id = archive_stage_requests.id").
+			Where("archive_stage_requests.deleted_at IS NULL AND archive_stage_files.export = ? AND archive_stage_files.state IN ?",
+				ex.FederationPrefix, []archive.FileState{archive.StateSubmitted, archive.StateStarted}).
+			Order("archive_stage_requests.created_at").Limit(1).Find(&req).Error
+		if err != nil {
+			return err
+		}
+		if req.ID != "" {
+			oldest[ex.FederationPrefix] = req.CreatedAt
+		}
+	}
 
 	fileCounts := map[string]map[archive.FileState]int64{}
 	for _, f := range files {
@@ -509,6 +526,11 @@ func (e *Engine) publishMetrics(now time.Time) error {
 		}
 		metrics.OriginArchivePinnedBytes.WithLabelValues(p).Set(float64(pinned[p].Bytes))
 		metrics.OriginArchivePinnedObjects.WithLabelValues(p).Set(float64(pinned[p].Objects))
+		waited := 0.0
+		if t, ok := oldest[p]; ok {
+			waited = max(0, now.Sub(t).Seconds())
+		}
+		metrics.OriginArchiveOldestWaitingSeconds.WithLabelValues(p).Set(waited)
 		if limit := ex.Settings.MaxPinnedBytes; limit > 0 {
 			metrics.OriginArchivePinnedBytesLimit.WithLabelValues(p).Set(float64(limit))
 		} else {
@@ -528,5 +550,6 @@ func (e *Engine) withdrawMetrics() {
 		metrics.OriginArchivePinnedBytes.DeleteLabelValues(p)
 		metrics.OriginArchivePinnedObjects.DeleteLabelValues(p)
 		metrics.OriginArchivePinnedBytesLimit.DeleteLabelValues(p)
+		metrics.OriginArchiveOldestWaitingSeconds.DeleteLabelValues(p)
 	}
 }

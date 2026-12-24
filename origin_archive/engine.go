@@ -339,6 +339,35 @@ func (e *Engine) limit(ctx context.Context, n int) (context.Context, func(error)
 	}
 }
 
+// backendCall bounds a call of ex's backend, op, that names n objects, as limit
+// does, and counts and times it for the metrics.  Every call of a backend
+// goes through it.
+func (e *Engine) backendCall(ctx context.Context, ex *Export, op string, n int) (context.Context, func(error) error) {
+	callCtx, end := e.limit(ctx, n)
+	start := time.Now()
+	return callCtx, func(err error) error {
+		err = end(err)
+		export := ex.FederationPrefix
+		metrics.OriginArchiveBackendRequests.WithLabelValues(export, op, backendResult(err)).Inc()
+		metrics.OriginArchiveBackendRequestSeconds.WithLabelValues(export, op).Observe(time.Since(start).Seconds())
+		return err
+	}
+}
+
+// backendResult classifies a backend call's error for the metrics.
+func backendResult(err error) string {
+	switch {
+	case err == nil:
+		return metrics.ArchiveResultOK
+	case errors.Is(err, fs.ErrNotExist):
+		return metrics.ArchiveResultNotFound
+	case errors.Is(err, ErrUnavailable):
+		return metrics.ArchiveResultUnavailable
+	default:
+		return metrics.ArchiveResultError
+	}
+}
+
 // kick asks Run to process requests now rather than at its next tick.
 func (e *Engine) kick() {
 	select {
@@ -492,7 +521,7 @@ func (e *Engine) submit(ctx context.Context, owner func() (string, error), files
 		row.PinLifetimeSeconds = int64(math.Ceil(ex.Settings.pinLifetime(f.PinLifetime).Seconds()))
 
 		eg.Go(func() error {
-			callCtx, end := e.limit(egCtx, 1)
+			callCtx, end := e.backendCall(egCtx, ex, metrics.ArchiveOpStat, 1)
 			info, err := ex.Backend.Stat(callCtx, rel)
 			err = end(err)
 			if errors.Is(err, ErrUnavailable) || egCtx.Err() != nil {
@@ -1025,7 +1054,7 @@ func (e *Engine) checkOnline(ctx context.Context, ex *Export) error {
 	eg.SetLimit(statConcurrency)
 	for i, rc := range rows {
 		eg.Go(func() error {
-			callCtx, end := e.limit(ctx, 1)
+			callCtx, end := e.backendCall(ctx, ex, metrics.ArchiveOpStat, 1)
 			infos[i], statErrs[i] = ex.Backend.Stat(callCtx, relPath(ex, rc.Path))
 			statErrs[i] = end(statErrs[i])
 			return nil
@@ -1151,7 +1180,7 @@ func (e *Engine) submitBatch(ctx context.Context, ex *Export) error {
 		return err
 	}
 
-	callCtx, end := e.limit(ctx, len(specs))
+	callCtx, end := e.backendCall(ctx, ex, metrics.ArchiveOpSubmit, len(specs))
 	ref, declinedList, submitErr := ex.Backend.SubmitRecalls(callCtx, specs)
 	submitErr = end(submitErr)
 
@@ -1246,7 +1275,7 @@ func (e *Engine) poll(ctx context.Context, ex *Export) error {
 			paths[i] = relPath(ex, recalls[i].Path)
 			byPath[paths[i]] = &recalls[i]
 		}
-		callCtx, end := e.limit(ctx, len(paths))
+		callCtx, end := e.backendCall(ctx, ex, metrics.ArchiveOpStatus, len(paths))
 		statuses, err := ex.Backend.RecallStatus(callCtx, ref, paths)
 		err = end(err)
 		if err != nil {
@@ -1356,13 +1385,19 @@ func (e *Engine) objectOnline(tx *gorm.DB, ex *Export, rc *recallRow, until, now
 		// The archive brought the object online; an object found online
 		// without a recall is not counted.
 		export, took := rc.Export, now.Sub(*rc.SubmittedAt).Seconds()
+		var size int64
+		for i := range waiting {
+			size = max(size, waiting[i].Size)
+		}
 		e.onCommit(func() {
 			metrics.OriginArchiveRecallsCompleted.WithLabelValues(export).Inc()
 			metrics.OriginArchiveRecallSeconds.WithLabelValues(export).Observe(took)
+			metrics.OriginArchiveRecalledBytes.WithLabelValues(export).Add(float64(size))
 		})
 	}
 	lastTry := rc.Attempts >= e.cfg.MaxAttempts
 	completed, short := 0, 0
+	var done []string // the requests of the files completed
 	for i := range waiting {
 		f := &waiting[i]
 		if !lastsFor(until, now, f.pinLifetime()) {
@@ -1377,6 +1412,10 @@ func (e *Engine) objectOnline(tx *gorm.DB, ex *Export, rc *recallRow, until, now
 		if err := completeFile(tx, ex, f, until, now); err != nil {
 			return err
 		}
+		done = append(done, f.RequestID)
+	}
+	if err := e.observeStageWaits(tx, rc.Export, done, now); err != nil {
+		return err
 	}
 	if short == 0 {
 		return tx.Where("id = ?", rc.ID).Delete(&recallRow{}).Error
@@ -1386,6 +1425,35 @@ func (e *Engine) objectOnline(tx *gorm.DB, ex *Export, rc *recallRow, until, now
 		attempts = 0 // it worked for some, so the rest start afresh
 	}
 	return requeue(tx, rc, attempts, now)
+}
+
+// observeStageWaits records, once the change commits, how long the files of
+// requests waited to come online from when the requests were made.
+func (e *Engine) observeStageWaits(tx *gorm.DB, export string, requests []string, now time.Time) error {
+	if len(requests) == 0 {
+		return nil
+	}
+	var made []stageRequest
+	if err := tx.Select("id", "created_at").Where("id IN ?", requests).Find(&made).Error; err != nil {
+		return err
+	}
+	createdAt := make(map[string]time.Time, len(made))
+	for _, r := range made {
+		createdAt[r.ID] = r.CreatedAt
+	}
+	waits := make([]float64, 0, len(requests))
+	for _, id := range requests {
+		if t, ok := createdAt[id]; ok {
+			waits = append(waits, now.Sub(t).Seconds())
+		}
+	}
+	e.onCommit(func() {
+		h := metrics.OriginArchiveStageWaitSeconds.WithLabelValues(export)
+		for _, w := range waits {
+			h.Observe(w)
+		}
+	})
+	return nil
 }
 
 // startFile marks a file's recall as under way.
@@ -1754,7 +1822,7 @@ func (e *Engine) notifyBackends(ctx context.Context, unwanted orphans) {
 				}
 			}
 			for ref, paths := range byRef {
-				callCtx, end := e.limit(ctx, len(paths))
+				callCtx, end := e.backendCall(ctx, ex, metrics.ArchiveOpCancel, len(paths))
 				if err := end(ex.Backend.CancelRecalls(callCtx, ref, paths)); err != nil {
 					log.Warnf("Archive service: cancelling %d recalls in %s: %v", len(paths), ex.FederationPrefix, err)
 				}
@@ -1770,7 +1838,7 @@ func (e *Engine) notifyBackends(ctx context.Context, unwanted orphans) {
 			if len(paths) == 0 {
 				continue
 			}
-			callCtx, end := e.limit(ctx, len(paths))
+			callCtx, end := e.backendCall(ctx, ex, metrics.ArchiveOpRelease, len(paths))
 			if err := end(ex.Backend.Release(callCtx, paths)); err != nil {
 				log.Warnf("Archive service: releasing %d objects in %s: %v", len(paths), ex.FederationPrefix, err)
 			}
@@ -1823,7 +1891,7 @@ func (e *Engine) ArchiveInfo(ctx context.Context, paths []string) []archive.Arch
 }
 
 func (e *Engine) lookupLocality(ctx context.Context, ex *Export, rel string) (locality, problem string) {
-	callCtx, end := e.limit(ctx, 1)
+	callCtx, end := e.backendCall(ctx, ex, metrics.ArchiveOpStat, 1)
 	info, err := ex.Backend.Stat(callCtx, rel)
 	err = end(err)
 	switch {
