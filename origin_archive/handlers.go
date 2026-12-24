@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -185,6 +186,72 @@ func (s *Service) RegisterRoutes(r gin.IRouter) {
 	g.DELETE("/stage/:id", s.stageDelete)
 	g.POST("/release/:id", s.release)
 	g.POST("/archiveinfo", s.archiveInfo)
+	g.GET("/usage", s.usage)
+	g.GET("/requests", s.listRequests)
+}
+
+// AdminPath is where RegisterAdminRoutes puts the administrative API, under
+// the group it is given: the origin web UI's API, /api/v1.0/origin_ui.
+const AdminPath = "/archive"
+
+// adminKey marks, in a request's context, a caller that the administrative
+// routes' middleware has found to be an administrator.
+const adminKey = "origin_archive.admin"
+
+// RegisterAdminRoutes adds the administrative API for s: every user's
+// usage, everyone's requests, and the management of any request.  auth must
+// establish that the caller is an administrator, aborting otherwise; with no
+// auth, nothing is registered.
+func (s *Service) RegisterAdminRoutes(r gin.IRouter, auth ...gin.HandlerFunc) {
+	RegisterAdminRoutes(r, func() *Service { return s }, auth...)
+}
+
+// RegisterAdminRoutes adds the administrative API for whatever service
+// current returns when a request arrives, so it can be mounted on the origin
+// web UI's API before the service exists.  While current returns nil, every
+// route answers 404, before auth runs.  auth is as for
+// Service.RegisterAdminRoutes.
+func RegisterAdminRoutes(r gin.IRouter, current func() *Service, auth ...gin.HandlerFunc) {
+	if len(auth) == 0 {
+		log.Error("Archive service: not registering the administrative API, which was given no authorization")
+		return
+	}
+	absent := func(c *gin.Context) {
+		problem(c, http.StatusNotFound, "Not found", "This origin has no exports with archival storage")
+		c.Abort()
+	}
+	handlers := []gin.HandlerFunc{func(c *gin.Context) {
+		if current() == nil {
+			absent(c)
+			return
+		}
+		c.Next()
+	}}
+	handlers = append(handlers, auth...)
+	handlers = append(handlers, func(c *gin.Context) {
+		c.Set(adminKey, true)
+		c.Next()
+	})
+	// with runs a handler on the service of the moment; one that has gone
+	// since the first check answers as if it had never been.
+	with := func(h func(*Service, *gin.Context)) gin.HandlerFunc {
+		return func(c *gin.Context) {
+			s := current()
+			if s == nil {
+				absent(c)
+				return
+			}
+			h(s, c)
+		}
+	}
+	g := r.Group(AdminPath, handlers...)
+	g.GET("/usage", with((*Service).adminUsage))
+	g.GET("/requests", with((*Service).adminListRequests))
+	g.GET("/requests/:id", with((*Service).stageStatus))
+	g.GET("/requests/:id/events", with((*Service).stageEvents))
+	g.POST("/requests/:id/cancel", with((*Service).stageCancel))
+	g.POST("/requests/:id/release", with((*Service).release))
+	g.DELETE("/requests/:id", with((*Service).stageDelete))
 }
 
 // requestURL is the URL of a stage request.
@@ -443,12 +510,20 @@ const (
 // authorizeRequest decides what the caller may do to the request named in the
 // URL, answering for it when the answer is less than need.  byOwner says that
 // the caller presented a token of the account that made the request, as
-// opposed to a capability.
+// opposed to a capability or an administrator's credentials.
 //
 // The credentials are checked before the request is looked up, and a request
 // the caller may not see is answered as one that does not exist, so that no
 // credential tells whether a request ID is in use.
 func (s *Service) authorizeRequest(c *gin.Context, need access) (req *Request, byOwner bool, ok bool) {
+	if c.GetBool(adminKey) {
+		req, err := s.engine.Lookup(c.Param("id"))
+		if err != nil {
+			fail(c, err)
+			return nil, false, false
+		}
+		return req, false, true
+	}
 	creds := tokens(c)
 	if len(creds) == 0 {
 		problem(c, http.StatusUnauthorized, "Authentication required", "")
@@ -564,6 +639,116 @@ func (s *Service) stageDelete(c *gin.Context) {
 		return
 	}
 	c.Status(http.StatusOK)
+}
+
+// caller returns the user the first of a request's tokens that names someone
+// belongs to, or "" if the identity has no account here, having answered for
+// it if no token is usable.  Capabilities name no one.
+func (s *Service) caller(c *gin.Context) (string, bool) {
+	var named []string
+	for _, cred := range tokens(c) {
+		if !isCapability(cred) {
+			named = append(named, cred)
+		}
+	}
+	if len(named) == 0 {
+		problem(c, http.StatusUnauthorized, "Authentication required", "this needs a token that names who you are")
+		return "", false
+	}
+	found, err := s.identify(named)
+	if err != nil {
+		fail(c, err)
+		return "", false
+	}
+	return found[0].userID, true
+}
+
+// usage reports the caller's usage of every export.
+func (s *Service) usage(c *gin.Context) {
+	userID, ok := s.caller(c)
+	if !ok {
+		return
+	}
+	// A user with no account here has used nothing; the engine reports
+	// that for an ID no one has.
+	u, err := s.engine.Usage(userID)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, u)
+}
+
+func (s *Service) adminUsage(c *gin.Context) {
+	u, err := s.engine.AdminUsage()
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, u)
+}
+
+// listOptions reads the query parameters that select requests to list.
+func listOptions(c *gin.Context) (ListOptions, error) {
+	opts := ListOptions{Before: c.Query("before")}
+	if v := c.Query("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return opts, badRequest("limit must be a positive integer")
+		}
+		opts.Limit = n
+	}
+	if v := c.Query("active"); v != "" {
+		active, err := strconv.ParseBool(v)
+		if err != nil {
+			return opts, badRequest("active must be true or false")
+		}
+		opts.Active = &active
+	}
+	return opts, nil
+}
+
+// listRequests lists the caller's requests.
+func (s *Service) listRequests(c *gin.Context) {
+	userID, ok := s.caller(c)
+	if !ok {
+		return
+	}
+	opts, err := listOptions(c)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	if userID == "" {
+		// No account, so no requests; an empty UserID would list
+		// everyone's.
+		c.JSON(http.StatusOK, archive.RequestList{Requests: []archive.RequestSummary{}})
+		return
+	}
+	opts.UserID = userID
+	list, err := s.engine.ListRequests(opts)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, list)
+}
+
+// adminListRequests lists everyone's requests, or one user's.
+func (s *Service) adminListRequests(c *gin.Context) {
+	opts, err := listOptions(c)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	opts.UserID = c.Query("user")
+	opts.WithOwners = true
+	list, err := s.engine.ListRequests(opts)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, list)
 }
 
 func (s *Service) archiveInfo(c *gin.Context) {

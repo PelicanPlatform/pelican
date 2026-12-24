@@ -950,3 +950,47 @@ func TestArchiveInfoChecksTheOrder(t *testing.T) {
 	_, err := ac.infoOf(testContext(t), []*archiveGroup{g})
 	require.ErrorContains(t, err, "answered about /ns/b when asked about /ns/a")
 }
+
+func TestArchiveUsageAndList(t *testing.T) {
+	f := newArchiveFed(t)
+	ctx := testContext(t)
+	ac := f.client(t, stageAndRead)
+	f.backend.put("/a", 10, archive.LocalityNearline)
+	f.backend.put("/b", 20, archive.LocalityNearline)
+	first, err := ac.Stage(ctx, []string{f.url("/protected/a")}, StageOptions{})
+	require.NoError(t, err)
+	second, err := ac.Stage(ctx, []string{f.url("/protected/b")}, StageOptions{})
+	require.NoError(t, err)
+
+	location := f.url("/protected")
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		u, err := ac.Usage(ctx, location)
+		if !assert.NoError(c, err) || !assert.Len(c, u.Exports, 1) {
+			return
+		}
+		assert.Equal(c, uint64(30), u.Exports[0].PinnedBytes)
+		assert.Equal(c, int64(2), u.Exports[0].PinnedObjects)
+	}, 10*time.Second, 10*time.Millisecond, "both objects are charged once admitted")
+
+	list, err := ac.ListRequests(ctx, location, ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, list, 2)
+	assert.Equal(t, second[0].URL, list[0].URL, "newest first")
+	assert.Equal(t, first[0].URL, list[1].URL)
+
+	list, err = ac.ListRequests(ctx, location, ListOptions{Limit: 1})
+	require.NoError(t, err)
+	assert.Len(t, list, 1)
+
+	// A listed URL names the request to the other commands.
+	st, err := ac.Status(ctx, ArchiveRequest{URL: list[0].URL})
+	require.NoError(t, err)
+	assert.Equal(t, "/protected/b", st.Files[0].Path)
+
+	require.NoError(t, ac.Delete(ctx, second[0]))
+	active := true
+	list, err = ac.ListRequests(ctx, location, ListOptions{Active: &active})
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	assert.Equal(t, first[0].URL, list[0].URL)
+}

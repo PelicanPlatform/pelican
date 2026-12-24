@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -398,6 +399,89 @@ func (ac *ArchiveClient) infoOf(ctx context.Context, groups []*archiveGroup) (ma
 		}
 	}
 	return out, nil
+}
+
+// archiveEndpointOf returns the endpoint of the origin that holds a location,
+// with a token naming the user to it.  Staging tokens are asked for, since
+// whoever has staged anything has one.
+func (ac *ArchiveClient) archiveEndpointOf(ctx context.Context, location string) (*archiveEndpoint, string, error) {
+	groups, err := ac.group(ctx, []string{location}, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	g := groups[0]
+	if g.endpoint == nil {
+		return nil, "", errors.Wrap(ErrNoArchive, location)
+	}
+	token, err := ac.token(g, config.TokenStage)
+	if err != nil {
+		return nil, "", errors.Wrapf(err, "failed to get a token for %s", location)
+	}
+	return g.endpoint, token, nil
+}
+
+// Usage reports what the user's pins cost at the origin that holds location,
+// a pelican URL, on each of its exports with archival storage.
+func (ac *ArchiveClient) Usage(ctx context.Context, location string) (*archive.UsageResponse, error) {
+	ep, token, err := ac.archiveEndpointOf(ctx, location)
+	if err != nil {
+		return nil, err
+	}
+	var u archive.UsageResponse
+	if _, err := ac.call(ctx, http.MethodGet, ep.uri+"/usage", token, nil, &u); err != nil {
+		return nil, errors.Wrap(err, "failed to read usage")
+	}
+	return &u, nil
+}
+
+// ListOptions selects requests for ListRequests.
+type ListOptions struct {
+	// Active, if set, lists only requests that have not (true) or have
+	// (false) finished.
+	Active *bool
+	// Limit is the most requests to list; zero lists all.
+	Limit int
+}
+
+// ArchiveRequestSummary describes one of the user's stage requests.
+type ArchiveRequestSummary struct {
+	archive.RequestSummary
+	// URL names the request to the other commands.
+	URL string `json:"url"`
+}
+
+// ListRequests lists the user's stage requests at the origin that holds
+// location, newest first.
+func (ac *ArchiveClient) ListRequests(ctx context.Context, location string, opts ListOptions) ([]ArchiveRequestSummary, error) {
+	ep, token, err := ac.archiveEndpointOf(ctx, location)
+	if err != nil {
+		return nil, err
+	}
+	var out []ArchiveRequestSummary
+	before := ""
+	for {
+		q := url.Values{}
+		if opts.Active != nil {
+			q.Set("active", strconv.FormatBool(*opts.Active))
+		}
+		if opts.Limit > 0 {
+			q.Set("limit", strconv.Itoa(opts.Limit-len(out)))
+		}
+		if before != "" {
+			q.Set("before", before)
+		}
+		var page archive.RequestList
+		if _, err := ac.call(ctx, http.MethodGet, ep.uri+"/requests?"+q.Encode(), token, nil, &page); err != nil {
+			return nil, errors.Wrap(err, "failed to list stage requests")
+		}
+		for _, r := range page.Requests {
+			out = append(out, ArchiveRequestSummary{RequestSummary: r, URL: ep.uri + "/stage/" + url.PathEscape(r.ID)})
+		}
+		if page.Next == "" || len(page.Requests) == 0 || (opts.Limit > 0 && len(out) >= opts.Limit) {
+			return out, nil
+		}
+		before = page.Next
+	}
 }
 
 // credential is what authorizes managing a request: its own capability or,

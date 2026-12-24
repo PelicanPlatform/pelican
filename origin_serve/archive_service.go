@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
 
 	"github.com/pelicanplatform/pelican/database"
@@ -107,4 +108,22 @@ func newArchiveService(exports []*origin_archive.Export) (*origin_archive.Servic
 			Retention:   param.Origin_ArchiveRequestRetention.GetDuration(),
 		},
 	}), nil
+}
+
+// RegisterArchiveAdminAPI mounts the archive service's administrative API on
+// the origin web UI's API group, beside the other administrative APIs, so it
+// shares that group's middleware (read-only mode among it).  It is mounted
+// before InitializeHandlers makes the service, so current returns the service
+// when a request arrives: until there is one, and always on an origin with no
+// exports with archival storage, it returns nil and the routes answer 404.  A
+// nil current never returns a service.
+//
+// auth must establish that the caller is an administrator: the pair
+// web_ui.AuthHandler and web_ui.AdminAuthHandler, as for every other
+// administrative route.
+func RegisterArchiveAdminAPI(rg *gin.RouterGroup, current func() *origin_archive.Service, auth ...gin.HandlerFunc) {
+	if current == nil {
+		current = func() *origin_archive.Service { return nil }
+	}
+	origin_archive.RegisterAdminRoutes(rg, current, auth...)
 }

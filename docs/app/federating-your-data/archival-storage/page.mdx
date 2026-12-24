@@ -120,6 +120,16 @@ Treat it like a token: on Linux and macOS it is created readable only by its own
 Given only the URL, they need a token of the user who made the request: the one `--token` names, the user's login to a namespace the Origin serves, or one found as for downloads.
 The URL must be `https`, so that the token is never sent in the clear.
 
+To see what you are using, and to find requests made without a request file, name any location on the Origin:
+
+```bash copy
+pelican archive usage pelican://federation.example.org/lab/archive
+pelican archive list --active pelican://federation.example.org/lab/archive
+```
+
+`usage` reports, for each of the Origin's exports with archival storage, what you have staged or are staging, which counts against your [quotas](#pin-quotas), and what is not yet admitted against them: waiting for room under a quota, or only just submitted.
+`list` prints the URL of each of your requests, newest first, which the other commands accept.
+
 `pelican object get --stage` stages whatever it is asked to download that is nearline and not already online, waits for it, downloads, and then releases what it staged.
 Staging only saves the download a wait, so an object that cannot be staged, for example because the user's token lacks `storage.stage`, is reported as a warning and left for the download.
 `--stage-lifetime` sets how long staged objects stay online, which matters when staging many objects takes longer than the Origin's `DefaultPinLifetime`: the download starts only once all of them are online.
@@ -234,6 +244,18 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 One request answers for at most as many paths as the Origin's largest `MaxFilesPerRequest`; the answer leaves out any paths after those, so ask for them in another request.
 This needs only read access, and answers in the Tape REST vocabulary: `TAPE` for `nearline`, `DISK` for `online`, and `DISK_AND_TAPE` for `online, nearline`.
 
+### Usage and your requests
+
+Two Pelican additions to the Tape REST API report on your own staging, given a token that names you:
+
+```bash copy
+curl -H "Authorization: Bearer $TOKEN" https://origin.example.org:8443/api/v1.0/archive/usage
+curl -H "Authorization: Bearer $TOKEN" 'https://origin.example.org:8443/api/v1.0/archive/requests?active=true'
+```
+
+`usage` gives, for each export with archival storage, your pinned bytes and objects, what is not yet admitted against the quotas, the export's limits, and what everyone together has pinned, each object counted once; every user sees that total.
+`requests` lists your requests newest first, with their files counted by state, up to `limit` at a time (100 by default, at most 1000); when there are more, the answer's `next`, passed as `before`, fetches them.
+
 ## Staging by reading
 
 A client that wants a single object can ask for it to be staged as part of reading it, with the `X-Pelican-Recall` header:
@@ -329,6 +351,8 @@ For S3, pinned bytes are restored bytes, so the quotas also bound the restore bi
 Apart from quotas, a user may have only ten times the largest `MaxFilesPerRequest` files waiting to be staged.
 A request that would go over this is refused with `429 Too Many Requests`.
 
+Users can see their own usage with `pelican archive usage`; administrators can see everyone's, as described [below](#administration).
+
 ## Hints
 
 A request may pass hints to the archive, in the Tape REST `targetedMetadata` field under the Origin's site name, [`Xrootd.Sitename`](/parameters#Xrootd-Sitename):
@@ -350,6 +374,47 @@ The `Hints` setting is yours to enforce: a request may add hints of its own, but
 To let users choose an S3 restore tier, set `S3.RestoreTier` and `S3.AllowedRestoreTiers` instead of `pelican.restoreTier` in `Hints`.
 The names of hints in the `Hints` setting reach the archive in lower case, except for those Pelican defines.
 The S3 backend acts only on `pelican.restoreTier` and passes no other hint to S3, so on an S3 export other hints, such as the `project` hint in the example above, have no effect.
+
+## Administration
+
+The Origin's administrators can see every user's usage and manage anyone's requests with `pelican-server origin archive`:
+
+```bash copy
+pelican-server origin archive usage --server https://origin.example.org:8443
+pelican-server origin archive requests --active --user $USER_ID --server https://origin.example.org:8443
+pelican-server origin archive cancel $ID --server https://origin.example.org:8443
+```
+
+`usage` lists, for each export, the users using it, the heaviest first, with the `userId` that `requests --user` takes.
+`status`, `cancel`, `release` and `delete` act on any request as its owner could.
+Run on the Origin's host as the user the Origin runs as, these commands make their own administrator's token; elsewhere, pass one with `--token`.
+The same operations are in the Origin's web API, under `/api/v1.0/origin_ui/archive`, for administrators who are logged in; the [API browser](/api-docs) describes them.
+While `Server.WebReadOnly` is set, `cancel`, `release` and `delete` are refused, as is every other change through the web API.
+
+### Metrics
+
+The Origin reports these metrics, labelled by export where it says so:
+
+| Metric | Meaning |
+| ------ | ------- |
+| `pelican_origin_archive_nearline_refusals_total` | Reads refused because the object is nearline, by export. |
+| `pelican_origin_archive_files` | Files of stage requests, by export and state. |
+| `pelican_origin_archive_oldest_waiting_seconds` | How long the file that has waited longest to come online has waited, by export; 0 when none waits. |
+| `pelican_origin_archive_recalls` | Objects being brought online, by export and state: `checking`, `queued`, `submitting` or `submitted`. |
+| `pelican_origin_archive_pinned_bytes`, `pelican_origin_archive_pinned_objects` | What counts against the export's `MaxPinnedBytes`: each object once, however many users pin it. |
+| `pelican_origin_archive_pinned_bytes_limit` | The export's `MaxPinnedBytes`, if it has one. |
+| `pelican_origin_archive_files_submitted_total` | Files submitted, by export and source: `api` or `read`. |
+| `pelican_origin_archive_recalls_completed_total`, `pelican_origin_archive_recall_duration_seconds` | Recalls the archive finished, and how long they took from the archive accepting them. |
+| `pelican_origin_archive_recalled_bytes_total` | Bytes the archive brought online, by export. |
+| `pelican_origin_archive_stage_wait_seconds` | How long files waited from being submitted to being online, by export: what users see, quota waits and batching included. |
+| `pelican_origin_archive_backend_requests_total`, `pelican_origin_archive_backend_request_seconds` | What the Origin asked of each export's archive, and how long it took, by export and operation (`stat`, `submit`, `status`, `cancel` or `release`); the count also by result: `ok`, `not_found`, `unavailable` or `error`. |
+| `pelican_origin_archive_recall_failures_total` | Objects that could not be brought online, by export and reason: `refused`, `failed`, `stopped`, `unavailable`, `lost`, `not_stageable` or `error`. |
+| `pelican_origin_archive_rejections_total` | Requests and files refused by a limit: `quota`, `waiting` (too many files waiting for one user) or `watchers` (too many event streams on one request, for one user, or on the origin). Only `quota` names an export; the others are not limits of one. |
+| `pelican_origin_archive_watchers` | Open event streams on stage requests. |
+
+The gauges of files, recalls and pins are updated every 30 seconds.
+A growing number of `queued` or `submitted` recalls, a rising `oldest_waiting_seconds`, or `pinned_bytes` near its limit, says that staging is falling behind.
+Calls to the archive that are slow, or end `unavailable` or `error`, show trouble with the archive itself long before recalls fail for it.
 
 ## S3 specifics
 

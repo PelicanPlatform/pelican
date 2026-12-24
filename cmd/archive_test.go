@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -114,4 +115,42 @@ func TestReportArchiveRequests(t *testing.T) {
 	require.NoError(t, err)
 	require.Error(t, reportArchiveRequests(&out, file, reqs, true))
 	assert.Contains(t, out.String(), reqs[0].Capability)
+}
+
+func TestDescribeUsage(t *testing.T) {
+	u := &archive.UsageResponse{
+		Exports: []archive.ExportUsage{{
+			Path:              "/lab/archive",
+			Limits:            archive.ExportLimits{MaxPinnedBytesPerUser: 10 << 30, MaxPinnedObjectsPerUser: 1000, MaxPinnedBytes: 100 << 30},
+			Usage:             archive.Usage{PinnedBytes: 3 << 30, PinnedObjects: 1, HeldBytes: 8 << 30, HeldObjects: 2},
+			ExportPinnedBytes: 40 << 30,
+		}, {
+			Path: "/lab/cold",
+		}},
+		FilesWaiting:    3,
+		MaxFilesWaiting: 100000,
+	}
+	assert.Equal(t, `/lab/archive:
+  staged or staging: 3.0 GiB in 1 object (your limit: 10 GiB or 1000 objects)
+  not yet admitted against the quotas: 8.0 GiB in 2 objects
+  everyone together: 40 GiB of 100 GiB
+/lab/cold:
+  staged or staging: 0 B in 0 objects
+Files not yet staged, on every export: 3 of at most 100000
+`, describeUsage(u))
+}
+
+func TestDescribeRequestSummary(t *testing.T) {
+	made := time.Date(2026, 12, 19, 12, 0, 0, 0, time.Local).Unix()
+	finished := made + 3600
+	assert.Equal(t, "made 2026-12-19 12:00:00: 1 started, 2 completed", describeRequestSummary(archive.RequestSummary{
+		CreatedAt: made,
+		Files:     map[archive.FileState]int64{archive.StateCompleted: 2, archive.StateStarted: 1},
+	}))
+	assert.Equal(t, "made 2026-12-19 12:00:00, finished 2026-12-19 13:00:00, by a read: 1 failed", describeRequestSummary(archive.RequestSummary{
+		CreatedAt:   made,
+		CompletedAt: &finished,
+		OnRead:      true,
+		Files:       map[archive.FileState]int64{archive.StateFailed: 1},
+	}))
 }
