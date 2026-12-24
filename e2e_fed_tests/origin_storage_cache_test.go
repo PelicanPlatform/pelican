@@ -407,7 +407,7 @@ func TestOriginStorageCachePlugin(t *testing.T) {
 	go func() { pluginDone <- storage_plugin.ServeListener(pluginCtx, l, plugin) }()
 	t.Cleanup(func() {
 		stopPlugin()
-		<-pluginDone
+		require.NoError(t, <-pluginDone)
 	})
 
 	pluginClient := &http.Client{Transport: &http.Transport{
