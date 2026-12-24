@@ -378,7 +378,7 @@ To let users choose an S3 restore tier, set `S3.RestoreTier` and `S3.AllowedRest
 The names of hints in the `Hints` setting reach the archive in lower case, except for those Pelican defines.
 The S3 backend acts only on `pelican.restoreTier` and passes no other hint to S3, so on an S3 export other hints, such as the `project` hint in the example above, have no effect.
 An export in front of a [tape system](#staging-at-an-upstream-tape-system) refuses Pelican's hints, and passes every other hint to the tape system under the site name it publishes.
-An export served by an [archive plugin](#archiving-with-a-storage-plugin) does the same for staging, and also passes the export's `Hints`, overridden by a client's, to the plugin with every upload.
+An export served by an [archive plugin](#archiving-with-a-storage-plugin) does the same for staging, and also passes the export's `Hints`, with any a client adds, to the plugin with every upload.
 A client gives hints for an upload in the `X-Pelican-Archive-Hints` header, as a list of `name=value` pairs:
 
 ```bash

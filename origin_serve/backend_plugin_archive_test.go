@@ -270,15 +270,15 @@ func TestPluginArchiveReads(t *testing.T) {
 func TestPluginArchiveWriteHints(t *testing.T) {
 	engine, fake, _ := newPluginArchiveEngine(t)
 
-	// The client's hints override the export's defaults.
+	// The client's hints add to the export's, which win.
 	rec := serveArchiveRequest(engine, http.MethodPut, "/tape/new", strings.NewReader("new data"),
 		map[string]string{archive.HintsHeader: `family="raw-o4", copies=2`})
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 	fake.mu.Lock()
-	assert.Equal(t, map[string]string{"family": "raw-o4", "copies": "2", "activity": "t0"}, fake.putHints["/export/new"])
+	assert.Equal(t, map[string]string{"family": "default-family", "copies": "2", "activity": "t0"}, fake.putHints["/export/new"])
 	fake.mu.Unlock()
 
-	// Without hints, the defaults still go.
+	// Without hints, the export's still go.
 	rec = serveArchiveRequest(engine, http.MethodPut, "/tape/plain", strings.NewReader("data"), nil)
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 	fake.mu.Lock()
