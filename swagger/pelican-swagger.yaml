@@ -11180,7 +11180,7 @@ paths:
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "429":
-          description: The request has as many event streams and waiting reads as it may
+          description: The request, its owner or the origin has as many event streams as it may
           schema:
             $ref: "#/definitions/ArchiveProblem"
   /origin_ui/archive/requests/{id}/cancel:
