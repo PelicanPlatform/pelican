@@ -173,6 +173,7 @@ var runtimeConfigurableMap = map[string]bool{
 	"Client.MaximumDownloadSpeed": false,
 	"Client.MinimumDownloadSpeed": false,
 	"Client.PreferredCaches": false,
+	"Client.SkipExistingUploads": false,
 	"Client.SlowTransferRampupTime": false,
 	"Client.SlowTransferWindow": false,
 	"Client.StoppedTransferTimeout": false,
@@ -1157,6 +1158,7 @@ var boolAccessors = map[string]func(*Config) bool{
 	"Client.DisableProxyFallback": func(c *Config) bool { return c.Client.DisableProxyFallback },
 	"Client.EnableOverwrites": func(c *Config) bool { return c.Client.EnableOverwrites },
 	"Client.IsPlugin": func(c *Config) bool { return c.Client.IsPlugin },
+	"Client.SkipExistingUploads": func(c *Config) bool { return c.Client.SkipExistingUploads },
 	"Debug": func(c *Config) bool { return c.Debug },
 	"Director.AssumePresenceAtSingleOrigin": func(c *Config) bool { return c.Director.AssumePresenceAtSingleOrigin },
 	"Director.CachesPullFromCaches": func(c *Config) bool { return c.Director.CachesPullFromCaches },
@@ -1542,6 +1544,7 @@ var allParameterNames = []string{
 	"Client.MaximumDownloadSpeed",
 	"Client.MinimumDownloadSpeed",
 	"Client.PreferredCaches",
+	"Client.SkipExistingUploads",
 	"Client.SlowTransferRampupTime",
 	"Client.SlowTransferWindow",
 	"Client.StoppedTransferTimeout",
@@ -2378,6 +2381,7 @@ var (
 	Client_DisableProxyFallback = BoolParam{"Client.DisableProxyFallback"}
 	Client_EnableOverwrites = BoolParam{"Client.EnableOverwrites"}
 	Client_IsPlugin = BoolParam{"Client.IsPlugin"}
+	Client_SkipExistingUploads = BoolParam{"Client.SkipExistingUploads"}
 	Debug = BoolParam{"Debug"}
 	Director_AssumePresenceAtSingleOrigin = BoolParam{"Director.AssumePresenceAtSingleOrigin"}
 	Director_CachesPullFromCaches = BoolParam{"Director.CachesPullFromCaches"}
@@ -2950,6 +2954,7 @@ func init() {
 		"Client.DisableProxyFallback": Client_DisableProxyFallback,
 		"Client.EnableOverwrites": Client_EnableOverwrites,
 		"Client.IsPlugin": Client_IsPlugin,
+		"Client.SkipExistingUploads": Client_SkipExistingUploads,
 		"Debug": Debug,
 		"Director.AssumePresenceAtSingleOrigin": Director_AssumePresenceAtSingleOrigin,
 		"Director.CachesPullFromCaches": Director_CachesPullFromCaches,

@@ -130,6 +130,9 @@ The most common issue when uploading data via a Federation is that an object wit
 By default, Pelican will not attempt to modify or overwrite an object that already exists (to avoid the behavior described above).
 Changing the name of the object that you are trying to upload should avoid this problem.
 
+If you are re-running an upload that partly succeeded, such as a job whose earlier attempt uploaded some of its outputs, the [`?skipexisting` query](/getting-data-with-pelican/client#skip-uploads-of-existing-objects-with-the-skipexisting-query) (or `--skip-existing` for `pelican object put`) skips the objects that are already there and uploads the rest.
+It only checks that an object exists, so do not use it to recover from an interrupted upload: the truncated object that the interruption left behind would be skipped and reported as a success.
+
 This issue frequently occurs because of an interrupted upload.
 Currently, the only workaround is to change the name of the object you are uploading.
 In the future, Pelican will not create an object until it is certain the upload was successful (e.g., not interrupted).

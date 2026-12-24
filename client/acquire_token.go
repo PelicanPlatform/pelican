@@ -397,12 +397,21 @@ func (tg *tokenGenerator) recordAuthFailure(statusCode int) (bool, error) {
 	// Retry up to 3 times before giving up
 	maxRetries := 3
 	if tg.consecutiveAuthFailures <= maxRetries {
-		return true, errors.Errorf("HTTP %d: the server refused the credential; the cached credential has been discarded",
-			statusCode)
+		return true, &credentialRefusedError{fmt.Sprintf("HTTP %d: the server refused the credential; the cached credential has been discarded",
+			statusCode)}
 	}
 
-	return false, errors.Errorf("HTTP %d: authentication failed %d consecutive times, including with freshly acquired credentials",
-		statusCode, tg.consecutiveAuthFailures)
+	return false, &credentialRefusedError{fmt.Sprintf("HTTP %d: authentication failed %d consecutive times, including with freshly acquired credentials",
+		statusCode, tg.consecutiveAuthFailures)}
+}
+
+// credentialRefusedError reports that a server rejected the credential it was sent.
+type credentialRefusedError struct {
+	msg string
+}
+
+func (e *credentialRefusedError) Error() string {
+	return e.msg
 }
 
 func (tg *tokenGenerator) recordAuthSuccess() {

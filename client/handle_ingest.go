@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -104,7 +105,9 @@ func DoShadowIngest(ctx context.Context, sourceFile string, originPrefix string,
 			time.Sleep(5 * time.Second)
 		}
 
-		transferResults, err := DoCopy(ctx, sourceFile, shadowFile, false, options...)
+		// Reaching here with the object present means it is the wrong size, so it must not be skipped as already there
+		copyOptions := append(slices.Clone(options), WithSkipExisting(false))
+		transferResults, err := DoCopy(ctx, sourceFile, shadowFile, false, copyOptions...)
 		if err != nil {
 			return 0, "", err
 		}

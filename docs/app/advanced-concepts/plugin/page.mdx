@@ -81,6 +81,15 @@ as `PELICAN_CLIENT_PREFERREDCACHES` was introduced in v7.16.0 with the intention
 > because spaces separate variables in the `environment` value.
 > See [`Client.PreferredCaches`](/parameters#Client-PreferredCaches) for details.
 
+As another example, a job that is rerun after some of its outputs were already uploaded can skip those outputs instead of failing on them:
+
+```
+environment = "PELICAN_CLIENT_SKIPEXISTINGUPLOADS=true"
+```
+
+This applies [`Client.SkipExistingUploads`](/parameters#Client-SkipExistingUploads) to every upload the Plugin makes for the job, so it also works with `output_destination`, where a `?skipexisting` query on the URL does not.
+Read the [warning about skipping existing objects](/getting-data-with-pelican/client#skip-uploads-of-existing-objects-with-the-skipexisting-query) before using it: an output left truncated by an interrupted upload is skipped as if it were complete.
+
 A couple of things to note about this methodology for configuring the Plugin:
 
 * The configuration is overridden for *all* transfers involving the Plugin within the job.

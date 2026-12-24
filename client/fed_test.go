@@ -37,6 +37,7 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -1610,4 +1611,134 @@ func TestTPCSyncSkip(t *testing.T) {
 	got, err = os.ReadFile(filepath.Join(dlDir2, "c.txt"))
 	require.NoError(t, err)
 	assert.Equal(t, "charlie", string(got))
+}
+
+// Skip-existing against a POSIXv2 origin, which refuses the existence check to a token that cannot read
+func TestSkipExistingUploadsFed(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
+
+	fed := fed_test_utils.NewFedTest(t, `
+Origin:
+  StorageType: posixv2
+  Exports:
+    - FederationPrefix: /private
+      Capabilities: ["Reads", "Writes", "Listings"]
+Director:
+  MinStatResponse: 1
+  MaxStatResponse: 1
+`)
+
+	issuer, err := config.GetServerIssuerURL()
+	require.NoError(t, err)
+	makeToken := func(scopes ...token_scopes.TokenScope) string {
+		tokenConfig := token.NewWLCGToken()
+		tokenConfig.Lifetime = time.Minute
+		tokenConfig.Issuer = issuer
+		tokenConfig.Subject = "origin"
+		tokenConfig.AddAudienceAny()
+		for _, scope := range scopes {
+			resourceScope, err := scope.Path("/")
+			require.NoError(t, err)
+			tokenConfig.AddScopes(resourceScope)
+		}
+		tkn, err := tokenConfig.CreateToken()
+		require.NoError(t, err)
+		return tkn
+	}
+	writeOnly := makeToken(token_scopes.Wlcg_Storage_Create)
+	readWrite := makeToken(token_scopes.Wlcg_Storage_Read, token_scopes.Wlcg_Storage_Modify)
+
+	stored := filepath.Join(fed.Exports[0].StoragePrefix, "existing.txt")
+	require.NoError(t, os.WriteFile(stored, []byte("remote content"), 0o644))
+	localPath := filepath.Join(t.TempDir(), "existing.txt")
+	require.NoError(t, os.WriteFile(localPath, []byte("local content"), 0o644))
+
+	prefixURL := fmt.Sprintf("pelican://%s:%d%s", param.Server_Hostname.GetString(), param.Server_WebPort.GetInt(),
+		fed.Exports[0].FederationPrefix)
+	uploadURL := prefixURL + "/existing.txt"
+
+	// A token the caller named is the one sent, so one that cannot read fails on the existence check
+	t.Run("named_write_only_token", func(t *testing.T) {
+		_, err := client.DoPut(fed.Ctx, localPath, uploadURL, false, client.WithToken(writeOnly), client.WithSkipExisting(true))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "storage.read")
+	})
+
+	// A token file the caller named is not passed over for a discovered token that could also read
+	t.Run("named_write_only_token_file", func(t *testing.T) {
+		t.Setenv("BEARER_TOKEN", readWrite)
+		tokenFile := filepath.Join(t.TempDir(), "token")
+		require.NoError(t, os.WriteFile(tokenFile, []byte(writeOnly), 0o600))
+
+		_, err := client.DoPut(fed.Ctx, localPath, uploadURL, false, client.WithTokenLocation(tokenFile), client.WithSkipExisting(true))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "storage.read")
+	})
+
+	// A sync upload is unaffected by the configuration, even alongside overwrites
+	t.Run("sync_ignores_configuration", func(t *testing.T) {
+		require.NoError(t, param.Client_EnableOverwrites.Set(true))
+		require.NoError(t, param.Client_SkipExistingUploads.Set(true))
+		t.Cleanup(func() {
+			require.NoError(t, param.Client_EnableOverwrites.Set(false))
+			require.NoError(t, param.Client_SkipExistingUploads.Set(false))
+		})
+		localDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(localDir, "synced.txt"), []byte("synced"), 0o644))
+
+		_, err := client.DoPut(fed.Ctx, localDir, prefixURL+"/syncdir", true, client.WithToken(readWrite), client.WithSynchronize(client.SyncSize))
+		require.NoError(t, err)
+		got, err := os.ReadFile(filepath.Join(fed.Exports[0].StoragePrefix, "syncdir", "synced.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, "synced", string(got))
+	})
+
+	// A job told not to skip is not overruled by the configuration
+	t.Run("option_overrides_configuration", func(t *testing.T) {
+		require.NoError(t, param.Client_SkipExistingUploads.Set(true))
+		t.Cleanup(func() { require.NoError(t, param.Client_SkipExistingUploads.Set(false)) })
+
+		results, err := client.DoPut(fed.Ctx, localPath, uploadURL, false, client.WithToken(readWrite))
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.True(t, results[0].Skipped)
+
+		_, err = client.DoPut(fed.Ctx, localPath, uploadURL, false, client.WithToken(readWrite), client.WithSkipExisting(false))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "remote object already exists")
+	})
+
+	// A client-wide setting is dropped quietly on a download; one asked of the download itself is warned about
+	t.Run("download_warning", func(t *testing.T) {
+		te, err := client.NewTransferEngine(fed.Ctx)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, te.Shutdown()) })
+		remote, err := url.Parse(uploadURL)
+		require.NoError(t, err)
+
+		warned := func(clientOptions, jobOptions []client.TransferOption) bool {
+			hook := logrustest.NewLocal(log.StandardLogger())
+			defer hook.Reset()
+			tc, err := te.NewClient(clientOptions...)
+			require.NoError(t, err)
+			_, err = tc.NewTransferJob(fed.Ctx, remote, filepath.Join(t.TempDir(), "out"), false, false,
+				append(jobOptions, client.WithToken(readWrite))...)
+			require.NoError(t, err)
+			for _, entry := range hook.AllEntries() {
+				if strings.Contains(entry.Message, "only applies to uploads") {
+					return true
+				}
+			}
+			return false
+		}
+		skip := []client.TransferOption{client.WithSkipExisting(true)}
+		assert.False(t, warned(skip, nil))
+		assert.True(t, warned(nil, skip))
+	})
+
+	got, err := os.ReadFile(stored)
+	require.NoError(t, err)
+	assert.Equal(t, "remote content", string(got))
 }
