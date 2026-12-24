@@ -226,14 +226,14 @@ X-Pelican-Accept-Redirect: file-verified
 
 **Purpose:** Asks the origin to stage the object from archival storage if it is not online.
 
-**Format:** An RFC 9651 dictionary of whole numbers of seconds: `wait`, how long the client will hold the request open for the object (default 0), and `lifetime`, how long the object should stay online once staged. The origin caps both.
+**Format:** An RFC 9651 dictionary, which may be empty: `lifetime`, a whole number of seconds the object should stay online once staged, which the origin caps. Other keys are ignored, including the `wait` of earlier versions.
 
-**Description:** Needs a token with the `storage.stage` scope for the object as well as permission to read it; without it the answer is `403 Forbidden`, whether or not the object is online. While the client waits, the origin sends interim `102 Processing` responses at least every 15 seconds; Python's `http.client`, and the libraries built on it, take the first of these for the final response, so clients using them should send `wait=0`. If the object does not come online in time the answer is `409 Conflict`, and staging continues.
+**Description:** Needs a token with the `storage.stage` scope for the object as well as permission to read it; without it the answer is `403 Forbidden`, whether or not the object is online. If the object is online it is returned; otherwise the origin starts staging it, or joins the client's staging of it already under way, and answers at once with `409 Conflict`, carrying [`X-Pelican-Recall-Status`](#x-pelican-recall-status), `Retry-After` (seconds to wait before reading again) and `Location` (the URL to read again). The client reads again until it gets the object, or follows the stage request.
 
 **Example:**
 
 ```
-X-Pelican-Recall: wait=21600, lifetime=3600
+X-Pelican-Recall: lifetime=3600
 ```
 
 **Notes:**
@@ -535,7 +535,7 @@ X-Pelican-Locality: online, nearline
 
 **Format:** An RFC 9651 dictionary with two strings: `state`, the object's state in the stage request (`SUBMITTED`, `STARTED`, `COMPLETED`, `FAILED` or `CANCELLED`), and `request`, the stage request's URL.
 
-**Description:** Sent on interim `102 Processing` responses while the client waits, and on the `409 Conflict` that says the object is still nearline. An interim response without it means that nothing has changed or, before the first that carries it, that the request is still being made.
+**Description:** Sent on the `409 Conflict` that says the object is still nearline.
 
 **Example:**
 
@@ -551,7 +551,7 @@ X-Pelican-Recall-Status: state="STARTED", request="https://origin.example.org:84
 
 **Format:** A secret, to be presented as a bearer token.
 
-**Description:** The capability by itself authorizes following, cancelling, releasing and deleting that one stage request, as the `capability` in the answer to a stage request does. It is sent on the first interim response that names the request, and again on a final `409 Conflict`. A `GET` that joined a recall already under way does not receive one.
+**Description:** The capability by itself authorizes following, cancelling, releasing and deleting that one stage request, as the `capability` in the answer to a stage request does. It is sent on the `409 Conflict` that answers the `GET` that made the request. A `GET` that joined a recall already under way does not receive one.
 
 **Example:**
 

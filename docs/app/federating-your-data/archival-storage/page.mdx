@@ -36,7 +36,6 @@ Origin:
         MaxPinnedBytesPerUser: 10TB
         MaxPinnedObjectsPerUser: 100000
         MaxPinnedBytes: 200TB
-        MaxRecallWait: 6h
         Hints:
           project: survey-2026
         S3:
@@ -54,7 +53,6 @@ Every setting is optional; `Archive: {}` enables archive support with the defaul
 | `MaxPinnedBytesPerUser`       | none    | Bytes one user may have online or waiting to come online.                                                   |
 | `MaxPinnedObjectsPerUser`     | none    | The same limit, in objects.                                                                                 |
 | `MaxPinnedBytes`              | none    | Bytes all users together may have online or waiting to come online.                                         |
-| `MaxRecallWait`               | `6h`    | The longest a read may be held open while its object is staged; see [Staging by reading](#staging-by-reading). |
 | `DisableRecallOnRead`         | `false` | Turns off [staging by reading](#staging-by-reading).                                                        |
 | `Hints`                       | none    | Hints for every recall from this export; see [Hints](#hints).                                               |
 | `S3.RestoreTier`              | `Bulk`  | The S3 restore tier used when a request names none: `Bulk`, `Standard` or `Expedited`.                      |
@@ -162,7 +160,6 @@ The stream ends after `complete`.
 A client that loses its connection can reconnect with the last `id` it saw in a `Last-Event-ID` header, and gets only what changed since; if that was the `id` of `complete`, the answer is `204 No Content`, which tells a browser's `EventSource` to stop reconnecting.
 The Origin accepts a limited number of event streams at once for each request, and for all of one user's requests together, however the streams are authorized; beyond that, the answer is `429 Too Many Requests`, and the client should poll instead.
 When the Origin has as many event streams as it accepts in all, the answer is `503 Service Unavailable`.
-[Reads that wait for staging](#staging-by-reading) count against the same limits; a read beyond them does not wait, and is answered at once with `409`.
 
 ### Cancelling, releasing and deleting
 
@@ -194,32 +191,46 @@ This needs only read access, and answers in the Tape REST vocabulary: `TAPE` for
 A client that wants a single object can ask for it to be staged as part of reading it, with the `X-Pelican-Recall` header:
 
 ```bash copy
-curl -o run1.tar -H "Authorization: Bearer $TOKEN" -H 'X-Pelican-Recall: wait=21600, lifetime=3600' \
+curl -o run1.tar -H "Authorization: Bearer $TOKEN" -H 'X-Pelican-Recall: lifetime=3600' \
   https://origin.example.org:8443/lab/archive/run1.tar
 ```
 
-- `wait` is how many seconds the client is willing to wait, up to the export's `MaxRecallWait`. It defaults to 0.
 - `lifetime` is how many seconds the object should stay online once staged. It defaults to the export's `DefaultPinLifetime`.
+- The header may be empty; other keys, such as the `wait` of earlier versions, are ignored.
 
 The token must grant `storage.stage` on the object as well as permission to read it; otherwise the answer is `403 Forbidden`.
 A read without the header never stages anything.
 
 If the object is online, it is returned as usual.
-Otherwise the Origin makes an ordinary stage request for it, which counts against the client's quota, and answers when one of these happens:
+Otherwise the Origin makes an ordinary stage request for it, or joins the one this client's earlier reads made, which counts against the client's quota, and answers at once:
 
 | What happens                                                           | Answer                                                                                   |
 | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| The object comes online                                                | The object, as usual.                                                                    |
-| The client's `wait` runs out                                           | `409 Conflict`. Staging continues.                                                       |
+| The object is being staged                                             | `409 Conflict`, with problem type `https://pelicanplatform.org/errors/object-nearline`.  |
 | The object cannot be staged                                            | `502 Bad Gateway`, with problem type `https://pelicanplatform.org/errors/recall-failed`. |
 | No recoverable copy of the object exists                               | `410 Gone`, with problem type `https://pelicanplatform.org/errors/object-lost`.          |
 | The object is larger than a quota allows                               | `507 Insufficient Storage`.                                                              |
 | The client has too many files waiting                                  | `429 Too Many Requests`.                                                                 |
 | The archive is unavailable or too slow, or the Origin is shutting down | `503 Service Unavailable`. Staging may still start; reading again joins it.              |
 
-While the client waits, the Origin sends it an interim `102 Processing` response at least every 15 seconds.
-The `409` names the stage request in its `X-Pelican-Recall-Status` header, so the client can follow the request with its own token and read the object later.
-If this read made the request, the `409` also gives the request's [capability](#request-capabilities) in `X-Pelican-Request-Capability`; a read that joins a request already under way does not get it.
+The `409` says how to carry on:
+
+- `Retry-After` is how many seconds to wait before reading again, and `Location` is the URL to read.
+- `X-Pelican-Recall-Status` names the stage request, so the client can [follow it](#following-a-request) with its own token.
+- If this read made the request, `X-Pelican-Request-Capability` gives the request's [capability](#request-capabilities); a read that joins a request already under way does not get it.
+
+So a client needs only a loop: read with the header, and on `409` wait `Retry-After` seconds, or follow the request until it completes, and read again.
+Reading again with the header joins the same request rather than making another.
+For example, with curl, stopping at any answer other than `409`:
+
+```bash copy
+while [ "$(curl -s -o run1.tar -w '%{http_code}' -H "Authorization: Bearer $TOKEN" \
+    -H 'X-Pelican-Recall: lifetime=3600' https://origin.example.org:8443/lab/archive/run1.tar)" = 409 ]; do
+  sleep 60
+done
+```
+
+Check the last status: on an error, `run1.tar` holds the problem document rather than the object.
 
 A read with conditions or a range that the object could never meet, such as a `Range` past its end, is answered at once with `304`, `412` or `416`, and stages nothing.
 
@@ -228,12 +239,6 @@ Disconnecting early does not stop the staging.
 
 <Callout type="info">
 Send these reads to the Origin, not a cache: caches never stage objects.
-If a proxy stands in front of the Origin, check that it passes on `102` responses and does not time out a request that is waiting.
-</Callout>
-
-<Callout type="warning">
-Python's `http.client`, and `urllib`, `requests` and `urllib3`, which are built on it, take a `102` for the final response.
-From Python, ask with `wait=0` and [follow the request](#following-a-request) instead.
 </Callout>
 
 ## Request capabilities
