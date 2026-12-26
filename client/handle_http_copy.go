@@ -438,6 +438,11 @@ func monitorTPC(ctx context.Context, messages chan tpcStatus, body io.Reader) er
 	curStripe := 0
 	curStripeBytes := uint64(0)
 	var err error
+	// `sawVerdict` records whether the destination sent its verdict line.
+	// The verdict line is the last line of the stream and starts with
+	// "success:" or "failure:". The WLCG specification requires exactly one.
+	// Progress lines before it are optional.
+	sawVerdict := false
 Listener:
 	for scanner.Scan() {
 		text := scanner.Text()
@@ -472,8 +477,10 @@ Listener:
 			switch key {
 			case "failure":
 				err = errors.Errorf("TPC copy failed: %s", value)
+				sawVerdict = true
 				break Listener
 			case "success":
+				sawVerdict = true
 				break Listener
 			case "Stripe Index":
 				idx, pErr := strconv.Atoi(value)
@@ -501,6 +508,29 @@ Listener:
 	if err == nil {
 		err = scanner.Err()
 	}
+	// When we reach this line: the destination closed the progress stream
+	//   cleanly, no read error occurred, and no "success" or "failure" line
+	//   was ever received.
+	// What we do and why: report this as a failed copy. The bytes flow directly
+	//   from source to destination, never through this client, so the verdict
+	//   line is the only evidence that the copy finished. No verdict means
+	//   no evidence.
+	// Consequence of not doing it: the copy would be reported as successful,
+	//   with the full source size counted as bytes transferred, and the command
+	//   would exit 0, even if nothing was copied.
+	if err == nil && !sawVerdict {
+		err = errors.New("the destination ended the third-party-copy stream without reporting success or failure; " +
+			"the copy cannot be assumed to have completed")
+	}
+	// When we reach this line: the stream has ended, and `err` holds the
+	//   outcome of the copy. It is nil only if the destination sent "success".
+	// What we do and why: send the outcome on `messages` instead of returning
+	//   it. This function runs as a goroutine in the transfer engine's
+	//   errgroup, which all transfers share. Nothing reads an error returned to
+	//   that group until the engine shuts down. The channel is the only path
+	//   back to `copyHTTP`, which reports the result of this copy.
+	// Consequence of not doing it: `copyHTTP` would see the channel close with
+	//   no final message and would report the copy as successful.
 	select {
 	case messages <- tpcStatus{
 		err:     err,
