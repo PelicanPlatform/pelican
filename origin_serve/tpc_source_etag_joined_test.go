@@ -96,7 +96,7 @@ func TestTPC_SourceEtag_LandsInDBAndSurfacesOnPropfind(t *testing.T) {
 	req.Header.Set("TransferHeaderAuthorization", "Bearer src-token")
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
-	if w.Code != http.StatusCreated {
+	if w.Code != http.StatusAccepted {
 		t.Fatalf("COPY status = %d, body=%q", w.Code, w.Body.String())
 	}
 
