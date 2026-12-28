@@ -107,8 +107,9 @@ type StageOptions struct {
 type ArchiveInfo struct {
 	Object   string
 	Locality archive.Locality
-	// Error is set if the origin could not say.
-	Error string
+	// Err is set if that could not be learned: ErrNoArchive for an object
+	// whose origin has no archival storage, or what the origin said.
+	Err error
 }
 
 // NewArchiveClient returns a client that authorizes itself as the options say.
@@ -362,7 +363,7 @@ func (ac *ArchiveClient) infoOf(ctx context.Context, groups []*archiveGroup) (ma
 	for _, g := range groups {
 		if g.endpoint == nil {
 			for _, o := range g.objects {
-				out[o.name] = ArchiveInfo{Object: o.name, Error: ErrNoArchive.Error()}
+				out[o.name] = ArchiveInfo{Object: o.name, Err: ErrNoArchive}
 			}
 			continue
 		}
@@ -399,13 +400,11 @@ func (ac *ArchiveClient) infoOf(ctx context.Context, groups []*archiveGroup) (ma
 				if e.Path != "" && e.Path != batch[i].url.Path {
 					return nil, errors.Errorf("the origin of %s answered about %s when asked about %s", batch[i].name, e.Path, batch[i].url.Path)
 				}
-				info := ArchiveInfo{Object: batch[i].name, Error: e.Error}
-				if e.Error == "" {
-					loc, err := archive.LocalityFromTapeREST(e.Locality)
-					if err != nil {
-						info.Error = err.Error()
-					}
-					info.Locality = loc
+				info := ArchiveInfo{Object: batch[i].name}
+				if e.Error != "" {
+					info.Err = errors.New(e.Error)
+				} else {
+					info.Locality, info.Err = archive.LocalityFromTapeREST(e.Locality)
 				}
 				out[info.Object] = info
 			}

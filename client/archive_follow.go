@@ -440,8 +440,8 @@ func (ac *ArchiveClient) stageForDownload(ctx context.Context, sources []string,
 		for _, o := range g.objects {
 			// Objects already online are left alone: staging needs a
 			// permission that reading them does not.
-			if i := info[o.name]; i.Error != "" {
-				notStaging(o.name, errors.New(i.Error))
+			if i := info[o.name]; i.Err != nil {
+				notStaging(o.name, i.Err)
 			} else if i.Locality.Nearline && !i.Locality.Online {
 				wanted.objects = append(wanted.objects, o)
 			}

@@ -612,7 +612,14 @@ func TestArchiveInfo(t *testing.T) {
 		assert.Equal(t, objects[i], info[i].Object)
 		assert.Equal(t, want, info[i].Locality.String())
 	}
-	assert.Equal(t, "no such object", info[1].Error)
+	require.Error(t, info[1].Err)
+	assert.Equal(t, "no such object", info[1].Err.Error())
+	assert.NoError(t, info[0].Err)
+
+	f.noArchive.Store(true)
+	info, err = f.client(t, "storage.read:/").Info(ctx, objects[:1])
+	require.NoError(t, err)
+	assert.ErrorIs(t, info[0].Err, ErrNoArchive)
 }
 
 func TestArchiveClientErrors(t *testing.T) {

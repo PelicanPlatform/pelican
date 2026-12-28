@@ -438,8 +438,9 @@ func archiveInfoMain(ctx context.Context, ac *client.ArchiveClient, _ *cobra.Com
 	bad := 0
 	entries := make([]entry, len(info))
 	for i, o := range info {
-		entries[i] = entry{Object: o.Object, Locality: o.Locality.String(), Error: o.Error}
-		if o.Error != "" {
+		entries[i] = entry{Object: o.Object, Locality: o.Locality.String()}
+		if o.Err != nil {
+			entries[i].Error = o.Err.Error()
 			bad++
 		}
 	}
