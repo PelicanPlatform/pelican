@@ -202,3 +202,39 @@ func TestWithStageEngineCancelDeletesRequests(t *testing.T) {
 	assert.Equal(t, int32(1), f.deletes.Load(), "Shutdown returned before the request was deleted")
 	assert.Zero(t, stagingGoroutines())
 }
+
+// Staging many sources together makes one request of their origin, which the
+// handle then releases, or keeps after a download that failed.
+func TestStageSourcesMakesOneRequest(t *testing.T) {
+	f := newArchiveFed(t)
+	ctx := testContext(t)
+	ac := f.client(t, stageAndRead)
+	var sources []string
+	for _, p := range []string{"/a", "/b", "/c"} {
+		f.putObject(t, p, "frozen", archive.LocalityNearline)
+		f.backend.finish(p)
+		sources = append(sources, f.url("/protected"+p))
+	}
+	var last StageProgress
+	staged, err := ac.StageSources(ctx, sources, StageSourcesOptions{Lifetime: time.Hour, Report: func(p StageProgress) { last = p }})
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), f.posts.Load(), "the origin takes three files in a request")
+	assert.Equal(t, StageProgress{Total: 3, Online: 3}, last)
+
+	require.NoError(t, staged.Release(ctx))
+	assert.Equal(t, int32(1), f.deletes.Load())
+	staged.Keep()
+	require.NoError(t, staged.Release(ctx), "only the first call does anything")
+	assert.Equal(t, int32(1), f.deletes.Load())
+
+	staged, err = ac.StageSources(ctx, sources[:1], StageSourcesOptions{})
+	require.NoError(t, err)
+	staged.Keep()
+	require.NoError(t, staged.Release(ctx))
+	assert.Equal(t, int32(1), f.deletes.Load(), "kept, so not deleted")
+
+	// A nil handle, as when nothing was asked to be staged, holds nothing.
+	var none *StagedSources
+	none.Keep()
+	require.NoError(t, none.Release(ctx))
+}

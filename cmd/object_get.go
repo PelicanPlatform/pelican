@@ -27,7 +27,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
@@ -347,33 +346,39 @@ func getMain(cmd *cobra.Command, args []string) {
 	// a few hundred queries through the director to learn one thing about one
 	// namespace.  Sharing the engine makes that one query, and sharing the
 	// client lets the objects transfer together rather than one at a time.
-	//
-	// The engine has a context of its own so that a command that stages and
-	// then fails can call off what it started and wait for that to end
-	// before it exits: that is when jobs given WithStage delete their stage
-	// requests.  A command that does not stage exits at once, as it always
-	// has.
-	engineCtx, cancelEngine := context.WithCancel(ctx)
-	defer cancelEngine()
-	engine, err := client.NewTransferEngine(engineCtx)
+	engine, err := client.NewTransferEngine(ctx)
 	if err != nil {
 		log.Errorln("Failed to create transfer engine:", err)
 		os.Exit(1)
 	}
-	var shutdownOnce sync.Once
-	shutdown := func() {
-		shutdownOnce.Do(func() {
-			if err := engine.Shutdown(); err != nil {
-				log.Errorln("Failure when shutting down transfer engine:", err)
-			}
-		})
-	}
-	defer shutdown()
-	exit := func(code int) {
-		if stage {
-			cancelEngine()
-			shutdown()
+	defer func() {
+		if err := engine.Shutdown(); err != nil {
+			log.Errorln("Failure when shutting down transfer engine:", err)
 		}
+	}()
+
+	// Every source is staged at once, before any is downloaded, so that each
+	// origin gets one request for all of them and the archive can order the
+	// recalls by tape.
+	var staged *client.StagedSources
+	if stage && !dryRun {
+		ac := engine.NewArchiveClient(tokenOpts...)
+		defer ac.Close()
+		staged, err = ac.StageSources(ctx, source, client.StageSourcesOptions{
+			Recursive: isRecursive,
+			Lifetime:  stageLifetime,
+			Report:    reportStaging,
+		})
+		if err != nil {
+			// Only an interrupt, which has deleted what was staged.
+			log.Errorln("Interrupted while bringing objects online:", err)
+			os.Exit(1)
+		}
+	}
+	// exit ends a command whose download failed.  What was staged stays
+	// online for its lifetime, so that another try need not wait for it.
+	exit := func(code int) {
+		staged.Keep()
 		os.Exit(code)
 	}
 
@@ -383,29 +388,20 @@ func getMain(cmd *cobra.Command, args []string) {
 		exit(1)
 	}
 
-	// Each source stages its own nearline objects, waiting for them before
-	// downloading them, and releases them once its job is done.  The
-	// progress the user sees is that of all the sources together.
-	var staging *stagingProgress
-	if stage {
-		staging = &stagingProgress{report: reportStaging}
-	}
 	finalResults, failedIdx, attemptErr := submitAndDrain(ctx, tc, source,
 		func(ctx context.Context, src string) (*client.TransferJob, error) {
 			plan, planErr := engine.PlanDownload(ctx, src, dest, isRecursive, options...)
 			if planErr != nil {
 				return nil, planErr
 			}
-			var jobOpts []client.TransferOption
-			if staging != nil {
-				jobOpts = append(jobOpts, client.WithStage(stageLifetime), client.WithStageProgress(staging.reporter()))
-			}
-			return tc.NewTransferJob(ctx, plan.RemoteURL, plan.LocalPath, false, plan.Recursive, jobOpts...)
+			return tc.NewTransferJob(ctx, plan.RemoteURL, plan.LocalPath, false, plan.Recursive)
 		})
 
 	if stage && ctx.Err() != nil {
+		// Called off, so nobody is going to read what was staged.
 		log.Errorln("Interrupted; deleting the stage requests that were made")
-		exit(1)
+		_ = staged.Release(ctx)
+		os.Exit(1)
 	}
 
 	lastSrc := ""
@@ -439,6 +435,10 @@ func getMain(cmd *cobra.Command, args []string) {
 		}
 	}
 
+	// Each request it could not delete is named, and holds its objects
+	// online only for their lifetime.
+	_ = staged.Release(ctx)
+
 	// No failures so we can write the transfer stats
 	transferStatsFile, _ := cmd.Flags().GetString("transfer-stats")
 	if transferStatsFile != "" {
@@ -449,40 +449,6 @@ func getMain(cmd *cobra.Command, args []string) {
 		err = os.WriteFile(transferStatsFile, transferStats, 0644)
 		if err != nil {
 			log.Errorln("Failed to write transfer stats to file:", err)
-		}
-	}
-}
-
-// stagingProgress sums the staging progress of a command's jobs, each of which
-// stages its own sources, and reports the sum when it changes.
-type stagingProgress struct {
-	report func(client.StageProgress)
-
-	mu   sync.Mutex
-	each []client.StageProgress
-	last client.StageProgress
-}
-
-// reporter returns what reports the progress of one more job.
-func (s *stagingProgress) reporter() func(client.StageProgress) {
-	s.mu.Lock()
-	i := len(s.each)
-	s.each = append(s.each, client.StageProgress{})
-	s.mu.Unlock()
-	return func(p client.StageProgress) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.each[i] = p
-		var sum client.StageProgress
-		for _, e := range s.each {
-			sum.Total += e.Total
-			sum.Online += e.Online
-			sum.Failed += e.Failed
-			sum.Cancelled += e.Cancelled
-		}
-		if sum != s.last {
-			s.last = sum
-			s.report(sum)
 		}
 	}
 }

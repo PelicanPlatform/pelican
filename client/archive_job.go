@@ -19,6 +19,7 @@
 package client
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -27,8 +28,86 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// This file is a download job's side of archival storage: staging what the
-// job will read before it reads it, and releasing it after.
+// This file is a download's side of archival storage: staging what it will
+// read before it reads it, and releasing it after.
+
+// StageSourcesOptions says how to stage download sources.
+type StageSourcesOptions struct {
+	// Recursive stages everything beneath each source.
+	Recursive bool
+	// Lifetime is how long to keep the objects online; zero takes the
+	// origin's default.
+	Lifetime time.Duration
+	// Report, if not nil, is called as the combined progress of the stage
+	// requests changes, never twice at once.
+	Report func(StageProgress)
+}
+
+// StagedSources holds online what StageSources staged, until Release or Keep
+// says what is to become of it.  Its methods are safe on a nil StagedSources,
+// which holds nothing.
+type StagedSources struct {
+	ac       *ArchiveClient
+	reqs     []ArchiveRequest
+	lifetime time.Duration
+	once     sync.Once
+}
+
+// StageSources brings online whichever of some download sources are nearline
+// and not online, with everything beneath them if opts.Recursive is set, and
+// waits until they can be read.  It makes one stage request for all the
+// objects each origin holds, split only where the origin limits a request's
+// size, so that the archive can order the recalls of them all.
+//
+// Staging only spares the download a wait, so whatever stops an object being
+// staged, from failing to find its origin to the origin refusing to stage it,
+// is logged and otherwise left for the download.  The only error is the
+// cancellation of ctx, and then the requests it had made are deleted.
+//
+// Once the download is done, call Release, so that the objects are no longer
+// held online, or after a download that failed, Keep, so that a second try
+// need not wait for them again.  Calling neither is the same as Keep without
+// its word to the user: the objects stay online for their lifetime and are
+// then released, so nothing is held for ever.
+func (ac *ArchiveClient) StageSources(ctx context.Context, sources []string, opts StageSourcesOptions) (*StagedSources, error) {
+	reqs, err := ac.stageForDownload(ctx, sources, opts.Recursive, StageOptions{Lifetime: opts.Lifetime}, opts.Report)
+	if err != nil {
+		return nil, err
+	}
+	return &StagedSources{ac: ac, reqs: reqs, lifetime: opts.Lifetime}, nil
+}
+
+// Release deletes the stage requests, so that the objects are no longer held
+// online.  Since it is what follows a download that has been called off, it
+// does so even if ctx is done, taking at most half a minute; it returns the
+// requests it could not delete, whose objects stay online for their lifetime.
+// Only the first call of Release or Keep does anything.
+func (s *StagedSources) Release(ctx context.Context) error {
+	var err error
+	if s != nil {
+		s.once.Do(func() { err = s.ac.deleteAbandoned(ctx, s.reqs) })
+	}
+	return err
+}
+
+// Keep leaves the objects online for their lifetime, so that a second try at
+// a download that failed need not wait for them again, and says so.  Only the
+// first call of Release or Keep does anything.
+func (s *StagedSources) Keep() {
+	if s == nil {
+		return
+	}
+	s.once.Do(func() {
+		if len(s.reqs) == 0 {
+			return
+		}
+		lifetime := "the origin's default lifetime"
+		if s.lifetime > 0 {
+			lifetime = s.lifetime.String()
+		}
+		log.Warningf("The objects that were staged stay online for %s, so that another try need not wait for them", lifetime)
+	})
+}
 
 // errStageNotApplicable reports WithStage given to a job that reads nothing
 // from the federation for the client to stage.
@@ -37,16 +116,15 @@ var errStageNotApplicable = errors.New("WithStage applies only to download jobs"
 // WithStage makes a download job first bring online, from archival storage,
 // whichever of its sources are nearline and not online -- everything beneath
 // them, for a recursive job -- and wait until they are, before downloading
-// them.  Once the job is done, however it ends, the stage requests it made are
-// deleted, so that the objects are no longer held online for it.  lifetime is
-// how long to ask the origin to keep them online; zero takes the origin's
-// default.
+// them, as StageSources does.  Once the job is done, however it ends, the
+// stage requests it made are deleted, so that the objects are no longer held
+// online for it.  lifetime is how long to ask the origin to keep them online;
+// zero takes the origin's default.
 //
-// Staging only spares the download a wait, so whatever stops an object being
-// staged, from failing to find its origin to the origin refusing to stage it,
-// is logged and otherwise left for the download.  The job waits for its own
-// sources only: other jobs are not held up meanwhile.  Cancelling the job
-// while it waits deletes the requests it has made.
+// The job waits for its own sources only: other jobs are not held up
+// meanwhile.  Each job makes its own stage requests, so to stage many
+// sources together, in one request to each origin, use StageSources before
+// making their jobs instead.
 //
 // Staging needs a token that grants storage.stage, which the job acquires as
 // it does its token for reading.  A dry run stages nothing.  WithStage is an
@@ -120,8 +198,8 @@ func (st *jobStaging) finish() {
 }
 
 // runStaging stages what a job will download, hands the job back to the job
-// handler to be turned into transfers, and once the job is done, deletes the
-// requests it made.
+// handler to be turned into transfers, and once the job is done, releases
+// what it staged.
 //
 // It runs in a goroutine of its own, one for each job with WithStage, because
 // staging takes hours and the job handler turns every job of the engine into
@@ -139,7 +217,7 @@ func (te *TransferEngine) runStaging(job *clientTransferJob) {
 			log.Infof("Staging for job %s: %d of %d objects online, %d failed, %d cancelled", tj.ID(), p.Online, p.Total, p.Failed, p.Cancelled)
 		}
 	}
-	reqs, err := ac.stageForDownload(tj.ctx, []string{st.source}, tj.recursive, StageOptions{Lifetime: st.lifetime}, report)
+	staged, err := ac.StageSources(tj.ctx, []string{st.source}, StageSourcesOptions{Recursive: tj.recursive, Lifetime: st.lifetime, Report: report})
 	if err != nil {
 		// Only the job's cancellation, which deleted what it had made;
 		// the job handler finds the job cancelled.
@@ -148,15 +226,15 @@ func (te *TransferEngine) runStaging(job *clientTransferJob) {
 	select {
 	case te.staged <- job:
 	case <-te.ctx.Done():
-		ac.deleteAbandoned(tj.ctx, reqs)
+		_ = staged.Release(tj.ctx)
 		return
 	}
-	if len(reqs) == 0 {
+	if staged == nil || len(staged.reqs) == 0 {
 		return
 	}
 	select {
 	case <-st.finished:
 	case <-te.ctx.Done():
 	}
-	ac.deleteAbandoned(tj.ctx, reqs)
+	_ = staged.Release(tj.ctx)
 }

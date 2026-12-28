@@ -22,6 +22,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -398,7 +399,7 @@ func (ac *ArchiveClient) followAll(ctx context.Context, reqs []ArchiveRequest, r
 func (ac *ArchiveClient) stageForDownload(ctx context.Context, sources []string, recursive bool, opts StageOptions, report func(StageProgress)) (reqs []ArchiveRequest, err error) {
 	defer func() {
 		if err != nil {
-			ac.deleteAbandoned(ctx, reqs)
+			_ = ac.deleteAbandoned(ctx, reqs)
 			reqs = nil
 		}
 	}()
@@ -484,16 +485,20 @@ func (ac *ArchiveClient) stageForDownload(ctx context.Context, sources []string,
 // wait for them has been called off.
 const abandonedDeleteTimeout = 30 * time.Second
 
-// deleteAbandoned deletes stage requests that ctx, now done, was waiting for,
-// and names those it cannot.
-func (ac *ArchiveClient) deleteAbandoned(ctx context.Context, reqs []ArchiveRequest) {
+// deleteAbandoned deletes stage requests, whether or not ctx is done, taking
+// at most abandonedDeleteTimeout, and names those it cannot.  It returns the
+// failures, joined.
+func (ac *ArchiveClient) deleteAbandoned(ctx context.Context, reqs []ArchiveRequest) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonedDeleteTimeout)
 	defer cancel()
+	var errs []error
 	for _, r := range reqs {
 		if err := ac.Delete(ctx, r); err != nil {
 			log.Warningf("Failed to delete the stage request %s, whose objects stay online for their lifetime: %v", r.URL, err)
+			errs = append(errs, err)
 		}
 	}
+	return stderrors.Join(errs...)
 }
 
 func stageOutcome(f archive.StageFileStatus) string {

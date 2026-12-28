@@ -120,13 +120,13 @@ Treat it like a token: on Linux and macOS it is created readable only by its own
 Given only the URL, they need a token of the user who made the request: the one `--token` names, the user's login to a namespace the Origin serves, or one found as for downloads.
 The URL must be `https`, so that the token is never sent in the clear.
 
-`pelican object get --stage` stages whatever it is asked to download that is nearline and not already online, waits for it, downloads, and then releases what it staged, whether or not the download succeeded.
-Each source named on the command line is staged and downloaded on its own, so a source with nothing to stage downloads at once.
+`pelican object get --stage` stages whatever it is asked to download that is nearline and not already online, waits for it, downloads, and then releases what it staged.
 Staging only saves the download a wait, so an object that cannot be staged, for example because the user's token lacks `storage.stage`, is reported as a warning and left for the download.
-`--stage-lifetime` sets how long staged objects stay online, which matters when staging many objects takes longer than the Origin's `DefaultPinLifetime`: a source's download starts only once all of its objects are online.
-Interrupting the command while it waits deletes its stage requests before it exits; a second interrupt stops it at once.
+`--stage-lifetime` sets how long staged objects stay online, which matters when staging many objects takes longer than the Origin's `DefaultPinLifetime`: the download starts only once all of them are online.
+If the download fails, the objects stay online for their lifetime, so a second try need not wait again.
+Interrupting the command deletes its stage requests before it exits; a second interrupt stops it at once.
 
-Programs that use the Pelican client library get the same behavior by giving a download job the `WithStage` option.
+Programs that use the Pelican client library can stage sources the same way with `ArchiveClient.StageSources`, or have a single download job stage its own with the `WithStage` option.
 
 The rest of this section describes the HTTP interface the client uses, for other clients.
 
