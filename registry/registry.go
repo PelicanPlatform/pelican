@@ -1227,6 +1227,9 @@ func checkStatusHandler(ctx *gin.Context) {
 			// Unowned registrations go through the claim page first, which
 			// binds the registration to the logged-in user before editing.
 			complete.EditUrl = fmt.Sprintf("%s/view/registry/claim/?id=%d", fed.RegistryEndpoint, ns.ID)
+		} else if ns.AdminMetadata.Status == server_structs.RegIncomplete {
+			// Owned, but the details have not been submitted for review.
+			complete.EditUrl = fmt.Sprintf("%s/view/registry/complete/?id=%d", fed.RegistryEndpoint, ns.ID)
 		} else if server_structs.IsCacheNS(prefix) {
 			complete.EditUrl = fmt.Sprintf("%s/view/registry/cache/edit/?id=%d", fed.RegistryEndpoint, ns.ID)
 		} else if server_structs.IsOriginNS(prefix) {

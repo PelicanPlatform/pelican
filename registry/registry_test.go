@@ -431,6 +431,53 @@ func TestCheckNamespaceCompleteHandler(t *testing.T) {
 		assert.Contains(t, result.Msg, "Incomplete registration:")
 	})
 
+	t.Run("link-follows-owner-and-status", func(t *testing.T) {
+		resetMockRegistryDB(t)
+		config.ResetFederationForTest()
+		config.SetFederation(pelican_url.FederationDiscovery{
+			RegistryEndpoint: "https://registry.org",
+		})
+
+		mockJWKS, err := test_utils.GenerateJWKS()
+		require.NoError(t, err)
+
+		expected := map[string]struct {
+			owner  string
+			status server_structs.RegistrationStatus
+			page   string
+		}{
+			"/unowned":                  {"", server_structs.RegIncomplete, "claim"},
+			"/owned-incomplete":         {"fake-user-id", server_structs.RegIncomplete, "complete"},
+			"/origins/owned-incomplete": {"fake-user-id", server_structs.RegIncomplete, "complete"},
+			"/caches/owned-incomplete":  {"fake-user-id", server_structs.RegIncomplete, "complete"},
+			"/owned-pending":            {"fake-user-id", server_structs.RegPending, "namespace/edit"},
+			"/origins/owned-denied":     {"fake-user-id", server_structs.RegDenied, "origin/edit"},
+			"/caches/owned-approved":    {"fake-user-id", server_structs.RegApproved, "cache/edit"},
+		}
+		reqBody := server_structs.CheckNamespaceCompleteReq{}
+		registrations := []server_structs.Registration{}
+		for prefix, want := range expected {
+			reqBody.Prefixes = append(reqBody.Prefixes, prefix)
+			registrations = append(registrations, mockNamespace(prefix, mockJWKS, "",
+				server_structs.AdminMetadata{UserID: want.owner, Status: want.status}))
+		}
+		require.NoError(t, insertMockDBData(registrations))
+
+		reqBodyBytes, err := json.Marshal(reqBody)
+		require.NoError(t, err)
+		r := httptest.NewRecorder()
+		req, err := http.NewRequest(http.MethodPost, "/namespaces/check/status", bytes.NewBuffer(reqBodyBytes))
+		require.NoError(t, err)
+		router.ServeHTTP(r, req)
+		require.Equal(t, 200, r.Result().StatusCode)
+
+		resStruct := server_structs.CheckNamespaceCompleteRes{}
+		require.NoError(t, json.NewDecoder(r.Result().Body).Decode(&resStruct))
+		for prefix, want := range expected {
+			assert.Contains(t, resStruct.Results[prefix].EditUrl, "https://registry.org/view/registry/"+want.page+"/?id=", prefix)
+		}
+	})
+
 	t.Run("complete-registration", func(t *testing.T) {
 		resetMockRegistryDB(t)
 		config.ResetFederationForTest()
