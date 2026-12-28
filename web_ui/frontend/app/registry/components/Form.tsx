@@ -32,6 +32,8 @@ interface FormProps {
   kind: RegistrationKind;
   namespace?: RegistryNamespace;
   onSubmit: (data: Partial<RegistryNamespace>) => Promise<void>;
+  submitLabel?: string;
+  submitDisabled?: boolean;
 }
 
 // The fields the owner of an Approved registration may still change. The
@@ -66,7 +68,13 @@ const onChange = (
   });
 };
 
-const Form = ({ kind, namespace, onSubmit }: FormProps) => {
+const Form = ({
+  kind,
+  namespace,
+  onSubmit,
+  submitLabel = 'Submit',
+  submitDisabled = false,
+}: FormProps) => {
   const dispatch = useContext(AlertDispatchContext);
 
   const [formNamespace, setFormNamespace] = useState<
@@ -246,8 +254,8 @@ const Form = ({ kind, namespace, onSubmit }: FormProps) => {
           );
         })}
       <Box pt={2}>
-        <Button type={'submit'} variant={'contained'}>
-          Submit
+        <Button type={'submit'} variant={'contained'} disabled={submitDisabled}>
+          {submitLabel}
         </Button>
       </Box>
     </form>
