@@ -1919,8 +1919,9 @@ func (te *TransferEngine) Close() {
 // engine's bookkeeping for it once nothing is left queued.
 func (te *TransferEngine) finishJob(activeJobs *map[uuid.UUID][]*TransferJob, job *TransferJob, id uuid.UUID) (clientRetired bool) {
 	if job.stage != nil {
-		// What the job staged may now be released.
-		job.stage.finish()
+		// What the job staged may now be released, or kept for another
+		// try if the job failed.
+		job.stage.finish(job.lookupErr)
 	}
 	// Retiring the client's last job -- or being handed a job that is no longer
 	// in the list at all -- has to leave no entry behind. Storing an
@@ -2140,6 +2141,9 @@ func (te *TransferEngine) runMux() error {
 					return nil
 				}
 			} else {
+				if job := result.results.job; job != nil && job.stage != nil {
+					job.stage.fail(result.results.Error)
+				}
 				resultBuffer := tmpResults[result.id]
 				if resultBuffer == nil {
 					resultBuffer = make([]*TransferResults, 0)

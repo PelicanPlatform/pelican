@@ -238,3 +238,29 @@ func TestStageSourcesMakesOneRequest(t *testing.T) {
 	none.Keep()
 	require.NoError(t, none.Release(ctx))
 }
+
+// A job whose download fails keeps what it staged online, so that another try
+// need not wait for it.
+func TestWithStageKeepsAfterAFailedDownload(t *testing.T) {
+	f := newArchiveFed(t)
+	ctx := testContext(t)
+	// Archived, but the origin cannot serve it.
+	f.backend.put("/broken", 10, archive.LocalityNearline)
+	f.backend.finish("/broken")
+	tc := f.transferClient(t, f.te)
+	remote, err := url.Parse(f.url("/protected/broken"))
+	require.NoError(t, err)
+	tj, err := tc.NewTransferJob(ctx, remote, filepath.Join(t.TempDir(), "broken"), false, false, WithStage(0))
+	require.NoError(t, err)
+	require.NoError(t, tc.Submit(tj))
+	tc.Close()
+
+	failed := false
+	for r := range tc.Results() {
+		failed = failed || r.Error != nil
+	}
+	require.True(t, failed, "the download was to fail")
+	assert.True(t, f.backend.asked("/broken"))
+	require.Eventually(t, func() bool { return stagingGoroutines() == 0 }, 10*time.Second, time.Millisecond)
+	assert.Zero(t, f.deletes.Load())
+}

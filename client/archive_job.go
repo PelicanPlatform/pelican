@@ -21,6 +21,7 @@ package client
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lestrrat-go/option"
@@ -116,10 +117,12 @@ var errStageNotApplicable = errors.New("WithStage applies only to download jobs"
 // WithStage makes a download job first bring online, from archival storage,
 // whichever of its sources are nearline and not online -- everything beneath
 // them, for a recursive job -- and wait until they are, before downloading
-// them, as StageSources does.  Once the job is done, however it ends, the
-// stage requests it made are deleted, so that the objects are no longer held
-// online for it.  lifetime is how long to ask the origin to keep them online;
-// zero takes the origin's default.
+// them, as StageSources does.  Once the job is done, the stage requests it
+// made are deleted, so that the objects are no longer held online for it --
+// unless one of its transfers failed, when they are kept online for their
+// lifetime so that another try need not wait for them, or it was cancelled,
+// which deletes them as soon as it can.  lifetime is how long to ask the
+// origin to keep them online; zero takes the origin's default.
 //
 // The job waits for its own sources only: other jobs are not held up
 // meanwhile.  Each job makes its own stage requests, so to stage many
@@ -160,7 +163,9 @@ type jobStaging struct {
 	// options authorize the archive client as the job is authorized.
 	options []TransferOption
 
-	// finished is closed once the job is done.
+	// failed is set when a transfer of the job fails other than by being
+	// cancelled.  finished is closed once the job is done.
+	failed     atomic.Bool
 	finished   chan struct{}
 	finishOnce sync.Once
 }
@@ -192,14 +197,23 @@ func newJobStaging(source string, options []TransferOption) (*jobStaging, error)
 	return st, nil
 }
 
-// finish says that the job is done.
-func (st *jobStaging) finish() {
+// fail says that the job failed, unless err is only its cancellation.
+func (st *jobStaging) fail(err error) {
+	if err != nil && !errors.Is(err, context.Canceled) {
+		st.failed.Store(true)
+	}
+}
+
+// finish says that the job is done, and why it ended if it failed to find
+// what to transfer.
+func (st *jobStaging) finish(lookupErr error) {
+	st.fail(lookupErr)
 	st.finishOnce.Do(func() { close(st.finished) })
 }
 
 // runStaging stages what a job will download, hands the job back to the job
-// handler to be turned into transfers, and once the job is done, releases
-// what it staged.
+// handler to be turned into transfers, and once the job is done, releases or
+// keeps what it staged as WithStage says.
 //
 // It runs in a goroutine of its own, one for each job with WithStage, because
 // staging takes hours and the job handler turns every job of the engine into
@@ -234,6 +248,12 @@ func (te *TransferEngine) runStaging(job *clientTransferJob) {
 	}
 	select {
 	case <-st.finished:
+		// A job called off is released even if a transfer failed first:
+		// whoever called it off is not going to try again.
+		if st.failed.Load() && tj.ctx.Err() == nil {
+			staged.Keep()
+			return
+		}
 	case <-te.ctx.Done():
 	}
 	_ = staged.Release(tj.ctx)
