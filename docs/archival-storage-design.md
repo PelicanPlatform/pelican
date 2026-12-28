@@ -190,7 +190,7 @@ Under `uri` it implements `stage`, `stage/{id}`, `stage/{id}/cancel`, `DELETE st
 - **Limits.** A request with more files than the export's limit gets `400`. A request that could never fit the submitter's pin quota gets `507` (§9.3). A user with too many files waiting gets `429` with `Retry-After`, as the cache's prestage API already does. Archive info never fails for asking too much, which the specification forbids; it answers for the first paths, up to the limit.
 - **Deviations.** Two, both deliberate. `startedAt` is absent from a request until one of its files starts, because there is no true value to give before then, although the specification makes it mandatory. A request carrying an unknown `pelican.` hint, or an entry for this site that is not an object, gets `400`, although the specification forbids refusing site-specific metadata (§6.6).
 - **`targetedMetadata`** under the origin's `sitename` is passed to the backend as opaque hints, with the reserved keys of §6.6.
-- **Extensions.** Beside the specified operations, `GET usage` reports the caller's pins against the quotas of §9.3, and `GET requests` lists the caller's requests, newest first, a page at a time. Both need a token that names the caller; a capability names only a request. The specification has neither, and a client finds a lost request ID no other way.
+- **Extensions.** Beside the specified operations, `GET usage` reports the caller's pins against the quotas of §9.3, and `GET requests` lists the caller's requests, newest first, a page at a time. Both need a token that names the caller and grants `storage.stage` somewhere in an export with archival storage, so that a token handed out only to read cannot find the caller's requests; a capability names only a request. The specification has neither, and a client finds a lost request ID no other way.
 
 ### 6.2 Request capabilities
 
@@ -208,7 +208,7 @@ Content-Type: application/json
 - A **manage** capability allows `GET`, events, `cancel`, `release` and `DELETE` on its request, and nothing else. It cannot add files, read data, or lengthen pins, so it can only reduce what the request costs.
 - A **status** capability, which allows only `GET` and events, is derived from the manage capability by the holder, offline: `HMAC-SHA256(manage, "status")`, with the `status` prefix. A user can hand a monitor read-only access without asking the server for anything.
 - The origin stores only hashes of both, and both die with the request (`DELETE`, or the retention period of §9.1).
-- The submitting user can still manage the request with an ordinary token, which is all a Tape REST client like FTS needs. Origin administrators can as well, through the administrative API (§8).
+- The submitting user can still manage the request with an ordinary token that grants `storage.stage` on every file in it, as submitting it did, which is all a Tape REST client like FTS needs. Origin administrators can as well, through the administrative API (§8).
 - Capabilities are redacted from logs like tokens.
 
 The extra `capability` field is the only change to a Tape REST response body; JSON clients ignore fields they do not know.
@@ -237,7 +237,7 @@ data: {"completedAt":…}
 - Event IDs are a per-request sequence number stored with each file's state (§9.1). A client reconnecting with `Last-Event-ID` gets only later changes, in place of the snapshot, so a dropped connection loses nothing and repeats nothing. An ID the request never issued gets a snapshot. The `complete` event's ID is one past the last file event's, so a client that missed only `complete` gets it on reconnecting, and one that saw it gets `204 No Content`, which is what stops an `EventSource` from reconnecting for ever.
 - Each `file` event gives the file's current state, so two changes in quick succession may appear as one event.
 - A `: keepalive` comment is sent every 15 seconds so idle connections are not cut by intermediaries.
-- Authorization is the same as for `GET stage/{id}`: the submitting user, a capability, or an administrator through the administrative API (§8).
+- Authorization is the same as for `GET stage/{id}`: the submitting user's staging token, a capability, or an administrator through the administrative API (§8).
 
 Events replace polling for Pelican's own clients and for the origin's own use of plugins (§7.5). Plain Tape REST clients keep polling, which still works.
 
@@ -455,15 +455,17 @@ Lustre HSM, GPFS with Spectrum Archive, ScoutFS without the Versity gateway, and
 
 ## 8. Authorization
 
-| Operation                                   | Requirement                                                                                  |
-| ------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `stage`                                     | `storage.stage` covering *every* path in the request, on every export, public ones included. |
-| `GET` with `X-Pelican-Recall`               | Read authorization *and* `storage.stage` for the object.                                     |
-| `GET`, events on a request                  | The submitting user, an origin administrator, or the request's manage or status capability.  |
-| `cancel`, `release`, `DELETE` on a request  | The submitting user, an origin administrator, or the request's manage capability.            |
-| archive info, locality on `HEAD`/`PROPFIND` | The same as reading the object's metadata (`storage.read`, or public on a public export).    |
+| Operation                                   | Requirement                                                                                                                                           |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stage`                                     | `storage.stage` covering *every* path in the request, on every export, public ones included.                                                          |
+| `GET` with `X-Pelican-Recall`               | Read authorization *and* `storage.stage` for the object.                                                                                              |
+| `GET`, events on a request                  | The submitting user's token with `storage.stage` on every file in the request, an origin administrator, or the request's manage or status capability. |
+| `cancel`, `release`, `DELETE` on a request  | The submitting user's token with `storage.stage` on every file in the request, an origin administrator, or the request's manage capability.           |
+| `GET usage`, `GET requests`                 | A token that names the caller and grants `storage.stage` somewhere in an export with archival storage.                                                |
+| archive info, locality on `HEAD`/`PROPFIND` | The same as reading the object's metadata (`storage.read`, or public on a public export).                                                             |
 
 - **Reading never stages.** No read scope, public export or cache credential can start a recall. Only `storage.stage` can, and it is never implied by anything else.
+- **Nor does it manage staging.** A user's token follows, ends or lists the user's requests only with the `storage.stage` that submitting them needed, as the WLCG proposal for tokens in Tape REST asks of polling and cancelling. A token handed to a job to read data cannot find or cancel its owner's requests. Capabilities, which the user hands out deliberately, are the way to share a request without that scope.
 - A stage request that is not authorized for every path is rejected whole with `403`, without per-file detail, so that a request cannot probe which paths exist. The specification prefers per-file errors for *data* problems, and allows a request-level `403`.
 - Likewise for request IDs: tokens are checked before the request is looked up, and a request the caller may not see is answered `404`, as one that does not exist is.
 - Credentials are taken as for reading data: the `Authorization` header may list several tokens, and the `access_token` and `authz` query parameters may carry more. The first that is authorized for the operation is used.

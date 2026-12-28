@@ -81,6 +81,26 @@ func (archiveAuthorizer) Allowed(token string, scope token_scopes.TokenScope, fe
 	return ac.authorize(scope, fedPath, token)
 }
 
+func (archiveAuthorizer) AllowedWithin(token string, scope token_scopes.TokenScope, fedPrefix string) bool {
+	ac := GetAuthConfig()
+	if ac == nil || token == "" {
+		return false
+	}
+	tokenItem := ac.tokenAuthz.Get(token)
+	if tokenItem == nil {
+		return false
+	}
+	// A scope on the prefix or above it covers the prefix; one below it
+	// covers part of it.
+	inside := token_scopes.NewResourceScope(scope, fedPrefix)
+	for _, acl := range tokenItem.Value().Scopes {
+		if acl.Contains(inside) || inside.Contains(acl) {
+			return true
+		}
+	}
+	return false
+}
+
 // newArchiveExport builds the archive service's view of an s3v2 export with
 // an Archive block.
 func newArchiveExport(export server_utils.OriginExport, be *blobBackend) (*origin_archive.Export, error) {

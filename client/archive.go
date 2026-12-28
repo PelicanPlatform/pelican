@@ -547,9 +547,10 @@ func (ac *ArchiveClient) credential(ctx context.Context, req ArchiveRequest) (st
 	}
 }
 
-// requestTokenGenerator returns a generator of tokens for a namespace that the
-// origin of a request serves, chosen from those the user has OAuth credentials
-// for, or nil if there is none.
+// requestTokenGenerator returns a generator of staging tokens for a namespace
+// that the origin of a request serves, chosen from those the user has OAuth
+// credentials for, or nil if there is none.  Managing a request with a token
+// needs storage.stage on its files, as staging them did.
 func (ac *ArchiveClient) requestTokenGenerator(ctx context.Context, reqURL string) *tokenGenerator {
 	ac.mu.Lock()
 	defer ac.mu.Unlock()
@@ -579,7 +580,7 @@ func (ac *ArchiveClient) requestTokenGenerator(ctx context.Context, reqURL strin
 			if err != nil || endpoint == nil || !strings.HasPrefix(reqURL, endpoint.uri+"/") {
 				continue
 			}
-			tg := ac.te.restrictTokenGenerator(newTokenGenerator(pUrl, &dirResp, config.TokenRead, true))
+			tg := ac.te.restrictTokenGenerator(newTokenGenerator(pUrl, &dirResp, config.TokenStage, true))
 			applyTokenOptions(tg, nil, false, ac.options)
 			ac.requestTokens[endpoint.uri] = tg
 			return tg

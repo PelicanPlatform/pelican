@@ -67,6 +67,10 @@ func (stagerAuthorizer) Allowed(token string, scope token_scopes.TokenScope, _ s
 	return scope == token_scopes.Wlcg_Storage_Read || token == "stager"
 }
 
+func (stagerAuthorizer) AllowedWithin(token string, scope token_scopes.TokenScope, _ string) bool {
+	return token == "stager" && scope == token_scopes.Wlcg_Storage_Stage
+}
+
 type recallFixture struct {
 	fake *fakeGlacier
 	srv  *httptest.Server

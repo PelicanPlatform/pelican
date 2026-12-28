@@ -69,6 +69,9 @@ type Authorizer interface {
 	// Allowed reports whether a token, which may be empty, grants scope on
 	// a federation path.  Public reads count, for storage.read.
 	Allowed(token string, scope token_scopes.TokenScope, fedPath string) bool
+	// AllowedWithin reports whether a token grants scope on some path at
+	// or below a federation prefix.  Public reads do not count.
+	AllowedWithin(token string, scope token_scopes.TokenScope, fedPrefix string) bool
 }
 
 // ServiceOptions configures a Service.
@@ -474,6 +477,27 @@ func (s *Service) allowedAll(token string, files []SubmitFile) bool {
 	return true
 }
 
+// stagesAll reports whether a token grants storage.stage on every path.
+func (s *Service) stagesAll(token string, paths []string) bool {
+	for _, p := range paths {
+		if !s.opts.Authorizer.Allowed(token, token_scopes.Wlcg_Storage_Stage, p) {
+			return false
+		}
+	}
+	return true
+}
+
+// stagesHere reports whether a token grants storage.stage anywhere in an
+// export with archival storage.
+func (s *Service) stagesHere(token string) bool {
+	for _, ex := range s.engine.exports {
+		if s.opts.Authorizer.AllowedWithin(token, token_scopes.Wlcg_Storage_Stage, ex.FederationPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // targetedHints extracts this endpoint's entry from a file's
 // targetedMetadata: an object whose values become hints.  Strings are taken
 // as they are; other values as their JSON text.
@@ -512,6 +536,10 @@ const (
 // the caller presented a token of the account that made the request, as
 // opposed to a capability or an administrator's credentials.
 //
+// A token of the account counts only if it grants storage.stage on every
+// file in the request, as submitting the request needed, so that a token
+// handed out only to read data cannot follow or end the account's staging.
+//
 // The credentials are checked before the request is looked up, and a request
 // the caller may not see is answered as one that does not exist, so that no
 // credential tells whether a request ID is in use.
@@ -547,11 +575,23 @@ func (s *Service) authorizeRequest(c *gin.Context, need access) (req *Request, b
 	}
 
 	granted := accessNone
+	ownerWithoutScope := false
+	var paths []string
 	for _, o := range owners {
-		if o.userID == req.UserID {
+		if o.userID != req.UserID {
+			continue
+		}
+		if paths == nil {
+			if paths, err = s.engine.requestPaths(req.ID); err != nil {
+				fail(c, err)
+				return nil, false, false
+			}
+		}
+		if s.stagesAll(o.token, paths) {
 			granted, byOwner = accessManage, true
 			break
 		}
+		ownerWithoutScope = true
 	}
 	if !byOwner {
 		for _, cred := range capabilities {
@@ -582,6 +622,11 @@ func (s *Service) authorizeRequest(c *gin.Context, need access) (req *Request, b
 		}
 	}
 	switch {
+	case granted == accessNone && ownerWithoutScope:
+		// The token proves whose request it is, so saying that it exists
+		// tells the caller nothing new.
+		problem(c, http.StatusForbidden, "Forbidden", "the token belongs to the request's owner but does not grant storage.stage on every file in the request")
+		return nil, false, false
 	case granted == accessNone:
 		fail(c, ErrRequestNotFound)
 		return nil, false, false
@@ -641,10 +686,13 @@ func (s *Service) stageDelete(c *gin.Context) {
 	c.Status(http.StatusOK)
 }
 
-// caller returns the user the first of a request's tokens that names someone
-// belongs to, or "" if the identity has no account here, having answered for
-// it if no token is usable.  Capabilities name no one.
-func (s *Service) caller(c *gin.Context) (string, bool) {
+// stager returns the account of the first of a request's tokens that names
+// someone and grants storage.stage in an export with archival storage, or ""
+// if that identity has no account here, having answered for it if no token
+// qualifies.  Listing requests and reading usage need the scope, as staging
+// does, so that a token handed out only to read data cannot find the
+// account's requests.  Capabilities name no one.
+func (s *Service) stager(c *gin.Context) (string, bool) {
 	var named []string
 	for _, cred := range tokens(c) {
 		if !isCapability(cred) {
@@ -660,12 +708,27 @@ func (s *Service) caller(c *gin.Context) (string, bool) {
 		fail(c, err)
 		return "", false
 	}
-	return found[0].userID, true
+	userID, staging := "", false
+	for _, f := range found {
+		if !s.stagesHere(f.token) {
+			continue
+		}
+		// One with an account here before one without, which has
+		// nothing to show.
+		if !staging || (userID == "" && f.userID != "") {
+			userID, staging = f.userID, true
+		}
+	}
+	if !staging {
+		problem(c, http.StatusForbidden, "Forbidden", "this needs a token with the storage.stage scope in an export with archival storage")
+		return "", false
+	}
+	return userID, true
 }
 
 // usage reports the caller's usage of every export.
 func (s *Service) usage(c *gin.Context) {
-	userID, ok := s.caller(c)
+	userID, ok := s.stager(c)
 	if !ok {
 		return
 	}
@@ -710,7 +773,7 @@ func listOptions(c *gin.Context) (ListOptions, error) {
 
 // listRequests lists the caller's requests.
 func (s *Service) listRequests(c *gin.Context) {
-	userID, ok := s.caller(c)
+	userID, ok := s.stager(c)
 	if !ok {
 		return
 	}

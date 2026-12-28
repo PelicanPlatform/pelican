@@ -10817,7 +10817,8 @@ paths:
         - archive
       summary: Read a stage request
       description: >-
-        `Authentication Required`. Allowed to the submitter, and to the request's manage or
+        `Authentication Required`. Allowed to the submitter, with a token that grants
+        `storage.stage` on every file in the request, and to the request's manage or
         status capability. Credentials are taken as for `POST /archive/stage`; a capability
         may also be given in the `access_token` query parameter. A capability stops working
         while the account that made the request is inactive.
@@ -10837,7 +10838,8 @@ paths:
         "403":
           description: >-
             The caller's account is inactive, or the credential is a capability of a
-            request whose account is inactive or deleted
+            request whose account is inactive or deleted, or the token is the
+            submitter's but does not grant `storage.stage` on every file in the request
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "404":
@@ -10851,7 +10853,8 @@ paths:
         - archive
       summary: Cancel a stage request and forget it
       description: >-
-        `Authentication Required`. Allowed to the submitter and to the request's manage
+        `Authentication Required`. Allowed to the submitter, with a token that grants
+        `storage.stage` on every file in the request, and to the request's manage
         capability, taken as for `GET /archive/stage/{id}`. Its pins and capabilities end with it.
       security:
         - Bearer: []
@@ -10868,7 +10871,8 @@ paths:
           description: >-
             The credential is the request's status capability, which allows only reading
             it; or the caller's account is inactive, or the credential is a capability of a
-            request whose account is inactive or deleted
+            request whose account is inactive or deleted, or the token is the submitter's
+            but does not grant `storage.stage` on every file in the request
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "404":
@@ -10883,7 +10887,8 @@ paths:
         - archive
       summary: Follow a stage request as server-sent events
       description: >-
-        `Authentication Required`. Allowed to the submitter, and to the request's manage or
+        `Authentication Required`. Allowed to the submitter, with a token that grants
+        `storage.stage` on every file in the request, and to the request's manage or
         status capability. The stream opens with a `snapshot` event holding the request
         (ArchiveStageStatus), then sends a `file` event (one element of its `files`) as each
         file changes, and ends with a `complete` event once no file will change further.
@@ -10942,7 +10947,8 @@ paths:
         "403":
           description: >-
             The caller's account is inactive, or the credential is a capability of a
-            request whose account is inactive or deleted
+            request whose account is inactive or deleted, or the token is the
+            submitter's but does not grant `storage.stage` on every file in the request
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "404":
@@ -10957,7 +10963,8 @@ paths:
         - archive
       summary: Cancel files of a stage request
       description: >-
-        `Authentication Required`. Allowed to the submitter and to the request's manage
+        `Authentication Required`. Allowed to the submitter, with a token that grants
+        `storage.stage` on every file in the request, and to the request's manage
         capability, taken as for `GET /archive/stage/{id}`. Files already finished are left as they are.
       security:
         - Bearer: []
@@ -10990,7 +10997,8 @@ paths:
           description: >-
             The credential is the request's status capability, which allows only reading
             it; or the caller's account is inactive, or the credential is a capability of a
-            request whose account is inactive or deleted
+            request whose account is inactive or deleted, or the token is the submitter's
+            but does not grant `storage.stage` on every file in the request
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "404":
@@ -11005,7 +11013,8 @@ paths:
         - archive
       summary: Release staged files of a request
       description: >-
-        `Authentication Required`. Allowed to the submitter and to the request's manage
+        `Authentication Required`. Allowed to the submitter, with a token that grants
+        `storage.stage` on every file in the request, and to the request's manage
         capability, taken as for `GET /archive/stage/{id}`. Ends the request's pins on the files; a file not yet staged is
         cancelled.
       security:
@@ -11039,7 +11048,8 @@ paths:
           description: >-
             The credential is the request's status capability, which allows only reading
             it; or the caller's account is inactive, or the credential is a capability of a
-            request whose account is inactive or deleted
+            request whose account is inactive or deleted, or the token is the submitter's
+            but does not grant `storage.stage` on every file in the request
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "404":
@@ -11086,8 +11096,9 @@ paths:
         - archive
       summary: Report what the caller's pins cost
       description: >-
-        `Authentication Required`. Needs a token that names the caller; a capability is refused. A user that has never
-        staged anything here has used nothing.
+        `Authentication Required`. Needs a token that names the caller and grants
+        `storage.stage` somewhere in an export with archival storage; a capability is
+        refused. A user that has never staged anything here has used nothing.
       security:
         - Bearer: []
       responses:
@@ -11100,7 +11111,9 @@ paths:
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "403":
-          description: The caller's account is inactive at this origin
+          description: >-
+            The caller's account is inactive at this origin, or no token grants
+            `storage.stage` in an export with archival storage
           schema:
             $ref: "#/definitions/ArchiveProblem"
   /archive/requests:
@@ -11109,7 +11122,9 @@ paths:
         - archive
       summary: List the caller's stage requests
       description: >-
-        `Authentication Required`. Needs a token that names the caller; a capability is refused.
+        `Authentication Required`. Needs a token that names the caller and grants
+        `storage.stage` somewhere in an export with archival storage; a capability is
+        refused. A token that may only read cannot find the caller's requests.
       security:
         - Bearer: []
       parameters:
@@ -11139,7 +11154,9 @@ paths:
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "403":
-          description: The caller's account is inactive at this origin
+          description: >-
+            The caller's account is inactive at this origin, or no token grants
+            `storage.stage` in an export with archival storage
           schema:
             $ref: "#/definitions/ArchiveProblem"
   /origin_ui/archive/usage:

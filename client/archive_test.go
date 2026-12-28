@@ -169,6 +169,22 @@ func (scopeAuthorizer) Allowed(t string, scope token_scopes.TokenScope, fedPath 
 	return false
 }
 
+func (scopeAuthorizer) AllowedWithin(t string, scope token_scopes.TokenScope, fedPrefix string) bool {
+	tok, err := token.UnsafeParseClaims(t)
+	if err != nil || (fedPrefix != "/protected" && !strings.HasPrefix(fedPrefix, "/protected/")) {
+		return false
+	}
+	within := strings.TrimPrefix(fedPrefix, "/protected")
+	scopes, _ := tok.Get("scope")
+	for _, s := range strings.Fields(fmt.Sprint(scopes)) {
+		authz, resource, _ := parseScope(s)
+		if authz == scope.String() && (strings.HasPrefix(within, resource) || strings.HasPrefix(resource, within)) {
+			return true
+		}
+	}
+	return false
+}
+
 // archiveFed is a federation of one server: a discovery document, a director
 // that redirects to itself, an origin's listings, and the origin's real
 // archive service in front of a testArchive.  The director sends downloads to
@@ -418,6 +434,12 @@ func TestArchiveClientStagesAndFollows(t *testing.T) {
 	st, err := ac.Status(ctx, ArchiveRequest{URL: reqs[0].URL})
 	require.NoError(t, err)
 	assert.Len(t, st.Files, 3)
+
+	// But only one that could have staged the files: a token of the same
+	// user that may only read them is refused, for good.
+	_, err = other.Status(ctx, ArchiveRequest{URL: reqs[0].URL})
+	require.ErrorContains(t, err, "does not grant storage.stage")
+	assert.False(t, IsRetryable(err))
 }
 
 func TestArchiveClientCancelsNamedFiles(t *testing.T) {
@@ -729,8 +751,9 @@ func TestArchiveRequestByURLUsesTheWallet(t *testing.T) {
 	tmpDir := t.TempDir()
 	credFile := filepath.Join(tmpDir, "credentials.pem")
 	require.NoError(t, param.Client_CredentialFile.Set(credFile))
+	// Managing a request takes a token that could have staged it.
 	tok, err := jwt.NewBuilder().Issuer(hintedIssuer).Subject("alice").Expiration(time.Now().Add(time.Hour)).
-		Claim("scope", "storage.read:/").Claim("wlcg.ver", "1.0").Build()
+		Claim("scope", "storage.stage:/").Claim("wlcg.ver", "1.0").Build()
 	require.NoError(t, err)
 	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.HS256, []byte("nobody checks")))
 	require.NoError(t, err)

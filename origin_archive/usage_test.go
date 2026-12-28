@@ -216,9 +216,15 @@ func TestUsageAPI(t *testing.T) {
 	assert.Equal(t, archive.Usage{PinnedBytes: 10, PinnedObjects: 1}, u.Exports[0].Usage)
 	assert.Equal(t, int64(1), u.FilesWaiting)
 
-	rec = f.do(t, http.MethodGet, APIPath+"/usage", "reader-jwt", nil)
+	rec = f.do(t, http.MethodGet, APIPath+"/usage", "wide-jwt", nil)
 	u = decode[archive.UsageResponse](t, rec.Code, rec.Body.Bytes())
 	assert.Equal(t, archive.Usage{}, u.Exports[0].Usage, "a user that never staged has used nothing")
+	rec = f.do(t, http.MethodGet, APIPath+"/usage", "alice-cold-jwt", nil)
+	assert.Equal(t, http.StatusOK, rec.Code, "storage.stage on part of an export is enough")
+
+	// A token that may only read, even alice's, is no token to stage with.
+	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/usage", "alice-read-jwt", nil), http.StatusForbidden)
+	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/usage", "reader-jwt", nil), http.StatusForbidden)
 
 	assert.Equal(t, http.StatusUnauthorized, f.do(t, http.MethodGet, APIPath+"/usage", "", nil).Code)
 	assert.Equal(t, http.StatusUnauthorized, f.do(t, http.MethodGet, APIPath+"/usage", "unknown-jwt", nil).Code)
@@ -275,7 +281,10 @@ func TestListRequests(t *testing.T) {
 	assert.Equal(t, []string{second.RequestID}, ids(list("alice-jwt", "?active=true")))
 	assert.Equal(t, []string{first.RequestID}, ids(list("alice-jwt", "?active=false")))
 
-	assert.Empty(t, list("reader-jwt", "").Requests, "an identity with no account has no requests, and sees no one else's")
+	assert.Empty(t, list("wide-jwt", "").Requests, "an identity with no account has no requests, and sees no one else's")
+
+	// Request IDs go only to a token that could have made the requests.
+	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/requests", "alice-read-jwt", nil), http.StatusForbidden)
 
 	for _, q := range []string{"?limit=0", "?limit=x", "?active=maybe", "?before=nonesuch", "?before=" + bobs.RequestID} {
 		assert.Equal(t, http.StatusBadRequest, f.do(t, http.MethodGet, APIPath+"/requests"+q, "alice-jwt", nil).Code, q)

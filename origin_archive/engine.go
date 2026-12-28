@@ -1622,6 +1622,13 @@ func (e *Engine) Lookup(id string) (*Request, error) {
 	return &Request{ID: r.ID, UserID: r.UserID, ManageCapHash: r.ManageCapHash, StatusCapHash: r.StatusCapHash}, nil
 }
 
+// requestPaths returns the federation paths of a request's files.
+func (e *Engine) requestPaths(id string) ([]string, error) {
+	var paths []string
+	err := e.db.Model(&stageFile{}).Where("request_id = ?", id).Pluck("path", &paths).Error
+	return paths, err
+}
+
 // Status reports a request in Tape REST's shape.
 func (e *Engine) Status(id string) (*archive.StageStatus, error) {
 	p, err := e.progress(id, -1)

@@ -117,7 +117,7 @@ pelican archive release run1.json
 The file holds each request's [capability](#request-capabilities), so `status`, `cancel` and `release` work with it and no token.
 Treat it like a token: on Linux and macOS it is created readable only by its owner, but on Windows it takes the permissions of its folder.
 `status`, `cancel` and `release` also accept a request's URL, and `cancel` and `release` can be limited to some of the request's objects by naming them after it.
-Given only the URL, they need a token of the user who made the request: the one `--token` names, the user's login to a namespace the Origin serves, or one found as for downloads.
+Given only the URL, they need a token of the user who made the request that grants `storage.stage` on its objects, as staging them did: the one `--token` names, the user's login to a namespace the Origin serves, or one found as for downloads.
 The URL must be `https`, so that the token is never sent in the clear.
 
 To see what you are using, and to find requests made without a request file, name any location on the Origin:
@@ -144,6 +144,8 @@ The rest of this section describes the HTTP interface the client uses, for other
 
 Staging spends archive drive time or money, so it needs a token with the `storage.stage` scope covering every path in the request.
 This is so even for an export with public reads: reading never stages, and no read permission implies `storage.stage`.
+Following, cancelling, releasing or deleting a request with a token needs the same scope on every path in the request, so a token that may only read cannot see or end your staging.
+To let someone else follow or end one request, give them its [capability](#request-capabilities) instead.
 A request with any path the token does not cover is refused whole with `403 Forbidden`.
 
 A token from one of the export's issuers can carry the scope like any other; for example, `storage.stage:/` covers the whole export.
@@ -249,7 +251,7 @@ This needs only read access, and answers in the Tape REST vocabulary: `TAPE` for
 
 ### Usage and your requests
 
-Two endpoints report on your own staging, given a token that names you:
+Two endpoints report on your own staging, given a token that names you and grants `storage.stage` somewhere in the Origin's exports with archival storage:
 
 ```bash copy
 curl -H "Authorization: Bearer $TOKEN" https://origin.example.org:8443/api/v1.0/archive/usage
