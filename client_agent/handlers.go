@@ -127,44 +127,7 @@ func (s *Server) GetJobStatusHandler(c *gin.Context) {
 		return
 	}
 
-	// Build transfer statuses
-	transfers := make([]TransferStatus, len(job.Transfers))
-	for i, transfer := range job.Transfers {
-		status := TransferStatus{
-			TransferID:       transfer.ID,
-			JobID:            transfer.JobID,
-			Operation:        transfer.Operation,
-			Source:           transfer.Source,
-			Destination:      transfer.Destination,
-			Status:           transfer.Status,
-			CreatedAt:        transfer.CreatedAt,
-			StartedAt:        transfer.StartedAt,
-			CompletedAt:      transfer.CompletedAt,
-			BytesTransferred: transfer.BytesTransferred.Load(),
-			TotalBytes:       transfer.TotalBytes.Load(),
-		}
-		if transfer.Error != nil {
-			status.Error = transfer.Error.Error()
-		}
-		transfers[i] = status
-	}
-
-	// Get progress
-	progress := s.transferManager.GetJobProgress(job)
-
-	// Build job status
-	jobStatus := JobStatus{
-		JobID:       job.ID,
-		Status:      job.Status,
-		CreatedAt:   job.CreatedAt,
-		StartedAt:   job.StartedAt,
-		CompletedAt: job.CompletedAt,
-		Progress:    progress,
-		Transfers:   transfers,
-	}
-	if job.Error != nil {
-		jobStatus.Error = job.Error.Error()
-	}
+	jobStatus := s.transferManager.SnapshotJobStatus(job)
 
 	c.JSON(http.StatusOK, jobStatus)
 }

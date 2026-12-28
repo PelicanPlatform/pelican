@@ -1038,11 +1038,60 @@ func (tm *TransferManager) buildJobListItem(job *TransferJob) JobListItem {
 	}
 }
 
+// SnapshotJobStatus builds the detailed status of a job, reading the mutable
+// job and transfer fields under the manager's read lock. Those fields are
+// written by the job and transfer goroutines under the write lock, so a reader
+// that only holds the *TransferJob pointer from GetJob must use this.
+func (tm *TransferManager) SnapshotJobStatus(job *TransferJob) JobStatus {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+
+	transfers := make([]TransferStatus, len(job.Transfers))
+	for i, transfer := range job.Transfers {
+		status := TransferStatus{
+			TransferID:       transfer.ID,
+			JobID:            transfer.JobID,
+			Operation:        transfer.Operation,
+			Source:           transfer.Source,
+			Destination:      transfer.Destination,
+			Status:           transfer.Status,
+			CreatedAt:        transfer.CreatedAt,
+			StartedAt:        transfer.StartedAt,
+			CompletedAt:      transfer.CompletedAt,
+			BytesTransferred: transfer.BytesTransferred.Load(),
+			TotalBytes:       transfer.TotalBytes.Load(),
+		}
+		if transfer.Error != nil {
+			status.Error = transfer.Error.Error()
+		}
+		transfers[i] = status
+	}
+
+	jobStatus := JobStatus{
+		JobID:       job.ID,
+		Status:      job.Status,
+		CreatedAt:   job.CreatedAt,
+		StartedAt:   job.StartedAt,
+		CompletedAt: job.CompletedAt,
+		Progress:    jobProgressLocked(job),
+		Transfers:   transfers,
+	}
+	if job.Error != nil {
+		jobStatus.Error = job.Error.Error()
+	}
+	return jobStatus
+}
+
 // GetJobProgress calculates current progress for a job
 func (tm *TransferManager) GetJobProgress(job *TransferJob) *JobProgress {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 
+	return jobProgressLocked(job)
+}
+
+// jobProgressLocked computes job progress. The caller must hold tm.mu.
+func jobProgressLocked(job *TransferJob) *JobProgress {
 	var bytesTransferred, totalBytes int64
 	completed := 0
 	failed := 0
