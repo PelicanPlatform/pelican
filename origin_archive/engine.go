@@ -341,12 +341,17 @@ func (e *Engine) limit(ctx context.Context, n int) (context.Context, func(error)
 
 // backendCall bounds a call of ex's backend, op, that names n objects, as limit
 // does, and counts and times it for the metrics.  Every call of a backend
-// goes through it.
+// goes through it.  A call whose caller gave up on it, as when a client goes
+// away or a sibling call has failed, is not counted: how it ended says
+// nothing about the archive.
 func (e *Engine) backendCall(ctx context.Context, ex *Export, op string, n int) (context.Context, func(error) error) {
 	callCtx, end := e.limit(ctx, n)
 	start := time.Now()
 	return callCtx, func(err error) error {
 		err = end(err)
+		if ctx.Err() != nil {
+			return err
+		}
 		export := ex.FederationPrefix
 		metrics.OriginArchiveBackendRequests.WithLabelValues(export, op, backendResult(err)).Inc()
 		metrics.OriginArchiveBackendRequestSeconds.WithLabelValues(export, op).Observe(time.Since(start).Seconds())

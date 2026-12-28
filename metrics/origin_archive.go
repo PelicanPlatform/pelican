@@ -164,7 +164,7 @@ var (
 
 	OriginArchiveBackendRequests = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "pelican_origin_archive_backend_requests_total",
-		Help: "Calls the origin made of an export's archive, by export, op (stat, submit, status, cancel or release) and result (ok, not_found, unavailable or error).",
+		Help: "Calls the origin made of an export's archive, by export, op (stat, submit, status, cancel or release) and result (ok, not_found, unavailable or error). Calls the origin abandoned itself are not counted.",
 	}, []string{"export", "op", "result"})
 
 	OriginArchiveBackendRequestSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{

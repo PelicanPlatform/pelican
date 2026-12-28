@@ -639,3 +639,31 @@ func TestMetricsGauges(t *testing.T) {
 		assert.Zero(t, testutil.CollectAndCount(v), "an engine that stops withdraws its export's gauges")
 	}
 }
+
+// A call abandoned by its caller says nothing about the archive, so it is not
+// counted; one that fails on its own is.
+func TestMetricsLeaveOutAbandonedCalls(t *testing.T) {
+	f := newEngineFixture(t, nil)
+	results := map[string]prometheus.Counter{}
+	for _, r := range []string{metrics.ArchiveResultOK, metrics.ArchiveResultError, metrics.ArchiveResultUnavailable} {
+		results[r] = metrics.OriginArchiveBackendRequests.WithLabelValues("/tape", metrics.ArchiveOpStat, r)
+	}
+	total := func() float64 {
+		var sum float64
+		for _, c := range results {
+			sum += counter(c)
+		}
+		return sum
+	}
+	before, failed := total(), counter(results[metrics.ArchiveResultError])
+
+	ctx, cancel := context.WithCancel(context.Background())
+	callCtx, end := f.engine.backendCall(ctx, f.export, metrics.ArchiveOpStat, 1)
+	cancel()
+	assert.ErrorIs(t, end(callCtx.Err()), context.Canceled)
+	assert.Equal(t, before, total(), "the abandoned call is not counted")
+
+	_, end = f.engine.backendCall(context.Background(), f.export, metrics.ArchiveOpStat, 1)
+	_ = end(errors.New("the archive broke"))
+	assert.Equal(t, failed+1, counter(results[metrics.ArchiveResultError]))
+}
