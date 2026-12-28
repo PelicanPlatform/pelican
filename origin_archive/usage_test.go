@@ -605,7 +605,7 @@ func TestMetricsGauges(t *testing.T) {
 	f := quotaFixture(t)
 	alice := f.user(t, "alice")
 	f.submit(t, alice, "/tape/cold")
-	f.submit(t, alice, "/tape/other")
+	other := f.submit(t, alice, "/tape/other")
 	f.step(t)
 	require.NoError(t, f.engine.publishMetrics(f.clock.Now()))
 
@@ -625,6 +625,12 @@ func TestMetricsGauges(t *testing.T) {
 	require.NoError(t, f.engine.publishMetrics(f.clock.Now()))
 	assert.GreaterOrEqual(t, gauge(metrics.OriginArchiveOldestWaitingSeconds, "/tape"), time.Hour.Seconds(),
 		"both files have waited the hour")
+
+	// A deleted request's files are no longer counted, in any state.
+	require.NoError(t, f.engine.Delete(context.Background(), other.ID))
+	require.NoError(t, f.engine.publishMetrics(f.clock.Now()))
+	assert.Equal(t, 1.0, gauge(metrics.OriginArchiveFiles, "/tape", string(archive.StateSubmitted)))
+	assert.Equal(t, 0.0, gauge(metrics.OriginArchiveFiles, "/tape", string(archive.StateCancelled)))
 
 	f.engine.withdrawMetrics()
 	for _, v := range []*prometheus.GaugeVec{metrics.OriginArchiveFiles, metrics.OriginArchiveRecalls,

@@ -146,7 +146,10 @@ func loadCharges(tx *gorm.DB, export string, now time.Time) (userCharges, error)
 	err := chargedFiles(tx, now).
 		Select("archive_stage_requests.user_id AS user_id, archive_stage_files.path AS path, MAX(archive_stage_files.size) AS size").
 		Joins("JOIN archive_stage_requests ON archive_stage_requests.id = archive_stage_files.request_id").
-		Where("archive_stage_files.export = ?", export).
+		// The unary plus keeps SQLite from reading every file of the export
+		// by the index that begins with it: the charged files are found
+		// faster by the indexes on state and on charged_until.
+		Where("+archive_stage_files.export = ?", export).
 		Group("archive_stage_requests.user_id, archive_stage_files.path").
 		Scan(&rows).Error
 	if err != nil {

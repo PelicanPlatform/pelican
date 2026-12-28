@@ -78,9 +78,14 @@ func (e *Engine) exportPinned(now time.Time) (map[string]pinCharge, error) {
 		Objects int64
 		Bytes   int64
 	}
-	objects := e.db.Table("(?) AS c", e.chargedObjects(now, "")).
-		Select("export, path, MAX(size) AS size").
-		Group("export, path")
+	// Whose they are does not matter here, so the requests are not read.
+	// Grouping by expressions rather than bare columns keeps SQLite from
+	// reading the whole index by object, in the grouping's order, to save a
+	// sort: the charged files are found faster by the indexes on state and
+	// on charged_until.
+	objects := chargedFiles(e.db, now).
+		Select("archive_stage_files.export AS export, archive_stage_files.path AS path, MAX(archive_stage_files.size) AS size").
+		Group("+archive_stage_files.export, +archive_stage_files.path")
 	if err := e.db.Table("(?) AS o", objects).
 		Select("export, COUNT(*) AS objects, COALESCE(SUM(size), 0) AS bytes").
 		Group("export").Scan(&rows).Error; err != nil {
@@ -327,6 +332,10 @@ func (e *Engine) ListRequests(opts ListOptions) (*archive.RequestList, error) {
 	q := e.db.Model(&stageRequest{}).Where("deleted_at IS NULL")
 	if opts.UserID != "" {
 		q = q.Where("user_id = ?", opts.UserID)
+	} else if opts.Active != nil && *opts.Active {
+		// Without statistics SQLite would rather find the unfinished
+		// requests by the index on completed_at and sort them all.
+		q = e.db.Table("archive_stage_requests INDEXED BY idx_archive_requests_active").Where("deleted_at IS NULL")
 	}
 	if opts.Active != nil {
 		if *opts.Active {
@@ -349,7 +358,9 @@ func (e *Engine) ListRequests(opts ListOptions) (*archive.RequestList, error) {
 		} else if err != nil {
 			return nil, err
 		}
-		q = q.Where("created_at < ? OR (created_at = ? AND id < ?)", last.CreatedAt, last.CreatedAt, last.ID)
+		// A row value, so that the index on (created_at, id) starts each
+		// page where the last ended, rather than sorting every older row.
+		q = q.Where("(created_at, id) < (?, ?)", last.CreatedAt, last.ID)
 	}
 	var reqs []stageRequest
 	if err := q.Order("created_at DESC, id DESC").Limit(limit + 1).Find(&reqs).Error; err != nil {
@@ -459,17 +470,29 @@ func (s recallState) metricLabel() string {
 
 // publishMetrics republishes the gauges that describe what the database holds.
 func (e *Engine) publishMetrics(now time.Time) error {
-	var files []struct {
+	type stateCount struct {
 		Export string
 		State  archive.FileState
 		N      int64
 	}
+	// Every file, from the index alone, less those of deleted requests,
+	// which are few: joining every file to its request would read the
+	// whole table.
+	var files, deleted []stateCount
 	if err := e.db.Model(&stageFile{}).
-		Select("archive_stage_files.export AS export, archive_stage_files.state AS state, COUNT(*) AS n").
-		Joins("JOIN archive_stage_requests ON archive_stage_requests.id = archive_stage_files.request_id").
-		Where("archive_stage_requests.deleted_at IS NULL").
-		Group("archive_stage_files.export, archive_stage_files.state").
+		Select("export, state, COUNT(*) AS n").
+		Group("state, export").
 		Scan(&files).Error; err != nil {
+		return err
+	}
+	// CROSS JOIN keeps SQLite reading from the few deleted requests to
+	// their files, rather than from every file to its request.
+	if err := e.db.Model(&stageRequest{}).
+		Select("archive_stage_files.export AS export, archive_stage_files.state AS state, COUNT(*) AS n").
+		Joins("CROSS JOIN archive_stage_files ON archive_stage_files.request_id = archive_stage_requests.id").
+		Where("archive_stage_requests.deleted_at IS NOT NULL").
+		Group("archive_stage_files.export, archive_stage_files.state").
+		Scan(&deleted).Error; err != nil {
 		return err
 	}
 	var recalls []struct {
@@ -487,14 +510,22 @@ func (e *Engine) publishMetrics(now time.Time) error {
 	}
 	oldest := map[string]time.Time{}
 	for _, ex := range e.exports {
-		// The oldest request with a file of the export still waiting.
+		// The oldest request with a file of the export still waiting.  A
+		// request with a file waiting has not finished, so the unfinished
+		// requests are read oldest first, and the first with such a file
+		// ends the search.
 		var req stageRequest
-		err := e.db.Model(&stageRequest{}).
-			Select("archive_stage_requests.id, archive_stage_requests.created_at").
-			Joins("JOIN archive_stage_files ON archive_stage_files.request_id = archive_stage_requests.id").
-			Where("archive_stage_requests.deleted_at IS NULL AND archive_stage_files.export = ? AND archive_stage_files.state IN ?",
+		// The index is named, and the file's export and state kept from
+		// choosing one, because SQLite otherwise guesses worse without
+		// statistics: it would sort every unfinished request, and search
+		// every waiting file of the export for each.
+		err := e.db.Table("archive_stage_requests INDEXED BY idx_archive_requests_active").
+			Select("id, created_at").
+			Where("deleted_at IS NULL AND completed_at IS NULL").
+			Where("EXISTS (SELECT 1 FROM archive_stage_files f WHERE f.request_id = archive_stage_requests.id"+
+				" AND +f.export = ? AND +f.state IN ?)",
 				ex.FederationPrefix, []archive.FileState{archive.StateSubmitted, archive.StateStarted}).
-			Order("archive_stage_requests.created_at").Limit(1).Find(&req).Error
+			Order("created_at, id").Limit(1).Find(&req).Error
 		if err != nil {
 			return err
 		}
@@ -509,6 +540,11 @@ func (e *Engine) publishMetrics(now time.Time) error {
 			fileCounts[f.Export] = map[archive.FileState]int64{}
 		}
 		fileCounts[f.Export][f.State] = f.N
+	}
+	for _, d := range deleted {
+		if fileCounts[d.Export] != nil {
+			fileCounts[d.Export][d.State] -= d.N
+		}
 	}
 	recallCounts := map[string]map[recallState]int64{}
 	for _, r := range recalls {
