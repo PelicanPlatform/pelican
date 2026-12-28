@@ -125,20 +125,24 @@ func OriginServe(ctx context.Context, engine *gin.Engine, egrp *errgroup.Group, 
 
 	origin.ConfigOriginTTLCache(ctx, egrp)
 
-	if param.Origin_StorageType.GetString() == string(server_structs.OriginStorageGlobus) {
+	switch server_structs.OriginStorageType(param.Origin_StorageType.GetString()) {
+	case server_structs.OriginStorageGlobus:
 		if err := origin.InitGlobusBackend(originExports); err != nil {
 			return nil, errors.Wrap(err, "failed to initialize Globus backend")
 		}
-		origin.LaunchGlobusTokenRefresh(ctx, egrp)
-	} else if param.Origin_StorageType.GetString() == string(server_structs.OriginStorageGlobusv2) {
-		// For native Globus v2, we still use the existing Globus init for OAuth
-		// and DB management, but we don't persist tokens to disk.
+		origin.LaunchGlobusTokenRefresh(ctx, egrp, 5*time.Minute)
+	case server_structs.OriginStorageGlobusv2:
+		// Native Globus v2 shares the Globus init for OAuth, the database and
+		// the collections' tokens.
 		if err := origin.InitGlobusBackend(originExports); err != nil {
 			return nil, errors.Wrap(err, "failed to initialize Globus v2 backend")
 		}
-		origin.LaunchGlobusTokenRefresh(ctx, egrp)
+		interval := param.Origin_Globusv2TokenRefreshInterval.GetDuration()
+		if interval <= 0 {
+			interval = 5 * time.Minute
+		}
+		origin.LaunchGlobusTokenRefresh(ctx, egrp, interval)
 	}
-
 	concLimit := param.Origin_Concurrency.GetInt()
 	if concLimit > 0 {
 		server_utils.LaunchConcurrencyMonitoring(ctx, egrp, originServer.GetServerType())
@@ -335,21 +339,17 @@ func OriginServeFinish(ctx context.Context, egrp *errgroup.Group, engine *gin.En
 			})
 		}
 
-		// For Globus v2, activate backends with tokens from the Globus init
+		// For Globus v2, activate the backends of the collections the Globus
+		// init found activated.  The backends get their collection's token
+		// from the origin package, which owns and refreshes it.
 		if storageType == string(server_structs.OriginStorageGlobusv2) {
-			collections, err := origin.GetActivatedGlobusCollections()
-			if err != nil {
-				log.Warningf("Failed to get activated Globus collections: %v", err)
-			} else {
-				gBackends := origin_serve.GetGlobusBackends()
-				for _, col := range collections {
-					if gb, ok := gBackends[col.CollectionID]; ok {
-						gb.Activate(col.CollectionToken, col.TransferToken, col.HTTPSServer, col.OAuth2Config)
-						log.Infof("Activated Globus v2 backend for collection %s", col.CollectionID)
-					}
+			gBackends := origin_serve.GetGlobusBackends()
+			for _, col := range origin.GetActivatedGlobusCollections() {
+				if gb, ok := gBackends[col.CollectionID]; ok {
+					gb.Activate(col.HTTPSServer, col.CollectionTokens)
+					log.Infof("Activated Globus v2 backend for collection %s", col.CollectionID)
 				}
 			}
-			origin_serve.LaunchGlobusv2TokenRefresh(ctx, egrp)
 		}
 
 		// A standalone origin has no director sharing this web server, so its

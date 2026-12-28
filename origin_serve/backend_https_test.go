@@ -27,12 +27,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 
 	"github.com/pelicanplatform/pelican/local_cache"
 )
@@ -71,7 +73,7 @@ func TestWithClientToken(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestSimpleBearerAuth(t *testing.T) {
-	auth := &simpleBearerAuth{tokenFunc: func() string { return "tok123" }}
+	auth := &simpleBearerAuth{tokenFunc: func() (string, error) { return "tok123", nil }}
 	authenticator, body := auth.NewAuthenticator(nil)
 	assert.Nil(t, body)
 	assert.NotNil(t, authenticator)
@@ -98,7 +100,7 @@ func TestSimpleBearerAuth(t *testing.T) {
 }
 
 func TestSimpleBearerAuth_EmptyToken(t *testing.T) {
-	auth := &simpleBearerAuth{tokenFunc: func() string { return "" }}
+	auth := &simpleBearerAuth{tokenFunc: func() (string, error) { return "", nil }}
 	authenticator, _ := auth.NewAuthenticator(nil)
 	sba := authenticator.(*simpleBearerAuthenticator)
 
@@ -113,9 +115,9 @@ func TestSimpleBearerAuth_TokenRefresh(t *testing.T) {
 	// Verify that the tokenFunc is called on each Authorize, so
 	// a refreshed token is used for subsequent requests.
 	callCount := 0
-	auth := &simpleBearerAuth{tokenFunc: func() string {
+	auth := &simpleBearerAuth{tokenFunc: func() (string, error) {
 		callCount++
-		return fmt.Sprintf("tok-%d", callCount)
+		return fmt.Sprintf("tok-%d", callCount), nil
 	}}
 	authenticator, _ := auth.NewAuthenticator(nil)
 	sba := authenticator.(*simpleBearerAuthenticator)
@@ -468,17 +470,27 @@ func TestHTTPSFileSystem_ReadStaticToken(t *testing.T) {
 		require.NoError(t, os.WriteFile(tokFile, []byte("  mytoken  \n"), 0600))
 
 		fs := &httpsFileSystem{staticTokenFile: tokFile, tokenMode: HTTPSTokenStatic}
-		assert.Equal(t, "mytoken", fs.readStaticToken())
+		tok, err := fs.readStaticToken()
+		require.NoError(t, err)
+		assert.Equal(t, "mytoken", tok)
 	})
 
+	// A configured token that cannot be read must stop the request, not
+	// let it go out without a token.
 	t.Run("MissingFile", func(t *testing.T) {
 		fs := &httpsFileSystem{staticTokenFile: "/nonexistent", tokenMode: HTTPSTokenStatic}
-		assert.Empty(t, fs.readStaticToken())
+		_, err := fs.readStaticToken()
+		var noTok *errNoUpstreamToken
+		assert.ErrorAs(t, err, &noTok)
 	})
 
-	t.Run("EmptyPath", func(t *testing.T) {
-		fs := &httpsFileSystem{tokenMode: HTTPSTokenStatic}
-		assert.Empty(t, fs.readStaticToken())
+	t.Run("EmptyFile", func(t *testing.T) {
+		tokFile := filepath.Join(t.TempDir(), "token")
+		require.NoError(t, os.WriteFile(tokFile, []byte(" \n"), 0600))
+		fs := &httpsFileSystem{staticTokenFile: tokFile, tokenMode: HTTPSTokenStatic}
+		_, err := fs.readStaticToken()
+		var noTok *errNoUpstreamToken
+		assert.ErrorAs(t, err, &noTok)
 	})
 }
 
@@ -750,24 +762,61 @@ func TestHTTPSFileSystem_UpstreamURL(t *testing.T) {
 func TestHTTPSFileSystem_GetToken(t *testing.T) {
 	t.Run("None", func(t *testing.T) {
 		fs := &httpsFileSystem{tokenMode: HTTPSTokenNone}
-		assert.Empty(t, fs.getToken(context.Background()))
+		tok, err := fs.getToken(context.Background())
+		require.NoError(t, err)
+		assert.Empty(t, tok)
 	})
 
 	t.Run("Passthrough", func(t *testing.T) {
 		fs := &httpsFileSystem{tokenMode: HTTPSTokenPassthrough}
 		ctx := WithClientToken(context.Background(), "pass-tok")
-		assert.Equal(t, "pass-tok", fs.getToken(ctx))
+		tok, err := fs.getToken(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "pass-tok", tok)
 	})
 
+	// A client without a token makes an anonymous request upstream.
 	t.Run("PassthroughEmpty", func(t *testing.T) {
 		fs := &httpsFileSystem{tokenMode: HTTPSTokenPassthrough}
-		assert.Empty(t, fs.getToken(context.Background()))
+		tok, err := fs.getToken(context.Background())
+		require.NoError(t, err)
+		assert.Empty(t, tok)
 	})
 
-	t.Run("OAuthNoConfig", func(t *testing.T) {
-		fs := &httpsFileSystem{tokenMode: HTTPSTokenOAuth2}
-		assert.Empty(t, fs.getToken(context.Background()))
+	t.Run("OAuth", func(t *testing.T) {
+		fs := &httpsFileSystem{tokenMode: HTTPSTokenOAuth2, oauth2Source: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "oauth-tok"})}
+		tok, err := fs.getToken(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, "oauth-tok", tok)
 	})
+
+	// A backend that is meant to send a token and has none must fail.
+	t.Run("OAuthNoSource", func(t *testing.T) {
+		fs := &httpsFileSystem{tokenMode: HTTPSTokenOAuth2}
+		_, err := fs.getToken(context.Background())
+		var noTok *errNoUpstreamToken
+		assert.ErrorAs(t, err, &noTok)
+	})
+
+	t.Run("OAuthSourceFails", func(t *testing.T) {
+		fs := &httpsFileSystem{tokenMode: HTTPSTokenOAuth2, oauth2Source: failingTokenSource{}}
+		_, err := fs.getToken(context.Background())
+		var noTok *errNoUpstreamToken
+		assert.ErrorAs(t, err, &noTok)
+	})
+
+	t.Run("OAuthEmptyToken", func(t *testing.T) {
+		fs := &httpsFileSystem{tokenMode: HTTPSTokenOAuth2, oauth2Source: oauth2.StaticTokenSource(&oauth2.Token{})}
+		_, err := fs.getToken(context.Background())
+		var noTok *errNoUpstreamToken
+		assert.ErrorAs(t, err, &noTok)
+	})
+}
+
+type failingTokenSource struct{}
+
+func (failingTokenSource) Token() (*oauth2.Token, error) {
+	return nil, errors.New("token endpoint unreachable")
 }
 
 // ---------------------------------------------------------------------------
