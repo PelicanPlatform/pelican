@@ -36,7 +36,8 @@ type Usage struct {
 	// HeldBytes and HeldObjects are objects not yet admitted against the
 	// quotas: waiting for room under one or, for a moment after they are
 	// submitted, for the origin to admit them.  An object is counted once
-	// however many of the user's requests ask for it.
+	// however many of the user's requests ask for it, and not at all if it
+	// is already in the user's pinned usage.
 	HeldBytes   uint64 `json:"heldBytes"`
 	HeldObjects int64  `json:"heldObjects"`
 }

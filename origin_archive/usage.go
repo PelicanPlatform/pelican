@@ -120,11 +120,16 @@ func (e *Engine) usage(now time.Time, userID string) (map[string]exportUsage, er
 		Bytes   int64
 	}
 	// Held objects are counted once however many of a user's requests ask
-	// for them, as pinned ones are.
+	// for them, as pinned ones are, and not at all if the user is charged
+	// for them already: admission charges nothing more for those.
+	chargedCond, chargedArgs := chargedWhere("c", now)
 	heldQ := e.db.Model(&stageFile{}).
 		Select("archive_stage_files.export AS export, archive_stage_requests.user_id AS user_id, archive_stage_files.path AS path, MAX(archive_stage_files.size) AS size").
 		Joins("JOIN archive_stage_requests ON archive_stage_requests.id = archive_stage_files.request_id").
-		Where("archive_stage_files.state = ? AND archive_stage_files.admitted = ?", archive.StateSubmitted, false)
+		Where("archive_stage_files.state = ? AND archive_stage_files.admitted = ?", archive.StateSubmitted, false).
+		Where("NOT EXISTS (SELECT 1 FROM archive_stage_files AS c JOIN archive_stage_requests AS cr ON cr.id = c.request_id"+
+			" WHERE c.export = archive_stage_files.export AND c.path = archive_stage_files.path"+
+			" AND cr.user_id = archive_stage_requests.user_id AND "+chargedCond+")", chargedArgs...)
 	if userID != "" {
 		heldQ = heldQ.Where("archive_stage_requests.user_id = ?", userID)
 	}

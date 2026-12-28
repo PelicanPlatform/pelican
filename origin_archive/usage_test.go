@@ -143,6 +143,23 @@ func TestUsageCountsAHeldObjectOnce(t *testing.T) {
 	assert.Equal(t, int64(3), u.FilesWaiting, "the files waiting are still counted as files")
 }
 
+// An object the user has pinned already costs nothing more to ask for again,
+// so it is not held, even while it waits behind one that is.
+func TestUsageLeavesOutOfHeldWhatIsPinnedAlready(t *testing.T) {
+	f := quotaFixture(t)
+	alice := f.user(t, "alice")
+	f.submit(t, alice, "/tape/cold")
+	f.step(t)
+	f.submit(t, alice, "/tape/other")
+	again := f.submit(t, alice, "/tape/cold")
+	f.step(t)
+	require.Equal(t, archive.StateSubmitted, f.states(t, again.ID)["/tape/cold"], "it waits behind /tape/other")
+
+	u, err := f.engine.Usage(alice)
+	require.NoError(t, err)
+	assert.Equal(t, archive.Usage{PinnedBytes: 10, PinnedObjects: 1, HeldBytes: 10, HeldObjects: 1}, u.Exports[0].Usage)
+}
+
 func TestUsageEndsWithTheCharge(t *testing.T) {
 	f := quotaFixture(t)
 	alice := f.user(t, "alice")
