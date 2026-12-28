@@ -1438,13 +1438,15 @@ func (e *Engine) observeStageWaits(tx *gorm.DB, export string, requests []string
 	if len(requests) == 0 {
 		return nil
 	}
-	var made []stageRequest
-	if err := tx.Select("id", "created_at").Where("id IN ?", requests).Find(&made).Error; err != nil {
-		return err
-	}
-	createdAt := make(map[string]time.Time, len(made))
-	for _, r := range made {
-		createdAt[r.ID] = r.CreatedAt
+	createdAt := make(map[string]time.Time, len(requests))
+	for _, chunk := range chunks(requests) {
+		var made []stageRequest
+		if err := tx.Select("id", "created_at").Where("id IN ?", chunk).Find(&made).Error; err != nil {
+			return err
+		}
+		for _, r := range made {
+			createdAt[r.ID] = r.CreatedAt
+		}
 	}
 	waits := make([]float64, 0, len(requests))
 	for _, id := range requests {

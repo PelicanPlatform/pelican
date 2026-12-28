@@ -667,3 +667,28 @@ func TestMetricsLeaveOutAbandonedCalls(t *testing.T) {
 	_ = end(errors.New("the archive broke"))
 	assert.Equal(t, failed+1, counter(results[metrics.ArchiveResultError]))
 }
+
+// How long requests waited is observed for every request that a recall
+// completes, however many there are.
+func TestMetricsObserveEveryWait(t *testing.T) {
+	f := newEngineFixture(t, nil)
+	alice := f.user(t, "alice")
+	now := f.clock.Now()
+	ids := make([]string, 2*sqlChunk+1)
+	reqs := make([]stageRequest, len(ids))
+	for i := range ids {
+		ids[i] = fmt.Sprintf("req-%04d", i)
+		reqs[i] = stageRequest{ID: ids[i], UserID: alice, CreatedAt: now.Add(-time.Minute), ManageCapHash: ids[i], StatusCapHash: ids[i]}
+	}
+	require.NoError(t, f.db.CreateInBatches(reqs, sqlChunk).Error)
+	count := func() uint64 {
+		var m dto.Metric
+		require.NoError(t, metrics.OriginArchiveStageWaitSeconds.WithLabelValues("/tape").(prometheus.Metric).Write(&m))
+		return m.GetHistogram().GetSampleCount()
+	}
+	before := count()
+	require.NoError(t, f.engine.update(now, func(tx *gorm.DB, _ map[string]bool) error {
+		return f.engine.observeStageWaits(tx, "/tape", ids, now)
+	}))
+	assert.Equal(t, before+uint64(len(ids)), count())
+}
