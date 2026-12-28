@@ -202,6 +202,33 @@ func TestArchiveOneShotCallsRetry(t *testing.T) {
 	assert.Equal(t, 3, f.count("DELETE /stage/1"))
 }
 
+// A call gives up on an origin that keeps failing once it has tried for
+// callGiveUp, much sooner than following a request would, and says it gave
+// up with the last failure.
+func TestArchiveOneShotCallsGiveUp(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	test_utils.InitClient(t, map[param.Param]any{param.TLSSkipVerify: true})
+	ctx := testContext(t)
+	var calls atomic.Int32
+	svr := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(svr.Close)
+	ac := (&TransferEngine{}).NewArchiveClient()
+	assert.Equal(t, defaultCallGiveUp, ac.callGiveUp)
+	assert.Less(t, defaultCallGiveUp, followGiveUp)
+	ac.reconnectDelay = time.Millisecond
+	ac.callGiveUp = 50 * time.Millisecond
+	t.Cleanup(ac.Close)
+
+	_, err := ac.Status(ctx, ArchiveRequest{URL: svr.URL + "/stage/1", Capability: "c"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "gave up trying to read the stage request")
+	assert.True(t, IsRetryable(err), "the last failure is still a 503: %v", err)
+	assert.Greater(t, calls.Load(), int32(1), "it tried more than once before giving up")
+}
+
 // A stage request is not made again once the origin may have seen it, lest it
 // make two.
 func TestArchiveStageIsNotRetriedAfterAnAnswer(t *testing.T) {

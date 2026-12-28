@@ -58,6 +58,12 @@ const (
 	// defaultArchiveBatch is the most objects to name in one call to an
 	// origin that does not say what its limit is.
 	defaultArchiveBatch = 1000
+	// defaultCallGiveUp is how long a single call (a stage, a lookup, reading,
+	// cancelling, releasing or deleting a request) keeps trying an origin
+	// that does not answer.  Following a request rides out restarts for
+	// followGiveUp, since staging takes hours, but a call's caller is
+	// waiting for its answer, and should hear of an origin that is down.
+	defaultCallGiveUp = 2 * time.Minute
 )
 
 // ArchiveClient makes requests of origins that have archival storage.
@@ -78,6 +84,9 @@ type ArchiveClient struct {
 	// to be dead.  pollInterval is how often to ask an origin that does not
 	// offer events.  Tests shorten them.
 	reconnectDelay, idleTimeout, pollInterval time.Duration
+	// callGiveUp is how long a single call keeps trying an origin that
+	// does not answer; see defaultCallGiveUp.
+	callGiveUp time.Duration
 }
 
 // archiveEndpoint is an origin's Tape REST endpoint.
@@ -128,6 +137,7 @@ func (te *TransferEngine) NewArchiveClient(options ...TransferOption) *ArchiveCl
 		reconnectDelay: time.Second,
 		idleTimeout:    time.Minute,
 		pollInterval:   30 * time.Second,
+		callGiveUp:     defaultCallGiveUp,
 	}
 }
 
@@ -550,8 +560,7 @@ func (ac *ArchiveClient) status(ctx context.Context, req ArchiveRequest) (*archi
 
 // retry calls try until it succeeds or fails in a way that mayRetry says
 // trying again would not mend, waiting between tries as Follow waits between
-// connections, and as Follow does, giving up once it has failed for
-// followGiveUp.  It says so, once, when it first tries again: an origin that
+// connections, and giving up once it has failed for ac.callGiveUp.  It says so, once, when it first tries again: an origin that
 // is down would otherwise leave the caller waiting with no word why.
 func (ac *ArchiveClient) retry(ctx context.Context, what string, mayRetry func(error) bool, try func() error) error {
 	delay := ac.reconnectDelay
@@ -561,10 +570,10 @@ func (ac *ArchiveClient) retry(ctx context.Context, what string, mayRetry func(e
 		switch {
 		case err == nil, ctx.Err() != nil, !mayRetry(err):
 			return err
-		case time.Since(start) > followGiveUp:
+		case time.Since(start) > ac.callGiveUp:
 			return errors.Wrapf(err, "gave up trying to %s", what)
 		case tries == 1:
-			log.Warningf("Archival storage: failed to %s; trying again for up to %s: %v", what, followGiveUp, err)
+			log.Warningf("Archival storage: failed to %s; trying again for up to %s: %v", what, ac.callGiveUp, err)
 		default:
 			log.Debugf("Archival storage: trying again in %s to %s: %v", delay, what, err)
 		}
