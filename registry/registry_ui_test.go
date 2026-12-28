@@ -769,6 +769,7 @@ func TestUpdateNamespaceStatus(t *testing.T) {
 	defer teardownMockRegistryDB(t)
 
 	mockUserNs := mockNamespace("/mockUser", "", "", server_structs.AdminMetadata{UserID: "mockUser"})
+	addMockUser(t, "u-admin")
 
 	tests := []struct {
 		description  string
@@ -817,10 +818,12 @@ func TestUpdateNamespaceStatus(t *testing.T) {
 			router := gin.Default()
 			router.PATCH("/test/:id/approve", func(ctx *gin.Context) {
 				ctx.Set("User", "admin")
+				ctx.Set("UserId", "u-admin")
 				updateNamespaceStatus(ctx, server_structs.RegApproved)
 			})
 			router.PATCH("/test/:id/deny", func(ctx *gin.Context) {
 				ctx.Set("User", "admin")
+				ctx.Set("UserId", "u-admin")
 				updateNamespaceStatus(ctx, server_structs.RegDenied)
 			})
 
@@ -853,7 +856,7 @@ func TestUpdateNamespaceStatus(t *testing.T) {
 					require.NoError(t, err)
 					assert.True(t, ns.AdminMetadata.Status == server_structs.RegApproved)
 					assert.NotEqual(t, time.Time{}, ns.AdminMetadata.ApprovedAt)
-					assert.Equal(t, "admin", ns.AdminMetadata.ApproverID)
+					assert.Equal(t, "u-admin", ns.AdminMetadata.ApproverID)
 				}
 			}
 		})

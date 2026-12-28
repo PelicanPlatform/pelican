@@ -26,6 +26,7 @@ import useServiceSWR from '@/hooks/useServiceSWR';
 import { AlertDispatchContext } from '@/components/AlertProvider';
 import { getUser } from '@/helpers/login';
 import { userOwnsNamespace } from '@/components/Namespace';
+import { formatUserPill } from '@/components/UserPill';
 
 interface FormProps {
   kind: RegistrationKind;
@@ -197,9 +198,7 @@ const Form = ({ kind, namespace, onSubmit }: FormProps) => {
             size='small'
             options={users || []}
             value={owner}
-            getOptionLabel={(u) =>
-              u.displayName ? `${u.username} (${u.displayName})` : u.username
-            }
+            getOptionLabel={(u) => formatUserPill(u, u.id).primary}
             isOptionEqualToValue={(a, b) => a.id === b.id}
             onChange={(e, value) =>
               onChange('admin_metadata.user_id', value?.id, setFormNamespace)

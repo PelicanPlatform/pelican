@@ -49,7 +49,7 @@ type AdminMetadata struct {
 	Institution           string             `json:"institution" validate:"required"`                                                                                // the unique identifier of the institution
 	SecurityContactUserID string             `json:"security_contact_user_id" description:"User Identifier of the user responsible for the security of the service"` // default to the owner's user ID
 	Status                RegistrationStatus `json:"status" post:"exclude"`
-	ApproverID            string             `json:"approver_id" post:"exclude"` // "sub" claim of user JWT who approved registration
+	ApproverID            string             `json:"approver_id" post:"exclude"` // Pelican user ID of the approving admin
 	ApprovedAt            time.Time          `json:"approved_at" post:"exclude"`
 	CreatedAt             time.Time          `json:"created_at" post:"exclude"`
 	UpdatedAt             time.Time          `json:"updated_at" post:"exclude"`

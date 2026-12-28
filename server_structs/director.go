@@ -74,12 +74,15 @@ type (
 	// Downtime represents a server downtime event
 	Class    string
 	Severity string
+	// CreatedBy and UpdatedBy are display text: the username of the admin on
+	// the server that wrote the downtime, or the ID of the server that
+	// mirrored it to the Registry.
 	Downtime struct {
 		UUID        string   `json:"id" gorm:"primaryKey"`
 		ServerName  string   `json:"serverName" gorm:"index"`            // Empty in Origin/Cache; not empty in Registry
 		ServerID    string   `json:"serverId" gorm:"type:text;not null"` // Server ID may be empty if the downtime is set before v7.21
-		CreatedBy   string   `json:"createdBy" gorm:"not null"`          // Person who created this downtime
-		UpdatedBy   string   `json:"updatedBy" gorm:"not null"`          // Person who last updated this downtime
+		CreatedBy   string   `json:"createdBy" gorm:"not null"`          // Display text; see above
+		UpdatedBy   string   `json:"updatedBy" gorm:"not null"`          // Display text; see above
 		Source      string   `json:"source" gorm:"not null"`             // Pelican service that set this downtime
 		Class       Class    `json:"class" gorm:"not null"`              // SCHEDULED or UNSCHEDULED
 		Description string   `json:"description" gorm:"type:text"`

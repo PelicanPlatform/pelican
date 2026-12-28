@@ -206,7 +206,7 @@ func populateRegistrationFields(prefix string, data interface{}) []registrationF
 // GET /namespaces
 func listNamespaces(ctx *gin.Context) {
 	// Directly call GetUser as we want this endpoint to also be able to serve unauthed users
-	user, _, _, err := web_ui.GetUserGroups(ctx)
+	user, userId, groups, err := web_ui.GetUserGroups(ctx)
 	if err != nil {
 		log.Error("Failed to check user login status: ", err)
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
@@ -276,6 +276,31 @@ func listNamespaces(ctx *gin.Context) {
 		return
 	}
 	nssWOPubkey := excludePubKey(namespaces)
+
+	// Name the owner and approver of the registrations the caller owns, or of
+	// every registration for a registry admin
+	isAdmin := false
+	if isAuthed {
+		isAdmin, _ = web_ui.CheckAdmin(web_ui.UserIdentity{
+			Username: user,
+			ID:       userId,
+			Groups:   groups,
+			Sub:      ctx.GetString("OIDCSub"),
+		})
+	}
+	nsAdminMetadata := make([]server_structs.AdminMetadata, len(nssWOPubkey))
+	for idx, ns := range nssWOPubkey {
+		nsAdminMetadata[idx] = ns.AdminMetadata
+	}
+	// The names only label the list, so list the registrations without them
+	// rather than failing when they can't be looked up
+	if users, err := lookupRegistrationUsers(nsAdminMetadata, userId, isAdmin); err != nil {
+		log.Error("Failed to name the users of the listed registrations: ", err)
+	} else {
+		for idx := range nssWOPubkey {
+			nssWOPubkey[idx].RegistrationUsers = users[idx]
+		}
+	}
 	ctx.JSON(http.StatusOK, nssWOPubkey)
 }
 
@@ -933,7 +958,15 @@ func getNamespace(ctx *gin.Context) {
 		}
 	}
 
-	ctx.JSON(http.StatusOK, ns)
+	users, err := lookupRegistrationUsers([]server_structs.AdminMetadata{ns.AdminMetadata}, userId, isAdmin)
+	if err != nil {
+		log.Errorf("Failed to name the users of namespace %q (ID %d): %v", ns.Prefix, ns.ID, err)
+		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    "Error getting namespace"})
+		return
+	}
+	ctx.JSON(http.StatusOK, registrationGetResponse{Registration: *ns, RegistrationUsers: users[0]})
 }
 
 // Claim an unowned registration: after verifying the access token minted by
@@ -1186,7 +1219,7 @@ func createRegistrationOwnershipInvite(ctx *gin.Context) {
 }
 
 func updateNamespaceStatus(ctx *gin.Context, status server_structs.RegistrationStatus) {
-	user := ctx.GetString("User")
+	approverID := ctx.GetString("UserId")
 	idStr := ctx.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil || id <= 0 {
@@ -1212,7 +1245,7 @@ func updateNamespaceStatus(ctx *gin.Context, status server_structs.RegistrationS
 		return
 	}
 
-	if err = updateRegistrationStatusById(id, status, user); err != nil {
+	if err = updateRegistrationStatusById(id, status, approverID); err != nil {
 		log.Error("Error updating namespace status by ID:", id, " to status:", status)
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,

@@ -139,10 +139,7 @@ export const PendingCard = ({
         </Box>
       </Box>
       <Box>
-        <InformationDropdown
-          adminMetadata={namespace.admin_metadata}
-          transition={transition}
-        />
+        <InformationDropdown namespace={namespace} transition={transition} />
       </Box>
     </Box>
   );

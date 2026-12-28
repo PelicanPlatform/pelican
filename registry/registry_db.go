@@ -46,6 +46,7 @@ type NamespaceWOPubkey struct {
 	Identity      string                             `json:"identity"`
 	AdminMetadata server_structs.AdminMetadata       `json:"admin_metadata"`
 	AuthState     *server_structs.NamespaceAuthState `json:"auth_state"`
+	RegistrationUsers
 }
 
 type Topology struct {
@@ -1100,6 +1101,8 @@ func updateRegistration(ns *server_structs.Registration, ownerEditOfApproved boo
 	})
 }
 
+// updateRegistrationStatusById sets a registration's status. Approving it
+// records approverId, the approving admin's User.ID, as its approver.
 func updateRegistrationStatusById(id int, status server_structs.RegistrationStatus, approverId string) error {
 	// Read-modify-write of the admin_metadata JSON column: the read must
 	// happen inside the write transaction (see getRegistrationByIdTx) or a
@@ -1115,6 +1118,16 @@ func updateRegistrationStatusById(id int, status server_structs.RegistrationStat
 		if status == server_structs.RegApproved {
 			if approverId == "" {
 				return errors.New("approverId can't be empty to approve")
+			}
+			// approver_id lives in the admin_metadata JSON, where no foreign
+			// key can tie it to the users table, so check here, in the same
+			// transaction as the write, that it names a live user
+			var approverCount int64
+			if err := tx.Model(&database.User{}).Where("id = ?", approverId).Count(&approverCount).Error; err != nil {
+				return errors.Wrap(err, "Error looking up the approver")
+			}
+			if approverCount == 0 {
+				return errors.Errorf("approver %q is not a user", approverId)
 			}
 			ns.AdminMetadata.ApproverID = approverId
 			ns.AdminMetadata.ApprovedAt = time.Now()

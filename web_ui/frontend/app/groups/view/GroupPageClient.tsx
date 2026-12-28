@@ -81,7 +81,15 @@ const FullPageContent: React.FC<{ id: string }> = ({ id }) => {
     <Box width='100%' maxWidth={960}>
       <Breadcrumbs aria-label='breadcrumb' sx={{ mb: 2 }}>
         <Link href='/groups/'>Groups</Link>
-        <Typography color='text.primary'>{group?.name ?? id}</Typography>
+        {group ? (
+          <Typography color='text.primary'>
+            {group.displayName || group.name}
+          </Typography>
+        ) : isLoading ? (
+          <Skeleton variant='text' width={120} aria-label='Loading group' />
+        ) : (
+          <Typography color='text.primary'>Group</Typography>
+        )}
       </Breadcrumbs>
 
       {error && !group && (

@@ -177,6 +177,11 @@ func InitServerDatabase(serverType server_structs.ServerType) error {
 		if err := migrateLegacyRegistrationOwners(ServerDatabase); err != nil {
 			log.Warnf("Legacy registration owner migration failed: %v", err)
 		}
+
+		// Migrate registrations whose approver is recorded by login name to the approver's Pelican user id
+		if err := migrateLegacyRegistrationApprovers(ServerDatabase); err != nil {
+			log.Warnf("Legacy registration approver migration failed: %v", err)
+		}
 	}
 
 	return nil
