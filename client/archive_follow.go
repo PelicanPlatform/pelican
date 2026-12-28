@@ -111,7 +111,7 @@ func (ac *ArchiveClient) Follow(ctx context.Context, req ArchiveRequest, changed
 			// The request has as many watchers as it may, or has no
 			// more events to send; either way, its status says the rest.
 			return ac.poll(ctx, req, changed)
-		case status != http.StatusOK && !transientFailure(status, err):
+		case status != http.StatusOK && !IsRetryable(err):
 			// A stream that was answered with http.StatusOK broke off.
 			return s.status, errors.Wrap(err, "failed to follow the stage request")
 		case time.Since(lastHeard) > followGiveUp:
@@ -133,7 +133,7 @@ func (ac *ArchiveClient) poll(ctx context.Context, req ArchiveRequest, changed f
 	lastHeard := time.Now()
 	delay := ac.reconnectDelay
 	for {
-		st, transient, err := ac.status(ctx, req)
+		st, err := ac.status(ctx, req)
 		wait := ac.pollInterval
 		switch {
 		case err == nil:
@@ -150,7 +150,7 @@ func (ac *ArchiveClient) poll(ctx context.Context, req ArchiveRequest, changed f
 			}
 		case ctx.Err() != nil:
 			return nil, ctx.Err()
-		case !transient:
+		case !IsRetryable(err):
 			return nil, err
 		case time.Since(lastHeard) > followGiveUp:
 			return nil, errors.Wrap(err, "gave up following the stage request")

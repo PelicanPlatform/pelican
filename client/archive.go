@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -111,7 +112,9 @@ type ArchiveInfo struct {
 }
 
 // NewArchiveClient returns a client that authorizes itself as the options say.
-// It is not safe for concurrent use.  Close it when done.
+// It is safe for concurrent use: what its calls share, the origins' endpoints
+// and the token generators for requests named by URL, is guarded by a mutex,
+// and the rest is not changed once it is made.  Close it when done.
 func (te *TransferEngine) NewArchiveClient(options ...TransferOption) *ArchiveClient {
 	transport := config.GetTransport().Clone()
 	transport.ResponseHeaderTimeout = archiveReplyTimeout
@@ -309,7 +312,13 @@ func (ac *ArchiveClient) stageGroups(ctx context.Context, groups []*archiveGroup
 				}
 			}
 			var resp archive.StageResponse
-			if _, err := ac.call(ctx, http.MethodPost, g.endpoint.uri+"/stage", token, req, &resp); err != nil {
+			// Each POST makes a request, so one is made again only if the
+			// origin cannot have seen it.
+			err := ac.retry(ctx, "stage "+describeObjects(batch), unsent, func() error {
+				_, err := ac.call(ctx, http.MethodPost, g.endpoint.uri+"/stage", token, req, &resp)
+				return err
+			})
+			if err != nil {
 				return made, errors.Wrapf(err, "failed to stage %s", describeObjects(batch))
 			}
 			if resp.RequestID == "" {
@@ -371,7 +380,13 @@ func (ac *ArchiveClient) infoOf(ctx context.Context, groups []*archiveGroup) (ma
 				req.Paths[i] = o.url.Path
 			}
 			var entries []archive.ArchiveInfoEntry
-			if _, err := ac.call(ctx, http.MethodPost, g.endpoint.uri+"/archiveinfo", token, req, &entries); err != nil {
+			// A POST, but one that only reads.
+			err := ac.retry(ctx, "look up "+describeObjects(batch), IsRetryable, func() error {
+				entries = nil
+				_, err := ac.call(ctx, http.MethodPost, g.endpoint.uri+"/archiveinfo", token, req, &entries)
+				return err
+			})
+			if err != nil {
 				return nil, errors.Wrapf(err, "failed to look up %s", describeObjects(batch))
 			}
 			// An origin may answer for fewer than it was asked about.
@@ -510,40 +525,63 @@ func walletNamespaces() []string {
 	return out
 }
 
-// Status reads a stage request.
-func (ac *ArchiveClient) Status(ctx context.Context, req ArchiveRequest) (*archive.StageStatus, error) {
-	st, _, err := ac.status(ctx, req)
+// Status reads a stage request.  Like the other calls that change nothing, or
+// that change nothing more when made again, it tries again through lost
+// connections and restarts of the origin, as Follow does.
+func (ac *ArchiveClient) Status(ctx context.Context, req ArchiveRequest) (st *archive.StageStatus, err error) {
+	err = ac.retry(ctx, "read the stage request", IsRetryable, func() error {
+		st, err = ac.status(ctx, req)
+		return err
+	})
 	return st, err
 }
 
-// status is Status, also returning whether trying again might succeed.
-func (ac *ArchiveClient) status(ctx context.Context, req ArchiveRequest) (st *archive.StageStatus, transient bool, err error) {
+// status is Status, trying once.
+func (ac *ArchiveClient) status(ctx context.Context, req ArchiveRequest) (*archive.StageStatus, error) {
 	cred, err := ac.credential(ctx, req)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	st = &archive.StageStatus{}
-	code, err := ac.call(ctx, http.MethodGet, req.URL, cred, nil, st)
-	if err != nil {
-		return nil, transientFailure(code, err), errors.Wrap(err, "failed to read the stage request")
+	st := &archive.StageStatus{}
+	if _, err := ac.call(ctx, http.MethodGet, req.URL, cred, nil, st); err != nil {
+		return nil, errors.Wrap(err, "failed to read the stage request")
 	}
-	return st, false, nil
+	return st, nil
 }
 
-// transientFailure reports whether a call that failed, with the given status
-// if it was answered, might succeed later: the origin could not be reached,
-// broke off, or said to try again, as it does while restarting.
-func transientFailure(status int, err error) bool {
-	switch {
-	case status == 0:
-		// No answer.  A request that could not even be made will never
-		// be.
-		var urlErr *url.Error
-		return errors.As(err, &urlErr) && urlErr.Op != "parse"
-	case status == http.StatusRequestTimeout, status == http.StatusTooManyRequests, status >= 500:
-		return true
+// retry calls try until it succeeds or fails in a way that mayRetry says
+// trying again would not mend, waiting between tries as Follow waits between
+// connections, and as Follow does, giving up once it has failed for
+// followGiveUp.  It says so, once, when it first tries again: an origin that
+// is down would otherwise leave the caller waiting with no word why.
+func (ac *ArchiveClient) retry(ctx context.Context, what string, mayRetry func(error) bool, try func() error) error {
+	delay := ac.reconnectDelay
+	start := time.Now()
+	for tries := 1; ; tries++ {
+		err := try()
+		switch {
+		case err == nil, ctx.Err() != nil, !mayRetry(err):
+			return err
+		case time.Since(start) > followGiveUp:
+			return errors.Wrapf(err, "gave up trying to %s", what)
+		case tries == 1:
+			log.Warningf("Archival storage: failed to %s; trying again for up to %s: %v", what, followGiveUp, err)
+		default:
+			log.Debugf("Archival storage: trying again in %s to %s: %v", delay, what, err)
+		}
+		if serr := sleep(ctx, delay); serr != nil {
+			return fmt.Errorf("%w; the last try to %s failed: %w", serr, what, err)
+		}
+		delay = min(2*delay, maxReconnectDelay)
 	}
-	return false
+}
+
+// unsent reports whether a call that failed cannot have reached the origin,
+// so that even a call that must not be made twice may be made again: it
+// failed to find or connect to the origin.  Anything later, even a dropped
+// connection, may have come after the origin acted on it.
+func unsent(err error) bool {
+	return IsRetryable(err) && (isDialError(err) || isDNSError(err))
 }
 
 // Cancel stops staging the files of a request with the given federation paths,
@@ -576,7 +614,11 @@ func (ac *ArchiveClient) endFiles(ctx context.Context, req ArchiveRequest, where
 			paths = append(paths, f.Path)
 		}
 	}
-	_, err = ac.call(ctx, http.MethodPost, where, cred, archive.PathsRequest{Paths: paths}, nil)
+	// Ending files that have ended already changes nothing.
+	err = ac.retry(ctx, verb+" files of the stage request", IsRetryable, func() error {
+		_, err := ac.call(ctx, http.MethodPost, where, cred, archive.PathsRequest{Paths: paths}, nil)
+		return err
+	})
 	return errors.Wrapf(err, "failed to %s files of the stage request", verb)
 }
 
@@ -587,7 +629,16 @@ func (ac *ArchiveClient) Delete(ctx context.Context, req ArchiveRequest) error {
 	if err != nil {
 		return err
 	}
-	_, err = ac.call(ctx, http.MethodDelete, req.URL, cred, nil, nil)
+	tried := false
+	err = ac.retry(ctx, "delete the stage request", IsRetryable, func() error {
+		status, err := ac.call(ctx, http.MethodDelete, req.URL, cred, nil, nil)
+		if status == http.StatusNotFound && tried {
+			// An earlier try deleted it, but its answer was lost.
+			return nil
+		}
+		tried = true
+		return err
+	})
 	return errors.Wrap(err, "failed to delete the stage request")
 }
 
@@ -624,6 +675,10 @@ func (ac *ArchiveClient) send(ctx context.Context, method, where, credential str
 	if err != nil {
 		return nil, err
 	}
+	if req.URL.Scheme != "https" && req.URL.Scheme != "http" {
+		// Not worth trying, then or ever.
+		return nil, errors.Errorf("%s is not an http or https URL", where)
+	}
 	if credential != "" && req.URL.Scheme != "https" {
 		return nil, errors.Errorf("%s is not an https URL, so no credential will be sent to it", where)
 	}
@@ -639,11 +694,35 @@ func (ac *ArchiveClient) send(ctx context.Context, method, where, credential str
 		req.Header.Set(k, v)
 	}
 	log.Debugf("Archival storage: %s %s", method, where)
-	return ac.http.Do(req)
+	resp, err := ac.http.Do(req)
+	if err != nil {
+		return nil, archiveTransportError(err, where)
+	}
+	return resp, nil
 }
 
-// archiveError describes an unsuccessful answer, classified by its status so
-// that callers know whether to try again.
+// archiveTransportError classifies a call that got no answer as the download
+// path classifies a GET that got none, so that IsRetryable, and the exit
+// codes of the commands, treat it the same way.  A call the caller called off
+// is left as it is: trying it again would be wrong.
+func archiveTransportError(err error, where string) error {
+	if errors.Is(err, context.Canceled) {
+		return err
+	}
+	if isTLSCertificateValidationError(err) {
+		// The origin's certificate will not be any better next time.
+		return error_codes.NewSpecificationError(err)
+	}
+	if isContextDeadlineError(err) || isDNSError(err) || isTLSError(err) || isDialError(err) {
+		err = &ConnectionSetupError{URL: where, Err: err}
+	}
+	wrapped, _, _ := wrapDownloadError(err, where, "", "")
+	return wrapped
+}
+
+// archiveError describes an unsuccessful answer, classified by its status as
+// the download path classifies one, so that IsRetryable says whether to try
+// again.  Every error it returns carries a PelicanError.
 func archiveError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
 	text := http.StatusText(resp.StatusCode)
@@ -665,6 +744,10 @@ func archiveError(resp *http.Response) error {
 	case http.StatusTooManyRequests:
 		// The user's own requests, not an overloaded cache.
 		return error_codes.NewTransferError(err)
+	case http.StatusRequestTimeout:
+		// The origin gave up waiting for the request, as it may while
+		// busy; the download path never sees one.
+		return error_codes.NewTransfer_TimedOutError(err)
 	}
 	return wrapErrorByStatusCode(resp.StatusCode, err)
 }
