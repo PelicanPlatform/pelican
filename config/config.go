@@ -362,6 +362,8 @@ const (
 	TokenSharedRead
 	TokenDelete
 	TokenList
+	// TokenStage is for bringing objects online from archival storage.
+	TokenStage
 )
 
 // Set sets a new operation to the Operation instance

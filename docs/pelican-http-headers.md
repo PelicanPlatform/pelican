@@ -527,6 +527,7 @@ X-Pelican-Locality: online, nearline
 - An origin sends this header only for exports configured with an `Archive` block (see `Origin.Exports`).
 - A `GET` of an object that is only `nearline` is refused with `409 Conflict` and an `application/problem+json` body whose `type` is `https://pelicanplatform.org/errors/object-nearline`. That response always carries `X-Pelican-Locality: nearline`, on any export that can tell a nearline object (today, `s3v2`), so a client can tell it from other conflicts.
 - A `HEAD` of a nearline object succeeds and reports the object's size and other metadata.
+- A third-party `COPY` whose source object is nearline is refused by the destination with the same `409 Conflict`, nearline problem and `X-Pelican-Locality: nearline`. If the source refuses the destination's read for another reason, the destination answers `424 Failed Dependency` when the source would refuse again (another `4xx`) and `502 Bad Gateway` when the failure may pass (`5xx`, `408` or `429`), with an `application/problem+json` body whose `type` is `https://pelicanplatform.org/errors/tpc-source-refused`. Either problem carries the source's status in its `sourceStatus` member.
 
 ### X-Pelican-Recall-Status
 

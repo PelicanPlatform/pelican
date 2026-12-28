@@ -33,6 +33,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/pelicanplatform/pelican/archive"
+	"github.com/pelicanplatform/pelican/error_codes"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/test_utils"
 )
@@ -254,5 +256,109 @@ func TestCopyHTTPStartStatus(t *testing.T) {
 				assert.Equal(t, int64(2048), results.TransferredBytes)
 			})
 		}
+	}
+}
+
+// TestCopyHTTPSourceRefusal checks that a COPY the destination refused
+// because its source refused the read is attributed to the source, and
+// classified by the source's answer: a nearline source is not retried, nor is
+// one that does not have the object, while a source's server error is.
+func TestCopyHTTPSourceRefusal(t *testing.T) {
+	cases := []struct {
+		name         string
+		status       int
+		headers      map[string]string
+		body         string
+		wantErr      string
+		retryable    bool
+		wantNearline bool
+		// fromSource is false for a refusal the destination does not
+		// attribute to the source, which is reported as the destination's.
+		notFromSource bool
+	}{
+		{
+			name:   "nearline",
+			status: http.StatusConflict,
+			headers: map[string]string{
+				archive.LocalityHeader: "nearline",
+				"Content-Type":         archive.ProblemContentType,
+			},
+			body:         `{"type":"` + archive.ProblemNearline + `","title":"Source object is nearline","status":409,"sourceStatus":409}`,
+			wantErr:      "is nearline",
+			wantNearline: true,
+		},
+		{
+			name:    "missing",
+			status:  http.StatusFailedDependency,
+			headers: map[string]string{"Content-Type": archive.ProblemContentType + "; charset=utf-8"},
+			body:    `{"type":"` + archive.ProblemTPCSourceRefused + `","title":"Copy source refused the read","status":424,"sourceStatus":404}`,
+			wantErr: "refused the destination's read (HTTP status 404)",
+		},
+		{
+			name:      "server error",
+			status:    http.StatusBadGateway,
+			headers:   map[string]string{"Content-Type": archive.ProblemContentType},
+			body:      `{"type":"` + archive.ProblemTPCSourceRefused + `","title":"Copy source refused the read","status":502,"sourceStatus":503}`,
+			wantErr:   "refused the destination's read (HTTP status 503)",
+			retryable: true,
+		},
+		{
+			// The destination's own failure, with no source status.
+			name:          "destination's own failure",
+			status:        http.StatusBadGateway,
+			headers:       map[string]string{"Content-Type": "text/plain"},
+			body:          "Source returned HTTP 404",
+			wantErr:       "destination COPY returned",
+			retryable:     true,
+			notFromSource: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			test_utils.InitClient(t, map[param.Param]any{})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			// A nearline object's HEAD succeeds: only its GET is refused.
+			src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", "2048")
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer src.Close()
+			dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for k, v := range tc.headers {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer dest.Close()
+
+			srcURL, err := url.Parse(src.URL + "/ns/object")
+			require.NoError(t, err)
+			destURL, err := url.Parse(dest.URL + "/ns/object")
+			require.NoError(t, err)
+
+			xfer := newTPCTestTransfer(ctx, srcURL, destURL)
+			xfer.engine = &TransferEngine{egrp: &errgroup.Group{}}
+			_, err = copyHTTP(xfer)
+			require.NoError(t, xfer.engine.egrp.Wait())
+			require.Error(t, err)
+			assert.ErrorContains(t, err, tc.wantErr)
+			assert.Equal(t, tc.retryable, IsRetryable(err))
+			if tc.notFromSource {
+				return
+			}
+			assert.ErrorContains(t, err, srcURL.String(), "the error names the source")
+			assert.NotContains(t, err.Error(), "destination COPY returned")
+			var pe *error_codes.PelicanError
+			require.ErrorAs(t, err, &pe)
+			if tc.wantNearline {
+				assert.Equal(t, "Specification.FileNearline", pe.ErrorType())
+				assert.ErrorContains(t, err, "rerun with --stage")
+			} else if tc.status == http.StatusFailedDependency {
+				assert.Equal(t, "Specification.FileNotFound", pe.ErrorType())
+			}
+		})
 	}
 }

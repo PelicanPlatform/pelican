@@ -29,6 +29,11 @@ import (
 	"github.com/pelicanplatform/pelican/oa4mp"
 )
 
+// storageScopes are the storage scopes a client of this issuer may be granted.
+// What a user is granted is decided by the authorization templates; a scope
+// missing here can be granted to nobody.
+var storageScopes = []string{"storage.read:/", "storage.modify:/", "storage.create:/", "storage.stage:/"}
+
 // sciTokensScopeStrategy is a fosite ScopeStrategy that understands SciTokens/WLCG
 // hierarchical scopes (e.g., storage.read:/ covers storage.read:/data/analysis).
 //

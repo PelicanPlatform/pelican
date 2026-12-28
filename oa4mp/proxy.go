@@ -125,6 +125,30 @@ func MergeGroups(groups1, groups2 []string) []string {
 	return result
 }
 
+// scopeForAction gives the token scope an action of an authorization template
+// grants.  An action with no name of its own is taken to be a scope.
+func scopeForAction(action string) string {
+	switch action {
+	case "read":
+		return "storage.read"
+	case "write", "modify":
+		return "storage.modify"
+	case "create":
+		return "storage.create"
+	case "stage":
+		return "storage.stage"
+	case "collection_read":
+		return "collection.read"
+	case "collection_write", "collection_modify":
+		return "collection.modify"
+	case "collection_create":
+		return "collection.create"
+	case "collection_delete":
+		return "collection.delete"
+	}
+	return action
+}
+
 // calculateAllowedScopes determines which scopes the user is allowed based on
 // the configured authorization templates.
 //
@@ -258,62 +282,16 @@ func CalculateAllowedScopesWithRules(rules []*CompiledAuthz, user string, userId
 					continue
 				}
 				for _, action := range rule.Actions {
-					scope := ""
-					switch action {
-					case "read":
-						scope = "storage.read"
-					case "write":
-						scope = "storage.modify"
-					case "create":
-						scope = "storage.create"
-					case "modify":
-						scope = "storage.modify"
-					case "collection_read":
-						scope = "collection.read"
-					case "collection_write":
-						scope = "collection.modify"
-					case "collection_create":
-						scope = "collection.create"
-					case "collection_modify":
-						scope = "collection.modify"
-					case "collection_delete":
-						scope = "collection.delete"
-					default:
-						scope = action
-					}
 					prefix := strings.ReplaceAll(rule.Prefix, "$GROUP", groupEscaped)
 					prefix = strings.ReplaceAll(prefix, "$USER", userEscaped)
-					s := scope + ":" + prefix
+					s := scopeForAction(action) + ":" + prefix
 					scopeSet[s] = struct{}{}
 				}
 			}
 		} else {
 			for _, action := range rule.Actions {
-				scope := ""
-				switch action {
-				case "read":
-					scope = "storage.read"
-				case "write":
-					scope = "storage.modify"
-				case "create":
-					scope = "storage.create"
-				case "modify":
-					scope = "storage.modify"
-				case "collection_read":
-					scope = "collection.read"
-				case "collection_write":
-					scope = "collection.modify"
-				case "collection_create":
-					scope = "collection.create"
-				case "collection_modify":
-					scope = "collection.modify"
-				case "collection_delete":
-					scope = "collection.delete"
-				default:
-					scope = action
-				}
 				prefix := strings.ReplaceAll(rule.Prefix, "$USER", userEscaped)
-				s := scope + ":" + prefix
+				s := scopeForAction(action) + ":" + prefix
 				scopeSet[s] = struct{}{}
 			}
 		}

@@ -1,0 +1,38 @@
+---
+title: pelican archive info
+---
+
+## pelican archive info
+
+Show whether objects are online
+
+### Synopsis
+
+Show where objects' data is: "online" if it can be read now, "nearline" if it must
+be staged first, or both if the archive also keeps a copy of an online object.
+
+```
+pelican archive info {object ...} [flags]
+```
+
+### Options
+
+```
+  -h, --help           help for info
+  -t, --token string   Token file to use
+```
+
+### Options inherited from parent commands
+
+```
+      --config string       config file (default is $HOME/.config/pelican/pelican.yaml)
+  -d, --debug               Enable debug log messages
+  -f, --federation string   Pelican federation to utilize
+      --json                output results in JSON format
+  -L, --log string          Specified log output file
+      --version             Print the version and exit
+```
+
+### SEE ALSO
+
+* [pelican archive](/commands-reference/pelican/archive/)	 - Bring objects online from archival storage

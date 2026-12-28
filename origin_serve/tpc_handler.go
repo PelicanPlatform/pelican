@@ -34,6 +34,7 @@ import (
 	"github.com/gin-gonic/gin"
 	log "github.com/sirupsen/logrus"
 
+	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_utils"
@@ -107,6 +108,46 @@ func copyWithContext(dst io.Writer, src io.Reader) error {
 			return fmt.Errorf("read from source failed: %w", readErr)
 		}
 	}
+}
+
+// writeTPCSourceRefusal answers a COPY whose source refused the destination's
+// GET, passing on the refusal so that the client can tell what failed, and
+// where:
+//
+//   - A nearline source object (409 with X-Pelican-Locality) is answered
+//     with the same 409, nearline problem and locality, so that the copy is
+//     classified as reading a nearline object, which retrying cannot fix.
+//   - Any other refusal the source would give again (a 4xx other than 408
+//     and 429) is answered with 424 Failed Dependency: the copy depended on
+//     a read that failed.  It is not the destination's own 403 or 404, which
+//     would say the destination refused the write or lacks its parent.
+//   - A failure that may pass (5xx, 408, 429) stays 502 Bad Gateway, which
+//     clients retry.
+//
+// Every answer is an RFC 9457 problem document whose SourceStatus is the
+// source's status, as every structured Pelican error is a body.
+func writeTPCSourceRefusal(w http.ResponseWriter, resp *http.Response) {
+	code := resp.StatusCode
+	if code == http.StatusConflict {
+		if loc, err := archive.ParseLocality(resp.Header.Get(archive.LocalityHeader)); err == nil && loc.Nearline && !loc.Online {
+			w.Header().Set(archive.LocalityHeader, loc.String())
+			archive.WriteProblem(w, archive.Problem{
+				Type: archive.ProblemNearline, Title: "Source object is nearline", Status: http.StatusConflict,
+				Detail:       "The copy's source object is in archival storage and must be staged before it can be copied.",
+				SourceStatus: code,
+			})
+			return
+		}
+	}
+	status := http.StatusBadGateway
+	if code >= 400 && code < 500 && code != http.StatusRequestTimeout && code != http.StatusTooManyRequests {
+		status = http.StatusFailedDependency
+	}
+	archive.WriteProblem(w, archive.Problem{
+		Type: archive.ProblemTPCSourceRefused, Title: "Copy source refused the read", Status: status,
+		Detail:       fmt.Sprintf("The copy's source answered the destination's GET with HTTP %d.", code),
+		SourceStatus: code,
+	})
 }
 
 // handleCopyTPC implements HTTP third-party copy (TPC) in "pull" mode,
@@ -222,7 +263,7 @@ func handleCopyTPC(c *gin.Context, backend server_utils.OriginBackend, exportPre
 	if getResp.StatusCode != http.StatusOK && getResp.StatusCode != http.StatusPartialContent {
 		body, _ := io.ReadAll(io.LimitReader(getResp.Body, 4096))
 		log.WithFields(fields).Errorf("Source returned HTTP %d: %s", getResp.StatusCode, string(body))
-		c.String(http.StatusBadGateway, "Source returned HTTP %d", getResp.StatusCode)
+		writeTPCSourceRefusal(c.Writer, getResp)
 		return
 	}
 

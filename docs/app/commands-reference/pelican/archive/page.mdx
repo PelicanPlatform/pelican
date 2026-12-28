@@ -1,0 +1,45 @@
+---
+title: pelican archive
+---
+
+## pelican archive
+
+Bring objects online from archival storage
+
+### Synopsis
+
+Bring objects online from archival storage.
+
+An object in archival storage, such as tape or Amazon S3 Glacier, may have to be
+staged -- brought online -- before it can be read, which can take hours.  These
+commands ask for that and follow its progress.
+
+A request to stage objects is named by the URL that "pelican archive stage"
+prints, or by a file written with its --request-file flag.  The file also holds
+a secret that allows managing the request without a token, so treat it like one.
+
+### Options
+
+```
+  -h, --help   help for archive
+```
+
+### Options inherited from parent commands
+
+```
+      --config string       config file (default is $HOME/.config/pelican/pelican.yaml)
+  -d, --debug               Enable debug log messages
+  -f, --federation string   Pelican federation to utilize
+      --json                output results in JSON format
+  -L, --log string          Specified log output file
+      --version             Print the version and exit
+```
+
+### SEE ALSO
+
+* [pelican](/commands-reference/pelican/)	 - Interact with data federations
+* [pelican archive cancel](/commands-reference/pelican/archive/cancel/)	 - Stop staging objects
+* [pelican archive info](/commands-reference/pelican/archive/info/)	 - Show whether objects are online
+* [pelican archive release](/commands-reference/pelican/archive/release/)	 - Say that staged objects are no longer needed online
+* [pelican archive stage](/commands-reference/pelican/archive/stage/)	 - Ask for objects to be brought online
+* [pelican archive status](/commands-reference/pelican/archive/status/)	 - Show the progress of requests to stage objects

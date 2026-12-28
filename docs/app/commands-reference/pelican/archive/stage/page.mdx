@@ -1,0 +1,57 @@
+---
+title: pelican archive stage
+---
+
+## pelican archive stage
+
+Ask for objects to be brought online
+
+### Synopsis
+
+Ask for objects to be brought online and kept so for a time.
+
+Staging needs a token with the storage.stage scope for every object.
+
+```
+pelican archive stage {object ...} [flags]
+```
+
+### Examples
+
+```
+  # Stage two objects, keep them online for two days, and wait for them
+  pelican archive stage --lifetime 48h --wait \
+    pelican://example.org/lab/run1.tar pelican://example.org/lab/run2.tar
+
+  # Stage an object, and read it later
+  pelican archive stage --request-file run1.json pelican://example.org/lab/run1.tar
+  pelican archive status --wait run1.json
+  pelican object get pelican://example.org/lab/run1.tar .
+  pelican archive release run1.json
+```
+
+### Options
+
+```
+  -h, --help                  help for stage
+      --hint stringArray      A hint for the archive, as name=value; may be repeated
+      --lifetime duration     How long to keep the objects online, such as 48h (default: set by the origin)
+      --request-file string   Write a file that the other archive commands accept as the request
+  -t, --token string          Token file to use
+      --wait                  Wait until the objects are online
+```
+
+### Options inherited from parent commands
+
+```
+      --config string       config file (default is $HOME/.config/pelican/pelican.yaml)
+  -d, --debug               Enable debug log messages
+  -f, --federation string   Pelican federation to utilize
+      --json                output results in JSON format
+  -L, --log string          Specified log output file
+      --version             Print the version and exit
+```
+
+### SEE ALSO
+
+* [pelican archive](/commands-reference/pelican/archive/)	 - Bring objects online from archival storage

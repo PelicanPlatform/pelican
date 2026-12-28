@@ -135,6 +135,10 @@ type Problem struct {
 	Title  string `json:"title"`
 	Status int    `json:"status"`
 	Detail string `json:"detail,omitempty"`
+	// SourceStatus, an extension member, is the status with which a
+	// third-party copy's source answered the destination's GET, on the
+	// destination's answer to a copy that the source refused.
+	SourceStatus int `json:"sourceStatus,omitempty"`
 }
 
 // ProblemContentType is the media type of a Problem.
@@ -168,6 +172,12 @@ const (
 // StageComplete is the data of EventComplete.
 type StageComplete struct {
 	CompletedAt int64 `json:"completedAt"`
+}
+
+// FormatISO8601Duration writes a duration for ParseISO8601Duration, rounding a
+// fraction of a second up.
+func FormatISO8601Duration(d time.Duration) string {
+	return fmt.Sprintf("PT%dS", int64((d+time.Second-1)/time.Second))
 }
 
 var iso8601Duration = regexp.MustCompile(`^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$`)

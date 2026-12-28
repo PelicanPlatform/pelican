@@ -26,6 +26,8 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/pkg/errors"
@@ -67,6 +69,8 @@ the client should fallback to discovered caches if all preferred caches fail.`)
 	flagSet.Bool("direct", false, "Download directly from an origin, bypassing any caches (same as '?directread' query)")
 	flagSet.Bool("async", false, "Run the transfer asynchronously through the client API server and return a job ID")
 	flagSet.Bool("wait", false, "When used with --async, wait for the job to complete before returning")
+	flagSet.Bool("stage", false, "Bring objects online from archival storage first, and wait for that, where needed")
+	flagSet.Duration("stage-lifetime", 0, "With --stage, how long to keep the objects online, such as 48h (default: set by the origin)")
 	objectCmd.AddCommand(getCmd)
 }
 
@@ -87,6 +91,19 @@ func getMain(cmd *cobra.Command, args []string) {
 
 	// Check for async mode
 	isAsync, _ := cmd.Flags().GetBool("async")
+	stage, _ := cmd.Flags().GetBool("stage")
+	stageLifetime, _ := cmd.Flags().GetDuration("stage-lifetime")
+	switch {
+	case stage && isAsync:
+		log.Errorln("--stage cannot be used with --async")
+		os.Exit(1)
+	case stage && cmd.Flags().Changed("pack"):
+		log.Errorln("--stage cannot be used with --pack")
+		os.Exit(1)
+	case !stage && cmd.Flags().Changed("stage-lifetime"), stageLifetime < 0:
+		log.Errorln("--stage-lifetime needs --stage, and must not be negative")
+		os.Exit(1)
+	}
 	if isAsync {
 		// Validate arguments
 		if len(args) < 2 {
@@ -221,6 +238,16 @@ func getMain(cmd *cobra.Command, args []string) {
 	tokenOpts := resolveTokenOptions(cmd)
 	inPlace, _ := cmd.Flags().GetBool("inplace")
 
+	if stage {
+		// Staging may take hours, so an interrupt calls it off rather than
+		// killing the command, which then deletes the stage requests it
+		// made before it exits.  A second interrupt kills it.
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		context.AfterFunc(ctx, stop)
+	}
+
 	pb := newProgressBar()
 	defer pb.shutdown()
 
@@ -330,10 +357,35 @@ func getMain(cmd *cobra.Command, args []string) {
 		}
 	}()
 
+	// Every source is staged at once, before any is downloaded, so that each
+	// origin gets one request for all of them and the archive can order the
+	// recalls by tape.
+	var staged *client.StagedSources
+	if stage && !dryRun {
+		ac := engine.NewArchiveClient(tokenOpts...)
+		defer ac.Close()
+		staged, err = ac.StageSources(ctx, source, client.StageSourcesOptions{
+			Recursive: isRecursive,
+			Lifetime:  stageLifetime,
+			Report:    reportStaging,
+		})
+		if err != nil {
+			// Only an interrupt, which has deleted what was staged.
+			log.Errorln("Interrupted while bringing objects online:", err)
+			os.Exit(1)
+		}
+	}
+	// exit ends a command whose download failed.  What was staged stays
+	// online for its lifetime, so that another try need not wait for it.
+	exit := func(code int) {
+		staged.Keep()
+		os.Exit(code)
+	}
+
 	tc, err := engine.NewClient(options...)
 	if err != nil {
 		log.Errorln("Failed to create transfer client:", err)
-		os.Exit(1)
+		exit(1)
 	}
 
 	finalResults, failedIdx, attemptErr := submitAndDrain(ctx, tc, source,
@@ -345,6 +397,13 @@ func getMain(cmd *cobra.Command, args []string) {
 			return tc.NewTransferJob(ctx, plan.RemoteURL, plan.LocalPath, false, plan.Recursive)
 		})
 
+	if stage && ctx.Err() != nil {
+		// Called off, so nobody is going to read what was staged.
+		log.Errorln("Interrupted; deleting the stage requests that were made")
+		_ = staged.Release(ctx)
+		os.Exit(1)
+	}
+
 	lastSrc := ""
 	if failedIdx >= 0 {
 		lastSrc = source[failedIdx]
@@ -354,7 +413,7 @@ func getMain(cmd *cobra.Command, args []string) {
 	if attemptErr != nil {
 		// Print the list of errors
 		if handleCredentialPasswordError(attemptErr) {
-			os.Exit(1)
+			exit(1)
 		}
 		errMsg := attemptErr.Error()
 		var pe error_codes.PelicanError
@@ -365,16 +424,20 @@ func getMain(cmd *cobra.Command, args []string) {
 		if errors.Is(attemptErr, &pe) {
 			errMsg = pe.Error()
 			log.Errorln("Failure getting " + lastSrc + ": " + errMsg)
-			os.Exit(pe.ExitCode())
+			exit(pe.ExitCode())
 		} else { // For now, keeping this else here to catch any errors that are not classified PelicanErrors
 			log.Errorln("Failure getting " + lastSrc + ": " + errMsg)
 			if client.ShouldRetry(attemptErr) {
 				log.Errorln("Errors are retryable")
-				os.Exit(11)
+				exit(11)
 			}
-			os.Exit(1)
+			exit(1)
 		}
 	}
+
+	// Each request it could not delete is named, and holds its objects
+	// online only for their lifetime.
+	_ = staged.Release(ctx)
 
 	// No failures so we can write the transfer stats
 	transferStatsFile, _ := cmd.Flags().GetString("transfer-stats")

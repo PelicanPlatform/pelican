@@ -5570,8 +5570,9 @@ description: |+
 
   Concretely, a template is a collection of key-value pairs:
 
-  - `actions`: A list of actions. Valid values are `read`, `create`, and
-    `modify`.
+  - `actions`: A list of actions. Valid values are `read`, `create`,
+    `modify`, and `stage`, which allows having objects in
+    [archival storage](/federating-your-data/archival-storage) brought online.
 
   - `prefix`: The prefix to which those actions apply. If the prefix
     contains the substring `$USER`, the string is replaced with the

@@ -40,6 +40,12 @@ var LocalityProperty = xml.Name{Space: WebDAVNamespace, Local: "locality"}
 // when asked to read an object whose data is nearline.
 const ProblemNearline = "https://pelicanplatform.org/errors/object-nearline"
 
+// ProblemTPCSourceRefused is the RFC 9457 problem type of a third-party copy's
+// failure because its source refused the destination's GET for a reason other
+// than the object being nearline.  The problem's SourceStatus is the source's
+// status.
+const ProblemTPCSourceRefused = "https://pelicanplatform.org/errors/tpc-source-refused"
+
 // ErrNearline reports that an object exists but is not online, so its data
 // cannot be read until it is recalled from archival storage.
 //

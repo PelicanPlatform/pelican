@@ -94,3 +94,12 @@ func TestCapabilities(t *testing.T) {
 	assert.Equal(t, HashCapability(manage), HashCapability(manage))
 	assert.NotEqual(t, HashCapability(manage), HashCapability(status))
 }
+
+func TestFormatISO8601Duration(t *testing.T) {
+	for _, d := range []time.Duration{time.Second, 90 * time.Minute, 7 * 24 * time.Hour} {
+		back, err := ParseISO8601Duration(FormatISO8601Duration(d))
+		require.NoError(t, err)
+		assert.Equal(t, d, back)
+	}
+	assert.Equal(t, "PT2S", FormatISO8601Duration(1500*time.Millisecond), "a pin must not be shorter than asked")
+}

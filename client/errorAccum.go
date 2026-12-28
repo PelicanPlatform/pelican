@@ -184,11 +184,10 @@ func IsRetryable(err error) bool {
 
 	var hep *HttpErrResp
 	if errors.As(err, &hep) {
+		// One case: Go does not fall through, so cases of their own with
+		// empty bodies would make only the last of them retryable.
 		switch int(hep.Code) {
-		case http.StatusInternalServerError:
-		case http.StatusBadGateway:
-		case http.StatusServiceUnavailable:
-		case http.StatusGatewayTimeout:
+		case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 			return true
 		default:
 			return false

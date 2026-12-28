@@ -312,28 +312,7 @@ func ConfigureOA4MP() (launcher daemon.Launcher, err error) {
 	for _, authz := range authzTemplates {
 		scope_actions := []string{}
 		for _, scope := range authz.Actions {
-			switch scope {
-			case "read":
-				scope_actions = append(scope_actions, "storage.read")
-			case "write":
-				scope_actions = append(scope_actions, "storage.modify")
-			case "create":
-				scope_actions = append(scope_actions, "storage.create")
-			case "modify":
-				scope_actions = append(scope_actions, "storage.modify")
-			case "collection_read":
-				scope_actions = append(scope_actions, "collection.read")
-			case "collection_write":
-				scope_actions = append(scope_actions, "collection.modify")
-			case "collection_create":
-				scope_actions = append(scope_actions, "collection.create")
-			case "collection_modify":
-				scope_actions = append(scope_actions, "collection.modify")
-			case "collection_delete":
-				scope_actions = append(scope_actions, "collection.delete")
-			default:
-				scope_actions = append(scope_actions, scope)
-			}
+			scope_actions = append(scope_actions, scopeForAction(scope))
 		}
 		authz.Actions = scope_actions
 		if strings.Contains(authz.Prefix, "$GROUP") {

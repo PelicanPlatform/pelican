@@ -1,4 +1,5 @@
 export default {
+    "archive": "pelican archive",
     "client-agent": "pelican client-agent",
     "config": "pelican config",
     "credentials": "pelican credentials",

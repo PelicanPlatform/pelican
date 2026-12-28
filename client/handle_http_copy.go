@@ -280,7 +280,10 @@ func copyHTTP(xfer *transferFile) (transferResults TransferResults, err error) {
 			)
 		} else {
 			statusErr := wrapErrorByStatusCode(resp.StatusCode, fmt.Errorf("destination COPY returned HTTP %d", resp.StatusCode))
-			if resp.StatusCode == http.StatusOK {
+			if srcErr := tpcSourceError(resp, respBytes, xfer.attempts[0].Url.String()); srcErr != nil {
+				log.Errorf("TPC COPY to %s failed because its source refused the read: %v", resolvedDestUrl.String(), srcErr)
+				err = srcErr
+			} else if resp.StatusCode == http.StatusOK {
 				log.Errorf("TPC COPY to %s returned HTTP 200 instead of 201 Created or 202 Accepted; the destination origin does not have the TPC module loaded: %q",
 					resolvedDestUrl.String(), string(respBytes))
 				err = &HttpErrResp{Code: resp.StatusCode, Str: fmt.Sprintf("TPC COPY to %s failed: the destination origin does not have the TPC module loaded (HTTP 200 instead of 201 or 202);"+

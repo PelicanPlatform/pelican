@@ -350,3 +350,23 @@ func TestGetUserCollectionScopes_CreateCapabilityIsAdminOnly(t *testing.T) {
 			"a Server.CollectionAdminUsers member must receive collection.create")
 	})
 }
+
+func TestTemplateStageActionGrantsStorageStage(t *testing.T) {
+	// No database: no group is filtered out as ineligible.
+	old := database.ServerDatabase
+	database.ServerDatabase = nil
+	t.Cleanup(func() { database.ServerDatabase = old })
+
+	rules := []*CompiledAuthz{
+		{Actions: []string{"read", "stage"}, Prefix: "/archive/$USER"},
+		{Actions: []string{"stage"}, Prefix: "/shared/$GROUP", GroupLiterals: map[string]struct{}{"tape": {}}},
+		{Actions: []string{"storage.stage"}, Prefix: "/raw"},
+	}
+	scopes, _ := CalculateAllowedScopesWithRules(rules, "alice", "1", []string{"tape"})
+	assert.ElementsMatch(t, []string{
+		"storage.read:/archive/alice",
+		"storage.stage:/archive/alice",
+		"storage.stage:/shared/tape",
+		"storage.stage:/raw",
+	}, scopes)
+}

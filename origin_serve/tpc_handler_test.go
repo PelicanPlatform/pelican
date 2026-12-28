@@ -20,6 +20,7 @@ package origin_serve
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -36,6 +37,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/webdav"
 
+	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_utils"
@@ -269,24 +271,59 @@ func TestHandleCopyTPC(t *testing.T) {
 		assert.Contains(t, w.Body.String(), "not publicly routable")
 	})
 
-	t.Run("SourceServerError", func(t *testing.T) {
-		errServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusForbidden)
-			fmt.Fprint(w, "Access denied")
-		}))
-		defer errServer.Close()
+	t.Run("SourceRefusals", func(t *testing.T) {
+		// The destination passes on why the source refused its read, so
+		// that the client can tell a failure at the source from one at
+		// the destination, and which of them retrying could fix.
+		for _, tc := range []struct {
+			name       string
+			srcStatus  int
+			srcHeaders map[string]string
+			wantStatus int
+			wantType   string
+		}{
+			{"nearline", http.StatusConflict, map[string]string{archive.LocalityHeader: "nearline"}, http.StatusConflict, archive.ProblemNearline},
+			{"missing", http.StatusNotFound, nil, http.StatusFailedDependency, archive.ProblemTPCSourceRefused},
+			{"forbidden", http.StatusForbidden, nil, http.StatusFailedDependency, archive.ProblemTPCSourceRefused},
+			{"other conflict", http.StatusConflict, nil, http.StatusFailedDependency, archive.ProblemTPCSourceRefused},
+			{"throttled", http.StatusTooManyRequests, nil, http.StatusBadGateway, archive.ProblemTPCSourceRefused},
+			{"server error", http.StatusServiceUnavailable, nil, http.StatusBadGateway, archive.ProblemTPCSourceRefused},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				errServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					for k, v := range tc.srcHeaders {
+						w.Header().Set(k, v)
+					}
+					w.WriteHeader(tc.srcStatus)
+					fmt.Fprint(w, "refused")
+				}))
+				defer errServer.Close()
 
-		backend := newMockBackend(t)
-		router := setupTPCRouter(backend)
+				backend := newMockBackend(t)
+				router := setupTPCRouter(backend)
 
-		req := httptest.NewRequest("COPY", "/testfile.txt", nil)
-		req.Header.Set("Source", toLocalhostURL(errServer.URL)+"/testfile.txt")
-		w := httptest.NewRecorder()
+				req := httptest.NewRequest("COPY", "/testfile.txt", nil)
+				req.Header.Set("Source", toLocalhostURL(errServer.URL)+"/testfile.txt")
+				w := httptest.NewRecorder()
 
-		router.ServeHTTP(w, req)
+				router.ServeHTTP(w, req)
 
-		assert.Equal(t, http.StatusBadGateway, w.Code)
-		assert.Contains(t, w.Body.String(), "Source returned HTTP 403")
+				assert.Equal(t, tc.wantStatus, w.Code)
+				assert.Equal(t, archive.ProblemContentType, w.Header().Get("Content-Type"))
+				var problem archive.Problem
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &problem))
+				assert.Equal(t, tc.wantType, problem.Type)
+				assert.Equal(t, tc.wantStatus, problem.Status)
+				assert.Equal(t, tc.srcStatus, problem.SourceStatus, "the problem names the source's status")
+				if tc.wantStatus == http.StatusConflict {
+					assert.Equal(t, "nearline", w.Header().Get(archive.LocalityHeader))
+				} else {
+					assert.Empty(t, w.Header().Get(archive.LocalityHeader))
+				}
+				_, err := backend.fs.Stat(context.Background(), "/testfile.txt")
+				assert.True(t, os.IsNotExist(err), "nothing is written for a copy that never began")
+			})
+		}
 	})
 
 	t.Run("TransferAuthForwarded", func(t *testing.T) {
