@@ -5,6 +5,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import useSWR from 'swr';
@@ -129,11 +130,19 @@ const Form = ({ kind, namespace, onSubmit }: FormProps) => {
     [users, ownerUserId]
   );
 
-  // Auto-fill the security contact when the current user is the operator of
-  // this registration and no contact has been set yet
+  // Prefer the stable Pelican user ID over the login username so the contact
+  // reference survives identity-provider changes
+  const userContact = user?.user_id || user?.user;
+  const ownsRegistration =
+    namespace !== undefined && userOwnsNamespace(user, namespace);
+  const contactFilled = useRef<boolean>(false);
+
+  // Auto-fill the security contact once when the current user is the operator
+  // of this registration and no contact has been set yet
   useEffect(() => {
     if (
-      user === undefined ||
+      contactFilled.current ||
+      !userContact ||
       namespace?.admin_metadata?.security_contact_user_id
     ) {
       return;
@@ -144,19 +153,19 @@ const Form = ({ kind, namespace, onSubmit }: FormProps) => {
     //  - they already own the registration, e.g. right after claiming it via
     //    the completion link the server logs, which carries no fromUrl
     const fromUrl = new URL(window.location.href).searchParams.get('fromUrl');
-    const ownsRegistration =
-      namespace !== undefined && userOwnsNamespace(user, namespace);
-
     if (fromUrl || ownsRegistration) {
-      // Prefer the stable Pelican user ID over the login username so the
-      // contact reference survives identity-provider changes
-      onChange(
-        'admin_metadata.security_contact_user_id',
-        user?.user_id || user?.user,
-        setFormNamespace
-      );
+      contactFilled.current = true;
+      setFormNamespace((prev) => {
+        const key = ['admin_metadata', 'security_contact_user_id'];
+        if (getValue(prev, key)) {
+          return prev;
+        }
+        const next = structuredClone(prev);
+        populateKey(next, key, userContact);
+        return next;
+      });
     }
-  }, [user, setFormNamespace, namespace]);
+  }, [userContact, ownsRegistration, namespace]);
 
   return (
     <form
