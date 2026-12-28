@@ -26,6 +26,9 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/signal"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/pkg/errors"
@@ -236,6 +239,16 @@ func getMain(cmd *cobra.Command, args []string) {
 	tokenOpts := resolveTokenOptions(cmd)
 	inPlace, _ := cmd.Flags().GetBool("inplace")
 
+	if stage {
+		// Staging may take hours, so an interrupt calls it off rather than
+		// killing the command, which then deletes the stage requests it
+		// made before it exits.  A second interrupt kills it.
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		context.AfterFunc(ctx, stop)
+	}
+
 	pb := newProgressBar()
 	defer pb.shutdown()
 
@@ -334,59 +347,66 @@ func getMain(cmd *cobra.Command, args []string) {
 	// a few hundred queries through the director to learn one thing about one
 	// namespace.  Sharing the engine makes that one query, and sharing the
 	// client lets the objects transfer together rather than one at a time.
-	engine, err := client.NewTransferEngine(ctx)
+	//
+	// The engine has a context of its own so that a command that stages and
+	// then fails can call off what it started and wait for that to end
+	// before it exits: that is when jobs given WithStage delete their stage
+	// requests.  A command that does not stage exits at once, as it always
+	// has.
+	engineCtx, cancelEngine := context.WithCancel(ctx)
+	defer cancelEngine()
+	engine, err := client.NewTransferEngine(engineCtx)
 	if err != nil {
 		log.Errorln("Failed to create transfer engine:", err)
 		os.Exit(1)
 	}
-	defer func() {
-		if err := engine.Shutdown(); err != nil {
-			log.Errorln("Failure when shutting down transfer engine:", err)
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(func() {
+			if err := engine.Shutdown(); err != nil {
+				log.Errorln("Failure when shutting down transfer engine:", err)
+			}
+		})
+	}
+	defer shutdown()
+	exit := func(code int) {
+		if stage {
+			cancelEngine()
+			shutdown()
 		}
-	}()
-
-	if stage && !dryRun {
-		ac := engine.NewArchiveClient(tokenOpts...)
-		defer ac.Close()
-		staged, err := ac.StageForDownload(ctx, source, isRecursive, client.StageOptions{Lifetime: stageLifetime}, reportStaging)
-		// This fails only when cancelled, having deleted what it staged.
-		if err != nil {
-			if handleCredentialPasswordError(err) {
-				os.Exit(1)
-			}
-			log.Errorln("Failure bringing objects online:", err)
-			if client.ShouldRetry(err) {
-				log.Errorln("Errors are retryable")
-				os.Exit(11)
-			}
-			os.Exit(1)
-		}
-		// Only a download that succeeds gets this far as a deferred call; a
-		// failed one exits.  The objects then stay online for their
-		// lifetime, for another try.
-		defer func() {
-			for _, r := range staged {
-				if err := ac.Delete(ctx, r); err != nil {
-					log.Warningln("Failed to release the objects that were staged:", err)
-				}
-			}
-		}()
+		os.Exit(code)
 	}
 
 	tc, err := engine.NewClient(options...)
 	if err != nil {
 		log.Errorln("Failed to create transfer client:", err)
-		os.Exit(1)
+		exit(1)
 	}
 
+	// Each source stages its own nearline objects, waiting for them before
+	// downloading them, and releases them once its job is done.  The
+	// progress the user sees is that of all the sources together.
+	var staging *stagingProgress
+	if stage {
+		staging = &stagingProgress{report: reportStaging}
+	}
 	finalResults, failedIdx, attemptErr := submitAndDrain(ctx, tc, source,
 		func(ctx context.Context, src string) (*client.TransferJob, error) {
 			plan, planErr := engine.PlanDownload(ctx, src, dest, isRecursive, options...)
 			if planErr != nil {
 				return nil, planErr
 			}
-			return tc.NewTransferJob(ctx, plan.RemoteURL, plan.LocalPath, false, plan.Recursive)
+			var jobOpts []client.TransferOption
+			if staging != nil {
+				jobOpts = append(jobOpts, client.WithStage(stageLifetime), client.WithStageProgress(staging.reporter()))
+			}
+			return tc.NewTransferJob(ctx, plan.RemoteURL, plan.LocalPath, false, plan.Recursive, jobOpts...)
 		})
+
+	if stage && ctx.Err() != nil {
+		log.Errorln("Interrupted; deleting the stage requests that were made")
+		exit(1)
+	}
 
 	lastSrc := ""
 	if failedIdx >= 0 {
@@ -397,7 +417,7 @@ func getMain(cmd *cobra.Command, args []string) {
 	if attemptErr != nil {
 		// Print the list of errors
 		if handleCredentialPasswordError(attemptErr) {
-			os.Exit(1)
+			exit(1)
 		}
 		errMsg := attemptErr.Error()
 		var pe error_codes.PelicanError
@@ -408,14 +428,14 @@ func getMain(cmd *cobra.Command, args []string) {
 		if errors.Is(attemptErr, &pe) {
 			errMsg = pe.Error()
 			log.Errorln("Failure getting " + lastSrc + ": " + errMsg)
-			os.Exit(pe.ExitCode())
+			exit(pe.ExitCode())
 		} else { // For now, keeping this else here to catch any errors that are not classified PelicanErrors
 			log.Errorln("Failure getting " + lastSrc + ": " + errMsg)
 			if client.ShouldRetry(attemptErr) {
 				log.Errorln("Errors are retryable")
-				os.Exit(11)
+				exit(11)
 			}
-			os.Exit(1)
+			exit(1)
 		}
 	}
 
@@ -429,6 +449,40 @@ func getMain(cmd *cobra.Command, args []string) {
 		err = os.WriteFile(transferStatsFile, transferStats, 0644)
 		if err != nil {
 			log.Errorln("Failed to write transfer stats to file:", err)
+		}
+	}
+}
+
+// stagingProgress sums the staging progress of a command's jobs, each of which
+// stages its own sources, and reports the sum when it changes.
+type stagingProgress struct {
+	report func(client.StageProgress)
+
+	mu   sync.Mutex
+	each []client.StageProgress
+	last client.StageProgress
+}
+
+// reporter returns what reports the progress of one more job.
+func (s *stagingProgress) reporter() func(client.StageProgress) {
+	s.mu.Lock()
+	i := len(s.each)
+	s.each = append(s.each, client.StageProgress{})
+	s.mu.Unlock()
+	return func(p client.StageProgress) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.each[i] = p
+		var sum client.StageProgress
+		for _, e := range s.each {
+			sum.Total += e.Total
+			sum.Online += e.Online
+			sum.Failed += e.Failed
+			sum.Cancelled += e.Cancelled
+		}
+		if sum != s.last {
+			s.last = sum
+			s.report(sum)
 		}
 	}
 }

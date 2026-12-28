@@ -375,6 +375,8 @@ type (
 		// transferFile uploads via multipart/form-data instead of
 		// the historic raw PUT.
 		objectMetadataBlob *objectMetadataBlob
+		// stage is what WithStage asks of a download job, or nil.
+		stage *jobStaging
 	}
 
 	// A TransferJob associated with a client's request
@@ -402,6 +404,7 @@ type (
 		files              chan *clientTransferFile
 		results            chan *clientTransferResults
 		jobLookupDone      chan *clientTransferJob // Indicates the job lookup handler is done with the job
+		staged             chan *clientTransferJob // Jobs whose staging is done, back to the job handler; see runStaging
 		workersActive      int
 		resultsMap         map[uuid.UUID]chan *TransferResults
 		workMap            map[uuid.UUID]chan *TransferJob
@@ -492,6 +495,8 @@ type (
 	identTransferOptionObjectMetadataBlob       struct{}
 	identTransferOptionObjectMetadataBlobFile   struct{}
 	identTransferOptionObjectMetadataBlobType   struct{}
+	identTransferOptionStage                    struct{}
+	identTransferOptionStageProgress            struct{}
 
 	// ByteRange specifies a byte range for partial object transfers
 	// Start and End are inclusive byte offsets (0-indexed)
@@ -1078,6 +1083,7 @@ func NewTransferEngine(ctx context.Context, opts ...TransferEngineOption) (te *T
 		resultsMap:         make(map[uuid.UUID]chan *TransferResults),
 		workMap:            make(map[uuid.UUID]chan *TransferJob),
 		jobLookupDone:      make(chan *clientTransferJob, 5),
+		staged:             make(chan *clientTransferJob),
 		notifyChan:         make(chan bool),
 		closeChan:          make(chan bool),
 		closeDoneChan:      make(chan bool),
@@ -1912,6 +1918,10 @@ func (te *TransferEngine) Close() {
 // already closed and that was its last job -- so the caller can drop the
 // engine's bookkeeping for it once nothing is left queued.
 func (te *TransferEngine) finishJob(activeJobs *map[uuid.UUID][]*TransferJob, job *TransferJob, id uuid.UUID) (clientRetired bool) {
+	if job.stage != nil {
+		// What the job staged may now be released.
+		job.stage.finish()
+	}
 	// Retiring the client's last job -- or being handed a job that is no longer
 	// in the list at all -- has to leave no entry behind. Storing an
 	// empty-but-non-nil slice would make the client look permanently active:
@@ -2199,39 +2209,66 @@ func (te *TransferEngine) runMux() error {
 // Listen for new jobs on the engine's work queue and
 // turn them into transferFile objects.
 //
+// A job with WithStage is first handed to a goroutine of its own to stage what
+// it will download, which takes hours, and comes back on te.staged when that
+// is done.  The handler waits for every such job before it shuts down, since
+// each still has transfers to make.
+//
 // Meant to be run as a standalone goroutine
 func (te *TransferEngine) runJobHandler() error {
+	work := te.work
+	staging := 0
 	for {
+		if work == nil && staging == 0 {
+			log.Debugln("Job handler has been shutdown")
+			// If a scheduler is configured it is a producer on
+			// te.files; stop it first so the close below cannot
+			// race with a scheduler dispatch and panic on a
+			// send-on-closed channel. Stop() is idempotent —
+			// engine.Shutdown() may call it again, harmlessly.
+			if te.scheduler != nil {
+				te.scheduler.Stop()
+			}
+			close(te.files)
+			return nil
+		}
 		select {
 		case <-te.ctx.Done():
 			log.Debugln("Job handler has been cancelled")
 			return te.ctx.Err()
-		case job, ok := <-te.work:
+		case job, ok := <-work:
 			if !ok {
-				log.Debugln("Job handler has been shutdown")
-				// If a scheduler is configured it is a producer on
-				// te.files; stop it first so the close below cannot
-				// race with a scheduler dispatch and panic on a
-				// send-on-closed channel. Stop() is idempotent —
-				// engine.Shutdown() may call it again, harmlessly.
-				if te.scheduler != nil {
-					te.scheduler.Stop()
-				}
-				close(te.files)
-				return nil
+				work = nil
+				continue
 			}
-			if job.job.ctx.Err() == context.Canceled {
-				job.job.lookupErr = job.job.ctx.Err()
-			} else {
-				err := te.createTransferFiles(job)
-				job.job.lookupErr = err
+			if job.job.stage != nil && job.job.ctx.Err() == nil {
+				staging++
+				te.egrp.Go(func() error {
+					te.runStaging(job)
+					return nil
+				})
+				continue
 			}
-			select {
-			case <-te.ctx.Done():
-				log.Debugln("Transfer engine has been cancelled, not returning job lookup notification")
-			case te.jobLookupDone <- job:
-			}
+			te.lookupJob(job)
+		case job := <-te.staged:
+			staging--
+			te.lookupJob(job)
 		}
+	}
+}
+
+// lookupJob turns a job into transfers, and tells runMux when it has.
+func (te *TransferEngine) lookupJob(job *clientTransferJob) {
+	if job.job.ctx.Err() == context.Canceled {
+		job.job.lookupErr = job.job.ctx.Err()
+	} else {
+		err := te.createTransferFiles(job)
+		job.job.lookupErr = err
+	}
+	select {
+	case <-te.ctx.Done():
+		log.Debugln("Transfer engine has been cancelled, not returning job lookup notification")
+	case te.jobLookupDone <- job:
 	}
 }
 
@@ -2265,6 +2302,9 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 	_, recursiveQuery := remoteUrl.Query()[pelican_url.QueryRecursive]
 	if upload {
 		err = refuseExpectedETag(options, "an upload job")
+		if err == nil {
+			err = refuseStage(options, "an upload job")
+		}
 	} else if recursive || recursiveQuery {
 		err = refuseExpectedETag(options, "a recursive download job")
 	}
@@ -2393,6 +2433,15 @@ func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL
 		tj.ctx = ContextWithRequestId(tj.ctx, tj.requestId)
 	}
 
+	if !upload {
+		if tj.stage, err = newJobStaging(remoteUrl.String(), options); err != nil {
+			return nil, err
+		}
+		if tj.dryRun {
+			tj.stage = nil
+		}
+	}
+
 	httpMethod := http.MethodGet
 	if upload {
 		httpMethod = http.MethodPut
@@ -2518,6 +2567,9 @@ func (tc *TransferClient) NewPrestageJob(ctx context.Context, remoteUrl *url.URL
 	if err = refuseExpectedETag(options, "a prestage job"); err != nil {
 		return nil, err
 	}
+	if err = refuseStage(options, "a prestage job"); err != nil {
+		return nil, err
+	}
 
 	id, err := uuid.NewV7()
 	if err != nil {
@@ -2630,6 +2682,9 @@ const (
 // This function does not "submit" the job for execution.
 func (tc *TransferClient) NewCopyJob(ctx context.Context, src *url.URL, dest *url.URL, recursive bool, options ...TransferOption) (tj *TransferJob, err error) {
 	if err = refuseExpectedETag(options, "a third-party copy job"); err != nil {
+		return nil, err
+	}
+	if err = refuseStage(options, "a third-party copy job"); err != nil {
 		return nil, err
 	}
 

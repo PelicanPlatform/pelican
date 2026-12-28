@@ -171,9 +171,12 @@ func (scopeAuthorizer) Allowed(t string, scope token_scopes.TokenScope, fedPath 
 
 // archiveFed is a federation of one server: a discovery document, a director
 // that redirects to itself, an origin's listings, and the origin's real
-// archive service in front of a testArchive.
+// archive service in front of a testArchive.  The director sends downloads to
+// a second server, data, which serves the listings' files, refusing those
+// that the archive holds nearline as an origin does.
 type archiveFed struct {
 	server  *httptest.Server
+	data    *httptest.Server
 	backend *testArchive
 	files   webdav.FileSystem
 	// noArchive makes the origin one without archival storage, noEvents one
@@ -231,6 +234,8 @@ func newArchiveFed(t *testing.T) *archiveFed {
 		f.serve(w, r, router)
 	}))
 	t.Cleanup(f.server.Close)
+	f.data = httptest.NewTLSServer(http.HandlerFunc(f.serveData))
+	t.Cleanup(f.data.Close)
 
 	export, err := origin_archive.NewExport("/protected", f.backend, &server_utils.OriginExportArchive{MaxFilesPerRequest: 3})
 	require.NoError(t, err)
@@ -270,6 +275,10 @@ func (f *archiveFed) serve(w http.ResponseWriter, r *http.Request, origin http.H
 		w.Header().Set(server_structs.XPelNs{}.GetName(),
 			"namespace=/protected, require-token=true, collections-url="+collections.String())
 		target := f.server.URL + strings.TrimPrefix(r.URL.Path, directorPrefix)
+		if !strings.HasPrefix(r.URL.Path, directorPrefix) {
+			// A download.
+			target = f.data.URL + r.URL.Path
+		}
 		w.Header().Set("Link", fmt.Sprintf(`<%s>; rel="duplicate"; pri=1; depth=1`, target))
 		w.Header().Set("Location", target)
 		w.WriteHeader(http.StatusTemporaryRedirect)
@@ -309,8 +318,25 @@ func (f *archiveFed) serve(w http.ResponseWriter, r *http.Request, origin http.H
 	}
 }
 
-// client returns an archive client holding a token with the given scopes.
-func (f *archiveFed) client(t *testing.T, scopes string) *ArchiveClient {
+// serveData serves the files of the listings, as an origin serves objects.
+func (f *archiveFed) serveData(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		f.backend.mu.Lock()
+		p := strings.TrimPrefix(r.URL.Path, "/protected")
+		info, archived := f.backend.objects[p]
+		staged := f.backend.online[p]
+		f.backend.mu.Unlock()
+		if archived && info.Locality.Nearline && !info.Locality.Online && !staged {
+			w.Header().Set(archive.LocalityHeader, archive.LocalityNearline.String())
+			http.Error(w, "the object is nearline", http.StatusConflict)
+			return
+		}
+	}
+	(&webdav.Handler{FileSystem: f.files, LockSystem: webdav.NewMemLS()}).ServeHTTP(w, r)
+}
+
+// token returns a token with the given scopes.
+func (f *archiveFed) token(t *testing.T, scopes string) string {
 	t.Helper()
 	tok, err := jwt.NewBuilder().Issuer(hintedIssuer).Subject("alice").
 		Expiration(time.Now().Add(time.Hour)).
@@ -318,7 +344,13 @@ func (f *archiveFed) client(t *testing.T, scopes string) *ArchiveClient {
 	require.NoError(t, err)
 	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.HS256, []byte("nobody checks")))
 	require.NoError(t, err)
-	ac := f.te.NewArchiveClient(WithToken(string(signed)), WithAcquireToken(false))
+	return string(signed)
+}
+
+// client returns an archive client holding a token with the given scopes.
+func (f *archiveFed) client(t *testing.T, scopes string) *ArchiveClient {
+	t.Helper()
+	ac := f.te.NewArchiveClient(WithToken(f.token(t, scopes)), WithAcquireToken(false))
 	ac.reconnectDelay = time.Millisecond
 	ac.pollInterval = 10 * time.Millisecond
 	t.Cleanup(ac.Close)

@@ -387,7 +387,7 @@ func (ac *ArchiveClient) followAll(ctx context.Context, reqs []ArchiveRequest, r
 // not online, with everything beneath them if recursive is true, and waits
 // until they can be read.  It returns the requests that hold them online,
 // which the caller should delete once it has read them.  It returns none if
-// there was nothing to stage.
+// there was nothing to stage.  It is what WithStage does for a job.
 //
 // Staging only spares the download a wait, so whatever stops an object being
 // staged, from failing to find its origin to the origin refusing to stage it,
