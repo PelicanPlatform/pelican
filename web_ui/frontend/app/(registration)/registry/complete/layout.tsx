@@ -1,5 +1,5 @@
 export const metadata = {
-  title: 'Claim Registration',
+  title: 'Complete Registration',
 };
 
 export { default } from '@/components/layout/MetaLayout';

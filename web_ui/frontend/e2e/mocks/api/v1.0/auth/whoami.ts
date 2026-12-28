@@ -23,6 +23,8 @@ const WHOAMI_URL_PATTERN = '**/api/v1.0/auth/whoami**';
 export interface WhoamiOptions {
   authenticated?: boolean;
   user?: string;
+  /** Stable Pelican user ID, which registration ownership compares against. */
+  userId?: string;
   /** 'admin' takes every role gate; 'user' relies on `scopes`. */
   role?: 'admin' | 'user' | '';
   /** Effective user-grantable scopes, as EffectiveScopesForIdentity emits. */
@@ -48,6 +50,7 @@ export async function mockWhoami(
   {
     authenticated = true,
     user = 'e2e-user',
+    userId,
     role = 'user',
     scopes = [],
     displayName,
@@ -70,6 +73,7 @@ export async function mockWhoami(
       body: JSON.stringify({
         authenticated,
         user: authenticated ? user : '',
+        user_id: authenticated ? userId : undefined,
         role: authenticated ? role : '',
         scopes,
         displayName,
