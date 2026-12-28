@@ -23,8 +23,11 @@ package xrootd
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
 	"path/filepath"
@@ -41,6 +44,7 @@ import (
 
 	"github.com/pelicanplatform/pelican/cache"
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/origin"
 	"github.com/pelicanplatform/pelican/p11proxy"
@@ -241,6 +245,147 @@ func TestXrootDOriginConfig(t *testing.T) {
 		content, err = os.ReadFile(configPath)
 		require.NoError(t, err)
 		assert.Regexp(t, `http\.tlsclientauth\s+on`, string(content))
+	})
+}
+
+// Render the config of a Globus origin, returning only the lines for its storage plugins.
+func renderGlobusConfig(t *testing.T, exports []map[string]any, activated bool) string {
+	ctx, cancel, egrp := test_utils.TestContext(context.Background(), t)
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, egrp.Wait())
+		server_utils.ResetTestState()
+	})
+	setupXrootd(t, ctx, server_structs.OriginType, egrp)
+
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"issuer": %q, "authorization_endpoint": %q, "token_endpoint": %q, "device_authorization_endpoint": %q}`,
+			srv.URL, srv.URL+"/authorize", srv.URL+"/token", srv.URL+"/device")
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"access_token": "token", "refresh_token": "refresh", "expires_in": 3600, "token_type": "Bearer"}`)
+	})
+
+	dir := t.TempDir()
+	credFile := filepath.Join(dir, "cred")
+	require.NoError(t, os.WriteFile(credFile, []byte("cred"), 0600))
+	require.NoError(t, param.Origin_GlobusIssuerURL.Set(srv.URL+"/"))
+	require.NoError(t, param.Origin_GlobusClientIDFile.Set(credFile))
+	require.NoError(t, param.Origin_GlobusClientSecretFile.Set(credFile))
+	require.NoError(t, param.Origin_GlobusConfigLocation.Set(filepath.Join(dir, "globus")))
+	require.NoError(t, param.Origin_StorageType.Set(string(server_structs.OriginStorageGlobus)))
+	require.NoError(t, param.Server_DbLocation.Set(filepath.Join(dir, "origin.sqlite")))
+	require.NoError(t, param.Origin_Exports.Set(exports))
+	origin.ResetGlobusOAuthCfg()
+	t.Cleanup(origin.ResetGlobusOAuthCfg)
+
+	require.NoError(t, database.InitServerDatabase(server_structs.OriginType))
+	t.Cleanup(func() {
+		require.NoError(t, database.ShutdownDB())
+		database.ServerDatabase = nil
+	})
+	if activated {
+		refresh, err := config.EncryptString("refresh")
+		require.NoError(t, err)
+		require.NoError(t, database.ServerDatabase.Create(&origin.GlobusCollection{
+			UUID: "abc123", Name: "Collection", ServerURL: "https://g-1.data.globus.org",
+			RefreshToken: refresh, TransferRefreshToken: refresh,
+		}).Error)
+	}
+
+	// The config is never loaded, so stand-ins for the plugins are enough
+	pluginDir := t.TempDir()
+	for _, plugin := range []string{"libXrdHTTPServer.so", "libXrdOssGlobus.so"} {
+		writeStandInPlugin(t, pluginDir, versionedPluginName(plugin), globusMultiExportFeature)
+	}
+	searchPluginsFirstIn(t, pluginDir)
+
+	server_utils.ResetOriginExports()
+	parsed, err := server_utils.GetOriginExports()
+	require.NoError(t, err)
+	require.NoError(t, origin.InitGlobusBackend(parsed))
+
+	configPath, err := ConfigXrootd(ctx, true)
+	require.NoError(t, err)
+	content, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+
+	var lines []string
+	for _, line := range strings.Split(string(content), "\n") {
+		if strings.HasPrefix(line, "ofs.osslib libXrd") || line == "ofs.osslib ++ libXrdOssGlobus.so" ||
+			((strings.HasPrefix(line, "httpserver.") || strings.HasPrefix(line, "globus.")) && !strings.Contains(line, ".trace ")) {
+			lines = append(lines, strings.ReplaceAll(line, dir, "DIR"))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func TestGlobusOriginConfig(t *testing.T) {
+	first := map[string]any{
+		"FederationPrefix": "/first", "StoragePrefix": "/a", "Capabilities": []any{"PublicReads"},
+		"GlobusCollectionID": "abc123", "GlobusCollectionName": "Collection",
+	}
+	second := map[string]any{
+		"FederationPrefix": "/second", "StoragePrefix": "/b", "Capabilities": []any{"PublicReads"},
+		"GlobusCollectionID": "abc123", "GlobusCollectionName": "Collection",
+	}
+
+	// Without begin/end, so that plugins which predate them can still serve it
+	t.Run("SingleExport", func(t *testing.T) {
+		assert.Equal(t, `ofs.osslib libXrdHTTPServer.so
+ofs.osslib ++ libXrdOssGlobus.so
+httpserver.url_base https://g-1.data.globus.org/a
+httpserver.storage_prefix /first
+httpserver.token_file DIR/globus/tokens/abc123.tok
+globus.endpoint_path /a
+globus.storage_prefix /first
+globus.transfer_url_base https://transfer.api.globusonline.org/v0.10/operation/endpoint/abc123
+globus.transfer_token_file DIR/globus/tokens/abc123.transfer.tok`,
+			renderGlobusConfig(t, []map[string]any{first}, true))
+	})
+
+	t.Run("MultipleExports", func(t *testing.T) {
+		assert.Equal(t, `ofs.osslib libXrdHTTPServer.so
+ofs.osslib ++ libXrdOssGlobus.so
+httpserver.begin
+httpserver.url_base https://g-1.data.globus.org/a
+httpserver.storage_prefix /first
+httpserver.token_file DIR/globus/tokens/abc123.tok
+httpserver.end
+globus.begin
+globus.endpoint_path /a
+globus.storage_prefix /first
+globus.transfer_url_base https://transfer.api.globusonline.org/v0.10/operation/endpoint/abc123
+globus.transfer_token_file DIR/globus/tokens/abc123.transfer.tok
+globus.end
+httpserver.begin
+httpserver.url_base https://g-1.data.globus.org/b
+httpserver.storage_prefix /second
+httpserver.token_file DIR/globus/tokens/abc123.tok
+httpserver.end
+globus.begin
+globus.endpoint_path /b
+globus.storage_prefix /second
+globus.transfer_url_base https://transfer.api.globusonline.org/v0.10/operation/endpoint/abc123
+globus.transfer_token_file DIR/globus/tokens/abc123.transfer.tok
+globus.end`,
+			renderGlobusConfig(t, []map[string]any{first, second}, true))
+	})
+
+	t.Run("NotActivated", func(t *testing.T) {
+		assert.Equal(t, `ofs.osslib libXrdHTTPServer.so
+ofs.osslib ++ libXrdOssGlobus.so
+httpserver.url_base https://pelicanplatform.org/a
+httpserver.storage_prefix /first
+globus.endpoint_path /a
+globus.storage_prefix /first
+globus.transfer_url_base https://transfer.api.globusonline.org/v0.10/operation/endpoint/abc123`,
+			renderGlobusConfig(t, []map[string]any{first}, false))
 	})
 }
 

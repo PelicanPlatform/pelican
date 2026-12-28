@@ -33,16 +33,17 @@ import { ReactElement } from 'react';
 import useSWR from 'swr';
 import { ValueLabel } from './DataExportTable';
 
-interface GlobusCollection {
+interface GlobusExport {
   uuid: string;
   displayName: string;
   federationPrefix: string;
+  storagePrefix: string;
   status: 'Activated' | 'Inactive';
   description: undefined | string;
   httpsServer: string;
 }
 
-const getGlobusExports = async (): Promise<GlobusCollection[]> => {
+const getGlobusExports = async (): Promise<GlobusExport[]> => {
   let response = await fetch('/api/v1.0/origin_ui/globus/exports');
   if (response.ok) {
     const responseData = await response.json();
@@ -52,36 +53,50 @@ const getGlobusExports = async (): Promise<GlobusCollection[]> => {
   }
 };
 
+// Activation applies to a whole collection, so show the exports of a collection together
+const groupByCollection = (exports: GlobusExport[]): GlobusExport[][] => {
+  const collections = new Map<string, GlobusExport[]>();
+  exports.forEach((e) => {
+    collections.set(e.uuid, [...(collections.get(e.uuid) ?? []), e]);
+  });
+  return Array.from(collections.values());
+};
+
 const activateBaseUrl = '/api/v1.0/origin_ui/globus/auth/login';
 
-const GlobusRecord = ({ data }: { data: GlobusCollection }): ReactElement => {
+const GlobusRecord = ({
+  exports,
+}: {
+  exports: GlobusExport[];
+}): ReactElement => {
+  // The exports share everything about the collection except, possibly, its name
+  const collection = exports[0];
+  const names = Array.from(new Set(exports.map((e) => e.displayName)));
+
   return (
     <Paper elevation={3} sx={{ mb: 2, pr: '1em', minWidth: 600 }}>
       <Box display={'flex'} alignItems={'center'}>
-        <Box
-          display={'flex'}
-          alignItems={'flex-start'}
-          justifyContent={'space-between'}
-          flexGrow={1}
-        >
-          <ValueLabel label='Federation Prefix' value={data.federationPrefix} />
-          <ValueLabel label='Globus Collection Name' value={data.displayName} />
+        <Box flexGrow={1}>
+          <ValueLabel
+            label='Globus Collection Name'
+            value={names.filter(Boolean).join(', ')}
+          />
         </Box>
         <Box ml={4}>
-          {data.status === 'Activated' ? (
+          {collection.status === 'Activated' ? (
             <Tooltip title="The collection is activated and it's ready to serve files">
               <Button color='success' startIcon={<CheckCircle />}>
                 Activated
               </Button>
             </Tooltip>
           ) : (
-            <Tooltip title='You need to activate the collection before Pelican can serve the file from this collection'>
+            <Tooltip title='You need to activate the collection before Pelican can serve files from this collection'>
               <Button
                 color={'warning'}
                 variant='contained'
                 startIcon={<Warning />}
                 onClick={() => {
-                  const redirectURL = activateBaseUrl + '/' + data.uuid;
+                  const redirectURL = activateBaseUrl + '/' + collection.uuid;
                   window.location.href = redirectURL;
                 }}
               >
@@ -93,9 +108,16 @@ const GlobusRecord = ({ data }: { data: GlobusCollection }): ReactElement => {
       </Box>
 
       <Box mt={2}>
-        <ValueLabel label='Globus Collection UUID' value={data.uuid} />
-        <ValueLabel label='Https Server' value={data.httpsServer} />
+        <ValueLabel label='Globus Collection UUID' value={collection.uuid} />
+        <ValueLabel label='Https Server' value={collection.httpsServer} />
       </Box>
+
+      {exports.map((e) => (
+        <Box key={e.federationPrefix} mt={2} display={'flex'} gap={4}>
+          <ValueLabel label='Federation Prefix' value={e.federationPrefix} />
+          <ValueLabel label='Storage Prefix' value={e.storagePrefix} />
+        </Box>
+      ))}
     </Paper>
   );
 };
@@ -116,8 +138,8 @@ export const GlobusExportTable = () => {
   return (
     <Box>
       {data ? (
-        data.map((collection) => (
-          <GlobusRecord data={collection} key={collection.uuid} />
+        groupByCollection(data).map((exports) => (
+          <GlobusRecord exports={exports} key={exports[0].uuid} />
         ))
       ) : (
         <Skeleton variant={'rectangular'} height={200} width={'100%'} />

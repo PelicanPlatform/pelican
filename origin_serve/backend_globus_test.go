@@ -19,7 +19,11 @@
 package origin_serve
 
 import (
+	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -195,9 +199,9 @@ func TestGetGlobusBackends_WithEntries(t *testing.T) {
 	gb1 := NewGlobusBackend(GlobusBackendConfig{CollectionID: "c1", HTTPSServer: "https://g1.data.globus.org"})
 	gb2 := NewGlobusBackend(GlobusBackendConfig{CollectionID: "c2", HTTPSServer: "https://g2.data.globus.org"})
 
-	globusBackends = map[string]*globusBackend{
-		"c1": gb1,
-		"c2": gb2,
+	globusBackends = map[string]*globusBackendGroup{
+		"c1": {backends: []*globusBackend{gb1}},
+		"c2": {backends: []*globusBackend{gb2}},
 	}
 
 	result := GetGlobusBackends()
@@ -212,4 +216,76 @@ func TestGetGlobusBackends_WithEntries(t *testing.T) {
 
 func TestGlobusBackend_ImplementsActivator(t *testing.T) {
 	var _ GlobusBackendActivator = (*globusBackend)(nil)
+	var _ GlobusBackendActivator = (*globusBackendGroup)(nil)
+}
+
+// Activating a collection must activate every export that is served from it.
+func TestGlobusBackendGroup_ActivatesEveryExport(t *testing.T) {
+	first := NewGlobusBackend(GlobusBackendConfig{CollectionID: "c1", StoragePrefix: "/a"})
+	second := NewGlobusBackend(GlobusBackendConfig{CollectionID: "c1", StoragePrefix: "/b"})
+	group := &globusBackendGroup{backends: []*globusBackend{first, second}}
+	assert.False(t, group.IsActivated())
+
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	tok := &oauth2.Token{AccessToken: "token", Expiry: time.Now().Add(time.Hour)}
+	group.Activate(tok, tok, srv.URL, nil)
+
+	assert.True(t, group.IsActivated())
+	assert.NoError(t, first.CheckAvailability())
+	assert.NoError(t, second.CheckAvailability())
+	assert.NoError(t, group.RefreshTokens())
+}
+
+// The exports of a collection share its tokens, so a refresh must redeem each
+// refresh token once.  A token server that rotates refresh tokens rejects a
+// second use, which would otherwise deactivate every export but the first.
+func TestGlobusBackendGroup_RefreshesOncePerCollection(t *testing.T) {
+	var mu sync.Mutex
+	valid := map[string]bool{"col-refresh-0": true, "xfer-refresh-0": true}
+	requests := 0
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, r.ParseForm())
+		mu.Lock()
+		defer mu.Unlock()
+		requests++
+		old := r.PostForm.Get("refresh_token")
+		if !valid[old] {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+			return
+		}
+		delete(valid, old)
+		rotated := fmt.Sprintf("%s-%d", strings.TrimSuffix(old, "-0"), requests)
+		valid[rotated] = true
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":"access-%d","refresh_token":%q,"token_type":"Bearer","expires_in":3600}`, requests, rotated)
+	}))
+	defer tokenSrv.Close()
+
+	cfg := &oauth2.Config{Endpoint: oauth2.Endpoint{TokenURL: tokenSrv.URL, AuthStyle: oauth2.AuthStyleInParams}}
+	expiring := time.Now().Add(time.Minute)
+	newExport := func(prefix string) *globusBackend {
+		return NewGlobusBackend(GlobusBackendConfig{
+			CollectionID:    "c1",
+			StoragePrefix:   prefix,
+			OAuth2Config:    cfg,
+			CollectionToken: &oauth2.Token{AccessToken: "old", RefreshToken: "col-refresh-0", Expiry: expiring},
+			TransferToken:   &oauth2.Token{AccessToken: "old", RefreshToken: "xfer-refresh-0", Expiry: expiring},
+		})
+	}
+	group := &globusBackendGroup{backends: []*globusBackend{newExport("/a"), newExport("/b"), newExport("/c")}}
+
+	require.NoError(t, group.RefreshTokens())
+	assert.Equal(t, 2, requests, "one refresh each for the collection and transfer tokens")
+	assert.True(t, group.IsActivated())
+	for _, b := range group.backends {
+		b.mu.RLock()
+		assert.Equal(t, group.backends[0].collectionToken, b.collectionToken)
+		assert.Equal(t, group.backends[0].transferToken, b.transferToken)
+		b.mu.RUnlock()
+	}
+	assert.Equal(t, "col-refresh-1", group.backends[1].collectionToken.RefreshToken)
+	assert.Equal(t, "xfer-refresh-2", group.backends[2].transferToken.RefreshToken)
 }

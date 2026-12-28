@@ -467,67 +467,7 @@ func handleGlobusCallback(ctx *gin.Context) {
 		return
 	}
 
-	// We have all the data in place, let's create/update related data structures:
-	// 1. Persist access tokens to disk for XRootD to read (both transfer and collection tokens)
-	// 2. Update in-memory globusExports struct with the OAuth token (both access and refresh token),
-	//    HttpsServer, and display name (from Globus API)
-	// 3. Update origin DB to persist the refresh tokens, HttpsServer, and display name
-	err = func() error {
-		globusExportsMutex.Lock()
-		defer globusExportsMutex.Unlock()
-
-		var collectionTokenFile string
-		if collectionTokenFile, err = persistToken(cid, collectionToken, TokenTypeCollection); err != nil {
-			return err
-		}
-		var transferTokenFile string
-		if transferTokenFile, err = persistToken(cid, transferToken, TokenTypeTransfer); err != nil {
-			return err
-		}
-
-		if _, ok := globusExports[cid]; ok {
-			log.Infof("Updating existing Globus export %s with new token", cid)
-			globusExports[cid].HttpsServer = transferJSON.HttpsServer
-			globusExports[cid].Token = collectionToken
-			globusExports[cid].TransferToken = transferToken
-			globusExports[cid].Status = GlobusActivated
-			globusExports[cid].Description = ""
-			globusExports[cid].TokenFile = collectionTokenFile
-			globusExports[cid].TransferTokenFile = transferTokenFile
-			if globusExports[cid].DisplayName == "" || globusExports[cid].DisplayName == cid {
-				globusExports[cid].DisplayName = transferJSON.DisplayName
-			}
-		} else {
-			// We should never go here
-			return fmt.Errorf("the Globus collection %s with name %s does not exist in Pelican", cid, transferJSON.DisplayName)
-		}
-
-		ok, err := collectionExistsByUUID(cid)
-		if err != nil {
-			return err
-		}
-		if !ok { // First time activate this collection
-			gc := GlobusCollection{
-				UUID:                 cid,
-				Name:                 transferJSON.DisplayName,
-				ServerURL:            transferJSON.HttpsServer,
-				RefreshToken:         collectionToken.RefreshToken,
-				TransferRefreshToken: transferToken.RefreshToken,
-			}
-			return createCollection(&gc)
-		} else { // Activated this collection before, but for some reason we want to update the credentials
-			// although in the token refresh logic, if any of the credentials expires,
-			// we should hard-delete this collection entry
-			gc := GlobusCollection{
-				Name:                 transferJSON.DisplayName,
-				ServerURL:            transferJSON.HttpsServer,
-				RefreshToken:         collectionToken.RefreshToken,
-				TransferRefreshToken: transferToken.RefreshToken,
-			}
-			return updateCollection(cid, &gc)
-		}
-	}()
-
+	err = activateGlobusCollection(cid, transferJSON.DisplayName, transferJSON.HttpsServer, collectionToken, transferToken)
 	if err != nil {
 		log.Errorf("Failed to update Globus collection %s with name %s: %v", cid, transferJSON.DisplayName, err)
 		ctx.JSON(http.StatusBadRequest,
@@ -543,6 +483,66 @@ func handleGlobusCallback(ctx *gin.Context) {
 	// Restart the server
 	log.Debugf("Sending the signal to restart the server")
 	config.RestartFlag <- true
+}
+
+// Activate a Globus collection, and with it every export of the collection:
+//  1. Persist access tokens to disk for XRootD to read (both transfer and collection tokens)
+//  2. Update the in-memory globusCollections with the OAuth tokens (both access and refresh token),
+//     HttpsServer, and display name (from Globus API)
+//  3. Update origin DB to persist the refresh tokens, HttpsServer, and display name
+func activateGlobusCollection(cid, name, httpsServer string, collectionToken, transferToken *oauth2.Token) error {
+	globusCollectionsMutex.Lock()
+	defer globusCollectionsMutex.Unlock()
+
+	col, ok := globusCollections[cid]
+	if !ok {
+		// We should never go here
+		return fmt.Errorf("the Globus collection %s with name %s does not exist in Pelican", cid, name)
+	}
+
+	collectionTokenFile, err := persistToken(cid, collectionToken, TokenTypeCollection)
+	if err != nil {
+		return err
+	}
+	transferTokenFile, err := persistToken(cid, transferToken, TokenTypeTransfer)
+	if err != nil {
+		return err
+	}
+
+	log.Infof("Updating existing Globus collection %s with new token", cid)
+	col.Name = name
+	col.HttpsServer = httpsServer
+	col.Token = collectionToken
+	col.TransferToken = transferToken
+	col.Status = GlobusActivated
+	col.Description = ""
+	col.TokenFile = collectionTokenFile
+	col.TransferTokenFile = transferTokenFile
+
+	ok, err = collectionExistsByUUID(cid)
+	if err != nil {
+		return err
+	}
+	if !ok { // First time activate this collection
+		gc := GlobusCollection{
+			UUID:                 cid,
+			Name:                 name,
+			ServerURL:            httpsServer,
+			RefreshToken:         collectionToken.RefreshToken,
+			TransferRefreshToken: transferToken.RefreshToken,
+		}
+		return createCollection(&gc)
+	} else { // Activated this collection before, but for some reason we want to update the credentials
+		// although in the token refresh logic, if any of the credentials expires,
+		// we should hard-delete this collection entry
+		gc := GlobusCollection{
+			Name:                 name,
+			ServerURL:            httpsServer,
+			RefreshToken:         collectionToken.RefreshToken,
+			TransferRefreshToken: transferToken.RefreshToken,
+		}
+		return updateCollection(cid, &gc)
+	}
 }
 
 // Start Globus OAuth2 code flow for a Globus collection

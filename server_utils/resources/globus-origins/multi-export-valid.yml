@@ -11,6 +11,6 @@ Origin:
       IssuerUrls: ["https://foo-issuer.com"]
     - StoragePrefix: "/bar"
       FederationPrefix: "/second/namespace"
-      GlobusCollectionID: "123abc" # The Globus collection UUID
-      GlobusCollectionName: "Globus << Pelican!"
+      GlobusCollectionID: "abc123"
+      GlobusCollectionName: "Pelican >> Globus!"
       Capabilities: ["PublicReads", "DirectReads"]

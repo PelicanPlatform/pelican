@@ -1212,7 +1212,7 @@ description: |+
       An export with this block cannot yet be served through the origin storage cache (`Origin.StorageCacheLocation`).
 
   If Origin.StorageType == "globus", the following additional fields are available:
-  - GlobusCollectionID: [REQUIRED] See `Origin.GlobusCollectionID` for details
+  - GlobusCollectionID: [REQUIRED] See `Origin.GlobusCollectionID` for details. Must be the same for every export.
   - GlobusCollectionName: [OPTIONAL] See `Origin.GlobusCollectionName` for details
 
   If Origin.StorageType == "xroot", the following additional field is available:
@@ -2237,7 +2237,7 @@ components: ["origin"]
 ---
 name: Origin.GlobusCollectionID
 description: |+
-  **Note**: This value is only for setting up an origin that exports **one** Globus collection. For multiple exports, use `Origin.Exports`
+  **Note**: This value is only for setting up an origin that exports **one** storage prefix. For multiple exports, use `Origin.Exports`
 
   Required if `Origin.StorageType == "globus"` AND `Origin.Exports` is not set.
 
