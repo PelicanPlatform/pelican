@@ -118,7 +118,7 @@ func (rr *recallOnRead) serve(w http.ResponseWriter, handler *webdav.Handler, re
 	defer func() { read.Done(finished) }()
 
 	cw := &countingWriter{ResponseWriter: w}
-	if refused := tryObjectGet(cw, handler, req); !refused {
+	if refused := tryWebDAVStreaming(cw, handler, req); !refused {
 		finished = cw.sentWholeObject()
 		return
 	}
@@ -137,7 +137,7 @@ func (rr *recallOnRead) serve(w http.ResponseWriter, handler *webdav.Handler, re
 		// Online already, as an object the archive had just brought
 		// back for another request may be.
 		cw := &countingWriter{ResponseWriter: w}
-		if refused := tryObjectGet(cw, handler, req); !refused {
+		if refused := tryWebDAVStreaming(cw, handler, req); !refused {
 			finished = cw.sentWholeObject()
 			return
 		}

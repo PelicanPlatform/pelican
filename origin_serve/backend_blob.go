@@ -23,6 +23,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -342,7 +343,7 @@ func (fs *blobFileSystem) OpenFile(ctx context.Context, name string, flag int, _
 		if blobstore.IsArchived(err) {
 			return fs.openNearline(ctx, name, key)
 		}
-		return nil, fmt.Errorf("blob read %q: %w", key, err)
+		return nil, blobReadError(fmt.Errorf("blob read %q: %w", key, err))
 	}
 
 	f := &blobReadFile{
@@ -388,7 +389,7 @@ func (fs *blobFileSystem) ReadVersionRange(ctx context.Context, name string, w i
 		if blobstore.IsNotFound(err) || gcerrors.Code(err) == gcerrors.FailedPrecondition {
 			return fmt.Errorf("blob read %q: %w", key, local_cache.ErrSourceVersionChanged)
 		}
-		return fmt.Errorf("blob read %q: %w", key, err)
+		return blobReadError(fmt.Errorf("blob read %q: %w", key, err))
 	}
 	defer r.Close()
 	var out s3.GetObjectOutput
@@ -554,7 +555,25 @@ func (fs *blobFileSystem) Stat(ctx context.Context, name string) (os.FileInfo, e
 	if blobstore.IsNotFound(err) {
 		return nil, os.ErrNotExist
 	}
-	return nil, err
+	return nil, blobReadError(err)
+}
+
+// blobReadError gives a failed read of the store the status a client should
+// see (see upstreamStatusError): the store's own, when it answered over
+// HTTP, or one from gocloud's classification otherwise.  Writes keep the
+// WebDAV handler's treatment, under which a store refusing the origin's
+// credentials is the origin's failure, a 500.
+func blobReadError(err error) error {
+	if status, header, ok := blobstore.HTTPResponse(err); ok {
+		return upstreamError(status, header, err)
+	}
+	switch gcerrors.Code(err) {
+	case gcerrors.PermissionDenied:
+		return upstreamError(http.StatusForbidden, nil, err)
+	case gcerrors.ResourceExhausted:
+		return upstreamError(http.StatusTooManyRequests, nil, err)
+	}
+	return err
 }
 
 // ---------------------------------------------------------------------------

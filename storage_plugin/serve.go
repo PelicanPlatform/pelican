@@ -49,8 +49,9 @@ type Digester interface {
 //
 // Return nil, nil to have the bytes streamed through the plugin instead, for
 // example for objects the storage cannot serve by plain range GET.  A
-// returned error that wraps os.ErrNotExist becomes a 404; any other becomes
-// a 500.
+// returned error that is a StatusError gets its status, one that wraps
+// os.ErrPermission a 403, one that wraps os.ErrNotExist a 404, and any
+// other a 500.
 type ReadDelegator interface {
 	DelegateRead(ctx context.Context, name string) (*DelegatedRead, error)
 }
@@ -59,20 +60,40 @@ type ReadDelegator interface {
 // fs, plus the Pelican extensions fs opts into by implementing Digester,
 // FDReader or ReadDelegator.
 //
+// An error from fs that is a StatusError, or wraps os.ErrPermission, is
+// answered with the status it asks for (see StatusError) instead of the one
+// the WebDAV server would pick.
+//
 // For a read the origin can take either way, a descriptor is tried first,
 // then a delegation, then the bytes are streamed.  Descriptors are passed
 // only when the handler is served with ServeListener or Serve on a Unix
 // socket.
 func NewHandler(fs webdav.FileSystem) http.Handler {
-	return &handler{
-		fs:  fs,
-		dav: &webdav.Handler{FileSystem: fs, LockSystem: webdav.NewMemLS()},
-	}
+	return &handler{fs: fs, locks: webdav.NewMemLS()}
 }
 
 type handler struct {
-	fs  webdav.FileSystem
-	dav *webdav.Handler
+	fs    webdav.FileSystem
+	locks webdav.LockSystem
+}
+
+// serveDAV serves r with the WebDAV server, replacing the status of a
+// failure with the one the filesystem's error asks for.
+//
+// The WebDAV server picks a failure's status itself (404 for any failed
+// open, 405 for any failed stat), but it reports the error behind it to its
+// Logger once it has written the status.  statusWriter holds an error
+// status back until then.
+func (h *handler) serveDAV(w http.ResponseWriter, r *http.Request) {
+	var failure error
+	dav := &webdav.Handler{
+		FileSystem: h.fs,
+		LockSystem: h.locks,
+		Logger:     func(_ *http.Request, err error) { failure = err },
+	}
+	sw := &statusWriter{ResponseWriter: w}
+	dav.ServeHTTP(sw, r)
+	sw.finish(failure)
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -96,11 +117,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if d, ok := h.fs.(ReadDelegator); ok {
 				target, err := d.DelegateRead(r.Context(), name)
 				switch {
-				case errors.Is(err, os.ErrNotExist):
-					http.Error(w, "not found", http.StatusNotFound)
-					return
 				case err != nil:
-					http.Error(w, err.Error(), http.StatusInternalServerError)
+					writeError(w, err)
 					return
 				case target != nil:
 					if err := WriteDelegatedRead(w, target); err != nil {
@@ -118,7 +136,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/octet-stream")
 		}
 	}
-	h.dav.ServeHTTP(w, r)
+	h.serveDAV(w, r)
 }
 
 // tryFD answers r with a descriptor from fr, reporting whether it answered
@@ -131,11 +149,8 @@ func (h *handler) tryFD(w http.ResponseWriter, r *http.Request, fr FDReader, nam
 	}
 	res, err := fr.ReadFD(r.Context(), name, offset)
 	switch {
-	case errors.Is(err, os.ErrNotExist):
-		http.Error(w, "not found", http.StatusNotFound)
-		return true
 	case err != nil:
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeError(w, err)
 		return true
 	case res == nil || res.File == nil:
 		return false

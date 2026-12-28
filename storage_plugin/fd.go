@@ -53,8 +53,7 @@ type FDRead struct {
 // offset is where the origin wants reading to start; only a pipe or socket
 // has to honor it.  Return nil, nil to decline, and the request falls
 // through to delegation (if the filesystem is also a ReadDelegator) and then
-// to streaming.  A returned error that wraps os.ErrNotExist becomes a 404;
-// any other becomes a 500.
+// to streaming.  A returned error gets a status as ReadDelegator's do.
 //
 // Descriptor passing works only on Unix, and only on a socket the plugin
 // serves with ServeListener or Serve.
