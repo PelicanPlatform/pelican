@@ -139,7 +139,7 @@ func (te *TransferEngine) runStaging(job *clientTransferJob) {
 			log.Infof("Staging for job %s: %d of %d objects online, %d failed, %d cancelled", tj.ID(), p.Online, p.Total, p.Failed, p.Cancelled)
 		}
 	}
-	reqs, err := ac.StageForDownload(tj.ctx, []string{st.source}, tj.recursive, StageOptions{Lifetime: st.lifetime}, report)
+	reqs, err := ac.stageForDownload(tj.ctx, []string{st.source}, tj.recursive, StageOptions{Lifetime: st.lifetime}, report)
 	if err != nil {
 		// Only the job's cancellation, which deleted what it had made;
 		// the job handler finds the job cancelled.

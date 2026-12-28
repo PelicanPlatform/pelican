@@ -383,7 +383,7 @@ func (ac *ArchiveClient) followAll(ctx context.Context, reqs []ArchiveRequest, r
 	return out, errs, err
 }
 
-// StageForDownload stages whichever of some download sources are nearline and
+// stageForDownload stages whichever of some download sources are nearline and
 // not online, with everything beneath them if recursive is true, and waits
 // until they can be read.  It returns the requests that hold them online,
 // which the caller should delete once it has read them.  It returns none if
@@ -395,7 +395,7 @@ func (ac *ArchiveClient) followAll(ctx context.Context, reqs []ArchiveRequest, r
 // rest.  The only error is the cancellation of ctx, when it deletes the
 // requests it had made, so that nothing it is no longer waiting for is held
 // online.
-func (ac *ArchiveClient) StageForDownload(ctx context.Context, sources []string, recursive bool, opts StageOptions, report func(StageProgress)) (reqs []ArchiveRequest, err error) {
+func (ac *ArchiveClient) stageForDownload(ctx context.Context, sources []string, recursive bool, opts StageOptions, report func(StageProgress)) (reqs []ArchiveRequest, err error) {
 	defer func() {
 		if err != nil {
 			ac.deleteAbandoned(ctx, reqs)

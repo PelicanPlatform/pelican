@@ -636,7 +636,7 @@ func TestArchiveClientErrors(t *testing.T) {
 	_, err = ac.Stage(ctx, []string{f.url("/protected/a")}, StageOptions{})
 	require.ErrorIs(t, err, ErrNoArchive)
 	// Having nothing to stage is no reason not to download.
-	reqs, err := ac.StageForDownload(ctx, []string{f.url("/protected/a")}, false, StageOptions{}, nil)
+	reqs, err := ac.stageForDownload(ctx, []string{f.url("/protected/a")}, false, StageOptions{}, nil)
 	require.NoError(t, err)
 	assert.Empty(t, reqs)
 }
@@ -672,7 +672,7 @@ func TestStageForDownload(t *testing.T) {
 	f.backend.failed["/run/lost"] = "the tape is damaged"
 
 	var last StageProgress
-	reqs, err := ac.StageForDownload(ctx, []string{f.url("/protected/run")}, true, StageOptions{}, func(p StageProgress) { last = p })
+	reqs, err := ac.stageForDownload(ctx, []string{f.url("/protected/run")}, true, StageOptions{}, func(p StageProgress) { last = p })
 	require.NoError(t, err, "one object that cannot be staged must not stop the others")
 	require.Len(t, reqs, 1)
 	assert.Equal(t, StageProgress{Total: 3, Online: 2, Failed: 1}, last)
@@ -683,14 +683,14 @@ func TestStageForDownload(t *testing.T) {
 	// who may only read can download what is online.
 	posts := f.posts.Load()
 	reader := f.client(t, "storage.read:/")
-	reqs, err = reader.StageForDownload(ctx, []string{f.url("/protected/run/warm"), f.url("/protected/run/both")}, false, StageOptions{}, nil)
+	reqs, err = reader.stageForDownload(ctx, []string{f.url("/protected/run/warm"), f.url("/protected/run/both")}, false, StageOptions{}, nil)
 	require.NoError(t, err)
 	assert.Empty(t, reqs)
 	assert.Equal(t, posts, f.posts.Load())
 
 	// Nor is an origin's refusal to stage a reason not to download.
 	f.backend.put("/run/frozen", 10, archive.LocalityNearline)
-	reqs, err = reader.StageForDownload(ctx, []string{f.url("/protected/run/frozen")}, false, StageOptions{}, nil)
+	reqs, err = reader.stageForDownload(ctx, []string{f.url("/protected/run/frozen")}, false, StageOptions{}, nil)
 	require.NoError(t, err)
 	assert.Empty(t, reqs)
 	assert.Equal(t, posts+1, f.posts.Load(), "the origin was asked, and refused")
@@ -698,7 +698,7 @@ func TestStageForDownload(t *testing.T) {
 	// Nor is failing to find the origin of one object a reason not to stage
 	// the others.
 	f.backend.finish("/run/frozen")
-	reqs, err = ac.StageForDownload(ctx, []string{"pelican://127.0.0.1:1/protected/a", f.url("/protected/run/frozen")}, false, StageOptions{}, nil)
+	reqs, err = ac.stageForDownload(ctx, []string{"pelican://127.0.0.1:1/protected/a", f.url("/protected/run/frozen")}, false, StageOptions{}, nil)
 	require.NoError(t, err)
 	assert.Len(t, reqs, 1)
 	assert.True(t, f.backend.asked("/run/frozen"))
@@ -805,7 +805,7 @@ func TestStageForDownloadCleansUpWhenCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(testContext(t))
 	result := make(chan error, 1)
 	go func() {
-		reqs, err := ac.StageForDownload(ctx, []string{f.url("/protected/cold")}, false, StageOptions{}, nil)
+		reqs, err := ac.stageForDownload(ctx, []string{f.url("/protected/cold")}, false, StageOptions{}, nil)
 		assert.Empty(t, reqs, "the caller has nothing left to delete")
 		result <- err
 	}()
