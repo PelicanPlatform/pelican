@@ -49,10 +49,11 @@ const CollectionService = {
   },
 
   // Patch a subset of the collection's mutable fields (name,
-  // description, visibility, ownerId, adminId). Unspecified fields
-  // are left alone server-side. Owner / admin transfers go through
-  // this same surface — the backend re-gates them so a write-ACL
-  // holder can't elevate themselves.
+  // description, visibility, ownerId, adminId, enableSharing).
+  // Unspecified fields are left alone server-side. The backend accepts
+  // this only from the owner, a member of the admin group, or an admin
+  // (the `canEdit` flag on the row); a read or write ACL holder is
+  // refused. Owner transfers are further limited to the owner.
   update: async (
     id: string,
     patch: Partial<{

@@ -115,9 +115,10 @@ const Page = () => (
   // holders. Gating on collection_admin alone here would lock out an
   // ordinary owner trying to edit *their own* collection — the
   // permission depends on the row, which we can't know at gate time.
-  // So the page-level check is just "logged in"; the load + save
-  // calls return the actual authoritative answer (404 if the caller
-  // can't see the row, 403 on save if they can read but not modify).
+  // So the page-level check is just "logged in"; the load call
+  // returns the authoritative answer: 404 if the caller can't see the
+  // row, and otherwise a `canEdit` flag. When that flag is false (a
+  // read or write group member, say) the form renders read-only.
   <AuthenticatedContent redirect={true}>
     <Suspense fallback={<Skeleton variant='rounded' height={400} />}>
       <EditPage />
@@ -348,6 +349,17 @@ const EditForm: React.FC<{ collectionID: string }> = ({ collectionID }) => {
     return <Skeleton variant='rounded' height={500} />;
   }
 
+  // The server computes canEdit with the rule the PATCH enforces: the
+  // owner, a member of the admin group, or a collection / server admin.
+  // Read and write groups get access to the collection's data, not to
+  // its settings, so for them every control below is disabled and the
+  // actions that would be refused (save, transfer, grant, revoke) are
+  // not rendered.
+  const canEdit = collection.canEdit === true;
+  // A non-editor may not be able to see the admin group in /groups, in
+  // which case the picker has no label to show for it.
+  const adminGroupHidden = !canEdit && !!adminGroupID && !adminGroup;
+
   return (
     <Box width='100%' maxWidth={760}>
       <Breadcrumbs aria-label='breadcrumb' sx={{ mb: 2 }}>
@@ -370,11 +382,19 @@ const EditForm: React.FC<{ collectionID: string }> = ({ collectionID }) => {
         mb={3}
         display='block'
       >
-        Edit collection · created{' '}
+        {canEdit ? 'Edit collection' : 'View collection'} · created{' '}
         {collection.createdAt
           ? new Date(collection.createdAt).toLocaleDateString()
           : 'unknown'}
       </Typography>
+
+      {!canEdit && (
+        <Alert severity='info' sx={{ mb: 3 }}>
+          You can view this collection&apos;s settings but not change them. Only
+          the owner, members of the admin group, or a server administrator can
+          edit a collection.
+        </Alert>
+      )}
 
       {/* --- Basic metadata --- */}
       <Paper variant='outlined' sx={{ p: 3, mb: 3 }}>
@@ -388,6 +408,7 @@ const EditForm: React.FC<{ collectionID: string }> = ({ collectionID }) => {
           fullWidth
           sx={{ mb: 2 }}
           required
+          disabled={!canEdit}
         />
         <TextField
           label='Description'
@@ -397,8 +418,9 @@ const EditForm: React.FC<{ collectionID: string }> = ({ collectionID }) => {
           multiline
           rows={2}
           sx={{ mb: 2 }}
+          disabled={!canEdit}
         />
-        <FormControl fullWidth sx={{ mb: 2 }}>
+        <FormControl fullWidth sx={{ mb: 2 }} disabled={!canEdit}>
           <InputLabel>Visibility</InputLabel>
           <Select
             value={visibility}
@@ -420,6 +442,7 @@ const EditForm: React.FC<{ collectionID: string }> = ({ collectionID }) => {
           Owner / admin / collection_admin gate is enforced server-side.
         */}
         <FormControlLabel
+          disabled={!canEdit}
           control={
             <Switch
               checked={enableSharing}
@@ -479,6 +502,7 @@ const EditForm: React.FC<{ collectionID: string }> = ({ collectionID }) => {
           // collection off to a future user, use the
           // "Transfer via invite link" section below.
           disableClearable
+          disabled={!canEdit}
           onChange={(_, v) => {
             if (v) setOwnerID(v.id);
           }}
@@ -494,9 +518,11 @@ const EditForm: React.FC<{ collectionID: string }> = ({ collectionID }) => {
               {...params}
               label='Owner'
               helperText={
-                canListAllUsers
-                  ? 'Pick any user on the server. The owner has full management authority.'
-                  : 'Pick from the collection’s admin group / ACL members. Ask a user-admin to transfer to anyone outside that set.'
+                !canEdit
+                  ? undefined
+                  : canListAllUsers
+                    ? 'Pick any user on the server. The owner has full management authority.'
+                    : 'Pick from the collection’s admin group / ACL members. Ask a user-admin to transfer to anyone outside that set.'
               }
             />
           )}
@@ -532,6 +558,7 @@ const EditForm: React.FC<{ collectionID: string }> = ({ collectionID }) => {
         <Autocomplete
           options={groups ?? []}
           value={adminGroup ?? null}
+          disabled={!canEdit}
           onChange={(_, v) => setAdminGroupID(v?.id ?? '')}
           getOptionLabel={(g) => g.displayName || g.name}
           isOptionEqualToValue={(a, b) => a.id === b.id}
@@ -539,7 +566,13 @@ const EditForm: React.FC<{ collectionID: string }> = ({ collectionID }) => {
             <TextField
               {...params}
               label='Admin group (optional)'
-              helperText='Members can manage members, ACLs, and the collection’s metadata. Cannot transfer ownership or delete the collection — those stay owner-only. Clear to remove the admin group.'
+              helperText={
+                canEdit
+                  ? 'Members can manage members, ACLs, and the collection’s metadata. Cannot transfer ownership or delete the collection — those stay owner-only. Clear to remove the admin group.'
+                  : adminGroupHidden
+                    ? 'An admin group is set, but you do not have permission to view it.'
+                    : undefined
+              }
             />
           )}
           renderOption={(props, g) => {
@@ -577,7 +610,7 @@ const EditForm: React.FC<{ collectionID: string }> = ({ collectionID }) => {
             </Link>
           </Box>
         )}
-        <TransferViaInvite collectionID={collectionID} />
+        {canEdit && <TransferViaInvite collectionID={collectionID} />}
       </Paper>
 
       {/* --- Read / Write group ACLs --- */}
@@ -587,12 +620,19 @@ const EditForm: React.FC<{ collectionID: string }> = ({ collectionID }) => {
         loading={aclsLoading}
         groups={groups ?? []}
         onChanged={mutateAcls}
+        canEdit={canEdit}
       />
 
       <Stack direction='row' spacing={2} mt={3}>
-        <Button variant='contained' onClick={save} disabled={!dirty || saving}>
-          {saving ? 'Saving...' : 'Save changes'}
-        </Button>
+        {canEdit && (
+          <Button
+            variant='contained'
+            onClick={save}
+            disabled={!dirty || saving}
+          >
+            {saving ? 'Saving...' : 'Save changes'}
+          </Button>
+        )}
         <Link href='/origin/collections/'>
           <Button variant='outlined'>Back to collections</Button>
         </Link>
@@ -700,7 +740,10 @@ const AclSection: React.FC<{
   loading: boolean;
   groups: Group[];
   onChanged: () => Promise<CollectionAcl[] | undefined> | void;
-}> = ({ collectionID, acls, loading, groups, onChanged }) => {
+  // False for a caller who can see the list but not change it (a write
+  // group member): the revoke buttons and the grant row are left out.
+  canEdit: boolean;
+}> = ({ collectionID, acls, loading, groups, onChanged, canEdit }) => {
   const dispatch = useContext(AlertDispatchContext);
 
   // Read/write are the only roles new grants accept; AclRoleOwner
@@ -798,7 +841,7 @@ const AclSection: React.FC<{
         <Skeleton variant='rounded' height={80} />
       ) : acls.length === 0 ? (
         <Typography variant='body2' color='text.secondary' mb={2}>
-          No read or write groups attached yet.
+          No read or write groups attached{canEdit ? ' yet' : ''}.
         </Typography>
       ) : (
         <Stack divider={<Divider />} mb={2}>
@@ -854,17 +897,19 @@ const AclSection: React.FC<{
                     <Chip label='legacy' size='small' variant='outlined' />
                   </Tooltip>
                 )}
-                <Box ml='auto'>
-                  <IconButton
-                    size='small'
-                    color='warning'
-                    onClick={() => revoke(acl)}
-                    disabled={revokingKey === key}
-                    aria-label={`Revoke ${acl.role} from ${labelForACLTarget(acl)}`}
-                  >
-                    <DeleteIcon fontSize='small' />
-                  </IconButton>
-                </Box>
+                {canEdit && (
+                  <Box ml='auto'>
+                    <IconButton
+                      size='small'
+                      color='warning'
+                      onClick={() => revoke(acl)}
+                      disabled={revokingKey === key}
+                      aria-label={`Revoke ${acl.role} from ${labelForACLTarget(acl)}`}
+                    >
+                      <DeleteIcon fontSize='small' />
+                    </IconButton>
+                  </Box>
+                )}
               </Box>
             );
           })}
@@ -872,64 +917,68 @@ const AclSection: React.FC<{
       )}
 
       {/* Grant a new ACL. */}
-      <Stack direction='row' spacing={1} alignItems='flex-start'>
-        <Autocomplete
-          sx={{ flex: 1 }}
-          options={pickerOptions}
-          value={pickerGroup}
-          onChange={(_, v) => setPickerGroup(v)}
-          getOptionLabel={(g) => g.displayName || g.name}
-          isOptionEqualToValue={(a, b) => a.id === b.id}
-          renderOption={(props, g) => {
-            // Surface the virtual all-authenticated-users entry with
-            // an italic label so it visually distinguishes from real
-            // groups in the dropdown.
-            const { key, ...rest } =
-              props as React.HTMLAttributes<HTMLLIElement> & {
-                key?: React.Key;
-              };
-            const isVirtual = g.name === ALL_AUTHENTICATED_USERS_ACL_GROUP;
-            return (
-              <li key={key} {...rest}>
-                <Box>
-                  <Typography
-                    variant='body2'
-                    sx={isVirtual ? { fontStyle: 'italic' } : undefined}
-                  >
-                    {g.displayName || g.name}
-                  </Typography>
-                  {isVirtual && (
-                    <Typography variant='caption' color='text.secondary'>
-                      Virtual group · matches every signed-in caller
+      {canEdit && (
+        <Stack direction='row' spacing={1} alignItems='flex-start'>
+          <Autocomplete
+            sx={{ flex: 1 }}
+            options={pickerOptions}
+            value={pickerGroup}
+            onChange={(_, v) => setPickerGroup(v)}
+            getOptionLabel={(g) => g.displayName || g.name}
+            isOptionEqualToValue={(a, b) => a.id === b.id}
+            renderOption={(props, g) => {
+              // Surface the virtual all-authenticated-users entry with
+              // an italic label so it visually distinguishes from real
+              // groups in the dropdown.
+              const { key, ...rest } =
+                props as React.HTMLAttributes<HTMLLIElement> & {
+                  key?: React.Key;
+                };
+              const isVirtual = g.name === ALL_AUTHENTICATED_USERS_ACL_GROUP;
+              return (
+                <li key={key} {...rest}>
+                  <Box>
+                    <Typography
+                      variant='body2'
+                      sx={isVirtual ? { fontStyle: 'italic' } : undefined}
+                    >
+                      {g.displayName || g.name}
                     </Typography>
-                  )}
-                </Box>
-              </li>
-            );
-          }}
-          renderInput={(params) => (
-            <TextField {...params} label='Add group' size='small' />
-          )}
-        />
-        <FormControl size='small' sx={{ minWidth: 120 }}>
-          <InputLabel>Role</InputLabel>
-          <Select
-            value={pickerRole}
-            label='Role'
-            onChange={(e) => setPickerRole(e.target.value as 'read' | 'write')}
+                    {isVirtual && (
+                      <Typography variant='caption' color='text.secondary'>
+                        Virtual group · matches every signed-in caller
+                      </Typography>
+                    )}
+                  </Box>
+                </li>
+              );
+            }}
+            renderInput={(params) => (
+              <TextField {...params} label='Add group' size='small' />
+            )}
+          />
+          <FormControl size='small' sx={{ minWidth: 120 }}>
+            <InputLabel>Role</InputLabel>
+            <Select
+              value={pickerRole}
+              label='Role'
+              onChange={(e) =>
+                setPickerRole(e.target.value as 'read' | 'write')
+              }
+            >
+              <MenuItem value='read'>Read</MenuItem>
+              <MenuItem value='write'>Write</MenuItem>
+            </Select>
+          </FormControl>
+          <Button
+            variant='contained'
+            onClick={grant}
+            disabled={!pickerGroup || granting}
           >
-            <MenuItem value='read'>Read</MenuItem>
-            <MenuItem value='write'>Write</MenuItem>
-          </Select>
-        </FormControl>
-        <Button
-          variant='contained'
-          onClick={grant}
-          disabled={!pickerGroup || granting}
-        >
-          {granting ? 'Adding...' : 'Add'}
-        </Button>
-      </Stack>
+            {granting ? 'Adding...' : 'Add'}
+          </Button>
+        </Stack>
+      )}
     </Paper>
   );
 };
