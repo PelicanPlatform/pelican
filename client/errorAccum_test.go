@@ -21,6 +21,8 @@ package client
 import (
 	"crypto/tls"
 	"errors"
+	"fmt"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -150,4 +152,32 @@ func TestErrorsRetryableTrue(t *testing.T) {
 	assert.True(t, te.AllErrorsRetryable(), "ConnectionSetupError containing tls.AlertError should be retryable")
 	te.resetErrors()
 
+}
+
+// An HttpErrResp that carries no PelicanError is judged by its status alone:
+// a server error or a gateway's is worth trying again, and a refusal is not.
+func TestBareHttpErrRespRetryable(t *testing.T) {
+	for _, tc := range []struct {
+		code      int
+		retryable bool
+	}{
+		{http.StatusInternalServerError, true},
+		{http.StatusBadGateway, true},
+		{http.StatusServiceUnavailable, true},
+		{http.StatusGatewayTimeout, true},
+		{http.StatusNotFound, false},
+		{http.StatusBadRequest, false},
+	} {
+		t.Run(fmt.Sprint(tc.code), func(t *testing.T) {
+			sce := StatusCodeError(tc.code)
+			err := &HttpErrResp{Code: tc.code, Str: fmt.Sprintf("request failed (%d)", tc.code), Err: &sce}
+			var pe *error_codes.PelicanError
+			assert.False(t, errors.As(err, &pe), "the legacy checks see only an error without a PelicanError")
+			assert.Equal(t, tc.retryable, IsRetryable(err))
+			assert.Equal(t, tc.retryable, ShouldRetry(err))
+			te := NewTransferErrors()
+			te.AddError(err)
+			assert.Equal(t, tc.retryable, ShouldRetry(te))
+		})
+	}
 }
