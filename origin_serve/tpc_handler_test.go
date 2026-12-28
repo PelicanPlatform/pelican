@@ -20,13 +20,13 @@ package origin_serve
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -40,7 +40,6 @@ import (
 	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/param"
-	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
 )
 
@@ -281,14 +280,14 @@ func TestHandleCopyTPC(t *testing.T) {
 			srcStatus  int
 			srcHeaders map[string]string
 			wantStatus int
-			wantBody   string
+			wantType   string
 		}{
 			{"nearline", http.StatusConflict, map[string]string{archive.LocalityHeader: "nearline"}, http.StatusConflict, archive.ProblemNearline},
-			{"missing", http.StatusNotFound, nil, http.StatusFailedDependency, "Source returned HTTP 404"},
-			{"forbidden", http.StatusForbidden, nil, http.StatusFailedDependency, "Source returned HTTP 403"},
-			{"other conflict", http.StatusConflict, nil, http.StatusFailedDependency, "Source returned HTTP 409"},
-			{"throttled", http.StatusTooManyRequests, nil, http.StatusBadGateway, "Source returned HTTP 429"},
-			{"server error", http.StatusServiceUnavailable, nil, http.StatusBadGateway, "Source returned HTTP 503"},
+			{"missing", http.StatusNotFound, nil, http.StatusFailedDependency, archive.ProblemTPCSourceRefused},
+			{"forbidden", http.StatusForbidden, nil, http.StatusFailedDependency, archive.ProblemTPCSourceRefused},
+			{"other conflict", http.StatusConflict, nil, http.StatusFailedDependency, archive.ProblemTPCSourceRefused},
+			{"throttled", http.StatusTooManyRequests, nil, http.StatusBadGateway, archive.ProblemTPCSourceRefused},
+			{"server error", http.StatusServiceUnavailable, nil, http.StatusBadGateway, archive.ProblemTPCSourceRefused},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				errServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -310,10 +309,13 @@ func TestHandleCopyTPC(t *testing.T) {
 				router.ServeHTTP(w, req)
 
 				assert.Equal(t, tc.wantStatus, w.Code)
-				assert.Contains(t, w.Body.String(), tc.wantBody)
-				assert.Equal(t, strconv.Itoa(tc.srcStatus), w.Header().Get(server_structs.TPCSourceStatusHeader))
+				assert.Equal(t, archive.ProblemContentType, w.Header().Get("Content-Type"))
+				var problem archive.Problem
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &problem))
+				assert.Equal(t, tc.wantType, problem.Type)
+				assert.Equal(t, tc.wantStatus, problem.Status)
+				assert.Equal(t, tc.srcStatus, problem.SourceStatus, "the problem names the source's status")
 				if tc.wantStatus == http.StatusConflict {
-					assert.Equal(t, archive.ProblemContentType, w.Header().Get("Content-Type"))
 					assert.Equal(t, "nearline", w.Header().Get(archive.LocalityHeader))
 				} else {
 					assert.Empty(t, w.Header().Get(archive.LocalityHeader))

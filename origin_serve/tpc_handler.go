@@ -27,7 +27,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -38,7 +37,6 @@ import (
 	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/param"
-	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
 	"github.com/pelicanplatform/pelican/version"
 )
@@ -117,7 +115,7 @@ func copyWithContext(dst io.Writer, src io.Reader) error {
 // where:
 //
 //   - A nearline source object (409 with X-Pelican-Locality) is answered
-//     with the same 409, problem document and locality, so that the copy is
+//     with the same 409, nearline problem and locality, so that the copy is
 //     classified as reading a nearline object, which retrying cannot fix.
 //   - Any other refusal the source would give again (a 4xx other than 408
 //     and 429) is answered with 424 Failed Dependency: the copy depended on
@@ -126,28 +124,30 @@ func copyWithContext(dst io.Writer, src io.Reader) error {
 //   - A failure that may pass (5xx, 408, 429) stays 502 Bad Gateway, which
 //     clients retry.
 //
-// Every answer carries the source's status in TPCSourceStatusHeader.
+// Every answer is an RFC 9457 problem document whose SourceStatus is the
+// source's status, as every structured Pelican error is a body.
 func writeTPCSourceRefusal(w http.ResponseWriter, resp *http.Response) {
 	code := resp.StatusCode
-	w.Header().Set(server_structs.TPCSourceStatusHeader, strconv.Itoa(code))
 	if code == http.StatusConflict {
 		if loc, err := archive.ParseLocality(resp.Header.Get(archive.LocalityHeader)); err == nil && loc.Nearline && !loc.Online {
 			w.Header().Set(archive.LocalityHeader, loc.String())
 			archive.WriteProblem(w, archive.Problem{
 				Type: archive.ProblemNearline, Title: "Source object is nearline", Status: http.StatusConflict,
-				Detail: "The copy's source object is in archival storage and must be staged before it can be copied.",
+				Detail:       "The copy's source object is in archival storage and must be staged before it can be copied.",
+				SourceStatus: code,
 			})
 			return
 		}
 	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	status := http.StatusBadGateway
 	if code >= 400 && code < 500 && code != http.StatusRequestTimeout && code != http.StatusTooManyRequests {
-		w.WriteHeader(http.StatusFailedDependency)
-		_, _ = fmt.Fprintf(w, "Source returned HTTP %d", code)
-		return
+		status = http.StatusFailedDependency
 	}
-	w.WriteHeader(http.StatusBadGateway)
-	_, _ = fmt.Fprintf(w, "Source returned HTTP %d", code)
+	archive.WriteProblem(w, archive.Problem{
+		Type: archive.ProblemTPCSourceRefused, Title: "Copy source refused the read", Status: status,
+		Detail:       fmt.Sprintf("The copy's source answered the destination's GET with HTTP %d.", code),
+		SourceStatus: code,
+	})
 }
 
 // handleCopyTPC implements HTTP third-party copy (TPC) in "pull" mode,

@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -34,7 +35,6 @@ import (
 
 	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/error_codes"
-	"github.com/pelicanplatform/pelican/server_structs"
 )
 
 // wrapErrorByStatusCode wraps an error based on HTTP status code using the same mapping as wrapStatusCodeError
@@ -100,13 +100,21 @@ func newNearlineError(code int, what string) error {
 
 // tpcSourceError returns the error for a third-party COPY that the
 // destination refused because the copy's source refused the destination's
-// GET, as server_structs.TPCSourceStatusHeader says, or nil if the response
-// does not say so.  The error is classified by the source's status, so that,
-// say, a source's 404 is a missing file rather than a destination's refusal,
-// and a nearline source is not retried.
+// GET, as the destination's problem document says with its sourceStatus, or
+// nil if the response does not say so.  The error is classified by the
+// source's status, so that, say, a source's 404 is a missing file rather than
+// a destination's refusal, and a nearline source is not retried.
 func tpcSourceError(resp *http.Response, body []byte, source string) error {
-	code, err := strconv.Atoi(resp.Header.Get(server_structs.TPCSourceStatusHeader))
-	if err != nil || code < 400 || code > 599 {
+	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || mediaType != archive.ProblemContentType {
+		return nil
+	}
+	var problem archive.Problem
+	if err := json.Unmarshal(body, &problem); err != nil {
+		return nil
+	}
+	code := problem.SourceStatus
+	if code < 400 || code > 599 {
 		return nil
 	}
 	if nearlineErrorFromResponse(resp) != nil {
@@ -114,9 +122,6 @@ func tpcSourceError(resp *http.Response, body []byte, source string) error {
 			fmt.Sprintf("TPC COPY failed: the source %s is nearline", source))
 	}
 	str := fmt.Sprintf("TPC COPY failed: the source %s refused the destination's read (HTTP status %d)", source, code)
-	if detail := summarizeCopyFailure(body); detail != "" {
-		str = fmt.Sprintf("%s: %s", str, detail)
-	}
 	return &HttpErrResp{Code: code, Str: str,
 		Err: wrapErrorByStatusCode(code, fmt.Errorf("source GET returned HTTP %d", code))}
 }

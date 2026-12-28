@@ -135,6 +135,10 @@ type Problem struct {
 	Title  string `json:"title"`
 	Status int    `json:"status"`
 	Detail string `json:"detail,omitempty"`
+	// SourceStatus, an extension member, is the status with which a
+	// third-party copy's source answered the destination's GET, on the
+	// destination's answer to a copy that the source refused.
+	SourceStatus int `json:"sourceStatus,omitempty"`
 }
 
 // ProblemContentType is the media type of a Problem.

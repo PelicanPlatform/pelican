@@ -527,6 +527,7 @@ X-Pelican-Locality: online, nearline
 - An origin sends this header only for exports configured with an `Archive` block (see `Origin.Exports`).
 - A `GET` of an object that is only `nearline` is refused with `409 Conflict` and an `application/problem+json` body whose `type` is `https://pelicanplatform.org/errors/object-nearline`. That response always carries `X-Pelican-Locality: nearline`, on any export that can tell a nearline object (today, `s3v2`), so a client can tell it from other conflicts.
 - A `HEAD` of a nearline object succeeds and reports the object's size and other metadata.
+- A third-party `COPY` whose source object is nearline is refused by the destination with the same `409 Conflict`, nearline problem and `X-Pelican-Locality: nearline`. If the source refuses the destination's read for another reason, the destination answers `424 Failed Dependency` when the source would refuse again (another `4xx`) and `502 Bad Gateway` when the failure may pass (`5xx`, `408` or `429`), with an `application/problem+json` body whose `type` is `https://pelicanplatform.org/errors/tpc-source-refused`. Either problem carries the source's status in its `sourceStatus` member.
 
 ### X-Pelican-Recall-Status
 
@@ -558,22 +559,6 @@ X-Pelican-Recall-Status: state="STARTED", request="https://origin.example.org:84
 
 ```
 X-Pelican-Request-Capability: pelican-stage-v1.manage.Zm9v…
-```
-
-### X-Pelican-TPC-Source-Status
-
-**Direction:** Origin → Client (on the failed response to a third-party `COPY`)
-
-**Purpose:** Says that the copy failed because its source refused the destination's read, and with what status.
-
-**Format:** An HTTP status code.
-
-**Description:** Sent when the destination's `GET` of the source failed before the copy began. The destination answers `409 Conflict` with the nearline problem and [`X-Pelican-Locality`](#x-pelican-locality) if the source object is nearline, `424 Failed Dependency` if the source refused in a way it would repeat (another `4xx`), and `502 Bad Gateway` if the failure may pass (`5xx`, `408` or `429`). The Pelican client reports such a failure as the source's.
-
-**Example:**
-
-```
-X-Pelican-TPC-Source-Status: 404
 ```
 
 ---

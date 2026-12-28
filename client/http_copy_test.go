@@ -36,7 +36,6 @@ import (
 	"github.com/pelicanplatform/pelican/archive"
 	"github.com/pelicanplatform/pelican/error_codes"
 	"github.com/pelicanplatform/pelican/param"
-	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/test_utils"
 )
 
@@ -269,33 +268,49 @@ func TestCopyHTTPSourceRefusal(t *testing.T) {
 		name         string
 		status       int
 		headers      map[string]string
+		body         string
 		wantErr      string
 		retryable    bool
 		wantNearline bool
+		// fromSource is false for a refusal the destination does not
+		// attribute to the source, which is reported as the destination's.
+		notFromSource bool
 	}{
 		{
 			name:   "nearline",
 			status: http.StatusConflict,
 			headers: map[string]string{
-				server_structs.TPCSourceStatusHeader: "409",
-				archive.LocalityHeader:               "nearline",
-				"Content-Type":                       archive.ProblemContentType,
+				archive.LocalityHeader: "nearline",
+				"Content-Type":         archive.ProblemContentType,
 			},
+			body:         `{"type":"` + archive.ProblemNearline + `","title":"Source object is nearline","status":409,"sourceStatus":409}`,
 			wantErr:      "is nearline",
 			wantNearline: true,
 		},
 		{
 			name:    "missing",
 			status:  http.StatusFailedDependency,
-			headers: map[string]string{server_structs.TPCSourceStatusHeader: "404"},
+			headers: map[string]string{"Content-Type": archive.ProblemContentType + "; charset=utf-8"},
+			body:    `{"type":"` + archive.ProblemTPCSourceRefused + `","title":"Copy source refused the read","status":424,"sourceStatus":404}`,
 			wantErr: "refused the destination's read (HTTP status 404)",
 		},
 		{
 			name:      "server error",
 			status:    http.StatusBadGateway,
-			headers:   map[string]string{server_structs.TPCSourceStatusHeader: "503"},
+			headers:   map[string]string{"Content-Type": archive.ProblemContentType},
+			body:      `{"type":"` + archive.ProblemTPCSourceRefused + `","title":"Copy source refused the read","status":502,"sourceStatus":503}`,
 			wantErr:   "refused the destination's read (HTTP status 503)",
 			retryable: true,
+		},
+		{
+			// The destination's own failure, with no source status.
+			name:          "destination's own failure",
+			status:        http.StatusBadGateway,
+			headers:       map[string]string{"Content-Type": "text/plain"},
+			body:          "Source returned HTTP 404",
+			wantErr:       "destination COPY returned",
+			retryable:     true,
+			notFromSource: true,
 		},
 	}
 	for _, tc := range cases {
@@ -315,7 +330,7 @@ func TestCopyHTTPSourceRefusal(t *testing.T) {
 					w.Header().Set(k, v)
 				}
 				w.WriteHeader(tc.status)
-				_, _ = w.Write([]byte("Source returned HTTP " + tc.headers[server_structs.TPCSourceStatusHeader]))
+				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer dest.Close()
 
@@ -330,9 +345,12 @@ func TestCopyHTTPSourceRefusal(t *testing.T) {
 			require.NoError(t, xfer.engine.egrp.Wait())
 			require.Error(t, err)
 			assert.ErrorContains(t, err, tc.wantErr)
+			assert.Equal(t, tc.retryable, IsRetryable(err))
+			if tc.notFromSource {
+				return
+			}
 			assert.ErrorContains(t, err, srcURL.String(), "the error names the source")
 			assert.NotContains(t, err.Error(), "destination COPY returned")
-			assert.Equal(t, tc.retryable, IsRetryable(err))
 			var pe *error_codes.PelicanError
 			require.ErrorAs(t, err, &pe)
 			if tc.wantNearline {
