@@ -373,6 +373,7 @@ API endpoints are documented using OpenAPI V2.0 (Swagger). The specification liv
 - HTTP headers: `docs/pelican-http-headers.md`
 - Error codes: `docs/error_codes.yaml`
 - `object get` / `object put` source and destination semantics: `docs/object-transfer-semantics.md`
+- Origin request path resolution: `docs/origin-request-paths.md`
 
 ## Common Gotchas
 

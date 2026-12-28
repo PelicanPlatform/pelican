@@ -183,7 +183,10 @@ func writeTPCSourceRefusal(w http.ResponseWriter, resp *http.Response) {
 // Or on failure:
 //
 //	failure: <error description>
-func handleCopyTPC(c *gin.Context, backend server_utils.OriginBackend, exportPrefix string) {
+//
+// destPath is the request path already resolved against the export, rooted at
+// "/", as authMiddleware resolved and authorized it.
+func handleCopyTPC(c *gin.Context, backend server_utils.OriginBackend, exportPrefix, destPath string) {
 	sourceHeader := c.GetHeader("Source")
 	if sourceHeader == "" {
 		c.String(http.StatusBadRequest, "Missing required Source header for third-party copy")
@@ -196,12 +199,6 @@ func handleCopyTPC(c *gin.Context, backend server_utils.OriginBackend, exportPre
 	sourceURL, err := url.Parse(sourceHeader)
 	if err != nil || (sourceURL.Scheme != "http" && sourceURL.Scheme != "https") {
 		c.String(http.StatusBadRequest, "Invalid Source URL: must be an http or https URL")
-		return
-	}
-
-	destPath := c.Param("path")
-	if destPath == "" {
-		c.String(http.StatusBadRequest, "Missing destination path")
 		return
 	}
 
