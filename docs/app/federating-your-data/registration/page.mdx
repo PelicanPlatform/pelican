@@ -44,9 +44,12 @@ To turn the reminder off, set `Server.RegistrationCompletionLinkFile` to an empt
 ### 3. Claiming Ownership
 1. Open the completion link.
 2. Log in through the Registry's authentication flow (e.g., CILogon) if prompted.
-3. Review the registration details on the **claim page** and click **Accept**.
+3. On the **Confirm Ownership** step, review the prefixes that need an owner.
+   Every unowned, incomplete prefix that the same service registered is listed and selected.
+   Uncheck any that you don't want to own, then click **Confirm and Continue**.
 
-Upon acceptance, the Registry verifies the link's token against the service's public key and assigns ownership to your **Pelican user account**. The link then expires and is removed.
+For each prefix, the Registry verifies the link's token against the service's public key and assigns ownership to your **Pelican user account**.
+Until you register the details of a prefix you own, its completion link opens the registration form directly.
 
 > **Rules & Constraints:**
 > * Only **unowned** registrations can be claimed.
@@ -54,10 +57,14 @@ Upon acceptance, the Registry verifies the link's token against the service's pu
 > * Ownership requires an authenticated Pelican user account; anonymous or token-only access is not permitted.
 
 ### 4. Submitting Details
-Once claimed, you will be directed to the registration form:
+Once claimed, you will be directed to the **Finalize Details** step, which shows a registration form for each prefix in turn:
 1. Complete all required federation fields (e.g., institution, description, custom fields).
 2. Confirm the security contact (defaults to your account).
-3. Submit the form to transition status to `Pending` (displayed to admins as "Pending (Ready to review)").
+3. Click **Register** to transition status to `Pending` (displayed to admins as "Pending (Ready to review)").
+   The next form opens with the same institution and security contact filled in.
+   After the last one you return to the Origin's web UI if you came from there, or to the Registry otherwise.
+
+To change a registration you already submitted, go back to it and register it again.
 
 *Note: Your service does not require a restart during this process. It detects approval on its next advertisement cycle (about one minute) and goes live. An Origin is only accepted by the Director once its server registration **and every exported namespace** are approved.*
 
