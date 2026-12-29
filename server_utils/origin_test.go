@@ -1207,3 +1207,32 @@ Origin:
 		require.Len(t, exports, 2)
 	})
 }
+
+func TestTrustsEmbeddedIssuer(t *testing.T) {
+	ResetTestState()
+	t.Cleanup(ResetTestState)
+	require.NoError(t, param.Server_ExternalWebUrl.Set("https://origin.example.com"))
+	require.NoError(t, param.Origin_EnableIssuer.Set(true))
+	require.NoError(t, param.Origin_IssuerMode.Set("embedded"))
+
+	exports := []OriginExport{
+		{FederationPrefix: "/private", Capabilities: server_structs.Capabilities{Reads: true}},
+		{FederationPrefix: "/public-writable", Capabilities: server_structs.Capabilities{Reads: true, PublicReads: true, Writes: true}},
+		{FederationPrefix: "/public", Capabilities: server_structs.Capabilities{Reads: true, PublicReads: true}},
+		{FederationPrefix: "/other", Capabilities: server_structs.Capabilities{Reads: true}, IssuerUrls: []string{"https://issuer.example.com"}},
+	}
+	require.NoError(t, handleIssuersIfNeeded(exports))
+
+	trusted := func() (prefixes []string) {
+		for _, export := range exports {
+			if export.TrustsEmbeddedIssuer() {
+				prefixes = append(prefixes, export.FederationPrefix)
+			}
+		}
+		return
+	}
+	assert.Equal(t, []string{"/private", "/public-writable"}, trusted())
+
+	require.NoError(t, param.Origin_EnableIssuer.Set(false))
+	assert.Empty(t, trusted())
+}

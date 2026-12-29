@@ -40,6 +40,10 @@ func RegisterOriginWebAPI(routerGroup *gin.RouterGroup) error {
 	collectionAPIGroup := routerGroup.Group("/collections") // Path is /api/v1.0/origin_ui/collections
 	RegisterCollectionsAPI(collectionAPIGroup)
 
+	// The paths whose data the caller can read or write. Drives the list
+	// beside the object browser.
+	routerGroup.GET("/data-access", web_ui.AuthHandler, handleListDataAccess)
+
 	globusAPIGroup := routerGroup.Group("/globus") // Path is /api/v1.0/origin_ui/globus
 	if err := RegisterGlobusAPI(globusAPIGroup); err != nil {
 		return err

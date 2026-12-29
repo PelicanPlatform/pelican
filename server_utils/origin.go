@@ -449,7 +449,7 @@ func handleIssuersIfNeeded(exports []OriginExport) error {
 				// one process) GetServerIssuerURL() returns a sub-path like
 				// <externalWebUrl>/api/v1.0/origin, but the embedded issuer serves
 				// OIDC discovery at <externalWebUrl>/api/v1.0/issuer/ns/<prefix>.
-				nsIssuerUrl := param.Server_ExternalWebUrl.GetString() + "/api/v1.0/issuer/ns" + export.FederationPrefix
+				nsIssuerUrl := embeddedIssuerURL(export.FederationPrefix)
 				log.Infof("The export for '%s' has no configured Issuer URLs. Using per-namespace issuer URL '%s'.",
 					export.FederationPrefix, nsIssuerUrl)
 				exports[i].IssuerUrls = append(exports[i].IssuerUrls, nsIssuerUrl)
@@ -720,6 +720,20 @@ func (b *BaseOrigin) configureExports(o Origin) ([]OriginExport, error) {
 func EmbeddedIssuerEnabled() bool {
 	mode := param.Origin_IssuerMode.GetString()
 	return param.Origin_EnableIssuer.GetBool() && (mode == "embedded" || mode == "")
+}
+
+// embeddedIssuerURL returns the URL the origin's built-in token issuer has for
+// the namespace.
+func embeddedIssuerURL(federationPrefix string) string {
+	return param.Server_ExternalWebUrl.GetString() + "/api/v1.0/issuer/ns" + federationPrefix
+}
+
+// TrustsEmbeddedIssuer reports whether the export accepts tokens from the
+// origin's built-in issuer. It does not when the issuer is off, when the export
+// names only other issuers, or when it needs none because it allows nothing
+// but public reads.
+func (e OriginExport) TrustsEmbeddedIssuer() bool {
+	return EmbeddedIssuerEnabled() && slices.Contains(e.IssuerUrls, embeddedIssuerURL(e.FederationPrefix))
 }
 
 // HasPublicReadExport reports whether any of the origin's exports allows

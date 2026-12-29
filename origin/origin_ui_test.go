@@ -136,6 +136,10 @@ func TestCollectionsAPI(t *testing.T) {
 			"StoragePrefix":    exportDir,
 			"FederationPrefix": "/test1",
 			"SentinelLocation": "test-origin",
+			"Capabilities":     map[string]interface{}{"Reads": true, "Writes": true},
+			"AuthorizationTemplates": []map[string]interface{}{
+				{"prefix": "/home/$USER", "actions": []string{"read", "create"}},
+			},
 		},
 		{
 			"StoragePrefix":    exportDir2,
@@ -165,6 +169,8 @@ func TestCollectionsAPI(t *testing.T) {
 		"ag-owner-user",
 	}))
 
+	require.NoError(t, param.Origin_EnableIssuer.Set(true))
+	require.NoError(t, param.Origin_IssuerMode.Set("embedded"))
 	test_utils.MockFederationRoot(t, nil, nil)
 	err = config.InitServer(ctx, server_structs.OriginType)
 	require.NoError(t, err, "failed to init server config")
@@ -664,6 +670,71 @@ func TestCollectionsAPI(t *testing.T) {
 				t.Errorf("a non-owner, non-ACL stranger must NOT see %q in their listing", probeID)
 			}
 		}
+	})
+
+	t.Run("data-access-lists-granted-paths", func(t *testing.T) {
+		create := func(name, namespace string) string {
+			body, err := json.Marshal(CreateCollectionReq{Name: name, Namespace: namespace, Visibility: "public"})
+			require.NoError(t, err)
+			req, err := http.NewRequest("POST", "/api/v1.0/origin_ui/collections", bytes.NewReader(body))
+			require.NoError(t, err)
+			tok := generateToken(t, []token_scopes.TokenScope{token_scopes.WebUi_Access}, "test-user")
+			req.AddCookie(&http.Cookie{Name: "login", Value: tok})
+			req.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, req)
+			require.Equal(t, http.StatusCreated, recorder.Code, recorder.Body.String())
+			return decodeCollectionID(t, recorder.Body)
+		}
+		granted := create("data-access-granted", "/test1/data-access-granted")
+		create("data-access-withheld", "/test1/data-access-withheld")
+		require.NoError(t, database.GrantCollectionAclBySubject(database.ServerDatabase, granted, "", "", nil,
+			database.ACLSubject{Type: database.ACLSubjectAuthenticated}, database.AclRoleRead, nil, true))
+
+		get := func(user string) *httptest.ResponseRecorder {
+			req, err := http.NewRequest("GET", "/api/v1.0/origin_ui/data-access", nil)
+			require.NoError(t, err)
+			if user != "" {
+				tok := generateToken(t, []token_scopes.TokenScope{token_scopes.WebUi_Access}, user)
+				req.AddCookie(&http.Cookie{Name: "login", Value: tok})
+			}
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, req)
+			return recorder
+		}
+
+		assert.Equal(t, http.StatusUnauthorized, get("").Code)
+
+		// An administrator manages every collection, but that alone does not
+		// let them read the data.
+		for _, user := range []string{"admin-user", "data-access-reader"} {
+			recorder := get(user)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			var rows []map[string]any
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &rows))
+			byNamespace := make(map[string]map[string]any, len(rows))
+			for _, row := range rows {
+				byNamespace[row["namespace"].(string)] = row
+			}
+
+			assert.NotContains(t, byNamespace, "/test1/data-access-withheld", user)
+			shared := byNamespace["/test1/data-access-granted"]
+			require.NotNil(t, shared, user)
+			assert.Equal(t, granted, shared["id"])
+			assert.Equal(t, "data-access-granted", shared["name"])
+			assert.Equal(t, "public", shared["visibility"])
+			assert.Equal(t, true, shared["canRead"])
+			assert.Equal(t, false, shared["canWrite"])
+
+			// Granted by the export's template; there is no collection there.
+			assert.Equal(t, map[string]any{
+				"name": user, "namespace": "/test1/home/" + user, "canRead": true, "canWrite": true,
+			}, byNamespace["/test1/home/"+user])
+		}
+
+		require.NoError(t, param.Origin_EnableIssuer.Set(false))
+		t.Cleanup(func() { require.NoError(t, param.Origin_EnableIssuer.Set(true)) })
+		assert.JSONEq(t, "[]", get("admin-user").Body.String())
 	})
 
 	t.Run("admin-group-member-sees-collection-in-listing", func(t *testing.T) {

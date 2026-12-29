@@ -2064,6 +2064,40 @@ definitions:
         type: string
         description: The namespace prefix this collection belongs to
         example: "/research/data"
+  DataAccessResponse:
+    type: object
+    description: >-
+      A path whose data the caller can read or write. When the caller can see a
+      collection at that path, the object also carries every other field that
+      `GET /origin_ui/collections` returns for it.
+    required:
+      - name
+      - namespace
+      - canRead
+      - canWrite
+    properties:
+      id:
+        type: string
+        description: >-
+          Identifier of the collection at the path. Absent when there is no
+          collection there that the caller can see.
+        example: "481c756c"
+      name:
+        type: string
+        description: >-
+          Name of the collection, or the last element of the path when there is
+          no collection.
+        example: "My Research Data"
+      namespace:
+        type: string
+        description: The federation path
+        example: "/research/data"
+      canRead:
+        type: boolean
+        description: Whether the caller can read the objects under the path.
+      canWrite:
+        type: boolean
+        description: Whether the caller can create or modify objects under the path.
   GetCollectionResponse:
     type: object
     properties:
@@ -5395,6 +5429,42 @@ paths:
             $ref: "#/definitions/ErrorModelV2"
         "500":
           description: Error fetching the origin exports
+          schema:
+            $ref: "#/definitions/ErrorModelV2"
+  /origin_ui/data-access:
+    get:
+      tags:
+        - collections
+      summary: List the paths whose data the caller can read or write
+      description: >-
+        `Authentication Required`
+
+
+        Returns the paths the origin's issuer grants the caller, through
+        authorization templates or collections shared with them. A grant on a
+        path covers everything below it. Paths below it are listed only when
+        they are granted separately. An administrator gets only what they are
+        granted, not every collection they can manage, and data readable only
+        because its export allows public reads is not listed. Exports that do
+        not accept tokens from the origin's built-in issuer are left out, so
+        the list is empty when the origin does not run it. A path from a template
+        is left out when the user or group name in it has characters that need
+        URL escaping, such as a space or a slash.
+      produces:
+        - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: array
+            items:
+              $ref: "#/definitions/DataAccessResponse"
+        "401":
+          description: Authentication required
+          schema:
+            $ref: "#/definitions/ErrorModelV2"
+        "500":
+          description: Internal server error
           schema:
             $ref: "#/definitions/ErrorModelV2"
   /origin_ui/globus/exports:
