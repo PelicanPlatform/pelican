@@ -362,6 +362,17 @@ func NewTransfer_CacheOverloadedError(err error) *PelicanError {
 	}
 }
 
+func NewTransfer_OriginOfflineError(err error) *PelicanError {
+	return &PelicanError{
+		errorType:   "Transfer.OriginOffline",
+		exitCode:    9,
+		code:        6011,
+		retryable:   false,
+		description: "The director answered while no origin was online for the namespace (none was advertising, or every one was in a downtime), so every server it named is a cache. The object was transferred, but the client required a checksum and no cache could provide one: a cache obtains its checksum from the origin. A retry cannot succeed until an origin is back.",
+		err:         err,
+	}
+}
+
 // function that maps the error to the exit code
 func (e *PelicanError) ExitCode() int {
 	return e.exitCode

@@ -261,6 +261,10 @@ Registry:
 		return err == nil && resp.status == http.StatusTemporaryRedirect &&
 			strings.Contains(resp.header.Get("Location"), "/api/v1.0/cache/data/")
 	}, 30*time.Second, 500*time.Millisecond, "the director never redirected to the cache")
+	// With the origin online the redirect does not carry the outage marker
+	resp0 := mustFedRequest(t, ft.Ctx, http.MethodGet, objectPath, nil, nil)
+	require.Equal(t, http.StatusTemporaryRedirect, resp0.status, resp0.body)
+	assert.NotContains(t, resp0.header.Get("X-Pelican-Namespace"), "origin-offline")
 
 	// Read the object through the cache so the cache holds a copy
 	discoveryHost := strings.TrimPrefix(param.Federation_DiscoveryUrl.GetString(), "https://")
@@ -323,6 +327,9 @@ Registry:
 	require.Equal(t, http.StatusTemporaryRedirect, resp.status, resp.body)
 	assert.Contains(t, resp.header.Get("Location"), "/api/v1.0/cache/data/")
 	assert.Contains(t, resp.header.Get("X-Pelican-Namespace"), "require-token=false")
+	// The client is told that no origin is online: the answer holds for this
+	// object alone, and a checksum the caches cannot produce has a reason
+	assert.Contains(t, resp.header.Get("X-Pelican-Namespace"), "origin-offline=true")
 
 	dest = filepath.Join(t.TempDir(), "cached-again.txt")
 	_, err = client.DoCopy(ft.Ctx, pelicanUrl, dest, false)
