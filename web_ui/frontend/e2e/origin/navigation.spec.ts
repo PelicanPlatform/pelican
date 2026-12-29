@@ -257,7 +257,7 @@ test.describe('Origin navigation', () => {
       );
       for (const [url, body] of [
         ['**/api/v1.0/me', { id: 'e2e-user-id', username: 'e2e-user' }],
-        ['**/api/v1.0/origin_ui/collections', []],
+        ['**/api/v1.0/origin_ui/data-access', []],
       ] as const) {
         await page.route(url, (route) =>
           route.fulfill({
@@ -410,12 +410,12 @@ test.describe('Origin navigation', () => {
 
   test.describe('non-admin home', () => {
     /**
-     * Signs in a plain user who sees `collections`, then opens the home on an
-     * origin exporting `prefixes`.
+     * Signs in a plain user who can use the data in `collections`, then opens
+     * the home on an origin exporting `prefixes`.
      */
     const openHomeWith = async (
       page: Page,
-      collections: Record<string, string>[],
+      collections: Record<string, string | boolean>[],
       prefixes = ['/public']
     ) => {
       await signIn(page, PERSONAS.user, { servers });
@@ -442,7 +442,7 @@ test.describe('Origin navigation', () => {
           }),
         })
       );
-      await page.route('**/api/v1.0/origin_ui/collections', (route) =>
+      await page.route('**/api/v1.0/origin_ui/data-access', (route) =>
         route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -466,6 +466,8 @@ test.describe('Origin navigation', () => {
           visibility: 'private',
           owner: 'someone-else',
           ownerId: 'other-id',
+          canRead: true,
+          canWrite: true,
         },
         {
           id: 'c-mine',
@@ -475,6 +477,8 @@ test.describe('Origin navigation', () => {
           visibility: 'public',
           owner: 'e2e-user',
           ownerId: 'e2e-user-id',
+          canRead: true,
+          canWrite: true,
         },
       ]);
 
@@ -496,6 +500,51 @@ test.describe('Origin navigation', () => {
       ).toHaveCount(0);
     });
 
+    test('offers details only for collections the caller can read @mocked', async ({
+      page,
+    }) => {
+      const collection = { visibility: 'public', ownerId: 'other-id' };
+      await openHomeWith(page, [
+        // Access to a path that is not a collection.
+        {
+          name: 'folder',
+          namespace: '/public/home/folder',
+          canRead: true,
+          canWrite: true,
+        },
+        {
+          ...collection,
+          id: 'c-readable',
+          name: 'readable',
+          namespace: '/public/readable',
+          canRead: true,
+          canWrite: false,
+        },
+        {
+          ...collection,
+          id: 'c-write-only',
+          name: 'write-only',
+          namespace: '/public/write-only',
+          canRead: false,
+          canWrite: true,
+        },
+      ]);
+
+      await expect(cardNames(page)).toHaveText([
+        'folder',
+        'readable',
+        'write-only',
+      ]);
+      const details = page.getByRole('link', { name: 'Details' });
+      await expect(details).toHaveCount(1);
+      await expect(details).toHaveAttribute('href', /id=c-readable/);
+
+      await page.getByRole('button', { name: 'Browse folder' }).click();
+      await expect
+        .poll(() => new URL(page.url()).searchParams.get('url') ?? '')
+        .toMatch(/\/public\/home\/folder$/);
+    });
+
     test('follows the browser and brings it back to a collection @mocked', async ({
       page,
     }) => {
@@ -507,6 +556,8 @@ test.describe('Origin navigation', () => {
         visibility: 'public',
         owner: 'someone-else',
         ownerId: 'other-id',
+        canRead: true,
+        canWrite: true,
       });
       // Two collections in one of two exports, so the browser has a namespace
       // selector to move it elsewhere with.
@@ -558,6 +609,8 @@ test.describe('Origin navigation', () => {
             visibility: 'private',
             owner: 'someone-else',
             ownerId: 'other-id',
+            canRead: true,
+            canWrite: true,
           })
         )
       );

@@ -48,12 +48,7 @@ import { usePelicanClient } from '@pelicanplatform/hooks';
 
 import { AlertDispatchContext } from '@/components/AlertProvider';
 import OriginObjectBrowser from '@/components/OriginObjectBrowser';
-import {
-  CollectionService,
-  CollectionSummary,
-  Me,
-  MeService,
-} from '@/helpers/api';
+import { CollectionService, DataAccess, Me, MeService } from '@/helpers/api';
 import { alertOnError } from '@/helpers/util';
 
 /** Collections shown per page; past this many the list paginates. */
@@ -61,8 +56,8 @@ const PAGE_SIZE = 5;
 
 interface OriginBrowserWithCollectionsProps {
   /**
-   * Show the caller's collections beside the browser. Off for a visitor who
-   * has not signed in, who has none.
+   * List the collections and other paths the caller has been granted access to
+   * beside the browser. Off for a visitor who has not signed in, who has none.
    */
   showCollections?: boolean;
   /** Passed to the browser; see OriginObjectBrowser. */
@@ -70,8 +65,8 @@ interface OriginBrowserWithCollectionsProps {
 }
 
 /**
- * The origin's object browser with the caller's collections beside it.
- * Picking a collection opens it in the browser.
+ * The origin's object browser, beside a list of the collections and other paths
+ * the caller has been granted access to. Picking one opens it in the browser.
  */
 const OriginBrowserWithCollections = ({
   showCollections = true,
@@ -88,8 +83,10 @@ const OriginBrowserWithCollections = ({
 );
 
 /**
- * The collections this caller can see, the ones they own first. Past
- * PAGE_SIZE of them the list paginates, with a search box to narrow it down.
+ * The paths this caller has been granted access to, the collections they own
+ * first. Collections they can only manage, or can read only because the data
+ * is public, are not listed. Past PAGE_SIZE of them the list paginates, with a
+ * search box to narrow it down.
  *
  * It sits inside the browser's client context: it opens a collection by
  * pointing the browser at it, and marks as selected the collection the
@@ -101,20 +98,22 @@ const CollectionsPanel = ({ originHost }: { originHost: string }) => {
   const onBrowse = (namespace: string) =>
     setObjectUrl(`pelican://${originHost}${namespace}`);
 
-  // Same SWR keys as /origin/owned/, so moving between the two reuses the
-  // cache.
   const { data: me } = useSWR<Me | undefined>('me', () =>
     alertOnError(MeService.get, 'Failed to load your account', dispatch)
   );
-  const { data: collections, isLoading } = useSWR<
-    CollectionSummary[] | undefined
-  >('origin/collections', () =>
-    alertOnError(CollectionService.list, 'Failed to load collections', dispatch)
+  const { data: collections, isLoading } = useSWR<DataAccess[] | undefined>(
+    'origin/data-access',
+    () =>
+      alertOnError(
+        CollectionService.listDataAccess,
+        'Failed to load collections',
+        dispatch
+      )
   );
 
   const sorted = useMemo(() => {
     if (!collections) return undefined;
-    const owns = (c: CollectionSummary) => !!me && c.ownerId === me.id;
+    const owns = (c: DataAccess) => !!me && c.ownerId === me.id;
     return [...collections].sort(
       (a, b) =>
         Number(owns(b)) - Number(owns(a)) || a.name.localeCompare(b.name)
@@ -219,7 +218,7 @@ const CollectionsPanel = ({ originHost }: { originHost: string }) => {
         <Stack spacing={1.5}>
           {visible.map((c) => (
             <CollectionCard
-              key={c.id}
+              key={c.id ?? c.namespace}
               collection={c}
               owned={!!me && c.ownerId === me.id}
               selected={selected === c.namespace}
@@ -248,8 +247,9 @@ const CollectionsPanel = ({ originHost }: { originHost: string }) => {
 };
 
 /**
- * One collection. Clicking the card, or its Navigate button, opens the
- * collection in the browser; Details goes to the collection's own page.
+ * One path. Clicking the card, or its Navigate button, opens it in the
+ * browser; Details, for a collection the caller can read, goes to the
+ * collection's own page.
  */
 const CollectionCard = ({
   collection,
@@ -257,7 +257,7 @@ const CollectionCard = ({
   selected,
   onBrowse,
 }: {
-  collection: CollectionSummary;
+  collection: DataAccess;
   owned: boolean;
   selected: boolean;
   onBrowse: () => void;
@@ -336,13 +336,15 @@ const CollectionCard = ({
         >
           Navigate
         </Button>
-        <Link
-          href={`/origin/collections/edit/?id=${encodeURIComponent(collection.id)}`}
-        >
-          <Button size={'small'} endIcon={<ChevronRight />}>
-            Details
-          </Button>
-        </Link>
+        {collection.id && collection.canRead && (
+          <Link
+            href={`/origin/collections/edit/?id=${encodeURIComponent(collection.id)}`}
+          >
+            <Button size={'small'} endIcon={<ChevronRight />}>
+              Details
+            </Button>
+          </Link>
+        )}
       </CardActions>
     </Card>
   );

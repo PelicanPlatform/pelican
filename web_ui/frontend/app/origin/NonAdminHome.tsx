@@ -7,7 +7,7 @@ import ServerName from '@/components/ServerName';
 
 /**
  * The Origin home for a signed-in caller who is not an admin: the object
- * browser beside the collections they can see. The admin dashboard's status,
+ * browser beside the data they have access to. The admin dashboard's status,
  * exports and registration panels are about running the origin; what a user
  * comes here for is the data, so the data is the page.
  */
