@@ -70,6 +70,14 @@ export class ObjectBrowserPage {
     await this.page.goto(this.pageUrl);
   }
 
+  /** Where the browser says it is when it shows this namespace. */
+  location(namespace: string): Locator {
+    return this.page
+      .getByRole('navigation', { name: 'Current path' })
+      .filter({ hasText: namespace })
+      .or(this.page.getByText(`Namespace: ${namespace}`));
+  }
+
   /**
    * True once the client has authorized against the Origin's issuer, i.e. the
    * upload input has been rendered. Returns false if the client instead settles

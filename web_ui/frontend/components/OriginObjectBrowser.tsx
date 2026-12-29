@@ -19,7 +19,6 @@
 'use client';
 
 import { ReactNode, useMemo } from 'react';
-import useSWR from 'swr';
 import { Alert, Box, Skeleton } from '@mui/material';
 import {
   OriginClientBody,
@@ -28,9 +27,9 @@ import {
 import type { OriginNamespaceConfig } from '@pelicanplatform/hooks';
 
 import PelicanClientRegistrar from '@/components/PelicanClientRegistrar';
-import { OriginExportService } from '@/helpers/api/OriginExport';
-import { getUser } from '@/helpers/login';
+import PublicObjectBrowser from '@/components/PublicObjectBrowser';
 import { errorToString } from '@/helpers/util';
+import useOriginExports from '@/hooks/useOriginExports';
 
 interface OriginObjectBrowserProps {
   /**
@@ -56,6 +55,9 @@ interface OriginObjectBrowserProps {
  * director). The browser takes the room it has up to 800px, with the aside
  * right next to it; the two stack on narrow screens.
  *
+ * An origin without the built-in token issuer gets PublicObjectBrowser instead,
+ * and no aside, since the aside's collections need a token.
+ *
  * Namespace mapping (per the OriginClient guidance):
  *   prefix       <- export.federationPrefix
  *   issuer       <- this Origin's embedded per-namespace issuer, so silent
@@ -80,17 +82,7 @@ const OriginObjectBrowser = ({
   aside,
 }: OriginObjectBrowserProps) => {
   // Who the exports and tokens belong to; undefined until /whoami answers.
-  const { data: user, error: userError } = useSWR('getUser', getUser);
-  const caller =
-    user === undefined && userError === undefined
-      ? undefined
-      : user?.authenticated
-        ? `user:${user.user_id ?? user.user ?? ''}`
-        : 'anonymous';
-  const { data, error } = useSWR(
-    caller ? ['OriginExport', 'getPrefixes', caller] : null,
-    () => OriginExportService.getPrefixes()
-  );
+  const { caller, data, error } = useOriginExports();
 
   const namespaces: OriginNamespaceConfig[] | undefined = useMemo(() => {
     if (!data) {
@@ -137,6 +129,19 @@ const OriginObjectBrowser = ({
   }
 
   const originHost = new URL(originBaseUrl).host;
+
+  // The client signs in through the origin's built-in issuer, so without one
+  // only the namespaces that need no token can be browsed here.
+  if (!data?.embeddedIssuer) {
+    return (
+      <PublicObjectBrowser
+        key={caller}
+        originBaseUrl={originBaseUrl}
+        originHost={originHost}
+        namespaces={namespaces}
+      />
+    );
+  }
 
   return (
     <>

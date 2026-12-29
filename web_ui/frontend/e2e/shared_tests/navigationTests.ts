@@ -23,6 +23,7 @@ import { mockWhoami } from '../mocks/api/v1.0/auth/whoami';
 import { mockServerInfo, ServerModule } from '../mocks/api/v1.0/servers';
 import {
   mockAnonymousExportPrefixes,
+  mockExportPrefixes,
   mockExports,
 } from '../mocks/api/v1.0/origin_ui/exports';
 
@@ -64,10 +65,10 @@ export const PERSONAS = {
 export type Persona = (typeof PERSONAS)[keyof typeof PERSONAS];
 
 /**
- * Pins the caller and the two other responses the rail waits on before it
+ * Pins the caller and the other responses the rail waits on before it
  * will draw anything (see `resolved` in Navigation.tsx). Call this before
  * every navigation, not once per file: route handlers are per-page and the
- * rail re-reads all three on a fresh load.
+ * rail re-reads them all on a fresh load.
  */
 export async function signIn(
   page: Page,
@@ -80,6 +81,7 @@ export async function signIn(
   await mockWhoami(page, { authenticated: true, ...persona });
   await mockServerInfo(page, { servers, standaloneOrigin });
   await mockExports(page);
+  await mockExportPrefixes(page);
 }
 
 /** As above, for a caller who has not signed in at all. */
@@ -88,12 +90,20 @@ export async function signedOut(
   {
     servers = ['origin'],
     originPublicReads = false,
-  }: { servers?: ServerModule[]; originPublicReads?: boolean } = {}
+    embeddedIssuer = true,
+  }: {
+    servers?: ServerModule[];
+    originPublicReads?: boolean;
+    embeddedIssuer?: boolean;
+  } = {}
 ) {
   await mockWhoami(page, { authenticated: false, role: '', scopes: [] });
   await mockServerInfo(page, { servers });
   await mockExports(page);
-  await mockAnonymousExportPrefixes(page, { publicReads: originPublicReads });
+  await mockAnonymousExportPrefixes(page, {
+    publicReads: originPublicReads,
+    embeddedIssuer,
+  });
 }
 
 /**

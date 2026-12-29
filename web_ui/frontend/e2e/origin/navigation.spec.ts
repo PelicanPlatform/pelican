@@ -19,7 +19,9 @@
 import { expect, Page, test } from '@playwright/test';
 
 import { mockWhoami } from '../mocks/api/v1.0/auth/whoami';
+import { mockExportPrefixes } from '../mocks/api/v1.0/origin_ui/exports';
 import { SidebarPage } from '../shared_pages/SidebarPage';
+import { ObjectBrowserPage } from './pages/ObjectBrowserPage';
 import {
   PERSONAS,
   registerSettingsAccessTests,
@@ -243,6 +245,7 @@ test.describe('Origin navigation', () => {
           contentType: 'application/json',
           body: JSON.stringify({
             originUrl: '',
+            embeddedIssuer: true,
             exports: [
               ...(signedIn
                 ? [{ federationPrefix: '/private', publicRead: false }]
@@ -299,8 +302,109 @@ test.describe('Origin navigation', () => {
       await expect(
         page.getByRole('heading', { name: 'Object Browser' })
       ).toBeVisible();
-      await expect(page.getByText('Namespace: /public')).toBeVisible();
+      await expect(
+        new ObjectBrowserPage(page).location('/public')
+      ).toBeVisible();
       await expect(page.getByRole('combobox')).toHaveCount(0);
+    });
+  });
+
+  test.describe('origin without the built-in issuer', () => {
+    const exports = [
+      { federationPrefix: '/private', publicRead: false },
+      { federationPrefix: '/public', publicRead: true },
+    ];
+    const notice = 'This namespace is private.';
+
+    /** Signs in a plain user, on an origin with one export of each kind. */
+    const signInWithoutIssuer = async (page: Page) => {
+      await signIn(page, PERSONAS.user, { servers });
+      await mockExportPrefixes(page, { exports, embeddedIssuer: false });
+    };
+
+    for (const path of [HOME, './view/origin/client/']) {
+      test(`browses public data and marks the rest private on ${path} @mocked`, async ({
+        page,
+      }) => {
+        await signInWithoutIssuer(page);
+        await page.goto(path);
+
+        // It opens on the public namespace, with nothing to sign in for.
+        const selector = page.getByRole('combobox');
+        await expect(selector).toHaveText('/public');
+        await expect(
+          new ObjectBrowserPage(page).location('/public')
+        ).toBeVisible();
+        await expect(page.getByText(notice)).toHaveCount(0);
+
+        await selector.click();
+        await page.getByRole('option', { name: '/private' }).click();
+        await expect(page.getByText(notice)).toBeVisible();
+        await expect(
+          new ObjectBrowserPage(page).location('/public')
+        ).toHaveCount(0);
+
+        // The choice is in the address, so it survives a reload.
+        await page.reload();
+        await expect(page.getByText(notice)).toBeVisible();
+
+        await selector.click();
+        await page.getByRole('option', { name: '/public' }).click();
+        await expect(
+          new ObjectBrowserPage(page).location('/public')
+        ).toBeVisible();
+      });
+    }
+
+    test('says so when a link leads into a private namespace @mocked', async ({
+      page,
+    }) => {
+      await signInWithoutIssuer(page);
+      await page.goto(
+        `./view/origin/client/?url=${encodeURIComponent(
+          'pelican://origin.example.org/private/data/alice'
+        )}`
+      );
+      await expect(page.getByRole('combobox')).toHaveText('/private');
+      await expect(page.getByText(notice)).toBeVisible();
+    });
+
+    test('offers a visitor the public data when a link leads elsewhere @mocked', async ({
+      page,
+    }) => {
+      await signedOut(page, {
+        servers,
+        originPublicReads: true,
+        embeddedIssuer: false,
+      });
+      await page.goto(
+        `./view/origin/client/?url=${encodeURIComponent(
+          'pelican://origin.example.org/private/data/alice'
+        )}`
+      );
+      await expect(page.getByText(/may need to sign in/)).toBeVisible();
+
+      // Even the only namespace has to be on offer here.
+      await page.getByRole('combobox').click();
+      await page.getByRole('option', { name: '/public' }).click();
+      await expect(
+        new ObjectBrowserPage(page).location('/public')
+      ).toBeVisible();
+      await expect(page.getByRole('combobox')).toHaveCount(0);
+    });
+
+    test('lets a visitor browse the public data @mocked', async ({ page }) => {
+      await signedOut(page, {
+        servers,
+        originPublicReads: true,
+        embeddedIssuer: false,
+      });
+      const sidebar = new SidebarPage(page);
+      await sidebar.goto('./view/origin/client/');
+      await expect(
+        new ObjectBrowserPage(page).location('/public')
+      ).toBeVisible();
+      await sidebar.expectOffers({ offered: ['Object Browser'], withheld: [] });
     });
   });
 
@@ -330,6 +434,7 @@ test.describe('Origin navigation', () => {
           contentType: 'application/json',
           body: JSON.stringify({
             originUrl: '',
+            embeddedIssuer: true,
             exports: prefixes.map((federationPrefix) => ({
               federationPrefix,
               publicRead: true,

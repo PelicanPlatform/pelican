@@ -83,7 +83,10 @@ const EXPORT_PREFIXES_URL_PATTERN = '**/api/v1.0/origin_ui/exports/prefixes';
  */
 export async function mockAnonymousExportPrefixes(
   page: Page,
-  { publicReads = false }: { publicReads?: boolean } = {}
+  {
+    publicReads = false,
+    embeddedIssuer = true,
+  }: { publicReads?: boolean; embeddedIssuer?: boolean } = {}
 ) {
   await page.unroute(EXPORT_PREFIXES_URL_PATTERN);
   await page.route(EXPORT_PREFIXES_URL_PATTERN, (route) => {
@@ -109,7 +112,39 @@ export async function mockAnonymousExportPrefixes(
         prefixes: ['/public'],
         exports: [{ federationPrefix: '/public', publicRead: true }],
         originUrl: '',
+        embeddedIssuer,
       }),
     });
   });
+}
+
+/**
+ * Intercepts GET /api/v1.0/origin_ui/exports/prefixes as the server answers a
+ * signed-in caller: every export, or none by default. Registered after
+ * `mockExports`, whose pattern also matches this URL, so this one takes
+ * precedence.
+ */
+export async function mockExportPrefixes(
+  page: Page,
+  {
+    exports = [],
+    embeddedIssuer = true,
+  }: {
+    exports?: { federationPrefix: string; publicRead: boolean }[];
+    embeddedIssuer?: boolean;
+  } = {}
+) {
+  await page.unroute(EXPORT_PREFIXES_URL_PATTERN);
+  await page.route(EXPORT_PREFIXES_URL_PATTERN, (route) =>
+    route.fulfill({
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prefixes: exports.map((e) => e.federationPrefix),
+        exports,
+        originUrl: '',
+        embeddedIssuer,
+      }),
+    })
+  );
 }
