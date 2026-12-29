@@ -30,9 +30,9 @@ import { Download, Locator, Page, expect } from '@playwright/test';
  *   - an empty-collection message and a "Login" affordance when unauthorized
  *
  * IMPORTANT: `OriginClient` attempts to log in automatically on mount (silent,
- * then a full-page redirect). Upload/download therefore require a genuinely
- * authenticated issuer session; without one the page redirects to /view/login
- * and the upload input never renders. Use {@link isAuthorized} to gate tests.
+ * then a full-page redirect). Listing, upload and download therefore require a
+ * genuinely authenticated issuer session; without one the page redirects to
+ * /view/login. Call {@link expectAuthorized} first so that is what fails.
  */
 export class ObjectBrowserPage {
   readonly page: Page;
@@ -44,8 +44,8 @@ export class ObjectBrowserPage {
   readonly fileInput: Locator;
   /** Shown by the client when the user is not authenticated. */
   readonly loginButton: Locator;
-  /** Empty-collection placeholder text. */
-  readonly emptyCollection: Locator;
+  /** Placeholder text for a directory with nothing in it. */
+  readonly emptyDirectory: Locator;
 
   /** The "Collection" column header, present only in the CollectionView. */
   readonly collectionHeader: Locator;
@@ -59,7 +59,9 @@ export class ObjectBrowserPage {
     this.namespaceSelect = page.getByRole('combobox');
     this.fileInput = page.locator('input[type="file"]');
     this.loginButton = page.getByRole('button', { name: 'Login' });
-    this.emptyCollection = page.getByText('You are in an empty collection.');
+    this.emptyDirectory = page.getByText(
+      /You are in an empty (collection|directory)\.|This path has no objects yet\./
+    );
     this.collectionHeader = page.getByRole('columnheader', {
       name: 'Collection',
     });
@@ -70,6 +72,15 @@ export class ObjectBrowserPage {
     await this.page.goto(this.pageUrl);
   }
 
+  /** The host links into the browser name: the Origin's data endpoint. */
+  async dataHost(): Promise<string> {
+    const response = await this.page.request.get(
+      './api/v1.0/origin_ui/exports/prefixes'
+    );
+    expect(response.ok()).toBe(true);
+    return new URL((await response.json()).originUrl).host;
+  }
+
   /** Where the browser says it is when it shows this namespace. */
   location(namespace: string): Locator {
     return this.page
@@ -78,26 +89,22 @@ export class ObjectBrowserPage {
       .or(this.page.getByText(`Namespace: ${namespace}`));
   }
 
+  /** Opens the browser at an object path, e.g. "/namespace/directory". */
+  async gotoPath(objectPath: string, host: string) {
+    const url = `pelican://${host}${objectPath}`;
+    await this.page.goto(`${this.pageUrl}?url=${encodeURIComponent(url)}`);
+  }
+
   /**
-   * True once the client has authorized against the Origin's issuer, i.e. the
-   * upload input has been rendered. Returns false if the client instead settles
-   * into the unauthenticated state (Login button) or redirects to /view/login.
-   *
-   * Use to skip upload/download tests in environments without a logged-in
-   * session, rather than letting them fail on the redirect.
+   * Waits for the client to sign in to the Origin's issuer, which it does by
+   * itself on load; the upload input is rendered once it has.
    */
-  async isAuthorized(timeoutMs = 20000): Promise<boolean> {
-    try {
-      await expect(this.fileInput.or(this.loginButton)).toBeAttached({
-        timeout: timeoutMs,
-      });
-    } catch {
-      return false;
-    }
-    if (this.page.url().includes('/login')) {
-      return false;
-    }
-    return (await this.fileInput.count()) > 0;
+  async expectAuthorized() {
+    await expect(
+      this.fileInput,
+      'The object browser should sign in to the embedded issuer. See ' +
+        'e2e/README.md (Object Browser) for what the origin needs.'
+    ).toBeAttached({ timeout: 30000 });
   }
 
   /** Selects a namespace by its federation prefix (e.g. "/test-namespace"). */
@@ -121,7 +128,7 @@ export class ObjectBrowserPage {
       await collectionTable.getByRole('row').nth(1).click();
     }
     // We're in the file listing once its header (or the empty placeholder) shows.
-    await expect(this.nameHeader.or(this.emptyCollection)).toBeVisible({
+    await expect(this.nameHeader.or(this.emptyDirectory)).toBeVisible({
       timeout: 15000,
     });
   }

@@ -58,7 +58,8 @@ const targets: Record<Service, TestTarget> = {
  * That value is "<ExternalWebUrl>/api/v1.0/origin" when origin and director are
  * co-located, so a token minted with the bare web URL as its audience — fine over
  * the header — is rejected as a cookie. Whoever mints the token must include
- * GetLocalIssuerUrl() in `aud`; see the token step in
+ * GetLocalIssuerUrl() in `aud`, and the user's ID in a `user_id` claim, which
+ * the cookie path also requires; see the token step in
  * .github/workflows/test-webui-e2e.yml.
  */
 const loginCookieState = (baseURL: string, token: string) => ({

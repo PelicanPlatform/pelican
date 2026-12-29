@@ -186,7 +186,12 @@ jobs:
           install -m 755 /tmp/pelican-binaries/pelican-server ./pelican-server
       - name: Set up Pelican config and admin credentials
         run: |
-          mkdir -p /tmp/pelican-origin-data
+          # Objects in the test user's own part of the export, which only they
+          # can read. e2e/origin/objectBrowser.spec.ts expects these names.
+          mkdir -p /tmp/pelican-origin-data/admin/listing/nested
+          echo "hello" > /tmp/pelican-origin-data/admin/listing/hello.txt
+          echo "deep" > /tmp/pelican-origin-data/admin/listing/nested/deep.txt
+          chown -R xrootd:xrootd /tmp/pelican-origin-data
           echo -n "password" > /tmp/pelican-admin-password.txt
           # Generate the bcrypt htpasswd file in the default config dir.
           ./pelican-server generate password \
@@ -209,9 +214,13 @@ jobs:
           Logging:
             Level: info
           Origin:
+            # The Object Browser signs in through the embedded issuer. The
+            # origin serves it, and a server without one exits at startup when
+            # this is on.
+            EnableIssuer: ${{ matrix.service != 'transfer' }}
             Exports:
               - FederationPrefix: /test/github-actions
-                StoragePrefix: /etc/pelican
+                StoragePrefix: /tmp/pelican-origin-data
                 capabilities:
                   - DirectReads
                   - Writes
@@ -286,16 +295,29 @@ jobs:
           #    (origin_serve/authz.go) matches aud against Origin.TokenAudience,
           #    which defaults to the bare origin URL. The Object Browser tests
           #    reach the data plane with the same token.
-          TOKEN=$(./pelican-server origin token create \
-            --profile wlcg \
-            --scope "${SCOPE}" \
-            --issuer "${ISSUER}" \
-            --lifetime 7200 \
-            --subject admin \
-            --audience "${ISSUER}" \
-            --audience https://localhost:8444 \
-            --claim "oidc_iss=${ISSUER}" \
-            --claim "oidc_sub=admin")
+          mint_token() {
+            ./pelican-server origin token create \
+              --profile wlcg \
+              --scope "${SCOPE}" \
+              --issuer "${ISSUER}" \
+              --lifetime 7200 \
+              --subject admin \
+              --audience "${ISSUER}" \
+              --audience https://localhost:8444 \
+              --claim "oidc_iss=${ISSUER}" \
+              --claim "oidc_sub=admin" \
+              "$@"
+          }
+          # The `login` cookie path also requires the user's ID, which the
+          # server assigns, so ask for it with a first token sent as a header.
+          USER_ID=$(curl -sfk -H "Authorization: Bearer $(mint_token)" \
+            https://localhost:8444/api/v1.0/auth/whoami \
+            | node -p 'JSON.parse(require("fs").readFileSync(0)).user_id || ""')
+          if [ -z "${USER_ID}" ]; then
+            echo "::error::Could not look up the admin user's ID"
+            exit 1
+          fi
+          TOKEN=$(mint_token --claim "user_id=${USER_ID}")
           echo "PELICAN_E2E_TOKEN=${TOKEN}" >> "$GITHUB_ENV"
       - name: Install pnpm dependencies and Playwright browsers
         working-directory: web_ui/frontend

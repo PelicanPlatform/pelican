@@ -121,11 +121,17 @@ Authentication is handled via a Bearer token injected as an `Authorization` head
 
 No login UI interaction or session state is required — the token is applied globally at the project level.
 
-### Object Browser (upload/download) — extra requirement
+### Object Browser: extra requirements
 
-The Origin Object Browser tests (`origin/objectBrowser.spec.ts`) are different from the rest: they drive the real data path, PUT/GET-ing files against the Origin's data endpoint with a token the in-page client mints from the **embedded issuer**. The bearer token injected at the project level authorizes the web-UI _API_, not the object browser's data requests, so these tests need the browser client to actually **log in to the issuer**.
+The Object Browser tests (`origin/objectBrowser.spec.ts`) use the real data path: the page signs in to the Origin's **embedded issuer** and lists, uploads and downloads with the token it gets. They fail, rather than skip, when the page cannot sign in. They need:
 
-Because `OriginClient` auto-logs-in on mount (silent, then a full-page redirect), running these without an authenticated session simply redirects the page to `/view/login`. The tests detect that (the upload input never renders) and **skip** rather than fail. To actually run them, point the `origin` project at a running Origin where the object browser can authenticate — i.e. provide a logged-in session (e.g. a saved `storageState`, see `playwright codegen --save-storage`) and ensure the issuer's `/authorize` honors the flow (silent `prompt=none`, or interactive). These tests are tagged `@mutating @slow @federation`.
+- An Origin with `Origin.EnableIssuer: true`.
+- An export at `/test/github-actions` that does not allow public reads, with `Reads`, `Writes` and `Listings`, and an `AuthorizationTemplates` entry giving `read` and `modify` on `/$USER`.
+- The objects `admin/listing/hello.txt` and `admin/listing/nested/deep.txt` in that export, writable by the user XRootD runs as.
+- `TARGET_ORIGIN_TOKEN` for the user `admin`, with a `user_id` claim holding that user's ID. The page signs in with this token as its `login` cookie, and the server rejects the cookie without the claim.
+- A browser that trusts the server's certificate, which the page's service worker needs.
+
+`.github/workflows/test-webui-e2e.yml` sets all of this up and is the reference for doing it locally. To leave these tests out of a run, use `--grep-invert @federation`.
 
 ## Test tags
 
@@ -176,8 +182,10 @@ TOKEN=$("$PELICAN_BINARY" origin token create \
   --audience https://localhost:8444/api/v1.0/origin \
   --claim "oidc_iss=https://localhost:8444" \
   --claim "oidc_sub=admin" \
-  --claim "user_id=4d70825b")
+  --claim "user_id=<user-id>")
 ```
+
+The user ID is the `user_id` that `/api/v1.0/auth/whoami` returns. It answers a token without the claim when that is sent as an `Authorization` header.
 
 Then you can use the generated token to make authenticated requests:
 
