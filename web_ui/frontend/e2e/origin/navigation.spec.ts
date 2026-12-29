@@ -723,5 +723,6 @@ test.describe('Origin navigation', () => {
     });
   });
 
-  registerSettingsAccessTests(servers);
+  // The Origin's own home sends a signed-out caller to log in.
+  registerSettingsAccessTests(servers, './view/origin/downtime/');
 });

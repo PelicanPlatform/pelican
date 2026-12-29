@@ -131,8 +131,13 @@ export async function expectRefused(page: Page, url: string) {
  * the natural place to pin the negative case once rather than five times.
  *
  * @param servers The modules this service's rail should believe are running.
+ * @param signedOutPage A page of this service that a caller who has not signed
+ *   in can stay on, or null when it has none and sends them all to log in.
  */
-export function registerSettingsAccessTests(servers: ServerModule[]) {
+export function registerSettingsAccessTests(
+  servers: ServerModule[],
+  signedOutPage: string | null = `./view/${servers[0]}/`
+) {
   test.describe('Settings is withheld from non-admins', () => {
     test('a plain user is offered no route to Settings @mocked @smoke', async ({
       page,
@@ -168,12 +173,13 @@ export function registerSettingsAccessTests(servers: ServerModule[]) {
     }) => {
       await signedOut(page, { servers });
       const sidebar = new SidebarPage(page);
-      await page.goto(`./view/${servers[0]}/`);
-
-      // Anonymous callers used to be shown every entry that carried no
-      // explicit role, padlocked, including links straight to a login wall.
-      // Nothing that needs an account should appear at all now.
-      await expect(sidebar.nav).toBeVisible();
+      if (signedOutPage === null) {
+        await page.goto(`./view/${servers[0]}/`);
+        await expect(page).toHaveURL(/\/login\//);
+      } else {
+        // Waits for the rail's entries, so their absence below is real.
+        await sidebar.goto(signedOutPage);
+      }
       await sidebar.expectOffers({
         withheld: ['Administration', 'Groups', 'Users'],
       });
