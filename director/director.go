@@ -443,7 +443,11 @@ func generateXTokenGenHeader(ginCtx *gin.Context, namespaceAd server_structs.Nam
 
 // Generate the X-Pelican-Namespace header, which includes information about the namespace and whether token auth is required
 // for reading from this namespace
-func generateXNamespaceHeader(ginCtx *gin.Context, oAds []server_structs.ServerAd, bestNSAd server_structs.NamespaceAd) {
+func generateXNamespaceHeader(ginCtx *gin.Context, oAds []server_structs.ServerAd, bestNSAd server_structs.NamespaceAd, originOffline bool) {
+	if originOffline {
+		server_structs.SetXNamespaceHeaderOriginOffline(ginCtx.Writer.Header(), bestNSAd)
+		return
+	}
 	server_structs.SetXNamespaceHeader(ginCtx.Writer.Header(), oAds, bestNSAd)
 }
 
@@ -638,7 +642,7 @@ func mapQueriesToCaps(ctx *gin.Context) string {
 	return capsStr
 }
 
-func generateRedirectResponse(ctx *gin.Context, chosenAds []server_structs.ServerAd, oAds []server_structs.ServerAd, nsAd server_structs.NamespaceAd, requestId uuid.UUID) {
+func generateRedirectResponse(ctx *gin.Context, chosenAds []server_structs.ServerAd, oAds []server_structs.ServerAd, nsAd server_structs.NamespaceAd, requestId uuid.UUID, originOffline bool) {
 	reqPath := getObjectPathFromRequest(ctx)
 	if len(chosenAds) == 0 {
 		ctx.JSON(http.StatusNotFound, server_structs.SimpleApiResp{
@@ -651,7 +655,7 @@ func generateRedirectResponse(ctx *gin.Context, chosenAds []server_structs.Serve
 	generateLinkHeader(ctx, chosenAds, nsAd)
 	generateXAuthHeader(ctx, nsAd)
 	generateXTokenGenHeader(ctx, nsAd)
-	generateXNamespaceHeader(ctx, oAds, nsAd)
+	generateXNamespaceHeader(ctx, oAds, nsAd, originOffline)
 	generateXBrokerHeader(ctx, chosenAds)
 	generateXJobIdHeader(ctx, requestId)
 
@@ -847,6 +851,12 @@ func redirectToCache(ginCtx *gin.Context) {
 		processSortedAdsErr(ginCtx, err, requestId)
 		return
 	}
+	// getSortedAds answers without an origin only for a registry-backed namespace whose
+	// origins are all offline, with caches alone: those that confirmed a copy, or the
+	// closest ones when the check was skipped (see sortCachesHoldingObject). The client
+	// is told: the answer holds for this object alone, and a checksum the caches cannot
+	// produce then has a reason.
+	originOffline := len(oAds) == 0
 
 	// If the namespace prefix is exported by at least one functioning origin but there are no supporting
 	// caches, fallback to the origin if able.
@@ -895,7 +905,7 @@ func redirectToCache(ginCtx *gin.Context) {
 	}
 
 	redirectSucceeded = true
-	generateRedirectResponse(ginCtx, chosenServers, oServers, nsAd, requestId)
+	generateRedirectResponse(ginCtx, chosenServers, oServers, nsAd, requestId, originOffline)
 }
 
 func redirectToOrigin(ginCtx *gin.Context) {
@@ -950,7 +960,7 @@ func redirectToOrigin(ginCtx *gin.Context) {
 			},
 		}
 		redirectSucceeded = true
-		generateRedirectResponse(ginCtx, []server_structs.ServerAd{healthAd}, []server_structs.ServerAd{healthAd}, monitoringNs, requestId)
+		generateRedirectResponse(ginCtx, []server_structs.ServerAd{healthAd}, []server_structs.ServerAd{healthAd}, monitoringNs, requestId, false)
 		return
 	}
 
@@ -998,7 +1008,7 @@ func redirectToOrigin(ginCtx *gin.Context) {
 	}
 
 	redirectSucceeded = true
-	generateRedirectResponse(ginCtx, chosenServers, oServers, nsAd, requestId)
+	generateRedirectResponse(ginCtx, chosenServers, oServers, nsAd, requestId, false)
 }
 
 func checkHostnameRedirects(c *gin.Context, incomingHost string) {

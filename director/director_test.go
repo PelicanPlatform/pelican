@@ -2250,7 +2250,7 @@ func TestHeaderGenFuncs(t *testing.T) {
 				},
 			},
 		}
-		generateXNamespaceHeader(cAuth, originAds, authedNamespaceAd)
+		generateXNamespaceHeader(cAuth, originAds, authedNamespaceAd, false)
 		assert.NotEmpty(t, cAuth.Writer.Header().Get("X-Pelican-Namespace"))
 		assert.Contains(t, cAuth.Writer.Header().Get("X-Pelican-Namespace"), "namespace=/my/server")
 		assert.Contains(t, cAuth.Writer.Header().Get("X-Pelican-Namespace"), "require-token=true")
@@ -2278,11 +2278,38 @@ func TestHeaderGenFuncs(t *testing.T) {
 				},
 			},
 		}
-		generateXNamespaceHeader(cPub, originAds, publicNamespaceAd)
+		generateXNamespaceHeader(cPub, originAds, publicNamespaceAd, false)
 		assert.NotEmpty(t, cPub.Writer.Header().Get("X-Pelican-Namespace"))
 		assert.Contains(t, cPub.Writer.Header().Get("X-Pelican-Namespace"), "namespace=/different/server")
 		assert.Contains(t, cPub.Writer.Header().Get("X-Pelican-Namespace"), "require-token=false")
 		assert.NotContains(t, cPub.Writer.Header().Get("X-Pelican-Namespace"), "collections-url")
+		assert.NotContains(t, cPub.Writer.Header().Get("X-Pelican-Namespace"), "origin-offline")
+	})
+
+	t.Run("test-x-pel-namespace-origin-offline", func(t *testing.T) {
+		// A redirect issued while no origin is online for the namespace says
+		// so, and advertises no collections: only an origin answers listings
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = authReq
+
+		// An origin ad that lists would put a collections-url on an ordinary
+		// redirect; the control shows the assertion below has teeth
+		listing := []server_structs.ServerAd{{
+			Caps: server_structs.Capabilities{Listings: true},
+			URL:  url.URL{Scheme: "https", Host: "my-origin.com"},
+		}}
+		control := httptest.NewRecorder()
+		cc, _ := gin.CreateTestContext(control)
+		cc.Request = authReq
+		generateXNamespaceHeader(cc, listing, authedNamespaceAd, false)
+		require.Contains(t, cc.Writer.Header().Get("X-Pelican-Namespace"), "collections-url=https://my-origin.com")
+
+		generateXNamespaceHeader(c, listing, authedNamespaceAd, true)
+		assert.Contains(t, c.Writer.Header().Get("X-Pelican-Namespace"), "namespace=/my/server")
+		assert.Contains(t, c.Writer.Header().Get("X-Pelican-Namespace"), "require-token=true")
+		assert.Contains(t, c.Writer.Header().Get("X-Pelican-Namespace"), "origin-offline=true")
+		assert.NotContains(t, c.Writer.Header().Get("X-Pelican-Namespace"), "collections-url")
 	})
 }
 

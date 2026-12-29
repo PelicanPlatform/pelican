@@ -1480,6 +1480,7 @@ func TestOriginlessRedirect(t *testing.T) {
 		assert.Equal(t, holder.URL.Host, location.Host, "Location: %s", location)
 		assert.Equal(t, "/reg/obj.txt", location.Path)
 		assert.Contains(t, w.Header().Get("X-Pelican-Namespace"), "namespace=/reg")
+		assert.Contains(t, w.Header().Get("X-Pelican-Namespace"), "origin-offline=true", "the client is told no origin is online")
 
 		seed(public, newCache(t, "empty", false))
 		w = serve(nil)
@@ -1497,6 +1498,7 @@ func TestOriginlessRedirect(t *testing.T) {
 		w = serve(nil)
 		require.Equal(t, http.StatusTemporaryRedirect, w.Code, w.Body.String())
 		assert.Contains(t, w.Header().Get("X-Pelican-Namespace"), "require-token=true")
+		assert.Contains(t, w.Header().Get("X-Pelican-Namespace"), "origin-offline=true")
 		assert.Contains(t, w.Header().Get("X-Pelican-Authorization"), "issuer=https://issuer.example.org")
 	})
 }

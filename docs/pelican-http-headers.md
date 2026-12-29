@@ -333,6 +333,7 @@ X-Pelican-Token-Generation: issuer=https://get-your-tokens.org, base-path=/foo/b
 - `namespace`: The namespace path (e.g., `/foo/bar`)
 - `require-token`: Boolean indicating if token authentication is required (`true` or `false`)
 - `collections-url`: (Optional) URL for accessing directory listings/collections
+- `origin-offline`: (Optional) `true` when no origin was online for the namespace and the redirect was answered by caches alone; absent otherwise
 
 **Example:**
 
@@ -347,6 +348,7 @@ X-Pelican-Namespace: namespace=/foo/bar, require-token=true, collections-url=htt
   - For authenticated namespaces, the origin has an `AuthURL`
   - For public namespaces, the origin has a regular URL
 - Used by clients to determine authentication requirements and discover additional namespace capabilities
+- `origin-offline=true` is sent only on a redirect the director issued for a registry-backed namespace with no origin it can hand out: every origin is offline, or filtered out by a downtime. The caches it names are those that confirmed a copy of the object, except when the request skipped the presence check (`?skipstat`) or carried no token for a namespace that requires one: then they are the closest caches, unchecked. Nothing behind the caches can be asked, so a client that gets no checksum from them knows why. A client reuses the director's answer for a namespace for five minutes, so one that asked while an origin was still online does not see the mark until that answer expires
 
 **CORS:**
 
