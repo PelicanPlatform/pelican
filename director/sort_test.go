@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1228,6 +1229,46 @@ func TestOriginlessRedirect(t *testing.T) {
 		assert.Equal(t, "/reg", nsAd.Path)
 		assert.True(t, nsAd.FromRegistry)
 		assert.Equal(t, before+1, count(metrics.OriginlessRedirected))
+	})
+
+	t.Run("a-cache-that-cannot-produce-a-digest-still-confirms-its-copy", func(t *testing.T) {
+		// A V1 XRootD cache asks its origin for a checksum; with the origin
+		// offline a HEAD carrying Want-Digest fails as a whole, with a 404.
+		// The presence check asks only whether the copy is there.
+		var digestAsked sync.Map
+		v1 := newCacheAnswering(t, "v1", func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Want-Digest") != "" {
+				digestAsked.Store("v1", true)
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", "10")
+			w.Header().Set("Age", "42")
+			w.WriteHeader(http.StatusOK)
+		})
+		seed(public, v1, newCache(t, "empty", false))
+		setRegistry(public)
+
+		_, cAds, _, err := getSortedAds(request(http.MethodGet, object, nil), uuid.New())
+		require.NoError(t, err)
+		assert.Equal(t, []string{v1.Name}, names(cAds))
+		assert.False(t, wasAsked(&digestAsked, "v1"), "the presence check must not ask for a digest")
+	})
+
+	t.Run("a-cache-that-fails-the-presence-check-is-asked-once", func(t *testing.T) {
+		// A HEAD that asked for no digest leaves nothing to retry without one
+		var heads atomic.Int32
+		broken := newCacheAnswering(t, "broken", func(w http.ResponseWriter, r *http.Request) {
+			heads.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		})
+		seed(public, broken, newCache(t, "holder", true))
+		setRegistry(public)
+
+		_, cAds, _, err := getSortedAds(request(http.MethodGet, object, nil), uuid.New())
+		require.NoError(t, err)
+		assert.Equal(t, []string{"holder"}, names(cAds))
+		assert.Equal(t, int32(1), heads.Load(), "a presence check made without a digest is not retried without one")
 	})
 
 	t.Run("the-presence-check-ignores-CheckCachePresence", func(t *testing.T) {
