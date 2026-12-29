@@ -408,6 +408,67 @@ test.describe('Origin navigation', () => {
     });
   });
 
+  test.describe('collection details', () => {
+    /**
+     * Signs in a plain user and opens the page of a collection they can see
+     * but whose ACLs the server will not list for them.
+     */
+    const openDetails = async (page: Page, canEdit: boolean) => {
+      await signIn(page, PERSONAS.user, { servers });
+      const collection = {
+        id: 'c-1',
+        name: 'Shared With Me',
+        description: '',
+        namespace: '/test/shared',
+        visibility: 'private',
+        owner: 'someone-else',
+        ownerId: 'other-id',
+        canEdit,
+      };
+      for (const [url, status, body] of [
+        ['**/api/v1.0/groups', 200, []],
+        ['**/api/v1.0/origin_ui/collections/c-1', 200, collection],
+        ['**/api/v1.0/origin_ui/collections/c-1/candidate-owners', 200, []],
+        [
+          '**/api/v1.0/origin_ui/collections/c-1/acl',
+          404,
+          { status: 'error', msg: 'collection not found' },
+        ],
+      ] as const) {
+        await page.route(url, (route) =>
+          route.fulfill({
+            status,
+            contentType: 'application/json',
+            body: JSON.stringify(body),
+          })
+        );
+      }
+      const acls = page.waitForResponse('**/collections/c-1/acl');
+      await page.goto('./view/origin/collections/edit/?id=c-1');
+      await acls;
+      await expect(page.getByRole('textbox', { name: 'Name' })).toHaveValue(
+        'Shared With Me'
+      );
+    };
+
+    test('opens without an error for a caller who can only read it @mocked', async ({
+      page,
+    }) => {
+      await openDetails(page, false);
+      await expect(
+        page.getByRole('button', { name: 'Save changes' })
+      ).toBeVisible();
+      await expect(page.getByText('Failed to load ACLs')).toHaveCount(0);
+    });
+
+    test('reports a failure to load the ACLs to a caller who can edit it @mocked', async ({
+      page,
+    }) => {
+      await openDetails(page, true);
+      await expect(page.getByText('Failed to load ACLs')).toBeVisible();
+    });
+  });
+
   test.describe('non-admin home', () => {
     /**
      * Signs in a plain user who can use the data in `collections`, then opens
