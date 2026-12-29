@@ -22,10 +22,35 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_structs"
 	"github.com/pelicanplatform/pelican/server_utils"
 )
+
+func TestBuildExportPrefixesResEmbeddedIssuer(t *testing.T) {
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
+
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		mode    string
+		want    bool
+	}{
+		{"embedded", true, "embedded", true},
+		{"mode-unset", true, "", true},
+		{"oa4mp", true, "oa4mp", false},
+		{"disabled", false, "embedded", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, param.Origin_EnableIssuer.Set(tc.enabled))
+			require.NoError(t, param.Origin_IssuerMode.Set(tc.mode))
+			assert.Equal(t, tc.want, buildExportPrefixesRes(nil, false).EmbeddedIssuer)
+		})
+	}
+}
 
 func TestBuildExportPrefixesRes(t *testing.T) {
 	exports := []server_utils.OriginExport{

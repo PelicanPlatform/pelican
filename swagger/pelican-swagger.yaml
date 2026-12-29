@@ -5339,9 +5339,9 @@ paths:
       description: >-
         Returns, for each configured export, its `FederationPrefix` and
         whether it allows public reads, plus the origin's data URL
-        (`Origin.Url`). It includes no storage paths, S3 credentials,
-        Globus IDs, or registry edit-URL tokens: all of it is already
-        advertised to the federation.
+        (`Origin.Url`) and whether it runs its built-in token issuer. It
+        includes no storage paths, S3 credentials, Globus IDs, or registry
+        edit-URL tokens: all of it is already advertised to the federation.
 
 
         The response depends on the caller. Any signed-in caller, admin
@@ -5383,6 +5383,12 @@ paths:
               originUrl:
                 type: string
                 description: The origin's data endpoint (`Origin.Url`).
+              embeddedIssuer:
+                type: boolean
+                description: >-
+                  Whether the origin runs its built-in token issuer. Without it
+                  the web object browser can only show exports that allow public
+                  reads.
         "401":
           description: The caller is anonymous and no export allows public reads
           schema:

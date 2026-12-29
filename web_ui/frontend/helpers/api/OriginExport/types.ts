@@ -37,4 +37,10 @@ export interface OriginExportPrefixes {
    * the web UI, so requests to it are cross-origin and rely on CORS there.
    */
   originUrl: string;
+  /**
+   * Whether the origin runs its built-in token issuer. The object browser
+   * signs in to it, and without it can only show exports that allow public
+   * reads.
+   */
+  embeddedIssuer: boolean;
 }

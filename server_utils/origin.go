@@ -436,8 +436,7 @@ func validateFederationPrefix(prefix string) error {
 //
 // This ensures that each namespace has its own OIDC issuer with isolated clients and tokens.
 func handleIssuersIfNeeded(exports []OriginExport) error {
-	embeddedIssuer := param.Origin_EnableIssuer.GetBool() &&
-		(param.Origin_IssuerMode.GetString() == "embedded" || param.Origin_IssuerMode.GetString() == "")
+	embeddedIssuer := EmbeddedIssuerEnabled()
 
 	for i, export := range exports {
 		// If the export doesn't have any issuers in its list, attempt to configure one using the default
@@ -714,6 +713,13 @@ func (b *BaseOrigin) configureExports(o Origin) ([]OriginExport, error) {
 	b.mapSingleExportIfNeeded(o)
 
 	return b.Exports, nil
+}
+
+// EmbeddedIssuerEnabled reports whether the origin runs its built-in token
+// issuer, which the web object browser signs in to.
+func EmbeddedIssuerEnabled() bool {
+	mode := param.Origin_IssuerMode.GetString()
+	return param.Origin_EnableIssuer.GetBool() && (mode == "embedded" || mode == "")
 }
 
 // HasPublicReadExport reports whether any of the origin's exports allows

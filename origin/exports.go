@@ -35,8 +35,8 @@ type (
 
 // exportPrefixesRes is the public-info slice of the origin's exports:
 // only what the origin already advertises to the director (prefixes,
-// public-read flag, data URL). No storage paths, S3
-// credentials, Globus IDs, or registry edit-URL tokens.
+// public-read flag, data URL) and whether it runs its built-in issuer. No
+// storage paths, S3 credentials, Globus IDs, or registry edit-URL tokens.
 type (
 	publicExportInfo struct {
 		FederationPrefix string `json:"federationPrefix"`
@@ -50,6 +50,10 @@ type (
 		Exports  []publicExportInfo `json:"exports"`
 		// OriginUrl is the origin's data endpoint (Origin.Url).
 		OriginUrl string `json:"originUrl"`
+		// EmbeddedIssuer reports whether the origin runs its built-in token
+		// issuer. Without it the web object browser can only show exports that
+		// allow public reads.
+		EmbeddedIssuer bool `json:"embeddedIssuer"`
 	}
 )
 
@@ -58,9 +62,10 @@ type (
 // reads, which is all an anonymous caller can browse.
 func buildExportPrefixesRes(exports []server_utils.OriginExport, publicOnly bool) exportPrefixesRes {
 	res := exportPrefixesRes{
-		Prefixes:  make([]string, 0, len(exports)),
-		Exports:   make([]publicExportInfo, 0, len(exports)),
-		OriginUrl: param.Origin_Url.GetString(),
+		Prefixes:       make([]string, 0, len(exports)),
+		Exports:        make([]publicExportInfo, 0, len(exports)),
+		OriginUrl:      param.Origin_Url.GetString(),
+		EmbeddedIssuer: server_utils.EmbeddedIssuerEnabled(),
 	}
 	for _, e := range exports {
 		if publicOnly && !e.Capabilities.PublicReads {
