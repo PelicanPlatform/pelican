@@ -58,6 +58,19 @@ export interface CollectionSummary {
   updatedAt?: string;
 }
 
+// A row of GET /origin_ui/data-access: a path whose data the calling user can
+// read or write. The collection fields are present only when there is a
+// collection at the path that the user can see.
+export interface DataAccess extends Partial<CollectionSummary> {
+  // The collection's name, or the last element of the path without one.
+  name: string;
+  namespace: string;
+  // Whether the user can read, or create or modify, the objects there. They
+  // follow the tokens the user can get, not an admin's management access.
+  canRead: boolean;
+  canWrite: boolean;
+}
+
 export interface CollectionPost {
   name: string;
   namespace: string;

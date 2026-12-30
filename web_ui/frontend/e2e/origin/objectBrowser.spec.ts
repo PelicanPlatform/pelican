@@ -21,66 +21,102 @@ import { test, expect } from '@playwright/test';
 import { ObjectBrowserPage } from './pages/ObjectBrowserPage';
 
 /**
- * End-to-end tests for the Origin Object Browser upload/download round trip.
+ * End-to-end tests for the Origin Object Browser on a private export.
  *
- * These exercise the real data path (the client PUTs/GETs against the Origin's
- * data endpoint using a token minted by the embedded issuer), so they require a
- * running Origin whose object browser can authenticate — either silent login is
- * working or a logged-in session/storage state is provided to the `origin`
- * project. When the client can't authorize, the page redirects to /view/login;
- * the tests detect that and skip rather than fail. See e2e/README.md.
+ * These exercise the real data path: the client signs in to the embedded
+ * issuer and uses the token it gets to list, upload and download through the
+ * Origin's data endpoint. They need an Origin set up as described in
+ * e2e/README.md (Object Browser), and fail on one that is not.
  */
-const SKIP_REASON =
-  'Object browser is not authorized (no issuer session). Upload/download E2E ' +
-  'requires an authenticated Origin — see e2e/README.md (Object Browser).';
+
+/** The private export, and the part of it the signed-in user may read. */
+const NAMESPACE = '/test/github-actions';
+const HOME = `${NAMESPACE}/admin`;
+
+// The project sends the web UI token as a header with every request, which
+// would replace the one the client got from the issuer on its data requests.
+// The login cookie is what signs the client in, so send only that.
+test.use({ extraHTTPHeaders: {} });
 
 test.describe('Origin Object Browser', () => {
-  let browser: ObjectBrowserPage;
+  test.describe('signed in', () => {
+    let browser: ObjectBrowserPage;
 
-  test.beforeEach(async ({ page }) => {
-    browser = new ObjectBrowserPage(page);
-    await browser.goto();
+    test.beforeEach(async ({ page }) => {
+      browser = new ObjectBrowserPage(page);
+    });
+
+    test('lists a private export from the page itself @smoke @federation', async ({
+      page,
+    }) => {
+      await browser.goto();
+      await browser.expectAuthorized();
+      await expect(browser.heading).toBeVisible();
+      await expect(browser.location(NAMESPACE)).toBeVisible();
+
+      await browser.enterFileView();
+      await expect(browser.fileRow('listing')).toBeVisible();
+    });
+
+    test('lists a private directory opened by a link @smoke @federation', async () => {
+      await browser.gotoPath(`${HOME}/listing`, await browser.dataHost());
+      await browser.expectAuthorized();
+
+      // The listing arrives by itself once the client has signed in.
+      await expect(browser.fileRow('hello.txt')).toBeVisible();
+      await expect(browser.emptyDirectory).toHaveCount(0);
+
+      // A directory opens rather than downloading.
+      await browser.fileRow('nested').click();
+      await expect(browser.fileRow('deep.txt')).toBeVisible();
+    });
+
+    test('uploads a file and shows it in the listing @mutating @slow @federation', async () => {
+      const fileName = `e2e-upload-${Date.now()}.txt`;
+      const contents = `pelican object-browser upload test\n${fileName}\n`;
+      const localPath = test.info().outputPath(fileName);
+      fs.writeFileSync(localPath, contents);
+
+      await browser.goto();
+      await browser.expectAuthorized();
+      await browser.enterFileView();
+      await browser.uploadFile(localPath);
+
+      await expect(browser.fileRow(fileName)).toBeVisible({ timeout: 15000 });
+    });
+
+    test('downloads an uploaded file with matching contents @mutating @slow @federation', async () => {
+      const fileName = `e2e-roundtrip-${Date.now()}.txt`;
+      const contents = `pelican object-browser round-trip test\n${fileName}\n`;
+      const localPath = test.info().outputPath(fileName);
+      fs.writeFileSync(localPath, contents);
+
+      // Upload, then confirm it is listed before downloading it back.
+      await browser.goto();
+      await browser.expectAuthorized();
+      await browser.enterFileView();
+      await browser.uploadFile(localPath);
+      await expect(browser.fileRow(fileName)).toBeVisible({ timeout: 15000 });
+
+      const download = await browser.downloadFile(fileName);
+      const downloadedPath = await download.path();
+      expect(downloadedPath).not.toBeNull();
+
+      const downloaded = fs.readFileSync(downloadedPath!, 'utf-8');
+      expect(downloaded).toBe(contents);
+    });
   });
 
-  test('renders the object browser with a namespace selector @smoke @federation', async () => {
-    test.skip(!(await browser.isAuthorized()), SKIP_REASON);
+  test.describe('signed out', () => {
+    test.use({ storageState: { cookies: [], origins: [] } });
 
-    await expect(browser.heading).toBeVisible();
-    await expect(browser.namespaceSelect).toBeVisible();
-  });
-
-  test('uploads a file and shows it in the listing @mutating @slow @federation', async () => {
-    test.skip(!(await browser.isAuthorized()), SKIP_REASON);
-
-    const fileName = `e2e-upload-${Date.now()}.txt`;
-    const contents = `pelican object-browser upload test\n${fileName}\n`;
-    const localPath = test.info().outputPath(fileName);
-    fs.writeFileSync(localPath, contents);
-
-    await browser.enterFileView();
-    await browser.uploadFile(localPath);
-
-    await expect(browser.fileRow(fileName)).toBeVisible({ timeout: 15000 });
-  });
-
-  test('downloads an uploaded file with matching contents @mutating @slow @federation', async () => {
-    test.skip(!(await browser.isAuthorized()), SKIP_REASON);
-
-    const fileName = `e2e-roundtrip-${Date.now()}.txt`;
-    const contents = `pelican object-browser round-trip test\n${fileName}\n`;
-    const localPath = test.info().outputPath(fileName);
-    fs.writeFileSync(localPath, contents);
-
-    // Upload, then confirm it is listed before downloading it back.
-    await browser.enterFileView();
-    await browser.uploadFile(localPath);
-    await expect(browser.fileRow(fileName)).toBeVisible({ timeout: 15000 });
-
-    const download = await browser.downloadFile(fileName);
-    const downloadedPath = await download.path();
-    expect(downloadedPath).not.toBeNull();
-
-    const downloaded = fs.readFileSync(downloadedPath!, 'utf-8');
-    expect(downloaded).toBe(contents);
+    test('is asked to log in for a link into a private export @smoke @federation', async ({
+      page,
+      baseURL,
+    }) => {
+      const browser = new ObjectBrowserPage(page);
+      await browser.gotoPath(`${HOME}/listing`, new URL(baseURL!).host);
+      await expect(page).toHaveURL(/\/login\//);
+    });
   });
 });

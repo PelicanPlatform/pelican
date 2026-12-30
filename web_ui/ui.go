@@ -281,6 +281,22 @@ func handleGlobusPages(ctx *gin.Context) {
 	}
 }
 
+// onlyOriginEnabled reports whether enabled, the modules this process runs (as
+// config.GetEnabledServerString(false) names them), is the origin alone.
+func onlyOriginEnabled(enabled []string) bool {
+	return len(enabled) == 1 && enabled[0] == server_structs.OriginType.String()
+}
+
+// originOnlyWithPublicReads reports whether this server runs an origin and
+// nothing else, and that origin has an export that allows public reads, so an
+// anonymous caller at the root of the site has something to browse in the
+// object browser. On a server that also runs other modules, the root stays
+// theirs too. A variable so tests can stand in for the server's
+// configuration.
+var originOnlyWithPublicReads = func() bool {
+	return onlyOriginEnabled(config.GetEnabledServerString(false)) && server_utils.HasPublicReadExport()
+}
+
 func handleWebUIRedirect(ctx *gin.Context) {
 	query := ctx.Request.URL.Query().Encode()
 	if query != "" {
@@ -304,6 +320,17 @@ func handleWebUIRedirect(ctx *gin.Context) {
 			ctx.Abort()
 			return
 		}
+	}
+
+	// A visitor who has not signed in and arrives at the root of the site
+	// ("/" redirects here) lands in the object browser when the server runs
+	// only an origin and it serves public data: browsing it is the one thing
+	// they can do without an account. Signed-in callers carry on to their
+	// module's home below.
+	if requestPath == "/index.html" && originOnlyWithPublicReads() && !IsAuthenticatedCaller(ctx) {
+		ctx.Redirect(http.StatusFound, "/view/origin/client/"+query)
+		ctx.Abort()
+		return
 	}
 
 	// If only one server is enabled, and user is requesting "/", redirect to that server

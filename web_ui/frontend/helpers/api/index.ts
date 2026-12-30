@@ -28,6 +28,7 @@ export type {
   CollectionPost,
   CollectionSummary,
   CollectionVisibility,
+  DataAccess,
 } from './Collection';
 export * from './types';
 

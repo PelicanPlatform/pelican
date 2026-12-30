@@ -149,18 +149,24 @@ const EditForm: React.FC<{ collectionID: string }> = ({ collectionID }) => {
     )
   );
 
+  // Only callers who can write to the collection may list its ACLs; the
+  // server answers anyone else 404. So a failure is only reported to a caller
+  // who can edit the collection, and otherwise the section is left out.
+  const canEdit = !!collection?.canEdit;
   const {
     data: acls,
     isLoading: aclsLoading,
     mutate: mutateAcls,
   } = useSWR<CollectionAcl[] | undefined>(
-    `collection/${collectionID}/acls`,
+    collection ? `collection/${collectionID}/acls` : null,
     () =>
-      alertOnError(
-        () => CollectionService.listAcls(collectionID),
-        'Failed to load ACLs',
-        dispatch
-      )
+      canEdit
+        ? alertOnError(
+            () => CollectionService.listAcls(collectionID),
+            'Failed to load ACLs',
+            dispatch
+          )
+        : CollectionService.listAcls(collectionID).catch(() => undefined)
   );
 
   // All groups on the server, used to populate the admin-group picker
@@ -581,13 +587,15 @@ const EditForm: React.FC<{ collectionID: string }> = ({ collectionID }) => {
       </Paper>
 
       {/* --- Read / Write group ACLs --- */}
-      <AclSection
-        collectionID={collectionID}
-        acls={acls ?? []}
-        loading={aclsLoading}
-        groups={groups ?? []}
-        onChanged={mutateAcls}
-      />
+      {(canEdit || acls) && (
+        <AclSection
+          collectionID={collectionID}
+          acls={acls ?? []}
+          loading={aclsLoading}
+          groups={groups ?? []}
+          onChanged={mutateAcls}
+        />
+      )}
 
       <Stack direction='row' spacing={2} mt={3}>
         <Button variant='contained' onClick={save} disabled={!dirty || saving}>

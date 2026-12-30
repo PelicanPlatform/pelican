@@ -609,6 +609,20 @@ func handleListCollections(ctx *gin.Context) {
 		return
 	}
 
+	res, err := listVisibleCollections(ctx, user, userId, groups)
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    err.Error(),
+		})
+		return
+	}
+	ctx.JSON(http.StatusOK, res)
+}
+
+// listVisibleCollections returns the rows of the collection listing for the
+// user, who must be the caller of the request.
+func listVisibleCollections(ctx *gin.Context, user, userId string, groups []string) ([]ListCollectionRes, error) {
 	// Admin bypass: a system or collection admin gets global
 	// visibility into every collection on the origin (matches the
 	// management posture on update/delete). Non-admins keep the
@@ -627,11 +641,7 @@ func handleListCollections(ctx *gin.Context) {
 
 	collections, err := database.ListCollections(database.ServerDatabase, user, userId, groups, isAdmin)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to list collections: %v", err),
-		})
-		return
+		return nil, fmt.Errorf("Failed to list collections: %w", err)
 	}
 
 	// Batch-resolve owner User.IDs → UserCard and admin Group.IDs →
@@ -649,19 +659,11 @@ func handleListCollections(ctx *gin.Context) {
 	}
 	ownerCards, err := database.GetUserCards(database.ServerDatabase, ownerIDs)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to resolve owner cards: %v", err),
-		})
-		return
+		return nil, fmt.Errorf("Failed to resolve owner cards: %w", err)
 	}
 	adminCards, err := database.GetGroupCards(database.ServerDatabase, adminIDs)
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
-			Status: server_structs.RespFailed,
-			Msg:    fmt.Sprintf("Failed to resolve admin-group cards: %v", err),
-		})
-		return
+		return nil, fmt.Errorf("Failed to resolve admin-group cards: %w", err)
 	}
 
 	// One identity resolution for the whole listing — the per-row
@@ -698,7 +700,7 @@ func handleListCollections(ctx *gin.Context) {
 		res = append(res, row)
 	}
 
-	ctx.JSON(http.StatusOK, res)
+	return res, nil
 }
 
 func handleCreateCollection(ctx *gin.Context) {

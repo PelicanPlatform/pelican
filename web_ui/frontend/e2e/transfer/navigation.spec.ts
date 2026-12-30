@@ -116,5 +116,5 @@ test.describe('Transfer navigation', () => {
     });
   });
 
-  registerSettingsAccessTests(servers);
+  registerSettingsAccessTests(servers, null);
 });

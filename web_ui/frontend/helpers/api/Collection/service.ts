@@ -7,6 +7,7 @@ import {
   CollectionAclGrantBySubject,
   CollectionPost,
   CollectionSummary,
+  DataAccess,
 } from './types';
 
 // Collections live under /api/v1.0/origin_ui/collections (origin server's
@@ -24,6 +25,15 @@ const CollectionService = {
   // `owner` field.
   list: async (): Promise<CollectionSummary[]> => {
     const r = await fetchApi(() => fetch(COLLECTIONS_BASE));
+    return await r.json();
+  },
+
+  // List the paths whose data this caller can read or write, whether they are
+  // collections or not.
+  listDataAccess: async (): Promise<DataAccess[]> => {
+    const r = await fetchApi(() =>
+      fetch(`${API_V1_BASE_URL}/origin_ui/data-access`)
+    );
     return await r.json();
   },
 

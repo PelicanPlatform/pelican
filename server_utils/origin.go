@@ -436,8 +436,7 @@ func validateFederationPrefix(prefix string) error {
 //
 // This ensures that each namespace has its own OIDC issuer with isolated clients and tokens.
 func handleIssuersIfNeeded(exports []OriginExport) error {
-	embeddedIssuer := param.Origin_EnableIssuer.GetBool() &&
-		(param.Origin_IssuerMode.GetString() == "embedded" || param.Origin_IssuerMode.GetString() == "")
+	embeddedIssuer := EmbeddedIssuerEnabled()
 
 	for i, export := range exports {
 		// If the export doesn't have any issuers in its list, attempt to configure one using the default
@@ -450,7 +449,7 @@ func handleIssuersIfNeeded(exports []OriginExport) error {
 				// one process) GetServerIssuerURL() returns a sub-path like
 				// <externalWebUrl>/api/v1.0/origin, but the embedded issuer serves
 				// OIDC discovery at <externalWebUrl>/api/v1.0/issuer/ns/<prefix>.
-				nsIssuerUrl := param.Server_ExternalWebUrl.GetString() + "/api/v1.0/issuer/ns" + export.FederationPrefix
+				nsIssuerUrl := embeddedIssuerURL(export.FederationPrefix)
 				log.Infof("The export for '%s' has no configured Issuer URLs. Using per-namespace issuer URL '%s'.",
 					export.FederationPrefix, nsIssuerUrl)
 				exports[i].IssuerUrls = append(exports[i].IssuerUrls, nsIssuerUrl)
@@ -714,6 +713,43 @@ func (b *BaseOrigin) configureExports(o Origin) ([]OriginExport, error) {
 	b.mapSingleExportIfNeeded(o)
 
 	return b.Exports, nil
+}
+
+// EmbeddedIssuerEnabled reports whether the origin runs its built-in token
+// issuer, which the web object browser signs in to.
+func EmbeddedIssuerEnabled() bool {
+	mode := param.Origin_IssuerMode.GetString()
+	return param.Origin_EnableIssuer.GetBool() && (mode == "embedded" || mode == "")
+}
+
+// embeddedIssuerURL returns the URL the origin's built-in token issuer has for
+// the namespace.
+func embeddedIssuerURL(federationPrefix string) string {
+	return param.Server_ExternalWebUrl.GetString() + "/api/v1.0/issuer/ns" + federationPrefix
+}
+
+// TrustsEmbeddedIssuer reports whether the export accepts tokens from the
+// origin's built-in issuer. It does not when the issuer is off, when the export
+// names only other issuers, or when it needs none because it allows nothing
+// but public reads.
+func (e OriginExport) TrustsEmbeddedIssuer() bool {
+	return EmbeddedIssuerEnabled() && slices.Contains(e.IssuerUrls, embeddedIssuerURL(e.FederationPrefix))
+}
+
+// HasPublicReadExport reports whether any of the origin's exports allows
+// public reads, i.e. whether an anonymous caller has anything to browse in the
+// web object browser. An error reading the exports counts as "no".
+func HasPublicReadExport() bool {
+	exports, err := GetOriginExports()
+	if err != nil {
+		return false
+	}
+	for _, e := range exports {
+		if e.Capabilities.PublicReads {
+			return true
+		}
+	}
+	return false
 }
 
 // GetOriginExports is the one-stop shop for parsing/configuring origin exports. It should only touch
