@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
 
 	"github.com/pelicanplatform/pelican/database"
@@ -80,6 +81,26 @@ func (archiveAuthorizer) Allowed(token string, scope token_scopes.TokenScope, fe
 	return ac.authorize(scope, fedPath, token)
 }
 
+func (archiveAuthorizer) AllowedWithin(token string, scope token_scopes.TokenScope, fedPrefix string) bool {
+	ac := GetAuthConfig()
+	if ac == nil || token == "" {
+		return false
+	}
+	tokenItem := ac.tokenAuthz.Get(token)
+	if tokenItem == nil {
+		return false
+	}
+	// A scope on the prefix or above it covers the prefix; one below it
+	// covers part of it.
+	inside := token_scopes.NewResourceScope(scope, fedPrefix)
+	for _, acl := range tokenItem.Value().Scopes {
+		if acl.Contains(inside) || inside.Contains(acl) {
+			return true
+		}
+	}
+	return false
+}
+
 // newArchiveExport builds the archive service's view of an s3v2 export with
 // an Archive block.
 func newArchiveExport(export server_utils.OriginExport, be *blobBackend) (*origin_archive.Export, error) {
@@ -107,4 +128,35 @@ func newArchiveService(exports []*origin_archive.Export) (*origin_archive.Servic
 			Retention:   param.Origin_ArchiveRequestRetention.GetDuration(),
 		},
 	}), nil
+}
+
+// RegisterArchiveAdminAPI mounts the archive service's administrative API on
+// the origin web UI's API group, beside the other administrative APIs, so it
+// shares that group's middleware (read-only mode among it).  It is mounted
+// before InitializeHandlers makes the service, so current returns the service
+// when a request arrives: until there is one, and always on an origin with no
+// exports with archival storage, it returns nil and the routes answer 404.  A
+// nil current never returns a service.
+//
+// auth must establish that the caller is an administrator: the pair
+// web_ui.AuthHandler and web_ui.AdminAuthHandler, as for every other
+// administrative route.
+func RegisterArchiveAdminAPI(rg *gin.RouterGroup, current func() *origin_archive.Service, auth ...gin.HandlerFunc) {
+	if current == nil {
+		current = func() *origin_archive.Service { return nil }
+	}
+	origin_archive.RegisterAdminRoutes(rg, current, auth...)
+}
+
+// RegisterArchiveUserAPI mounts, on the origin web UI's API, the routes
+// through which users signed in to it see and manage their own staging
+// (origin_archive.RegisterUserRoutes), finding the service as
+// RegisterArchiveAdminAPI does.  auth must establish that the caller is
+// signed in, as web_ui.AuthHandler does, and signin then says who it is and
+// where they may stage.
+func RegisterArchiveUserAPI(rg *gin.RouterGroup, current func() *origin_archive.Service, signin func(*gin.Context) (origin_archive.Signin, error), auth ...gin.HandlerFunc) {
+	if current == nil {
+		current = func() *origin_archive.Service { return nil }
+	}
+	origin_archive.RegisterUserRoutes(rg, current, signin, auth...)
 }

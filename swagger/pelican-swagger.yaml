@@ -3421,6 +3421,118 @@ definitions:
         enum: [DISK, TAPE, DISK_AND_TAPE, LOST, NONE, UNAVAILABLE]
       error:
         type: string
+  ArchiveUsage:
+    type: object
+    properties:
+      pinnedBytes:
+        type: integer
+        description: >-
+          Bytes of objects pinned or being recalled, which count against the pin quotas.
+          An object counts once however many of the user's requests ask for it.
+      pinnedObjects:
+        type: integer
+      heldBytes:
+        type: integer
+        description: >-
+          Bytes of objects not yet admitted against the quotas: waiting for room under one or,
+          for a moment after they are submitted, for the origin to admit them.
+      heldObjects:
+        type: integer
+        description: >-
+          Objects not yet admitted against the quotas, each counted once however many of the
+          identity's requests ask for it.
+  ArchiveExportLimits:
+    type: object
+    description: An export's pin quotas; an absent limit is no limit.
+    properties:
+      maxPinnedBytesPerUser:
+        type: integer
+      maxPinnedObjectsPerUser:
+        type: integer
+      maxPinnedBytes:
+        type: integer
+  ArchiveUsageResponse:
+    type: object
+    properties:
+      exports:
+        type: array
+        items:
+          allOf:
+            - $ref: "#/definitions/ArchiveUsage"
+            - type: object
+              properties:
+                path:
+                  type: string
+                  description: The export's federation prefix.
+                limits:
+                  $ref: "#/definitions/ArchiveExportLimits"
+                exportPinnedBytes:
+                  type: integer
+                  description: >-
+                    What all users together count against maxPinnedBytes: each object once,
+                    however many users pin it. Every user may see it.
+      filesWaiting:
+        type: integer
+        description: >-
+          The caller's files, on every export, that are not yet online, failed or
+          cancelled. A stage request that would take this past maxFilesWaiting gets 429.
+      maxFilesWaiting:
+        type: integer
+  ArchiveAdminUsageResponse:
+    type: object
+    properties:
+      exports:
+        type: array
+        items:
+          allOf:
+            - $ref: "#/definitions/ArchiveUsage"
+            - type: object
+              description: >-
+                The export's usage: pinnedBytes and pinnedObjects count an object pinned for several
+                users once, as maxPinnedBytes does; heldBytes and heldObjects are summed over users.
+              properties:
+                path:
+                  type: string
+                limits:
+                  $ref: "#/definitions/ArchiveExportLimits"
+                users:
+                  type: array
+                  description: Every user using the export, the heaviest first.
+                  items:
+                    allOf:
+                      - $ref: "#/definitions/UserCard"
+                      - $ref: "#/definitions/ArchiveUsage"
+  ArchiveRequestList:
+    type: object
+    properties:
+      requests:
+        type: array
+        description: Newest first. Deleted requests are not listed.
+        items:
+          type: object
+          properties:
+            id:
+              type: string
+            createdAt:
+              type: integer
+              description: Seconds since the epoch.
+            startedAt:
+              type: integer
+            completedAt:
+              type: integer
+            onRead:
+              type: boolean
+              description: Set for a request that a read with X-Pelican-Recall made.
+            files:
+              type: object
+              description: The request's files counted by state.
+              additionalProperties:
+                type: integer
+            owner:
+              $ref: "#/definitions/UserCard"
+      next:
+        type: string
+        description: When present, the value of `before` that fetches the following page.
 
 tags:
   - name: auth
@@ -10705,7 +10817,8 @@ paths:
         - archive
       summary: Read a stage request
       description: >-
-        `Authentication Required`. Allowed to the submitter, and to the request's manage or
+        `Authentication Required`. Allowed to the submitter, with a token that grants
+        `storage.stage` on every file in the request, and to the request's manage or
         status capability. Credentials are taken as for `POST /archive/stage`; a capability
         may also be given in the `access_token` query parameter. A capability stops working
         while the account that made the request is inactive.
@@ -10725,7 +10838,8 @@ paths:
         "403":
           description: >-
             The caller's account is inactive, or the credential is a capability of a
-            request whose account is inactive or deleted
+            request whose account is inactive or deleted, or the token is the
+            submitter's but does not grant `storage.stage` on every file in the request
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "404":
@@ -10739,7 +10853,8 @@ paths:
         - archive
       summary: Cancel a stage request and forget it
       description: >-
-        `Authentication Required`. Allowed to the submitter and to the request's manage
+        `Authentication Required`. Allowed to the submitter, with a token that grants
+        `storage.stage` on every file in the request, and to the request's manage
         capability, taken as for `GET /archive/stage/{id}`. Its pins and capabilities end with it.
       security:
         - Bearer: []
@@ -10756,7 +10871,8 @@ paths:
           description: >-
             The credential is the request's status capability, which allows only reading
             it; or the caller's account is inactive, or the credential is a capability of a
-            request whose account is inactive or deleted
+            request whose account is inactive or deleted, or the token is the submitter's
+            but does not grant `storage.stage` on every file in the request
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "404":
@@ -10771,7 +10887,8 @@ paths:
         - archive
       summary: Follow a stage request as server-sent events
       description: >-
-        `Authentication Required`. Allowed to the submitter, and to the request's manage or
+        `Authentication Required`. Allowed to the submitter, with a token that grants
+        `storage.stage` on every file in the request, and to the request's manage or
         status capability. The stream opens with a `snapshot` event holding the request
         (ArchiveStageStatus), then sends a `file` event (one element of its `files`) as each
         file changes, and ends with a `complete` event once no file will change further.
@@ -10830,7 +10947,8 @@ paths:
         "403":
           description: >-
             The caller's account is inactive, or the credential is a capability of a
-            request whose account is inactive or deleted
+            request whose account is inactive or deleted, or the token is the
+            submitter's but does not grant `storage.stage` on every file in the request
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "404":
@@ -10845,7 +10963,8 @@ paths:
         - archive
       summary: Cancel files of a stage request
       description: >-
-        `Authentication Required`. Allowed to the submitter and to the request's manage
+        `Authentication Required`. Allowed to the submitter, with a token that grants
+        `storage.stage` on every file in the request, and to the request's manage
         capability, taken as for `GET /archive/stage/{id}`. Files already finished are left as they are.
       security:
         - Bearer: []
@@ -10878,7 +10997,8 @@ paths:
           description: >-
             The credential is the request's status capability, which allows only reading
             it; or the caller's account is inactive, or the credential is a capability of a
-            request whose account is inactive or deleted
+            request whose account is inactive or deleted, or the token is the submitter's
+            but does not grant `storage.stage` on every file in the request
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "404":
@@ -10893,7 +11013,8 @@ paths:
         - archive
       summary: Release staged files of a request
       description: >-
-        `Authentication Required`. Allowed to the submitter and to the request's manage
+        `Authentication Required`. Allowed to the submitter, with a token that grants
+        `storage.stage` on every file in the request, and to the request's manage
         capability, taken as for `GET /archive/stage/{id}`. Ends the request's pins on the files; a file not yet staged is
         cancelled.
       security:
@@ -10927,7 +11048,8 @@ paths:
           description: >-
             The credential is the request's status capability, which allows only reading
             it; or the caller's account is inactive, or the credential is a capability of a
-            request whose account is inactive or deleted
+            request whose account is inactive or deleted, or the token is the submitter's
+            but does not grant `storage.stage` on every file in the request
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "404":
@@ -10968,3 +11090,526 @@ paths:
           description: Malformed request
           schema:
             $ref: "#/definitions/ArchiveProblem"
+  /archive/usage:
+    get:
+      tags:
+        - archive
+      summary: Report what the caller's pins cost
+      description: >-
+        `Authentication Required`. Needs a token that names the caller and grants
+        `storage.stage` somewhere in an export with archival storage; a capability is
+        refused. A user that has never staged anything here has used nothing.
+      security:
+        - Bearer: []
+      responses:
+        "200":
+          description: The caller's usage of every export with archival storage
+          schema:
+            $ref: "#/definitions/ArchiveUsageResponse"
+        "401":
+          description: No token, or one this origin does not accept
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "403":
+          description: >-
+            The caller's account is inactive at this origin, or no token grants
+            `storage.stage` in an export with archival storage
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /archive/requests:
+    get:
+      tags:
+        - archive
+      summary: List the caller's stage requests
+      description: >-
+        `Authentication Required`. Needs a token that names the caller and grants
+        `storage.stage` somewhere in an export with archival storage; a capability is
+        refused. A token that may only read cannot find the caller's requests.
+      security:
+        - Bearer: []
+      parameters:
+        - in: query
+          name: active
+          type: boolean
+          description: List only requests that have (false) or have not (true) finished.
+        - in: query
+          name: limit
+          type: integer
+          description: The most requests to return; at most 1000, and 100 if absent.
+        - in: query
+          name: before
+          type: string
+          description: The `next` of the previous page.
+      responses:
+        "200":
+          description: A page of the caller's requests
+          schema:
+            $ref: "#/definitions/ArchiveRequestList"
+        "400":
+          description: Malformed query
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "401":
+          description: No token, or one this origin does not accept
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "403":
+          description: >-
+            The caller's account is inactive at this origin, or no token grants
+            `storage.stage` in an export with archival storage
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /origin_ui/archive/usage:
+    get:
+      tags:
+        - origin_ui
+      summary: Report every user's usage of archival storage
+      description: >-
+        `Admin privilege Required`. On an origin with no export that has an `Archive` block,
+        this and every other `/origin_ui/archive` route answers 404.
+      responses:
+        "200":
+          description: Usage of every export with archival storage, by user
+          schema:
+            $ref: "#/definitions/ArchiveAdminUsageResponse"
+        "401":
+          description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: Not an administrator
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+  /origin_ui/archive/requests:
+    get:
+      tags:
+        - origin_ui
+      summary: List everyone's stage requests
+      description: >-
+        `Admin privilege Required`. Each request names its owner.
+      parameters:
+        - in: query
+          name: active
+          type: boolean
+          description: List only requests that have (false) or have not (true) finished.
+        - in: query
+          name: limit
+          type: integer
+          description: The most requests to return; at most 1000, and 100 if absent.
+        - in: query
+          name: before
+          type: string
+          description: The `next` of the previous page.
+        - in: query
+          name: user
+          type: string
+          description: List only this user's requests, by the id that usage reports.
+      responses:
+        "200":
+          description: A page of requests
+          schema:
+            $ref: "#/definitions/ArchiveRequestList"
+        "400":
+          description: Malformed query
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "401":
+          description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: Not an administrator
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+  /origin_ui/archive/requests/{id}:
+    parameters:
+      - in: path
+        name: id
+        type: string
+        required: true
+    get:
+      tags:
+        - origin_ui
+      summary: Read any stage request
+      description: >-
+        `Admin privilege Required`. The same as `GET /archive/stage/{id}`, for any request.
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: "#/definitions/ArchiveStageStatus"
+        "401":
+          description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: Not an administrator
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "404":
+          description: No such request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+    delete:
+      tags:
+        - origin_ui
+      summary: Cancel any stage request and forget it
+      description: >-
+        `Admin privilege Required`. The same as `DELETE /archive/stage/{id}`, for any request.
+      responses:
+        "200":
+          description: Deleted
+        "401":
+          description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: Not an administrator
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "404":
+          description: No such request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "405":
+          description: The server is in read-only mode (`Server.WebReadOnly`)
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+  /origin_ui/archive/requests/{id}/events:
+    parameters:
+      - in: path
+        name: id
+        type: string
+        required: true
+    get:
+      tags:
+        - origin_ui
+      summary: Follow any stage request
+      description: >-
+        `Admin privilege Required`. The same event stream as
+        `GET /archive/stage/{id}/events`, for any request.
+      produces:
+        - text/event-stream
+      responses:
+        "200":
+          description: The event stream
+        "204":
+          description: The request had finished, and the client had seen its end
+        "401":
+          description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: Not an administrator
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "404":
+          description: No such request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "429":
+          description: >-
+            The request has as many event streams as it may. An administrator's streams do not
+            count toward its owner's.
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "503":
+          description: The origin has as many event streams open as it may
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /origin_ui/archive/requests/{id}/cancel:
+    parameters:
+      - in: path
+        name: id
+        type: string
+        required: true
+    post:
+      tags:
+        - origin_ui
+      summary: Cancel files of any stage request
+      description: >-
+        `Admin privilege Required`. The same as `POST /archive/stage/{id}/cancel`, for any request.
+      parameters:
+        - in: body
+          name: body
+          required: true
+          schema:
+            $ref: "#/definitions/ArchivePaths"
+      responses:
+        "200":
+          description: OK
+        "400":
+          description: >-
+            Malformed request: invalid JSON, no paths, an invalid path, or a path that is
+            not part of the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "401":
+          description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: Not an administrator
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "404":
+          description: No such request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "405":
+          description: The server is in read-only mode (`Server.WebReadOnly`)
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+  /origin_ui/archive/requests/{id}/release:
+    parameters:
+      - in: path
+        name: id
+        type: string
+        required: true
+    post:
+      tags:
+        - origin_ui
+      summary: Release files of any stage request
+      description: >-
+        `Admin privilege Required`. The same as `POST /archive/release/{id}`, for any request.
+      parameters:
+        - in: body
+          name: body
+          required: true
+          schema:
+            $ref: "#/definitions/ArchivePaths"
+      responses:
+        "200":
+          description: OK
+        "400":
+          description: >-
+            Malformed request: invalid JSON, no paths, an invalid path, or a path that is
+            not part of the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "401":
+          description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: Not an administrator
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "404":
+          description: No such request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "405":
+          description: The server is in read-only mode (`Server.WebReadOnly`)
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+  /origin_ui/archive/me/usage:
+    get:
+      tags:
+        - origin_ui
+      summary: Report what the signed-in user's pins cost
+      description: >-
+        `Authentication Required`. The same as `GET /archive/usage`, for the user signed in to
+        the web UI, who needs `storage.stage` somewhere in an export with archival storage
+        among what the origin's issuer would grant them. On an origin with no export that has
+        an `Archive` block, this and every other `/origin_ui/archive/me` route answers 404.
+        These routes take only the web UI's login cookie: a request that also carries an
+        `Authorization` header, or a token in its query, is refused with 401. Tokens go to
+        the Tape REST API.
+      responses:
+        "200":
+          description: The user's usage of every export with archival storage
+          schema:
+            $ref: "#/definitions/ArchiveUsageResponse"
+        "401":
+          description: Not logged in; or, as an `ArchiveProblem`, the request carries a token
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: The user may not stage in any export with archival storage
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /origin_ui/archive/me/requests:
+    get:
+      tags:
+        - origin_ui
+      summary: List the signed-in user's stage requests
+      description: >-
+        `Authentication Required`. The same as `GET /archive/requests`, for the user signed in
+        to the web UI, with the same authorization as `/origin_ui/archive/me/usage`.
+      parameters:
+        - in: query
+          name: active
+          type: boolean
+          description: List only requests that have (false) or have not (true) finished.
+        - in: query
+          name: limit
+          type: integer
+          description: The most requests to return; at most 1000, and 100 if absent.
+        - in: query
+          name: before
+          type: string
+          description: The `next` of the previous page.
+      responses:
+        "200":
+          description: A page of requests
+          schema:
+            $ref: "#/definitions/ArchiveRequestList"
+        "400":
+          description: Malformed query
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "401":
+          description: Not logged in; or, as an `ArchiveProblem`, the request carries a token
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: The user may not stage in any export with archival storage
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /origin_ui/archive/me/requests/{id}:
+    parameters:
+      - in: path
+        name: id
+        type: string
+        required: true
+    get:
+      tags:
+        - origin_ui
+      summary: Read one of the signed-in user's stage requests
+      description: >-
+        `Authentication Required`. The same as `GET /archive/stage/{id}`, for a request of the
+        user signed in to the web UI, who needs `storage.stage` on every file in it among what
+        the origin's issuer would grant them. Anyone else's request answers 404; capabilities
+        are not taken here.
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: "#/definitions/ArchiveStageStatus"
+        "401":
+          description: Not logged in; or, as an `ArchiveProblem`, the request carries a token
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: The user may not stage every file in the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "404":
+          description: No such request of this user
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+    delete:
+      tags:
+        - origin_ui
+      summary: Cancel one of the signed-in user's stage requests and forget it
+      description: >-
+        `Authentication Required`. The same as `DELETE /archive/stage/{id}`, with the same
+        authorization as reading the request here.
+      responses:
+        "200":
+          description: Deleted
+        "401":
+          description: Not logged in; or, as an `ArchiveProblem`, the request carries a token
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: The user may not stage every file in the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "404":
+          description: No such request of this user
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "405":
+          description: The server is in read-only mode (`Server.WebReadOnly`)
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+  /origin_ui/archive/me/requests/{id}/cancel:
+    parameters:
+      - in: path
+        name: id
+        type: string
+        required: true
+    post:
+      tags:
+        - origin_ui
+      summary: Cancel files of one of the signed-in user's stage requests
+      description: >-
+        `Authentication Required`. The same as `POST /archive/stage/{id}/cancel`, with the same
+        authorization as reading the request here.
+      parameters:
+        - in: body
+          name: body
+          required: true
+          schema:
+            $ref: "#/definitions/ArchivePaths"
+      responses:
+        "200":
+          description: OK
+        "400":
+          description: >-
+            Malformed request: invalid JSON, no paths, an invalid path, or a path that is
+            not part of the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "401":
+          description: Not logged in; or, as an `ArchiveProblem`, the request carries a token
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: The user may not stage every file in the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "404":
+          description: No such request of this user
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "405":
+          description: The server is in read-only mode (`Server.WebReadOnly`)
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+  /origin_ui/archive/me/requests/{id}/release:
+    parameters:
+      - in: path
+        name: id
+        type: string
+        required: true
+    post:
+      tags:
+        - origin_ui
+      summary: Release files of one of the signed-in user's stage requests
+      description: >-
+        `Authentication Required`. The same as `POST /archive/release/{id}`, with the same
+        authorization as reading the request here.
+      parameters:
+        - in: body
+          name: body
+          required: true
+          schema:
+            $ref: "#/definitions/ArchivePaths"
+      responses:
+        "200":
+          description: OK
+        "400":
+          description: >-
+            Malformed request: invalid JSON, no paths, an invalid path, or a path that is
+            not part of the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "401":
+          description: Not logged in; or, as an `ArchiveProblem`, the request carries a token
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: The user may not stage every file in the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "404":
+          description: No such request of this user
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "405":
+          description: The server is in read-only mode (`Server.WebReadOnly`)
+          schema:
+            $ref: "#/definitions/SimpleApiResp"

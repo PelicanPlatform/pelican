@@ -125,10 +125,15 @@ type pinCharge struct {
 // endFile.  A file awaiting its recall counts as much as one whose pin holds,
 // so that a quota bounds what recalls cost as well as what pins keep online.
 func chargedFiles(tx *gorm.DB, now time.Time) *gorm.DB {
-	return tx.Model(&stageFile{}).
-		Where("archive_stage_files.admitted = ?", true).
-		Where("(archive_stage_files.state IN ? OR archive_stage_files.charged_until > ?)",
-			[]archive.FileState{archive.StateSubmitted, archive.StateStarted}, now)
+	cond, args := chargedWhere("archive_stage_files", now)
+	return tx.Model(&stageFile{}).Where(cond, args...)
+}
+
+// chargedWhere is the condition chargedFiles selects by, on the stage files
+// table under the name table.
+func chargedWhere(table string, now time.Time) (string, []any) {
+	return table + ".admitted = ? AND (" + table + ".state IN ? OR " + table + ".charged_until > ?)",
+		[]any{true, []archive.FileState{archive.StateSubmitted, archive.StateStarted}, now}
 }
 
 // userCharges is what each user is charged for on an export, object by object.
@@ -146,7 +151,10 @@ func loadCharges(tx *gorm.DB, export string, now time.Time) (userCharges, error)
 	err := chargedFiles(tx, now).
 		Select("archive_stage_requests.user_id AS user_id, archive_stage_files.path AS path, MAX(archive_stage_files.size) AS size").
 		Joins("JOIN archive_stage_requests ON archive_stage_requests.id = archive_stage_files.request_id").
-		Where("archive_stage_files.export = ?", export).
+		// The unary plus keeps SQLite from reading every file of the export
+		// by the index that begins with it: the charged files are found
+		// faster by the indexes on state and on charged_until.
+		Where("+archive_stage_files.export = ?", export).
 		Group("archive_stage_requests.user_id, archive_stage_files.path").
 		Scan(&rows).Error
 	if err != nil {

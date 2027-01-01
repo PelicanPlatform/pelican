@@ -67,10 +67,15 @@ func (stagerAuthorizer) Allowed(token string, scope token_scopes.TokenScope, _ s
 	return scope == token_scopes.Wlcg_Storage_Read || token == "stager"
 }
 
+func (stagerAuthorizer) AllowedWithin(token string, scope token_scopes.TokenScope, _ string) bool {
+	return token == "stager" && scope == token_scopes.Wlcg_Storage_Stage
+}
+
 type recallFixture struct {
 	fake *fakeGlacier
 	srv  *httptest.Server
 	db   *gorm.DB
+	svc  *origin_archive.Service
 }
 
 // newRecallFixture runs an origin with one archive export, /archive, whose
@@ -103,7 +108,7 @@ func newRecallFixture(t *testing.T, http2 bool, cfg server_utils.OriginExportArc
 	engine := gin.New()
 	handler := &webdav.Handler{FileSystem: be.FileSystem(), LockSystem: webdav.NewMemLS(), Prefix: "/archive"}
 	engine.Group("/archive", httpMetricsMiddleware(), withArchiveService(svc)).Any("/*path", exportRequestHandler(be, handler, "/archive", "/archive"))
-	f := &recallFixture{fake: fake, db: db, srv: httptest.NewUnstartedServer(engine)}
+	f := &recallFixture{fake: fake, db: db, svc: svc, srv: httptest.NewUnstartedServer(engine)}
 	f.srv.EnableHTTP2 = http2
 	f.srv.StartTLS()
 	t.Cleanup(f.srv.Close)

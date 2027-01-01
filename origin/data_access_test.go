@@ -95,6 +95,40 @@ func TestGrantsForEscapedNames(t *testing.T) {
 	assert.Empty(t, grants.read)
 }
 
+// The stage action of an authorization template grants storage.stage, which
+// the archive's user API reads, and stagePaths answers as a token with those
+// scopes would.
+func TestGrantsForStage(t *testing.T) {
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&database.Collection{}, &database.CollectionACL{}, &database.Group{},
+		&database.GroupMember{}, &database.User{}))
+	oldDB := database.ServerDatabase
+	database.ServerDatabase = db
+	t.Cleanup(func() { database.ServerDatabase = oldDB })
+
+	export := server_utils.OriginExport{
+		FederationPrefix: "/tape",
+		AuthorizationTemplates: []interface{}{
+			map[string]interface{}{"prefix": "/home/$USER", "actions": []string{"read", "stage"}},
+			map[string]interface{}{"prefix": "/shared", "actions": []string{"read"}},
+		},
+	}
+	grants, err := grantsFor(export, "alice", "", nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"/tape/home/alice"}, grants.stage)
+
+	staged := stagePaths(grants.stage)
+	assert.True(t, staged.Stages("/tape/home/alice/run1/a.dat"))
+	assert.False(t, staged.Stages("/tape/home/alicia/a.dat"))
+	assert.False(t, staged.Stages("/tape/shared/a.dat"), "reading is not staging")
+	assert.True(t, staged.StagesWithin("/tape"), "a grant inside an export is staging within it")
+	assert.True(t, staged.StagesWithin("/tape/home/alice/run1"), "a grant covering a path is staging within it")
+	assert.False(t, staged.StagesWithin("/glacier"))
+}
+
 func TestWithCollections(t *testing.T) {
 	access := []DataAccessRes{
 		{Name: "b", Namespace: "/data/b", CanRead: true},

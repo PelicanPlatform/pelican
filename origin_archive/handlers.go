@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -68,6 +69,9 @@ type Authorizer interface {
 	// Allowed reports whether a token, which may be empty, grants scope on
 	// a federation path.  Public reads count, for storage.read.
 	Allowed(token string, scope token_scopes.TokenScope, fedPath string) bool
+	// AllowedWithin reports whether a token grants scope on some path at
+	// or below a federation prefix.  Public reads do not count.
+	AllowedWithin(token string, scope token_scopes.TokenScope, fedPrefix string) bool
 }
 
 // ServiceOptions configures a Service.
@@ -185,6 +189,163 @@ func (s *Service) RegisterRoutes(r gin.IRouter) {
 	g.DELETE("/stage/:id", s.stageDelete)
 	g.POST("/release/:id", s.release)
 	g.POST("/archiveinfo", s.archiveInfo)
+	g.GET("/usage", s.usage)
+	g.GET("/requests", s.listRequests)
+}
+
+// AdminPath is where RegisterAdminRoutes puts the administrative API, under
+// the group it is given: the origin web UI's API, /api/v1.0/origin_ui.
+const AdminPath = "/archive"
+
+// adminKey marks, in a request's context, a caller that the administrative
+// routes' middleware has found to be an administrator.
+const adminKey = "origin_archive.admin"
+
+// RegisterAdminRoutes adds the administrative API for s: every user's
+// usage, everyone's requests, and the management of any request.  auth must
+// establish that the caller is an administrator, aborting otherwise; with no
+// auth, nothing is registered.
+func (s *Service) RegisterAdminRoutes(r gin.IRouter, auth ...gin.HandlerFunc) {
+	RegisterAdminRoutes(r, func() *Service { return s }, auth...)
+}
+
+// RegisterAdminRoutes adds the administrative API for whatever service
+// current returns when a request arrives, so it can be mounted on the origin
+// web UI's API before the service exists.  While current returns nil, every
+// route answers 404, before auth runs.  auth is as for
+// Service.RegisterAdminRoutes.
+func RegisterAdminRoutes(r gin.IRouter, current func() *Service, auth ...gin.HandlerFunc) {
+	if len(auth) == 0 {
+		log.Error("Archive service: not registering the administrative API, which was given no authorization")
+		return
+	}
+	g, with := mount(r, AdminPath, current, append(auth, func(c *gin.Context) {
+		c.Set(adminKey, true)
+		c.Next()
+	})...)
+	g.GET("/usage", with((*Service).adminUsage))
+	g.GET("/requests", with((*Service).adminListRequests))
+	g.GET("/requests/:id", with((*Service).stageStatus))
+	g.GET("/requests/:id/events", with((*Service).stageEvents))
+	g.POST("/requests/:id/cancel", with((*Service).stageCancel))
+	g.POST("/requests/:id/release", with((*Service).release))
+	g.DELETE("/requests/:id", with((*Service).stageDelete))
+}
+
+// UserPath is where RegisterUserRoutes puts the API for users signed in to
+// the origin's web UI, under the same group as AdminPath.
+const UserPath = AdminPath + "/me"
+
+// signinKey holds, in a request's context, the *Signin of a caller that the
+// user routes' middleware has found to be signed in.
+const signinKey = "origin_archive.signin"
+
+// StageGrants says where the origin's issuer would grant an account
+// storage.stage, so that a user signed in to the web UI may do there what a
+// token from it would let them do.
+type StageGrants interface {
+	// Stages reports whether it grants storage.stage on path.
+	Stages(path string) bool
+	// StagesWithin reports whether it grants storage.stage on some path at
+	// or below prefix.
+	StagesWithin(prefix string) bool
+}
+
+// Signin is a user signed in to the origin's web UI.
+type Signin struct {
+	// UserID is the account's ID; empty for one the origin has no account
+	// for, which has staged nothing.
+	UserID string
+	Grants StageGrants
+}
+
+// RegisterUserRoutes adds, for whatever service current returns when a
+// request arrives, the API through which users signed in to the origin's web
+// UI see and manage their own staging: their usage, their requests, and
+// the management of each.  It answers as the Tape REST API's usage,
+// requests and request routes do for a staging token of the account, with
+// the account's grants from signin in place of the token's scopes.
+//
+// The API is for the web UI, which signs in with its cookie: a request that
+// carries any credential of its own, a token or a capability, is refused with
+// a 401 before auth sees it.  Tokens belong on the Tape REST API, where their
+// scopes decide what they may do.
+//
+// auth must establish that the caller is signed in, aborting otherwise, and
+// signin then says who it is; with no auth, nothing is registered.  While
+// current returns nil, every route answers 404, before auth runs.
+func RegisterUserRoutes(r gin.IRouter, current func() *Service, signin func(*gin.Context) (Signin, error), auth ...gin.HandlerFunc) {
+	if len(auth) == 0 || signin == nil {
+		log.Error("Archive service: not registering the user API, which was given no authorization")
+		return
+	}
+	handlers := append([]gin.HandlerFunc{signinOnly}, auth...)
+	g, with := mount(r, UserPath, current, append(handlers, func(c *gin.Context) {
+		si, err := signin(c)
+		if err != nil {
+			fail(c, err)
+			c.Abort()
+			return
+		}
+		c.Set(signinKey, &si)
+		c.Next()
+	})...)
+	g.GET("/usage", with((*Service).usage))
+	g.GET("/requests", with((*Service).listRequests))
+	g.GET("/requests/:id", with((*Service).stageStatus))
+	g.POST("/requests/:id/cancel", with((*Service).stageCancel))
+	g.POST("/requests/:id/release", with((*Service).release))
+	g.DELETE("/requests/:id", with((*Service).stageDelete))
+}
+
+// signinOnly refuses a request that carries a credential of its own: an
+// Authorization header, whatever its scheme, or a token in the query.
+func signinOnly(c *gin.Context) {
+	if c.GetHeader("Authorization") != "" || len(tokens(c)) > 0 {
+		problem(c, http.StatusUnauthorized, "Sign-in required",
+			"this API takes only the web UI's sign-in; send tokens to the Tape REST API")
+		c.Abort()
+		return
+	}
+	c.Next()
+}
+
+// signedIn returns the caller that RegisterUserRoutes' middleware found to
+// be signed in, or nil on any other route.
+func signedIn(c *gin.Context) *Signin {
+	si, _ := c.Get(signinKey)
+	v, _ := si.(*Signin)
+	return v
+}
+
+// mount makes a group at path on r for routes of whatever service current
+// returns, behind handlers.  Every route answers 404 while current returns
+// nil, checked before handlers run and again by the returned wrapper, which
+// runs a route on the service of the moment: one that has gone since the
+// first check answers as if it had never been.
+func mount(r gin.IRouter, path string, current func() *Service, handlers ...gin.HandlerFunc) (gin.IRouter, func(func(*Service, *gin.Context)) gin.HandlerFunc) {
+	absent := func(c *gin.Context) {
+		problem(c, http.StatusNotFound, "Not found", "This origin has no exports with archival storage")
+		c.Abort()
+	}
+	first := func(c *gin.Context) {
+		if current() == nil {
+			absent(c)
+			return
+		}
+		c.Next()
+	}
+	with := func(h func(*Service, *gin.Context)) gin.HandlerFunc {
+		return func(c *gin.Context) {
+			s := current()
+			if s == nil {
+				absent(c)
+				return
+			}
+			h(s, c)
+		}
+	}
+	return r.Group(path, append([]gin.HandlerFunc{first}, handlers...)...), with
 }
 
 // requestURL is the URL of a stage request.
@@ -407,6 +568,27 @@ func (s *Service) allowedAll(token string, files []SubmitFile) bool {
 	return true
 }
 
+// stagesAll reports whether a token grants storage.stage on every path.
+func (s *Service) stagesAll(token string, paths []string) bool {
+	for _, p := range paths {
+		if !s.opts.Authorizer.Allowed(token, token_scopes.Wlcg_Storage_Stage, p) {
+			return false
+		}
+	}
+	return true
+}
+
+// stagesHere reports whether a token grants storage.stage anywhere in an
+// export with archival storage.
+func (s *Service) stagesHere(token string) bool {
+	for _, ex := range s.engine.exports {
+		if s.opts.Authorizer.AllowedWithin(token, token_scopes.Wlcg_Storage_Stage, ex.FederationPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // targetedHints extracts this endpoint's entry from a file's
 // targetedMetadata: an object whose values become hints.  Strings are taken
 // as they are; other values as their JSON text.
@@ -442,13 +624,29 @@ const (
 
 // authorizeRequest decides what the caller may do to the request named in the
 // URL, answering for it when the answer is less than need.  byOwner says that
-// the caller presented a token of the account that made the request, as
-// opposed to a capability.
+// the caller presented a token of the account that made the request, or is
+// signed in to the web UI as it, as opposed to holding a capability or an
+// administrator's credentials.
+//
+// A token of the account counts only if it grants storage.stage on every
+// file in the request, as submitting the request needed, so that a token
+// handed out only to read data cannot follow or end the account's staging.
 //
 // The credentials are checked before the request is looked up, and a request
 // the caller may not see is answered as one that does not exist, so that no
 // credential tells whether a request ID is in use.
 func (s *Service) authorizeRequest(c *gin.Context, need access) (req *Request, byOwner bool, ok bool) {
+	if c.GetBool(adminKey) {
+		req, err := s.engine.Lookup(c.Param("id"))
+		if err != nil {
+			fail(c, err)
+			return nil, false, false
+		}
+		return req, false, true
+	}
+	if si := signedIn(c); si != nil {
+		return s.authorizeSignin(c, si)
+	}
 	creds := tokens(c)
 	if len(creds) == 0 {
 		problem(c, http.StatusUnauthorized, "Authentication required", "")
@@ -472,11 +670,23 @@ func (s *Service) authorizeRequest(c *gin.Context, need access) (req *Request, b
 	}
 
 	granted := accessNone
+	ownerWithoutScope := false
+	var paths []string
 	for _, o := range owners {
-		if o.userID == req.UserID {
+		if o.userID != req.UserID {
+			continue
+		}
+		if paths == nil {
+			if paths, err = s.engine.requestPaths(req.ID); err != nil {
+				fail(c, err)
+				return nil, false, false
+			}
+		}
+		if s.stagesAll(o.token, paths) {
 			granted, byOwner = accessManage, true
 			break
 		}
+		ownerWithoutScope = true
 	}
 	if !byOwner {
 		for _, cred := range capabilities {
@@ -507,6 +717,11 @@ func (s *Service) authorizeRequest(c *gin.Context, need access) (req *Request, b
 		}
 	}
 	switch {
+	case granted == accessNone && ownerWithoutScope:
+		// The token proves whose request it is, so saying that it exists
+		// tells the caller nothing new.
+		problem(c, http.StatusForbidden, "Forbidden", "the token belongs to the request's owner but does not grant storage.stage on every file in the request")
+		return nil, false, false
 	case granted == accessNone:
 		fail(c, ErrRequestNotFound)
 		return nil, false, false
@@ -515,6 +730,33 @@ func (s *Service) authorizeRequest(c *gin.Context, need access) (req *Request, b
 		return nil, false, false
 	}
 	return req, byOwner, true
+}
+
+// authorizeSignin is authorizeRequest for a user signed in to the web UI,
+// who may manage their own requests as a staging token of theirs could:
+// where their grants include storage.stage on every file.  Anyone else's
+// request is answered as one that does not exist.
+func (s *Service) authorizeSignin(c *gin.Context, si *Signin) (*Request, bool, bool) {
+	req, err := s.engine.Lookup(c.Param("id"))
+	if err == nil && (si.UserID == "" || req.UserID != si.UserID) {
+		err = ErrRequestNotFound
+	}
+	if err != nil {
+		fail(c, err)
+		return nil, false, false
+	}
+	paths, err := s.engine.requestPaths(req.ID)
+	if err != nil {
+		fail(c, err)
+		return nil, false, false
+	}
+	for _, p := range paths {
+		if !si.Grants.Stages(p) {
+			problem(c, http.StatusForbidden, "Forbidden", "your account may not stage every file in the request")
+			return nil, false, false
+		}
+	}
+	return req, true, true
 }
 
 func hashEqual(a, b string) bool {
@@ -564,6 +806,143 @@ func (s *Service) stageDelete(c *gin.Context) {
 		return
 	}
 	c.Status(http.StatusOK)
+}
+
+// stager returns the account of the first of a request's tokens that names
+// someone and grants storage.stage in an export with archival storage, or ""
+// if that identity has no account here, having answered for it if no token
+// qualifies.  A user signed in to the web UI qualifies by their grants.  Listing requests and reading usage need the scope, as staging
+// does, so that a token handed out only to read data cannot find the
+// account's requests.  Capabilities name no one.
+func (s *Service) stager(c *gin.Context) (string, bool) {
+	if si := signedIn(c); si != nil {
+		for _, ex := range s.engine.exports {
+			if si.Grants.StagesWithin(ex.FederationPrefix) {
+				return si.UserID, true
+			}
+		}
+		problem(c, http.StatusForbidden, "Forbidden", "your account may not stage files in any export with archival storage")
+		return "", false
+	}
+	var named []string
+	for _, cred := range tokens(c) {
+		if !isCapability(cred) {
+			named = append(named, cred)
+		}
+	}
+	if len(named) == 0 {
+		problem(c, http.StatusUnauthorized, "Authentication required", "this needs a token that names who you are")
+		return "", false
+	}
+	found, err := s.identify(named)
+	if err != nil {
+		fail(c, err)
+		return "", false
+	}
+	userID, staging := "", false
+	for _, f := range found {
+		if !s.stagesHere(f.token) {
+			continue
+		}
+		// One with an account here before one without, which has
+		// nothing to show.
+		if !staging || (userID == "" && f.userID != "") {
+			userID, staging = f.userID, true
+		}
+	}
+	if !staging {
+		problem(c, http.StatusForbidden, "Forbidden", "this needs a token with the storage.stage scope in an export with archival storage")
+		return "", false
+	}
+	return userID, true
+}
+
+// usage reports the caller's usage of every export.
+func (s *Service) usage(c *gin.Context) {
+	userID, ok := s.stager(c)
+	if !ok {
+		return
+	}
+	// A user with no account here has used nothing; the engine reports
+	// that for an ID no one has.
+	u, err := s.engine.Usage(userID)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, u)
+}
+
+func (s *Service) adminUsage(c *gin.Context) {
+	u, err := s.engine.AdminUsage()
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, u)
+}
+
+// listOptions reads the query parameters that select requests to list.
+func listOptions(c *gin.Context) (ListOptions, error) {
+	opts := ListOptions{Before: c.Query("before")}
+	if v := c.Query("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return opts, badRequest("limit must be a positive integer")
+		}
+		opts.Limit = n
+	}
+	if v := c.Query("active"); v != "" {
+		active, err := strconv.ParseBool(v)
+		if err != nil {
+			return opts, badRequest("active must be true or false")
+		}
+		opts.Active = &active
+	}
+	return opts, nil
+}
+
+// listRequests lists the caller's requests.
+func (s *Service) listRequests(c *gin.Context) {
+	userID, ok := s.stager(c)
+	if !ok {
+		return
+	}
+	opts, err := listOptions(c)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	if userID == "" {
+		// No account, so no requests; an empty UserID would list
+		// everyone's.
+		c.JSON(http.StatusOK, archive.RequestList{Requests: []archive.RequestSummary{}})
+		return
+	}
+	opts.UserID = userID
+	list, err := s.engine.ListRequests(opts)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, list)
+}
+
+// adminListRequests lists everyone's requests, or one user's.
+func (s *Service) adminListRequests(c *gin.Context) {
+	opts, err := listOptions(c)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	opts.UserID = c.Query("user")
+	opts.WithOwners = true
+	list, err := s.engine.ListRequests(opts)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, list)
 }
 
 func (s *Service) archiveInfo(c *gin.Context) {

@@ -169,6 +169,22 @@ func (scopeAuthorizer) Allowed(t string, scope token_scopes.TokenScope, fedPath 
 	return false
 }
 
+func (scopeAuthorizer) AllowedWithin(t string, scope token_scopes.TokenScope, fedPrefix string) bool {
+	tok, err := token.UnsafeParseClaims(t)
+	if err != nil || (fedPrefix != "/protected" && !strings.HasPrefix(fedPrefix, "/protected/")) {
+		return false
+	}
+	within := strings.TrimPrefix(fedPrefix, "/protected")
+	scopes, _ := tok.Get("scope")
+	for _, s := range strings.Fields(fmt.Sprint(scopes)) {
+		authz, resource, _ := parseScope(s)
+		if authz == scope.String() && (strings.HasPrefix(within, resource) || strings.HasPrefix(resource, within)) {
+			return true
+		}
+	}
+	return false
+}
+
 // archiveFed is a federation of one server: a discovery document, a director
 // that redirects to itself, an origin's listings, and the origin's real
 // archive service in front of a testArchive.  The director sends downloads to
@@ -418,6 +434,12 @@ func TestArchiveClientStagesAndFollows(t *testing.T) {
 	st, err := ac.Status(ctx, ArchiveRequest{URL: reqs[0].URL})
 	require.NoError(t, err)
 	assert.Len(t, st.Files, 3)
+
+	// But only one that could have staged the files: a token of the same
+	// user that may only read them is refused, for good.
+	_, err = other.Status(ctx, ArchiveRequest{URL: reqs[0].URL})
+	require.ErrorContains(t, err, "does not grant storage.stage")
+	assert.False(t, IsRetryable(err))
 }
 
 func TestArchiveClientCancelsNamedFiles(t *testing.T) {
@@ -729,8 +751,9 @@ func TestArchiveRequestByURLUsesTheWallet(t *testing.T) {
 	tmpDir := t.TempDir()
 	credFile := filepath.Join(tmpDir, "credentials.pem")
 	require.NoError(t, param.Client_CredentialFile.Set(credFile))
+	// Managing a request takes a token that could have staged it.
 	tok, err := jwt.NewBuilder().Issuer(hintedIssuer).Subject("alice").Expiration(time.Now().Add(time.Hour)).
-		Claim("scope", "storage.read:/").Claim("wlcg.ver", "1.0").Build()
+		Claim("scope", "storage.stage:/").Claim("wlcg.ver", "1.0").Build()
 	require.NoError(t, err)
 	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.HS256, []byte("nobody checks")))
 	require.NoError(t, err)
@@ -988,4 +1011,48 @@ func TestArchiveInfoChecksTheOrder(t *testing.T) {
 	}
 	_, err := ac.infoOf(testContext(t), []*archiveGroup{g})
 	require.ErrorContains(t, err, "answered about /ns/b when asked about /ns/a")
+}
+
+func TestArchiveUsageAndList(t *testing.T) {
+	f := newArchiveFed(t)
+	ctx := testContext(t)
+	ac := f.client(t, stageAndRead)
+	f.backend.put("/a", 10, archive.LocalityNearline)
+	f.backend.put("/b", 20, archive.LocalityNearline)
+	first, err := ac.Stage(ctx, []string{f.url("/protected/a")}, StageOptions{})
+	require.NoError(t, err)
+	second, err := ac.Stage(ctx, []string{f.url("/protected/b")}, StageOptions{})
+	require.NoError(t, err)
+
+	location := f.url("/protected")
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		u, err := ac.Usage(ctx, location)
+		if !assert.NoError(c, err) || !assert.Len(c, u.Exports, 1) {
+			return
+		}
+		assert.Equal(c, uint64(30), u.Exports[0].PinnedBytes)
+		assert.Equal(c, int64(2), u.Exports[0].PinnedObjects)
+	}, 10*time.Second, 10*time.Millisecond, "both objects are charged once admitted")
+
+	list, err := ac.ListRequests(ctx, location, ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, list, 2)
+	assert.Equal(t, second[0].URL, list[0].URL, "newest first")
+	assert.Equal(t, first[0].URL, list[1].URL)
+
+	list, err = ac.ListRequests(ctx, location, ListOptions{Limit: 1})
+	require.NoError(t, err)
+	assert.Len(t, list, 1)
+
+	// A listed URL names the request to the other commands.
+	st, err := ac.Status(ctx, ArchiveRequest{URL: list[0].URL})
+	require.NoError(t, err)
+	assert.Equal(t, "/protected/b", st.Files[0].Path)
+
+	require.NoError(t, ac.Delete(ctx, second[0]))
+	active := true
+	list, err = ac.ListRequests(ctx, location, ListOptions{Active: &active})
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	assert.Equal(t, first[0].URL, list[0].URL)
 }

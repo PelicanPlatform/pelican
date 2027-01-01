@@ -94,6 +94,23 @@ func (a *fakeAuthorizer) Allowed(token string, scope token_scopes.TokenScope, fe
 	return false
 }
 
+func (a *fakeAuthorizer) AllowedWithin(token string, scope token_scopes.TokenScope, fedPrefix string) bool {
+	t, ok := a.tokens[token]
+	if !ok {
+		return false
+	}
+	prefixes := t.read
+	if scope == token_scopes.Wlcg_Storage_Stage {
+		prefixes = t.stage
+	}
+	for _, p := range prefixes {
+		if p == fedPrefix || strings.HasPrefix(p, fedPrefix+"/") || strings.HasPrefix(fedPrefix, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 type apiFixture struct {
 	*engineFixture
 	router  *gin.Engine
@@ -112,6 +129,9 @@ func newAPIFixture(t *testing.T) *apiFixture {
 		"reader-jwt":  {subject: "reader", read: []string{"/tape"}},
 		"partial-jwt": {subject: "partial", stage: []string{"/tape/cold"}},
 		"wide-jwt":    {subject: "newcomer", stage: []string{"/plain", "/other", "/tape"}},
+		// Alice's tokens for less than alice-jwt grants.
+		"alice-read-jwt": {subject: "alice", read: []string{"/tape"}},
+		"alice-cold-jwt": {subject: "alice", stage: []string{"/tape/cold"}},
 	}}
 	svc := NewService(f.db, []*Export{f.export}, ServiceOptions{
 		Sitename:    "TEST_ORIGIN",
@@ -279,6 +299,40 @@ func TestAPIStatusAccess(t *testing.T) {
 	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/no-such-request", "alice-jwt", nil), http.StatusNotFound)
 	assertProblem(t, f.do(t, http.MethodGet, target, "garbage", nil), http.StatusUnauthorized)
 	assertProblem(t, f.do(t, http.MethodGet, APIPath+"/stage/no-such-request", "garbage", nil), http.StatusUnauthorized)
+}
+
+// The owner's token manages a request only if it could have staged every
+// file in it, so that a token handed out only to read cannot follow or end the
+// owner's staging; capabilities are unchanged.
+func TestAPIOwnerTokenNeedsStageScope(t *testing.T) {
+	f := newAPIFixture(t)
+	resp := f.stage(t, "/tape/cold", "/tape/other")
+	target := APIPath + "/stage/" + resp.RequestID
+	paths := archive.PathsRequest{Paths: []string{"/tape/cold"}}
+
+	for _, token := range []string{"alice-read-jwt", "alice-cold-jwt"} {
+		t.Run(token, func(t *testing.T) {
+			// The token proves whose request it is, so it is told why.
+			rec := f.do(t, http.MethodGet, target, token, nil)
+			assertProblem(t, rec, http.StatusForbidden)
+			assert.Contains(t, rec.Body.String(), "does not grant storage.stage on every file")
+			assertProblem(t, f.do(t, http.MethodGet, target+"/events", token, nil), http.StatusForbidden)
+			assertProblem(t, f.do(t, http.MethodPost, target+"/cancel", token, paths), http.StatusForbidden)
+			assertProblem(t, f.do(t, http.MethodPost, APIPath+"/release/"+resp.RequestID, token, paths), http.StatusForbidden)
+			assertProblem(t, f.do(t, http.MethodDelete, target, token, nil), http.StatusForbidden)
+		})
+	}
+	// Someone else's token still cannot tell that the request exists.
+	assertProblem(t, f.do(t, http.MethodGet, target, "reader-jwt", nil), http.StatusNotFound)
+
+	st, err := f.engine.Status(resp.RequestID)
+	require.NoError(t, err)
+	for _, file := range st.Files {
+		assert.Equal(t, archive.StateSubmitted, file.State, "nothing refused changed the request")
+	}
+	// The capability works however little the bearer may otherwise do.
+	assert.Equal(t, http.StatusOK, f.do(t, http.MethodGet, target, resp.Capability, nil).Code)
+	assert.Equal(t, http.StatusOK, f.do(t, http.MethodGet, target, "alice-jwt", nil).Code)
 }
 
 // The API takes credentials as every service that takes tokens does: the

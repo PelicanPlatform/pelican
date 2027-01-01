@@ -1,0 +1,46 @@
+---
+title: pelican archive usage
+---
+
+## pelican archive usage
+
+Show how much of your staging quota you are using
+
+### Synopsis
+
+Show what your pins cost at the origin that holds a location, on each of its
+exports with archival storage: the objects you have staged or are staging, which
+count against your quotas, and those not yet admitted against them, which are
+waiting for room under a quota or have only just been submitted.
+
+```
+pelican archive usage {location} [flags]
+```
+
+### Examples
+
+```
+  pelican archive usage pelican://example.org/lab/archive
+```
+
+### Options
+
+```
+  -h, --help           help for usage
+  -t, --token string   Token file to use
+```
+
+### Options inherited from parent commands
+
+```
+      --config string       config file (default is $HOME/.config/pelican/pelican.yaml)
+  -d, --debug               Enable debug log messages
+  -f, --federation string   Pelican federation to utilize
+      --json                output results in JSON format
+  -L, --log string          Specified log output file
+      --version             Print the version and exit
+```
+
+### SEE ALSO
+
+* [pelican archive](/commands-reference/pelican/archive/)	 - Bring objects online from archival storage

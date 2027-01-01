@@ -169,6 +169,29 @@ func TestArchiveAuthorizer(t *testing.T) {
 			assert.Equal(t, tc.want, a.Allowed(tc.token, tc.scope, tc.path))
 		})
 	}
+
+	// Within a prefix: a scope on the prefix, above it or below it.
+	narrow := createTestToken(t, key, issuer, "carol", nil, "storage.stage:/sub", aud)
+	for _, tc := range []struct {
+		name   string
+		token  string
+		scope  token_scopes.TokenScope
+		prefix string
+		want   bool
+	}{
+		{"a stage scope on the namespace", stager, token_scopes.Wlcg_Storage_Stage, "/private", true},
+		{"a stage scope below the prefix", narrow, token_scopes.Wlcg_Storage_Stage, "/private", true},
+		{"a stage scope above the prefix", narrow, token_scopes.Wlcg_Storage_Stage, "/private/sub/deeper", true},
+		{"a stage scope beside the prefix", narrow, token_scopes.Wlcg_Storage_Stage, "/private/subway", false},
+		{"reading is not staging", reader, token_scopes.Wlcg_Storage_Stage, "/private", false},
+		{"public reads do not count", "", token_scopes.Wlcg_Storage_Read, "/public", false},
+		{"a forged token grants nothing", forged, token_scopes.Wlcg_Storage_Stage, "/private", false},
+		{"no export, no staging", stager, token_scopes.Wlcg_Storage_Stage, "/elsewhere", false},
+	} {
+		t.Run("within/"+tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, a.AllowedWithin(tc.token, tc.scope, tc.prefix))
+		})
+	}
 }
 
 func TestArchiveExportNeedsS3(t *testing.T) {

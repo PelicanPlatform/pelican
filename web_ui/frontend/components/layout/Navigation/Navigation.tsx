@@ -14,6 +14,7 @@ import { Sidebar } from '@/components/layout/Navigation/Sidebar';
 import NavigationConfig from '@/app/navigation';
 import { getServerInfo } from '@/helpers/util';
 import { OriginExportService } from '@/helpers/api/OriginExport';
+import { MyArchiveService } from '@/helpers/api/Archive';
 import { Box } from '@mui/material';
 import { AppBar } from '@/components/layout/Navigation/AppBar';
 import { ReactNode } from 'react';
@@ -24,6 +25,10 @@ interface ServerTraits {
   standaloneOrigin: boolean;
   /** The origin has an export a caller who has not signed in can browse. */
   originPublicReads: boolean;
+  /** The origin has an export with archival storage (admins learn this). */
+  originArchive: boolean;
+  /** The signed-in user, not an admin, may stage from archival storage. */
+  archiveStaging: boolean;
 }
 
 /**
@@ -33,6 +38,10 @@ interface ServerTraits {
  * - On a server that belongs to no federation, federationOnly items go.
  * - On an origin with a public-read export, publicWithOriginPublicReads items
  *   stop requiring a login.
+ * - Unless the origin has an export with archival storage,
+ *   requiresOriginArchive items go.
+ * - Unless the signed-in user may stage from archival storage here,
+ *   requiresArchiveStaging items go.
  */
 const adaptToServer = (
   entries: NavigationEntry[] | undefined,
@@ -53,6 +62,8 @@ const adaptItems = (
 ): StaticNavigationItemProps[] =>
   items
     .filter((item) => !(traits.standaloneOrigin && item.federationOnly))
+    .filter((item) => traits.originArchive || !item.requiresOriginArchive)
+    .filter((item) => traits.archiveStaging || !item.requiresArchiveStaging)
     .map((item) =>
       traits.originPublicReads && item.publicWithOriginPublicReads
         ? { ...item, requiresLogin: false }
@@ -64,6 +75,24 @@ const adaptItems = (
         : item
     )
     .filter((item) => !('children' in item) || item.children.length > 0);
+
+/**
+ * Whether a rail has an item whose visibility depends on what the origin
+ * serves -- its exports (/origin_ui/exports), or whether the caller may stage
+ * from its archival storage -- at any depth.
+ */
+const readsOriginState = (entries: NavigationEntry[] | undefined): boolean =>
+  !!entries?.some((entry) =>
+    isNavigationGroup(entry)
+      ? entry.items.some(itemReadsOriginState)
+      : itemReadsOriginState(entry)
+  );
+
+const itemReadsOriginState = (item: StaticNavigationItemProps): boolean =>
+  !!item.allowedExportTypes ||
+  !!item.requiresOriginArchive ||
+  !!item.requiresArchiveStaging ||
+  ('children' in item && item.children.some(itemReadsOriginState));
 
 const Navigation = ({
   children,
@@ -105,30 +134,48 @@ const Navigation = ({
 
   // Computed from the rail actually shown rather than from `servers`, so a
   // shared page borrowing the cache rail doesn't fetch origin exports just
-  // because the process also runs an origin.
+  // because the process also runs an origin. Decided by what the rail holds,
+  // not by comparing it with NavigationConfig['origin']: a rail that a
+  // server-component layout passes in arrives as a serialized copy, which no
+  // comparison by identity recognises, and the rows that read the exports
+  // would then never be offered.
   const showsOriginRail =
-    !!servers?.includes('origin') && config === NavigationConfig['origin'];
+    !!servers?.includes('origin') && readsOriginState(config);
 
   // /origin_ui/exports is admin-gated server-side (it returns storage
   // credentials and registry edit-URL tokens), so non-admins would
   // 403 every time the navigation mounts. Skip the fetch entirely for
-  // them. It is also origin-only: the sole nav item that branches on the
-  // response is the origin rail's Globus Configurations (admin-only too;
-  // see allowedRoles in app/navigation.tsx), so on a director, registry,
-  // cache, or transfer server the request could only ever fail -- and
-  // `resolved` below would hold the whole rail in skeleton while it did.
+  // them. It is also origin-only: the nav items that branch on the
+  // response are the origin rail's Globus Configurations and Archival
+  // Storage (both admin-only; see allowedRoles in app/navigation.tsx), so
+  // on a director, registry, cache, or transfer server the request could
+  // only ever fail -- and `resolved` below would hold the whole rail in
+  // skeleton while it did.
   const { data: exports, error: exportsError } = useSWR(
     user?.role === 'admin' && showsOriginRail ? 'getDataExport' : null,
     getExportData,
     { errorRetryCount: 0 }
   );
 
+  // Whether a signed-in user who is not an admin may stage from this origin's
+  // archival storage, which decides if the rail offers them their Archival
+  // Storage page. The user API's usage answers 404 on an origin with no
+  // archival storage and 403 to a user who may not stage there, so only a
+  // success offers the page. The page reads the same key, so it finds the
+  // answer already fetched.
+  const asksArchiveStaging = user?.role === 'user' && showsOriginRail;
+  const { data: myArchiveUsage, error: myArchiveUsageError } = useSWR(
+    asksArchiveStaging ? 'MyArchive.getUsage' : null,
+    MyArchiveService.getUsage,
+    { shouldRetryOnError: false }
+  );
+
   // Whether a caller who has not signed in has anything to browse on this
   // origin, which decides if the rail offers them the Object Browser. Asked of
   // the origin's own exports endpoint, and only for such a caller on a server
   // that runs an origin: a signed-in caller is offered it regardless. Keyed on
-  // `servers` rather than showsOriginRail, which cannot recognise a rail that
-  // a server-component layout passes in (it arrives as a serialized copy).
+  // `servers` rather than showsOriginRail, which holds only for a rail with
+  // rows that read the admin-only exports.
   const asksPublicReads =
     user?.authenticated === false && !!servers?.includes('origin');
   const { data: originPublicReads, error: originPublicReadsError } = useSWR(
@@ -166,7 +213,10 @@ const Navigation = ({
       exportsError !== undefined) &&
     (!asksPublicReads ||
       originPublicReads !== undefined ||
-      originPublicReadsError !== undefined);
+      originPublicReadsError !== undefined) &&
+    (!asksArchiveStaging ||
+      myArchiveUsage !== undefined ||
+      myArchiveUsageError !== undefined);
 
   // Adapt the rail to this server (see adaptToServer). Doing it here rather
   // than inside each NavigationItem keeps the Sidebar and AppBar renderers in
@@ -175,6 +225,8 @@ const Navigation = ({
     config = adaptToServer(config, {
       standaloneOrigin: serverInfo.standaloneOrigin,
       originPublicReads: !!originPublicReads,
+      originArchive: !!exports?.exports?.some((e) => !!e.archive),
+      archiveStaging: myArchiveUsage !== undefined,
     });
   }
 
