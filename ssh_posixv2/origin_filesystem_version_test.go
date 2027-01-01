@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/webdav"
@@ -49,11 +50,12 @@ func (t toServer) RoundTrip(req *http.Request) (*http.Response, error) {
 // newHelperFS returns an SSHFileSystem for the export /test over dir,
 // talking to a stand-in for the helper that serves dir as the helper does
 // (see HelperProcess.initializeHandlers and createHTTPHandler), without its
-// authorization.
+// authorization.  The stand-in reaches dir through a base-path file system,
+// not the helper's os.Root, which would hold dir open past the test on
+// Windows; the entity tag is webdav's either way.
 func newHelperFS(t *testing.T, dir string) *SSHFileSystem {
 	t.Helper()
-	root, err := server_utils.NewOsRootFs(dir)
-	require.NoError(t, err)
+	root := afero.NewBasePathFs(afero.NewOsFs(), dir)
 	mux := http.NewServeMux()
 	mux.Handle("/test/", http.StripPrefix("/test", &webdav.Handler{
 		FileSystem: server_utils.NewAferoFileSystem(server_utils.NewAutoCreateDirFs(root), "", nil),
