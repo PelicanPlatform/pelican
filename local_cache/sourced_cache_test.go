@@ -22,9 +22,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -133,6 +135,14 @@ func readAllFrom(t *testing.T, c *SourcedCache, ih InstanceHash, src BlockSource
 	got, err := io.ReadAll(rr)
 	require.NoError(t, err)
 	return got
+}
+
+// waitForFills waits for the background fills that reads started to end.
+// A fill can outlive the read that started it, and it pins the object until
+// it ends, so a test that then evicts the object must wait for it.  No other
+// read may start a fill meanwhile.
+func waitForFills(c *SourcedCache) {
+	c.fills.Wait()
 }
 
 func TestSourcedCacheFillsOnceAndServesFromDisk(t *testing.T) {
@@ -437,5 +447,141 @@ func TestSourcedCacheIgnoresTheCacheServersSize(t *testing.T) {
 	defer c.Close()
 	for _, dir := range c.eviction.GetStats().DirStats {
 		assert.Greater(t, dir.MaxSize, uint64(1<<20))
+	}
+}
+
+// TestSourcedCacheEvictionSparesRetainedObjects checks that eviction leaves
+// alone the objects a retainer names, and those Pin holds, however hard it is
+// pressed, and takes the rest.
+func TestSourcedCacheEvictionSparesRetainedObjects(t *testing.T) {
+	c := openTestSourcedCache(t, t.TempDir())
+	keys := []string{"test://scope/kept", "test://scope/pinned", "test://scope/free"}
+	hashes := map[string]InstanceHash{}
+	for _, key := range keys {
+		data := testData(100_000)
+		ih := publishTestObject(t, c, key, `"v1"`, len(data))
+		assert.Equal(t, data, readAllFrom(t, c, ih, newFakeBlockSource(`"v1"`, data)))
+		hashes[key] = ih
+	}
+	waitForFills(c)
+	c.SetRetainer(func(key string) bool { return key == "test://scope/kept" })
+	unpin := c.Pin(hashes["test://scope/pinned"])
+	defer unpin()
+
+	_, _, err := c.eviction.ForcePurgeToBytes(0)
+	require.NoError(t, err)
+
+	for key, want := range map[string]bool{
+		"test://scope/kept":   true,
+		"test://scope/pinned": true,
+		"test://scope/free":   false,
+	} {
+		_, meta, err := c.Lookup(key)
+		require.NoError(t, err)
+		assert.Equal(t, want, meta != nil, "after a full purge, is %s still there?", key)
+	}
+
+	// Without the retainer, only the pin protects.
+	c.SetRetainer(nil)
+	_, _, err = c.eviction.ForcePurgeToBytes(0)
+	require.NoError(t, err)
+	_, meta, err := c.Lookup("test://scope/kept")
+	require.NoError(t, err)
+	assert.Nil(t, meta, "an object no longer retained is evicted")
+}
+
+// TestSourcedCacheRetainerFromTheStart checks that a retainer given when the
+// cache is opened is in place, so that objects kept across a restart are
+// kept from the first eviction on.
+func TestSourcedCacheRetainerFromTheStart(t *testing.T) {
+	dir := t.TempDir()
+	c := openTestSourcedCache(t, dir)
+	for _, key := range []string{"test://scope/kept", "test://scope/free"} {
+		data := testData(100_000)
+		ih := publishTestObject(t, c, key, `"v1"`, len(data))
+		assert.Equal(t, data, readAllFrom(t, c, ih, newFakeBlockSource(`"v1"`, data)))
+	}
+	require.NoError(t, c.Close())
+
+	InitIssuerKeyForTests(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	egrp, _ := errgroup.WithContext(ctx)
+	t.Cleanup(func() {
+		cancel()
+		_ = egrp.Wait()
+	})
+	c, err := OpenSourcedCache(ctx, egrp, SourcedCacheConfig{
+		Dir:      dir,
+		MaxSize:  1 << 30,
+		Retainer: func(key string) bool { return key == "test://scope/kept" },
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	_, _, err = c.eviction.ForcePurgeToBytes(0)
+	require.NoError(t, err)
+	for key, want := range map[string]bool{"test://scope/kept": true, "test://scope/free": false} {
+		_, meta, err := c.Lookup(key)
+		require.NoError(t, err)
+		assert.Equal(t, want, meta != nil, "after a full purge, is %s still there?", key)
+	}
+}
+
+// TestSourcedCacheRetainedObjectsDoNotStallEviction checks that objects a
+// retainer keeps, however many of them sit at the head of the LRU order, do
+// not stop eviction from reaching the objects behind them, and that a pass
+// asks about each of them at most once.
+func TestSourcedCacheRetainedObjectsDoNotStallEviction(t *testing.T) {
+	c := openTestSourcedCache(t, t.TempDir())
+	c.db.skipBudget = 3 // fewer than the retained objects in front
+	var free []string
+	for i := range 8 {
+		key := fmt.Sprintf("test://scope/kept%d", i)
+		if i >= 6 {
+			key = fmt.Sprintf("test://scope/free%d", i)
+			free = append(free, key)
+		}
+		data := testData(100_000)
+		ih := publishTestObject(t, c, key, `"v1"`, len(data))
+		assert.Equal(t, data, readAllFrom(t, c, ih, newFakeBlockSource(`"v1"`, data)))
+		// Each object is used after the one before it.
+		start := time.Now()
+		require.Eventually(t, func() bool { return time.Since(start) > 2*time.Millisecond }, time.Second, time.Millisecond)
+	}
+	waitForFills(c)
+	var mu sync.Mutex
+	asked := map[string]int{}
+	c.SetRetainer(func(key string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		asked[key]++
+		return strings.Contains(key, "/kept")
+	})
+
+	_, n, err := c.eviction.ForcePurgeToBytes(0)
+	require.NoError(t, err)
+	assert.EqualValues(t, len(free), n, "the objects behind the retained ones are evicted")
+	for i := range 8 {
+		key := fmt.Sprintf("test://scope/kept%d", i)
+		want := i < 6
+		if !want {
+			key = fmt.Sprintf("test://scope/free%d", i)
+		}
+		_, meta, err := c.Lookup(key)
+		require.NoError(t, err)
+		assert.Equal(t, want, meta != nil, "is %s still there?", key)
+	}
+	for key, n := range asked {
+		assert.Equal(t, 1, n, "a pass asks once about %s", key)
+	}
+
+	// A namespace of nothing but retained objects ends the pass rather than
+	// moving them round and round.
+	clear(asked)
+	_, n, err = c.eviction.ForcePurgeToBytes(0)
+	require.NoError(t, err)
+	assert.Zero(t, n)
+	assert.Len(t, asked, 6)
+	for key, n := range asked {
+		assert.Equal(t, 1, n, "a pass asks once about %s", key)
 	}
 }
