@@ -65,6 +65,21 @@ const adaptItems = (
     )
     .filter((item) => !('children' in item) || item.children.length > 0);
 
+/**
+ * Whether a rail has an item whose visibility depends on the origin's exports
+ * (/origin_ui/exports), at any depth.
+ */
+const readsOriginExports = (entries: NavigationEntry[] | undefined): boolean =>
+  !!entries?.some((entry) =>
+    isNavigationGroup(entry)
+      ? entry.items.some(itemReadsOriginExports)
+      : itemReadsOriginExports(entry)
+  );
+
+const itemReadsOriginExports = (item: StaticNavigationItemProps): boolean =>
+  !!item.allowedExportTypes ||
+  ('children' in item && item.children.some(itemReadsOriginExports));
+
 const Navigation = ({
   children,
   config,
@@ -105,9 +120,13 @@ const Navigation = ({
 
   // Computed from the rail actually shown rather than from `servers`, so a
   // shared page borrowing the cache rail doesn't fetch origin exports just
-  // because the process also runs an origin.
+  // because the process also runs an origin. Decided by what the rail holds,
+  // not by comparing it with NavigationConfig['origin']: a rail that a
+  // server-component layout passes in arrives as a serialized copy, which no
+  // comparison by identity recognises, and the rows that read the exports
+  // would then never be offered.
   const showsOriginRail =
-    !!servers?.includes('origin') && config === NavigationConfig['origin'];
+    !!servers?.includes('origin') && readsOriginExports(config);
 
   // /origin_ui/exports is admin-gated server-side (it returns storage
   // credentials and registry edit-URL tokens), so non-admins would
@@ -127,8 +146,8 @@ const Navigation = ({
   // origin, which decides if the rail offers them the Object Browser. Asked of
   // the origin's own exports endpoint, and only for such a caller on a server
   // that runs an origin: a signed-in caller is offered it regardless. Keyed on
-  // `servers` rather than showsOriginRail, which cannot recognise a rail that
-  // a server-component layout passes in (it arrives as a serialized copy).
+  // `servers` rather than showsOriginRail, which holds only for a rail with
+  // rows that read the admin-only exports.
   const asksPublicReads =
     user?.authenticated === false && !!servers?.includes('origin');
   const { data: originPublicReads, error: originPublicReadsError } = useSWR(

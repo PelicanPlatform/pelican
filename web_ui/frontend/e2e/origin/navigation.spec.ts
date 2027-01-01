@@ -19,7 +19,10 @@
 import { expect, Page, test } from '@playwright/test';
 
 import { mockWhoami } from '../mocks/api/v1.0/auth/whoami';
-import { mockExportPrefixes } from '../mocks/api/v1.0/origin_ui/exports';
+import {
+  mockExportPrefixes,
+  mockExports,
+} from '../mocks/api/v1.0/origin_ui/exports';
 import { SidebarPage } from '../shared_pages/SidebarPage';
 import { ObjectBrowserPage } from './pages/ObjectBrowserPage';
 import {
@@ -122,6 +125,32 @@ test.describe('Origin navigation', () => {
           'Issuer',
           'Administration',
         ],
+      });
+    });
+  });
+
+  // Rows that depend on the origin's exports, which only an admin's rail
+  // reads. The origin's layout hands the rail over as a serialized copy, so
+  // this also guards against deciding whether to read the exports by which
+  // rail object is shown: that hid the row from everyone.
+  test.describe('rows that depend on the exports', () => {
+    test('offers admins Globus on a Globus origin @mocked', async ({
+      page,
+    }) => {
+      await signIn(page, PERSONAS.admin, { servers });
+      await mockExports(page, { type: 'globus' });
+      const sidebar = new SidebarPage(page);
+      await sidebar.goto(HOME);
+      await sidebar.expectOffers({ offered: ['Globus'] });
+    });
+
+    test('withholds Globus elsewhere @mocked', async ({ page }) => {
+      await signIn(page, PERSONAS.admin, { servers });
+      const sidebar = new SidebarPage(page);
+      await sidebar.goto(HOME);
+      await sidebar.expectOffers({
+        offered: ['Metrics'],
+        withheld: ['Globus'],
       });
     });
   });
