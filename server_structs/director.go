@@ -229,6 +229,12 @@ type (
 		Namespace      string // Federation Prefix path
 		RequireToken   bool   // Whether or not a token is required for read operations
 		CollectionsUrl *url.URL
+		// OriginOffline is set when the director answered while no origin was
+		// online for the namespace: every server it named is a cache (one that
+		// confirmed a copy, unless the request skipped the presence check or
+		// carried no token for a namespace that requires one), and nothing
+		// behind the caches can be asked
+		OriginOffline bool
 	}
 
 	XPelTokGen struct {
@@ -421,6 +427,7 @@ func (x *XPelNs) ParseRawHeader(header *http.Header) error {
 	keyDict := utils.HeaderParser(raw[0])
 	x.Namespace = keyDict["namespace"]
 	x.RequireToken, _ = strconv.ParseBool(keyDict["require-token"])
+	x.OriginOffline, _ = strconv.ParseBool(keyDict["origin-offline"])
 	if keyDict["collections-url"] != "" {
 		x.CollectionsUrl, _ = url.Parse(keyDict["collections-url"])
 	}
@@ -562,12 +569,24 @@ func SetXTokenGenHeader(hdr http.Header, namespaceAd NamespaceAd) {
 
 // setXNamespaceHeader is the shared core that writes the X-Pelican-Namespace header
 // given an already-resolved collections URL (which may be empty).
-func setXNamespaceHeader(hdr http.Header, collUrl string, bestNSAd NamespaceAd) {
+func setXNamespaceHeader(hdr http.Header, collUrl string, bestNSAd NamespaceAd, originOffline bool) {
 	xPelicanNamespace := fmt.Sprintf("namespace=%s, require-token=%v", bestNSAd.Path, !bestNSAd.Caps.PublicReads)
 	if collUrl != "" {
 		xPelicanNamespace += fmt.Sprintf(", collections-url=%s", collUrl)
 	}
+	if originOffline {
+		xPelicanNamespace += ", origin-offline=true"
+	}
 	hdr[XPelNs{}.GetName()] = []string{xPelicanNamespace}
+}
+
+// SetXNamespaceHeaderOriginOffline sets the X-Pelican-Namespace header for a redirect
+// issued while no origin is online for the namespace: the servers named are caches,
+// those that confirmed a copy unless the request skipped the presence check or
+// carried no token for a namespace that requires one.  No collections URL is
+// advertised, since only an origin answers listings.
+func SetXNamespaceHeaderOriginOffline(hdr http.Header, bestNSAd NamespaceAd) {
+	setXNamespaceHeader(hdr, "", bestNSAd, true)
 }
 
 // SetXNamespaceHeader sets the X-Pelican-Namespace header on hdr, including information about
@@ -587,7 +606,7 @@ func SetXNamespaceHeader(hdr http.Header, oAds []ServerAd, bestNSAd NamespaceAd)
 			}
 		}
 	}
-	setXNamespaceHeader(hdr, collUrl, bestNSAd)
+	setXNamespaceHeader(hdr, collUrl, bestNSAd, false)
 }
 
 // SetXNamespaceHeaderWithCollections sets the X-Pelican-Namespace header using an explicit
@@ -598,7 +617,7 @@ func SetXNamespaceHeaderWithCollections(hdr http.Header, collUrl string, bestNSA
 	if !bestNSAd.Caps.Listings {
 		collUrl = ""
 	}
-	setXNamespaceHeader(hdr, collUrl, bestNSAd)
+	setXNamespaceHeader(hdr, collUrl, bestNSAd, false)
 }
 
 // nsPathCoversReq reports whether the namespace path nsBase covers the request

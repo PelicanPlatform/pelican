@@ -511,8 +511,11 @@ func sortCachesHoldingObject(ctx *gin.Context, requestId uuid.UUID, reqPath stri
 		}
 		// A cache holds the object only when its answer carries a positive Age,
 		// the rule generateAvailabilityMaps applies: a cache also answers a HEAD
-		// for an object it would first have to fetch
-		qr := NewObjectStat().Query(context.Background(), reqPath, server_structs.CacheType, 1, len(round), withCacheAds(round), WithToken(token))
+		// for an object it would first have to fetch. The question carries no
+		// Want-Digest: an XRootD cache asks the origin for a checksum, and with
+		// none online it fails the whole HEAD, 404 included, although it holds
+		// the copy
+		qr := NewObjectStat().Query(context.Background(), reqPath, server_structs.CacheType, 1, len(round), withCacheAds(round), WithToken(token), withoutDigest())
 		if qr.Status == queryFailed && qr.ErrorType != queryNoSourcesErr && qr.ErrorType != queryInsufficientResErr {
 			// The query cannot fail this way from here (fresh context, at least
 			// one cache); if it ever does, the round simply yields no holder

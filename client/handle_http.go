@@ -3762,6 +3762,18 @@ func sortAttempts(ctx context.Context, path string, attempts []transferAttemptDe
 	return
 }
 
+// outageChecksumLogged holds the namespaces for which this process has already
+// recorded that no cache could provide a checksum while no origin was online,
+// so that a job of many objects records it once.
+var outageChecksumLogged sync.Map
+
+// originOffline reports whether the director answered this transfer's lookup
+// while no origin was online for the namespace, so that every server it named
+// is a cache and nothing behind the caches can be asked.
+func (transfer *transferFile) originOffline() bool {
+	return transfer.job != nil && transfer.job.dirResp.XPelNsHdr.OriginOffline
+}
+
 // Download the object specified in the transfer to the local filesystem
 //
 // transferResults contains the summary of the multiple attempts.
@@ -4316,8 +4328,11 @@ func downloadObject(transfer *transferFile) (transferResults TransferResults, er
 			// entries from a failed prestage API call, or len(transferUrls),
 			// which is pre-allocated and may contain nil entries for unattempted URLs.
 			gotChecksum := false
+			originOffline := transfer.originOffline()
 			// Iterate through the various sources to fetch the checksums, starting with the successful one.
-			for idx := 0; idx < downloadAttemptCount; idx++ {
+			// The first endpoint that answers settles it: the one that served the bytes is asked first, and
+			// the others only stand in for an endpoint that could not say.
+			for idx := 0; idx < downloadAttemptCount && !gotChecksum; idx++ {
 				url := transferUrls[downloadAttemptCount-idx-1]
 				fields := log.Fields{
 					"url": url.String(),
@@ -4328,10 +4343,20 @@ func downloadObject(transfer *transferFile) (transferResults TransferResults, er
 				if transfer.token != nil {
 					tokenContents, _ = transfer.token.Get()
 				}
-				if checksums, err := fetchChecksum(ctx, KnownChecksumTypes(), url, tokenContents, transfer.project); err == nil {
+				checksums, err := fetchChecksum(ctx, KnownChecksumTypes(), url, tokenContents, transfer.project)
+				if err == nil && len(checksums) > 0 {
 					transferResults.ServerChecksums = checksums
 					gotChecksum = true
 					rememberServiceDigests(url.Host, checksums)
+				}
+			}
+			if !gotChecksum && originOffline {
+				// Recorded once per namespace, so that a missing checksum during an outage can be
+				// explained from the log
+				if _, seen := outageChecksumLogged.LoadOrStore(transfer.job.dirResp.XPelNsHdr.Namespace, struct{}{}); !seen {
+					log.WithFields(log.Fields{"url": transfer.remoteURL.String(), "job": transfer.job.ID()}).Debugf(
+						"No origin is online for %s and no cache provided a checksum; the download is not verified against a server checksum",
+						transfer.remoteURL.Path)
 				}
 			}
 			if !gotChecksum && transfer.requireChecksum {
@@ -4376,6 +4401,12 @@ func downloadObject(transfer *transferFile) (transferResults TransferResults, er
 				allClientComputed, allServerProvided, requestedTypes,
 				transfer.requireChecksum, fields,
 			); verifyErr != nil {
+				if !gotChecksum && originOffline && errors.Is(verifyErr, ErrServerChecksumMissing) {
+					// A cache obtains its checksum from the origin, so no retry can produce the
+					// one that was required until an origin is back
+					verifyErr = error_codes.NewTransfer_OriginOfflineError(errors.Wrap(ErrServerChecksumMissing,
+						"no origin is online for the namespace and no cache provided a checksum"))
+				}
 				transferResults.Error = verifyErr
 			}
 		}

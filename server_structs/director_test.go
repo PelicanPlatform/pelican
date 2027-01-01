@@ -74,6 +74,52 @@ func TestXPelNsParsing(t *testing.T) {
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), fmt.Sprintf("o %s header found.", xPelNs.GetName()))
 	})
+
+	t.Run("ParseOriginOffline", func(t *testing.T) {
+		// A redirect issued while no origin is online for the namespace
+		xPelNs := XPelNs{}
+		h := http.Header{"X-Pelican-Namespace": {"namespace=foo, require-token=false, origin-offline=true"}}
+		require.NoError(t, xPelNs.ParseRawHeader(&h))
+		assert.Equal(t, "foo", xPelNs.Namespace)
+		assert.False(t, xPelNs.RequireToken)
+		assert.True(t, xPelNs.OriginOffline)
+
+		// The key is absent on every other redirect, and from older directors
+		xPelNs = XPelNs{}
+		h = http.Header{"X-Pelican-Namespace": {"namespace=foo, require-token=false"}}
+		require.NoError(t, xPelNs.ParseRawHeader(&h))
+		assert.False(t, xPelNs.OriginOffline)
+	})
+}
+
+func TestSetXNamespaceHeaderOriginOffline(t *testing.T) {
+	ns := NamespaceAd{
+		Path: "/foo",
+		Caps: Capabilities{PublicReads: true, Reads: true, Listings: true},
+	}
+
+	t.Run("MarksTheRedirectAndAdvertisesNoCollections", func(t *testing.T) {
+		// Only an origin answers listings, so none is advertised however the
+		// namespace is configured
+		hdr := http.Header{}
+		SetXNamespaceHeaderOriginOffline(hdr, ns)
+		assert.Equal(t, "namespace=/foo, require-token=false, origin-offline=true", hdr.Get(XPelNs{}.GetName()))
+
+		parsed := XPelNs{}
+		require.NoError(t, parsed.ParseRawHeader(&hdr))
+		assert.True(t, parsed.OriginOffline)
+		assert.Nil(t, parsed.CollectionsUrl)
+	})
+
+	t.Run("TheKeyIsAbsentFromEveryOtherRedirect", func(t *testing.T) {
+		hdr := http.Header{}
+		SetXNamespaceHeader(hdr, nil, ns)
+		assert.Equal(t, "namespace=/foo, require-token=false", hdr.Get(XPelNs{}.GetName()))
+
+		hdr = http.Header{}
+		SetXNamespaceHeaderWithCollections(hdr, "https://origin.example.com:8443", ns)
+		assert.NotContains(t, hdr.Get(XPelNs{}.GetName()), "origin-offline")
+	})
 }
 
 func TestXPelAuthParsing(t *testing.T) {

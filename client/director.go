@@ -408,6 +408,15 @@ func (te *TransferEngine) cachedDirectorInfo(ctx context.Context, pUrl *pelican_
 	}
 	return te.dirRespCache.LookupOrLoad(ctx, pUrl.FedInfo.DiscoveryEndpoint, flavor, pUrl.Path, func(ctx context.Context) (server_structs.DirectorResponse, string, error) {
 		resp, err := load(ctx)
+		if resp.XPelNsHdr.OriginOffline {
+			// Answered for this object alone: the servers named are the
+			// caches that confirmed a copy of it, which says nothing about
+			// the namespace's other objects, and the answer stops being
+			// true the moment an origin is back. An empty prefix keeps it
+			// out of the cache; concurrent lookups of the same object
+			// still share this one load.
+			return resp, "", err
+		}
 		return resp, resp.XPelNsHdr.Namespace, err
 	})
 }

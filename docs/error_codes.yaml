@@ -301,3 +301,14 @@ description: >-
   throttle error for external retriers to honor; the Pelican client itself does
   not sleep on it.
 retryable: true
+---
+type: Transfer.OriginOffline
+code: 6011
+clientExitCode: 9
+description: >-
+  The director answered while no origin was online for the namespace (none was
+  advertising, or every one was in a downtime), so every server it named is a
+  cache. The object was transferred, but the client required a checksum and no
+  cache could provide one: a cache obtains its checksum from the origin. A
+  retry cannot succeed until an origin is back.
+retryable: false

@@ -51,6 +51,7 @@ type (
 		protected         bool
 		originAdsProvided bool // Explicitly mark the originAds are provided, not based on the length of the array
 		cacheAdsProvided  bool // Explicitly mark the cacheAds are provided, not based on the length of the array
+		noDigest          bool // Ask only whether the object is there, never for its checksum; see withoutDigest
 	}
 
 	queryOption    func(*queryConfig)
@@ -280,6 +281,16 @@ func (stat *ObjectStat) sendHeadReq(ctx context.Context, objectName string, data
 	}
 }
 
+// withoutDigest asks the servers only whether they hold the object, with no
+// Want-Digest header. A cache that cannot produce a checksum fails the whole
+// HEAD instead: an XRootD cache asks its origin for the digest, and while the
+// origin is offline it answers 404, which the query would read as "no copy".
+func withoutDigest() queryOption {
+	return func(c *queryConfig) {
+		c.noDigest = true
+	}
+}
+
 // For internal use only
 func withOriginAds(ads []server_structs.ServerAd) queryOption {
 	return func(c *queryConfig) {
@@ -429,11 +440,11 @@ func (stat *ObjectStat) queryServersForObject(ctx context.Context, objectName st
 				metrics.PelicanDirectorStatActive.With(activeLabels).Inc()
 				defer metrics.PelicanDirectorStatActive.With(activeLabels).Dec()
 
-				metadata, err = stat.ReqHandler(maxCancelCtx, objectName, baseUrl, true, cfg.token, timeout)
+				metadata, err = stat.ReqHandler(maxCancelCtx, objectName, baseUrl, !cfg.noDigest, cfg.token, timeout)
 
 				var reqNotFound *headReqNotFoundErr
 				cancelErr := &headReqCancelledErr{}
-				if err != nil && !errors.As(err, &cancelErr) && !errors.As(err, &reqNotFound) {
+				if err != nil && !cfg.noDigest && !errors.As(err, &cancelErr) && !errors.As(err, &reqNotFound) {
 					// If the request returns 403 or 500, it could be because we request a digest and xrootd
 					// does not have this turned on, or had trouble calculating the checksum
 					// Retry without digest
