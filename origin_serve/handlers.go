@@ -825,9 +825,8 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 	// exports so the configured size bound applies to the whole tree.
 	var storageCacheMgr *storageCache
 	if loc := param.Origin_StorageCacheLocation.GetString(); loc != "" {
-		switch storageType {
-		case server_structs.OriginStorageS3v2, server_structs.OriginStorageHTTPSv2, server_structs.OriginStorageGlobusv2,
-			server_structs.OriginStoragePlugin:
+		switch {
+		case storageType.SupportsStorageCache():
 			// With token passthrough the upstream, not Pelican, decides what
 			// each client may read, and it decides per credential.  A shared
 			// cache has no credential dimension: one user's copy would be
@@ -838,6 +837,15 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 				return fmt.Errorf("Origin.StorageCacheLocation cannot be used with Origin.HttpAuthTokenPassthrough: " +
 					"the cache is shared across clients, but passthrough makes the upstream authorize each client's " +
 					"token individually; unset one of the two")
+			}
+			// In multiuser mode the operating system decides what each
+			// user may read, by the file's owner and mode; the cache would
+			// serve one user's copy to every other user the origin's own
+			// namespace check lets through.
+			if storageType == server_structs.OriginStoragePosixv2 && param.Origin_Multiuser.GetBool() {
+				return fmt.Errorf("Origin.StorageCacheLocation cannot be used with Origin.Multiuser: " +
+					"the cache is shared across users, but multiuser mode lets the file system decide what " +
+					"each user may read; unset one of the two")
 			}
 			if egrp == nil {
 				return fmt.Errorf("the origin storage cache needs a server error group")
@@ -1212,13 +1220,17 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 		if storageCacheMgr != nil {
 			backendID := storageCacheBackendID(storageType, export)
 			buffered := export.Archive != nil && server_utils.ArchiveIsOriginBuffered(storageType)
+			upstream := backend.FileSystem()
+			if storageType == server_structs.OriginStoragePosixv2 {
+				upstream = posixVersionReads{upstream}
+			}
 			var layer *storageCacheFS
 			var tier *cacheOnlineTier
 			var err error
 			if buffered {
-				layer, tier, err = storageCacheMgr.newTierLayer(export.FederationPrefix, backendID, backend.FileSystem())
+				layer, tier, err = storageCacheMgr.newTierLayer(export.FederationPrefix, backendID, upstream)
 			} else {
-				layer, err = storageCacheMgr.newLayer(export.FederationPrefix, backendID, backend.FileSystem())
+				layer, err = storageCacheMgr.newLayer(export.FederationPrefix, backendID, upstream)
 			}
 			if err != nil {
 				return err
@@ -2431,6 +2443,12 @@ func storageCacheBackendID(storageType server_structs.OriginStorageType, export 
 			how = "command\x00" + strings.Join(argv, "\x00")
 		}
 		return fmt.Sprintf("%s\x00%s\x00%s", storageType, export.StoragePrefix, how)
+	}
+	if storageType == server_structs.OriginStorageSSH {
+		// The same path on another host, or as another account, is other
+		// storage.
+		return fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s", storageType, export.StoragePrefix,
+			param.Origin_SSH_Host.GetString(), param.Origin_SSH_Port.GetInt(), param.Origin_SSH_User.GetString())
 	}
 	return fmt.Sprintf("%s\x00%s\x00%s\x00%s", storageType, export.StoragePrefix,
 		param.Origin_S3ServiceUrl.GetString()+param.Origin_HttpServiceUrl.GetString(),

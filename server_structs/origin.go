@@ -111,6 +111,20 @@ func (t OriginStorageType) UsesXRootD() bool {
 	}
 }
 
+// SupportsStorageCache reports whether the origin storage cache
+// (Origin.StorageCacheLocation) can sit in front of an origin of this
+// storage type: its backend is served by the pelican process and can read a
+// range of one version of an object, named by a strong entity tag.
+func (t OriginStorageType) SupportsStorageCache() bool {
+	switch t {
+	case OriginStorageS3v2, OriginStorageHTTPSv2, OriginStorageGlobusv2, OriginStoragePlugin,
+		OriginStoragePosixv2, OriginStorageSSH:
+		return true
+	default:
+		return false
+	}
+}
+
 // Convert a string to an OriginStorageType
 func ParseOriginStorageType(storageType string) (ost OriginStorageType, err error) {
 	switch storageType {

@@ -15,7 +15,7 @@ The Origin then:
 
 ## Requirements
 
-- The Origin must use the `s3v2` storage type, against S3 or an S3-compatible service, or buffer a remote source with the `httpsv2` or `globusv2` storage type, as described in [Buffering a remote source](#buffering-a-remote-source).
+- The Origin must use the `s3v2` storage type, against S3 or an S3-compatible service, or buffer a remote source with the `httpsv2`, `globusv2`, `ssh` or `posixv2` storage type, as described in [Buffering a remote source](#buffering-a-remote-source).
   An `Archive` block on any other storage type, or with an `Origin.ObjectProviderURL` that is not an `s3://` URL, is refused at startup.
   So is an `Origin.ObjectProviderURL` with a `prefix` or `key` parameter; use the export's `StoragePrefix` instead.
 - Staging uses the Origin's server database, which every Origin has.
@@ -428,8 +428,8 @@ Calls to the archive that are slow, or end `unavailable` or `error`, show troubl
 
 ## Buffering a remote source
 
-An `httpsv2` or `globusv2` export with an `Archive` block treats its storage as the archive and the Origin's [storage cache](/federating-your-data/storage-cache) as the online tier.
-This suits storage that can always produce an object, but slowly, from far away, or at a cost per read: a remote HTTPS server, another Pelican Origin, or a Globus collection.
+An `httpsv2`, `globusv2`, `ssh` or `posixv2` export with an `Archive` block treats its storage as the archive and the Origin's [storage cache](/federating-your-data/storage-cache) as the online tier.
+This suits storage that can always produce an object, but slowly, from far away, or at a cost per read: a remote HTTPS server, another Pelican Origin, a Globus collection, a file system reached over SSH, or a network file system mounted on the Origin.
 
 ```yaml filename="pelican.yaml" copy
 Origin:
@@ -457,6 +457,8 @@ Origin:
   The closer they come to that, the less room is left for objects that are no longer pinned.
 - The source must give each object a strong entity tag (`ETag`), which is how the Origin tells one version of an object from the next.
   Staging an object without one fails.
+  An `ssh` or `posixv2` export always has one, which changes when a file is replaced or its size or modification time changes.
+- A `posixv2` export with an `Archive` block cannot be used with [`Origin.Multiuser`](/parameters#Origin-Multiuser), as no storage cache can.
 - When an object changes at the source, the old copy is no longer served, and the object is nearline until it is staged again.
   How soon the Origin notices depends on [`Origin.StorageCacheDefaultMaxAge`](/parameters#Origin-StorageCacheDefaultMaxAge), as for any cached object.
 - Writes go straight to the source, and a newly written object is nearline until it is staged.

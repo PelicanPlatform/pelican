@@ -981,15 +981,25 @@ var archiveStorageTypes = []server_structs.OriginStorageType{
 	server_structs.OriginStorageS3v2,
 	server_structs.OriginStorageHTTPSv2,
 	server_structs.OriginStorageGlobusv2,
+	server_structs.OriginStoragePosixv2,
+	server_structs.OriginStorageSSH,
 }
 
 // ArchiveIsOriginBuffered reports whether an export of the storage type with
 // an Archive block keeps its online copies itself, in the origin's storage
 // cache, rather than relying on its storage's own online tier.  Such a
 // source can always produce an object's bytes, but slowly, distantly or at a
-// cost, so the origin copies an object only when it is staged.
+// cost -- a remote server, a file system reached over SSH, or a network file
+// system mounted on the origin -- so the origin copies an object only when
+// it is staged.
 func ArchiveIsOriginBuffered(storageType server_structs.OriginStorageType) bool {
-	return storageType == server_structs.OriginStorageHTTPSv2 || storageType == server_structs.OriginStorageGlobusv2
+	switch storageType {
+	case server_structs.OriginStorageHTTPSv2, server_structs.OriginStorageGlobusv2,
+		server_structs.OriginStoragePosixv2, server_structs.OriginStorageSSH:
+		return true
+	default:
+		return false
+	}
 }
 
 // validateArchive rejects an Archive block on an export whose storage cannot

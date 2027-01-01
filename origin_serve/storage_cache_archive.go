@@ -39,8 +39,9 @@ import (
 
 // The storage cache as an archive's online tier.
 //
-// An origin-buffered export (an httpsv2 or globusv2 export with an Archive
-// block; see docs/archival-storage-design.md, §5.3 and §9.2) keeps its online
+// An origin-buffered export (an export with an Archive block whose storage
+// type server_utils.ArchiveIsOriginBuffered names; see
+// docs/archival-storage-design.md, §5.3 and §9.2) keeps its online
 // copies in the storage cache.  Its layer then behaves differently from a
 // plain cache in three ways:
 //

@@ -1237,6 +1237,40 @@ Origin:
 		})
 	}
 
+	// A posixv2 or ssh export is origin-buffered in the same way: a network
+	// file system, or one reached over SSH, is the archive.
+	const otherBufferedTemplate = `
+Origin:
+  StorageType: %s
+%s  Exports:
+    - StoragePrefix: /archive
+      FederationPrefix: /archive
+      Capabilities: ["PublicReads"]
+      Archive:
+        MaxPinnedBytes: 100MB
+`
+	for _, storageType := range []string{"posixv2", "ssh"} {
+		for _, tc := range []struct {
+			name, cache string
+			fail        bool
+		}{
+			{"accepted on " + storageType + " with the storage cache", withCache, false},
+			{"refused on " + storageType + " without the storage cache", "", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ResetTestState()
+				defer ResetTestState()
+				config.SetParameterDefaults(viper.GetViper(), false, false)
+				exports := setup(t, fmt.Sprintf(otherBufferedTemplate, storageType, tc.cache), tc.fail)
+				if !tc.fail {
+					require.Len(t, exports, 1)
+					require.NotNil(t, exports[0].Archive)
+					assert.True(t, ArchiveIsOriginBuffered(server_structs.OriginStorageType(storageType)))
+				}
+			})
+		}
+	}
+
 	// The refusal above must be for the Archive block and nothing else.
 	t.Run("same xrootd s3 config is valid without it", func(t *testing.T) {
 		ResetTestState()
