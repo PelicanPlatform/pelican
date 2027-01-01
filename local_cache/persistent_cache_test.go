@@ -19,10 +19,13 @@
 package local_cache
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -32,6 +35,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
+
+	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/pelican_url"
+	"github.com/pelicanplatform/pelican/server_structs"
+	"github.com/pelicanplatform/pelican/server_utils"
 )
 
 // seedUsage is a test helper to directly set a usage value in the DB
@@ -2389,4 +2397,138 @@ func TestStorageIDRecycling(t *testing.T) {
 	dirUsage, err := db.GetDirUsage(assignedID)
 	require.NoError(t, err)
 	assert.Empty(t, dirUsage, "recycled ID should have zero usage")
+}
+
+// TestNewPersistentCacheRestartRecovery starts a cache on a filesystem
+// that has too little free space for its database.
+func TestNewPersistentCacheRestartRecovery(t *testing.T) {
+	const (
+		objectBytes = 64 << 10 // above InlineThreshold, so each object is a file
+		oldPath     = "/test/old"
+		newPath     = "/test/new"
+		etag        = "restart-recovery-etag"
+	)
+	oldData := bytes.Repeat([]byte("old"), objectBytes/3)
+	newData := bytes.Repeat([]byte("new"), objectBytes/3)
+	oldTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	newTime := oldTime.Add(time.Hour)
+
+	// start starts a cache on baseDir.  probe, if not nil, answers for the
+	// operating system about disk space.
+	start := func(t *testing.T, baseDir string, probe *spaceProbe) (*PersistentCache, error) {
+		// A federation that is never contacted: the objects are served
+		// from the cache.  Starting a cache forgets it, so it is set
+		// before every start.
+		config.SetFederation(pelican_url.FederationDiscovery{
+			DiscoveryEndpoint: "https://cache.example:8443",
+			DirectorEndpoint:  "https://cache.example:8443",
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		egrp, _ := errgroup.WithContext(ctx)
+		t.Cleanup(func() {
+			cancel()
+			_ = egrp.Wait()
+		})
+		return NewPersistentCache(ctx, egrp, PersistentCacheConfig{
+			Mode:          CacheModeServer,
+			BaseDir:       baseDir,
+			StorageDirs:   []StorageDirConfig{{Path: baseDir}},
+			DeferConfig:   true,
+			recoveryProbe: probe,
+		})
+	}
+
+	// hashOf returns the hash the cache stores the object at objectPath under.
+	hashOf := func(pc *PersistentCache, objectPath string) InstanceHash {
+		return pc.db.InstanceHash(etag, pc.db.ObjectHash(pc.normalizePath(objectPath)))
+	}
+
+	// fileOf returns the file the cache on baseDir stores the object in.
+	fileOf := func(baseDir string, hash InstanceHash) string {
+		return filepath.Join(baseDir, objectsSubDir, filepath.FromSlash(GetInstanceStoragePath(hash)))
+	}
+
+	// seed runs a cache on a new directory, stores the old and the new
+	// object in it, and closes it.  It returns the directory and the two
+	// objects' hashes.
+	seed := func(t *testing.T) (baseDir string, oldHash, newHash InstanceHash) {
+		server_utils.ResetTestState()
+		t.Cleanup(server_utils.ResetTestState)
+		InitIssuerKeyForTests(t)
+
+		baseDir = t.TempDir()
+		pc, err := start(t, baseDir, nil)
+		require.NoError(t, err)
+		require.True(t, hasCacheMarker(baseDir))
+
+		var diskID StorageID
+		for id := range pc.storage.GetDirs() {
+			diskID = id
+		}
+		oldHash, newHash = hashOf(pc, oldPath), hashOf(pc, newPath)
+		for _, obj := range []struct {
+			path string
+			hash InstanceHash
+			data []byte
+		}{{oldPath, oldHash, oldData}, {newPath, newHash, newData}} {
+			storeTestObject(t, context.Background(), pc.storage, obj.hash, obj.data, diskID, NamespaceID(1))
+			objectHash := pc.db.ObjectHash(pc.normalizePath(obj.path))
+			require.NoError(t, pc.db.SetLatestETag(objectHash, etag, time.Now()))
+		}
+		require.NoError(t, pc.Close())
+
+		require.NoError(t, os.Chtimes(fileOf(baseDir, oldHash), oldTime, oldTime))
+		require.NoError(t, os.Chtimes(fileOf(baseDir, newHash), newTime, newTime))
+		return baseDir, oldHash, newHash
+	}
+
+	t.Run("deletes the oldest object and serves the rest", func(t *testing.T) {
+		baseDir, oldHash, newHash := seed(t)
+		oldFile, err := os.Stat(fileOf(baseDir, oldHash))
+		require.NoError(t, err)
+
+		// The filesystem is half an object short of what the database needs.
+		threshold := recoveryThreshold(treeBytes(t, filepath.Join(baseDir, dbSubDir)))
+		probe := sizeProbe(t, baseDir, treeBytes(t, baseDir)+threshold-uint64(oldFile.Size())/2)
+
+		pc, err := start(t, baseDir, &probe)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = pc.Close() })
+
+		// The old object is gone, file and record.
+		require.NoFileExists(t, fileOf(baseDir, oldHash))
+		oldMeta, err := pc.db.GetMetadata(oldHash)
+		require.NoError(t, err)
+		require.Nil(t, oldMeta)
+
+		// The new object is kept and served.
+		require.FileExists(t, fileOf(baseDir, newHash))
+		require.NoError(t, pc.ac.updateConfig([]server_structs.NamespaceAd{{
+			Path: "/test",
+			Caps: server_structs.Capabilities{PublicReads: true, Reads: true},
+		}}))
+		srv := httptest.NewServer(http.HandlerFunc(pc.serveObject))
+		t.Cleanup(srv.Close)
+		resp, err := http.Get(srv.URL + newPath)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, newData, body)
+	})
+
+	t.Run("does not start when deleting every object would not make room", func(t *testing.T) {
+		baseDir, oldHash, newHash := seed(t)
+
+		// The filesystem has no free space, and the two objects are far
+		// smaller than what the database needs.
+		probe := sizeProbe(t, baseDir, treeBytes(t, baseDir))
+
+		pc, err := start(t, baseDir, &probe)
+		require.ErrorIs(t, err, errRecoveryNotEnough)
+		require.Nil(t, pc)
+		require.FileExists(t, fileOf(baseDir, oldHash))
+		require.FileExists(t, fileOf(baseDir, newHash))
+	})
 }
