@@ -2,19 +2,23 @@
 
 ## Supported Versions
 
-We currently offer support for the following versions of Pelican:
+Only Pelican v26 receives security fixes. It has [two release streams](https://docs.pelicanplatform.org/install#what-version-should-i-download):
 
-| Version | Supported | | ------- | ------------------ | | >=v7.0.0 | :white_check_mark: | | \<v7.0.0 | :x: |
+- The `v26.0.z` stream's releases are v26.0.0, v26.0.1, v26.0.2, and so on. After v26.0.0, the stream receives only bug fixes.
+- The `v26.y.z` stream's releases, with `y` of 1 or more, are v26.1.0, v26.1.1, v26.2.0, and so on. The stream receives new features along with bug fixes. After v26.2.0, for example, the stream has no more `v26.1.z` releases.
 
-## Reporting a Vulnerability or Security Issue
+When we fix a security issue, we include the fix in the next release of each affected stream. A stream is affected if its newest release has the issue. To get security fixes, run your stream's newest release. If you run a version earlier than v26, upgrade to v26.
 
-We recognize that trust is hard to earn and easy to lose. That's why we take security incidents very seriously and strive to answer all concerns in as timely a manner as we are able. When you send us a report, we will acknowledge receipt and aim to provide an initial assessment as soon as possible. Our team is committed to resolving issues promptly.
+## Reporting a Security Issue
 
-If you think you've discovered a security concern in Pelican, or if you become aware of any ongoing malicious activity regarding our software, **please let us know immediately** by emailing [security@pelicanplatform.org](mailto:security@pelicanplatform.org) with:
+If you think you have found a security issue that involves Pelican, such as a vulnerability in the software, a tampered release, or ongoing malicious activity, **email [security@pelicanplatform.org](mailto:security@pelicanplatform.org) immediately** with:
 
-- A description of the concern
-- Any useful information we may need for reproduction/verification
-- Affected systems/software versions
-- Your contact information and whether you're willing to participate in follow-up conversations
+- A description of the issue
+- Any information that would help us reproduce or verify it
+- The affected systems and software versions
+- A proposed fix, if you have one
+- Your contact information and whether you are willing to participate in follow-up conversations
 
-Pelican is an open source platform, and we also welcome community bugfixes. If you would like to contribute to Pelican, please open a pull request!
+Report and discuss security issues only through this email address. Do not raise them anywhere else, including GitHub issues, pull requests, and discussions.
+
+We acknowledge each report within one business day.
