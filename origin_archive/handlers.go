@@ -219,24 +219,105 @@ func RegisterAdminRoutes(r gin.IRouter, current func() *Service, auth ...gin.Han
 		log.Error("Archive service: not registering the administrative API, which was given no authorization")
 		return
 	}
+	g, with := mount(r, AdminPath, current, append(auth, func(c *gin.Context) {
+		c.Set(adminKey, true)
+		c.Next()
+	})...)
+	g.GET("/usage", with((*Service).adminUsage))
+	g.GET("/requests", with((*Service).adminListRequests))
+	g.GET("/requests/:id", with((*Service).stageStatus))
+	g.GET("/requests/:id/events", with((*Service).stageEvents))
+	g.POST("/requests/:id/cancel", with((*Service).stageCancel))
+	g.POST("/requests/:id/release", with((*Service).release))
+	g.DELETE("/requests/:id", with((*Service).stageDelete))
+}
+
+// UserPath is where RegisterUserRoutes puts the API for users signed in to
+// the origin's web UI, under the same group as AdminPath.
+const UserPath = AdminPath + "/me"
+
+// signinKey holds, in a request's context, the *Signin of a caller that the
+// user routes' middleware has found to be signed in.
+const signinKey = "origin_archive.signin"
+
+// StageGrants says where the origin's issuer would grant an account
+// storage.stage, so that a user signed in to the web UI may do there what a
+// token from it would let them do.
+type StageGrants interface {
+	// Stages reports whether it grants storage.stage on path.
+	Stages(path string) bool
+	// StagesWithin reports whether it grants storage.stage on some path at
+	// or below prefix.
+	StagesWithin(prefix string) bool
+}
+
+// Signin is a user signed in to the origin's web UI.
+type Signin struct {
+	// UserID is the account's ID; empty for one the origin has no account
+	// for, which has staged nothing.
+	UserID string
+	Grants StageGrants
+}
+
+// RegisterUserRoutes adds, for whatever service current returns when a
+// request arrives, the API through which users signed in to the origin's web
+// UI see and manage their own staging: their usage, their requests, and
+// the management of each.  It answers as the Tape REST API's usage,
+// requests and request routes do for a staging token of the account, with
+// the account's grants from signin in place of the token's scopes.
+// Capabilities are not taken here.
+//
+// auth must establish that the caller is signed in, aborting otherwise, and
+// signin then says who it is; with no auth, nothing is registered.  While
+// current returns nil, every route answers 404, before auth runs.
+func RegisterUserRoutes(r gin.IRouter, current func() *Service, signin func(*gin.Context) (Signin, error), auth ...gin.HandlerFunc) {
+	if len(auth) == 0 || signin == nil {
+		log.Error("Archive service: not registering the user API, which was given no authorization")
+		return
+	}
+	g, with := mount(r, UserPath, current, append(auth, func(c *gin.Context) {
+		si, err := signin(c)
+		if err != nil {
+			fail(c, err)
+			c.Abort()
+			return
+		}
+		c.Set(signinKey, &si)
+		c.Next()
+	})...)
+	g.GET("/usage", with((*Service).usage))
+	g.GET("/requests", with((*Service).listRequests))
+	g.GET("/requests/:id", with((*Service).stageStatus))
+	g.POST("/requests/:id/cancel", with((*Service).stageCancel))
+	g.POST("/requests/:id/release", with((*Service).release))
+	g.DELETE("/requests/:id", with((*Service).stageDelete))
+}
+
+// signedIn returns the caller that RegisterUserRoutes' middleware found to
+// be signed in, or nil on any other route.
+func signedIn(c *gin.Context) *Signin {
+	si, _ := c.Get(signinKey)
+	v, _ := si.(*Signin)
+	return v
+}
+
+// mount makes a group at path on r for routes of whatever service current
+// returns, behind handlers.  Every route answers 404 while current returns
+// nil, checked before handlers run and again by the returned wrapper, which
+// runs a route on the service of the moment: one that has gone since the
+// first check answers as if it had never been.
+func mount(r gin.IRouter, path string, current func() *Service, handlers ...gin.HandlerFunc) (gin.IRouter, func(func(*Service, *gin.Context)) gin.HandlerFunc) {
 	absent := func(c *gin.Context) {
 		problem(c, http.StatusNotFound, "Not found", "This origin has no exports with archival storage")
 		c.Abort()
 	}
-	handlers := []gin.HandlerFunc{func(c *gin.Context) {
+	first := func(c *gin.Context) {
 		if current() == nil {
 			absent(c)
 			return
 		}
 		c.Next()
-	}}
-	handlers = append(handlers, auth...)
-	handlers = append(handlers, func(c *gin.Context) {
-		c.Set(adminKey, true)
-		c.Next()
-	})
-	// with runs a handler on the service of the moment; one that has gone
-	// since the first check answers as if it had never been.
+	}
 	with := func(h func(*Service, *gin.Context)) gin.HandlerFunc {
 		return func(c *gin.Context) {
 			s := current()
@@ -247,14 +328,7 @@ func RegisterAdminRoutes(r gin.IRouter, current func() *Service, auth ...gin.Han
 			h(s, c)
 		}
 	}
-	g := r.Group(AdminPath, handlers...)
-	g.GET("/usage", with((*Service).adminUsage))
-	g.GET("/requests", with((*Service).adminListRequests))
-	g.GET("/requests/:id", with((*Service).stageStatus))
-	g.GET("/requests/:id/events", with((*Service).stageEvents))
-	g.POST("/requests/:id/cancel", with((*Service).stageCancel))
-	g.POST("/requests/:id/release", with((*Service).release))
-	g.DELETE("/requests/:id", with((*Service).stageDelete))
+	return r.Group(path, append([]gin.HandlerFunc{first}, handlers...)...), with
 }
 
 // requestURL is the URL of a stage request.
@@ -533,8 +607,9 @@ const (
 
 // authorizeRequest decides what the caller may do to the request named in the
 // URL, answering for it when the answer is less than need.  byOwner says that
-// the caller presented a token of the account that made the request, as
-// opposed to a capability or an administrator's credentials.
+// the caller presented a token of the account that made the request, or is
+// signed in to the web UI as it, as opposed to holding a capability or an
+// administrator's credentials.
 //
 // A token of the account counts only if it grants storage.stage on every
 // file in the request, as submitting the request needed, so that a token
@@ -551,6 +626,9 @@ func (s *Service) authorizeRequest(c *gin.Context, need access) (req *Request, b
 			return nil, false, false
 		}
 		return req, false, true
+	}
+	if si := signedIn(c); si != nil {
+		return s.authorizeSignin(c, si)
 	}
 	creds := tokens(c)
 	if len(creds) == 0 {
@@ -637,6 +715,33 @@ func (s *Service) authorizeRequest(c *gin.Context, need access) (req *Request, b
 	return req, byOwner, true
 }
 
+// authorizeSignin is authorizeRequest for a user signed in to the web UI,
+// who may manage their own requests as a staging token of theirs could:
+// where their grants include storage.stage on every file.  Anyone else's
+// request is answered as one that does not exist.
+func (s *Service) authorizeSignin(c *gin.Context, si *Signin) (*Request, bool, bool) {
+	req, err := s.engine.Lookup(c.Param("id"))
+	if err == nil && (si.UserID == "" || req.UserID != si.UserID) {
+		err = ErrRequestNotFound
+	}
+	if err != nil {
+		fail(c, err)
+		return nil, false, false
+	}
+	paths, err := s.engine.requestPaths(req.ID)
+	if err != nil {
+		fail(c, err)
+		return nil, false, false
+	}
+	for _, p := range paths {
+		if !si.Grants.Stages(p) {
+			problem(c, http.StatusForbidden, "Forbidden", "your account may not stage every file in the request")
+			return nil, false, false
+		}
+	}
+	return req, true, true
+}
+
 func hashEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
@@ -689,10 +794,19 @@ func (s *Service) stageDelete(c *gin.Context) {
 // stager returns the account of the first of a request's tokens that names
 // someone and grants storage.stage in an export with archival storage, or ""
 // if that identity has no account here, having answered for it if no token
-// qualifies.  Listing requests and reading usage need the scope, as staging
+// qualifies.  A user signed in to the web UI qualifies by their grants.  Listing requests and reading usage need the scope, as staging
 // does, so that a token handed out only to read data cannot find the
 // account's requests.  Capabilities name no one.
 func (s *Service) stager(c *gin.Context) (string, bool) {
+	if si := signedIn(c); si != nil {
+		for _, ex := range s.engine.exports {
+			if si.Grants.StagesWithin(ex.FederationPrefix) {
+				return si.UserID, true
+			}
+		}
+		problem(c, http.StatusForbidden, "Forbidden", "your account may not stage files in any export with archival storage")
+		return "", false
+	}
 	var named []string
 	for _, cred := range tokens(c) {
 		if !isCapability(cred) {

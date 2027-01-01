@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -365,6 +366,153 @@ func TestAdministratorsManageEveryRequest(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer alice-jwt")
 	code, _ = serve(r)
 	assert.Equal(t, http.StatusNotFound, code, "the Tape REST API does not take administrators' word: alice may not see the request")
+}
+
+// prefixGrants grants storage.stage on its paths and everything below them.
+type prefixGrants []string
+
+func (g prefixGrants) Stages(p string) bool {
+	return slices.ContainsFunc(g, func(grant string) bool { return isUnderPath(p, grant) })
+}
+
+func (g prefixGrants) StagesWithin(prefix string) bool {
+	return slices.ContainsFunc(g, func(grant string) bool { return isUnderPath(grant, prefix) || isUnderPath(prefix, grant) })
+}
+
+func isUnderPath(p, parent string) bool {
+	return p == parent || strings.HasPrefix(p, strings.TrimSuffix(parent, "/")+"/")
+}
+
+// userFixture adds the user API to an API fixture, behind middleware that
+// lets in requests carrying X-Test-Signed-In, as the account X-Test-User
+// names, with storage.stage on the comma-separated paths of X-Test-Stage.
+func userFixture(t *testing.T) *apiFixture {
+	f := newAPIFixture(t)
+	RegisterUserRoutes(f.router.Group("/api/v1.0/origin_ui"), func() *Service { return f.service },
+		func(c *gin.Context) (Signin, error) {
+			if c.GetHeader("X-Test-Fail") != "" {
+				return Signin{}, errors.New("no such session")
+			}
+			var grants prefixGrants
+			if v := c.GetHeader("X-Test-Stage"); v != "" {
+				grants = strings.Split(v, ",")
+			}
+			return Signin{UserID: c.GetHeader("X-Test-User"), Grants: grants}, nil
+		},
+		func(c *gin.Context) {
+			if c.GetHeader("X-Test-Signed-In") == "" {
+				c.AbortWithStatus(http.StatusUnauthorized)
+			}
+		})
+	return f
+}
+
+const userAPI = "/api/v1.0/origin_ui" + UserPath
+
+func (f *apiFixture) asUser(t *testing.T, userID, stage, method, target string, body any) (int, []byte) {
+	t.Helper()
+	r := f.request(t, method, target, "", body)
+	r.Header.Set("X-Test-Signed-In", "yes")
+	r.Header.Set("X-Test-User", userID)
+	r.Header.Set("X-Test-Stage", stage)
+	rec := httptest.NewRecorder()
+	f.router.ServeHTTP(rec, r)
+	return rec.Code, rec.Body.Bytes()
+}
+
+func TestSignedInUsersManageTheirOwnRequests(t *testing.T) {
+	f := userFixture(t)
+	mine := f.stage(t, "/tape/cold", "/tape/other")
+	bobs := f.stageAs(t, "bob-jwt", "/tape/cold")
+	f.settle(t)
+	req, err := f.engine.Lookup(mine.RequestID)
+	require.NoError(t, err)
+	alice := req.UserID
+
+	code, body := f.asUser(t, alice, "/tape", http.MethodGet, userAPI+"/usage", nil)
+	u := decode[archive.UsageResponse](t, code, body)
+	require.Len(t, u.Exports, 1)
+	assert.Equal(t, archive.Usage{PinnedBytes: 20, PinnedObjects: 2}, u.Exports[0].Usage)
+
+	code, body = f.asUser(t, alice, "/tape", http.MethodGet, userAPI+"/requests", nil)
+	list := decode[archive.RequestList](t, code, body)
+	require.Len(t, list.Requests, 1, "only the account's own requests")
+	assert.Equal(t, mine.RequestID, list.Requests[0].ID)
+
+	code, body = f.asUser(t, alice, "/tape", http.MethodGet, userAPI+"/requests/"+mine.RequestID, nil)
+	assert.Len(t, decode[archive.StageStatus](t, code, body).Files, 2)
+	code, _ = f.asUser(t, alice, "/tape", http.MethodGet, userAPI+"/requests/"+bobs, nil)
+	assert.Equal(t, http.StatusNotFound, code, "someone else's request is as good as absent")
+	code, _ = f.asUser(t, "", "/tape", http.MethodGet, userAPI+"/requests/"+bobs, nil)
+	assert.Equal(t, http.StatusNotFound, code, "an account the origin does not know owns nothing")
+
+	// Grants decide, as a token's scopes would.
+	code, _ = f.asUser(t, alice, "/tape/cold", http.MethodGet, userAPI+"/usage", nil)
+	assert.Equal(t, http.StatusOK, code, "storage.stage on part of an export is enough to see usage")
+	code, _ = f.asUser(t, alice, "/tape/cold", http.MethodGet, userAPI+"/requests/"+mine.RequestID, nil)
+	assert.Equal(t, http.StatusForbidden, code, "a request needs storage.stage on every file")
+	for _, target := range []string{userAPI + "/usage", userAPI + "/requests"} {
+		code, _ = f.asUser(t, alice, "/plain", http.MethodGet, target, nil)
+		assert.Equal(t, http.StatusForbidden, code, target)
+	}
+
+	code, _ = f.asUser(t, alice, "/tape", http.MethodPost, userAPI+"/requests/"+mine.RequestID+"/cancel",
+		archive.PathsRequest{Paths: []string{"/tape/other"}})
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, archive.StateCancelled, f.states(t, mine.RequestID)["/tape/other"])
+	code, _ = f.asUser(t, alice, "/tape", http.MethodPost, userAPI+"/requests/"+mine.RequestID+"/release",
+		archive.PathsRequest{Paths: []string{"/tape/cold"}})
+	assert.Equal(t, http.StatusOK, code)
+	code, _ = f.asUser(t, alice, "/tape", http.MethodPost, userAPI+"/requests/"+bobs+"/release",
+		archive.PathsRequest{Paths: []string{"/tape/cold"}})
+	assert.Equal(t, http.StatusNotFound, code)
+	code, _ = f.asUser(t, alice, "/tape", http.MethodDelete, userAPI+"/requests/"+mine.RequestID, nil)
+	assert.Equal(t, http.StatusOK, code)
+	code, _ = f.asUser(t, alice, "/tape", http.MethodGet, userAPI+"/requests/"+mine.RequestID, nil)
+	assert.Equal(t, http.StatusNotFound, code)
+	assert.Equal(t, archive.StateStarted, f.states(t, bobs)["/tape/cold"], "bob's request is untouched")
+}
+
+func TestUserRoutesTakeOnlyTheSignin(t *testing.T) {
+	f := userFixture(t)
+	bobs := f.stage(t, "/tape/cold")
+	f.settle(t)
+	serve := func(r *http.Request) int {
+		rec := httptest.NewRecorder()
+		f.router.ServeHTTP(rec, r)
+		return rec.Code
+	}
+
+	assert.Equal(t, http.StatusUnauthorized, serve(f.request(t, http.MethodGet, userAPI+"/usage", "alice-jwt", nil)),
+		"a token is no sign-in")
+
+	// A capability names no one, and is not taken here even beside a sign-in.
+	r := f.request(t, http.MethodGet, userAPI+"/requests/"+bobs.RequestID, bobs.Capability, nil)
+	r.Header.Set("X-Test-Signed-In", "yes")
+	r.Header.Set("X-Test-User", "someone-else")
+	r.Header.Set("X-Test-Stage", "/tape")
+	assert.Equal(t, http.StatusNotFound, serve(r))
+
+	r = f.request(t, http.MethodGet, userAPI+"/usage", "", nil)
+	r.Header.Set("X-Test-Signed-In", "yes")
+	r.Header.Set("X-Test-Fail", "yes")
+	assert.Equal(t, http.StatusInternalServerError, serve(r))
+
+	g := newAPIFixture(t)
+	RegisterUserRoutes(g.router.Group("/api/v1.0/origin_ui"), func() *Service { return g.service },
+		func(*gin.Context) (Signin, error) { return Signin{}, nil })
+	rec := httptest.NewRecorder()
+	g.router.ServeHTTP(rec, g.request(t, http.MethodGet, userAPI+"/usage", "", nil))
+	assert.Equal(t, http.StatusNotFound, rec.Code, "with nothing to check who is signed in, there is no API")
+
+	var current *Service
+	h := newAPIFixture(t)
+	RegisterUserRoutes(h.router.Group("/api/v1.0/origin_ui"), func() *Service { return current },
+		func(*gin.Context) (Signin, error) { return Signin{}, nil },
+		func(c *gin.Context) { c.AbortWithStatus(http.StatusUnauthorized) })
+	rec = httptest.NewRecorder()
+	h.router.ServeHTTP(rec, h.request(t, http.MethodGet, userAPI+"/usage", "", nil))
+	assert.Equal(t, http.StatusNotFound, rec.Code, "with no service, not even authorization runs")
 }
 
 func TestAdminRoutesNeedAuthorization(t *testing.T) {

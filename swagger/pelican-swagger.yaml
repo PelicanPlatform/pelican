@@ -11403,3 +11403,210 @@ paths:
           description: The server is in read-only mode (`Server.WebReadOnly`)
           schema:
             $ref: "#/definitions/SimpleApiResp"
+  /origin_ui/archive/me/usage:
+    get:
+      tags:
+        - origin_ui
+      summary: Report what the signed-in user's pins cost
+      description: >-
+        `Authentication Required`. The same as `GET /archive/usage`, for the user signed in to
+        the web UI, who needs `storage.stage` somewhere in an export with archival storage
+        among what the origin's issuer would grant them. On an origin with no export that has
+        an `Archive` block, this and every other `/origin_ui/archive/me` route answers 404.
+      responses:
+        "200":
+          description: The user's usage of every export with archival storage
+          schema:
+            $ref: "#/definitions/ArchiveUsageResponse"
+        "401":
+          description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: The user may not stage in any export with archival storage
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /origin_ui/archive/me/requests:
+    get:
+      tags:
+        - origin_ui
+      summary: List the signed-in user's stage requests
+      description: >-
+        `Authentication Required`. The same as `GET /archive/requests`, for the user signed in
+        to the web UI, with the same authorization as `/origin_ui/archive/me/usage`.
+      parameters:
+        - in: query
+          name: active
+          type: boolean
+          description: List only requests that have (false) or have not (true) finished.
+        - in: query
+          name: limit
+          type: integer
+          description: The most requests to return; at most 1000, and 100 if absent.
+        - in: query
+          name: before
+          type: string
+          description: The `next` of the previous page.
+      responses:
+        "200":
+          description: A page of requests
+          schema:
+            $ref: "#/definitions/ArchiveRequestList"
+        "400":
+          description: Malformed query
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "401":
+          description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: The user may not stage in any export with archival storage
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+  /origin_ui/archive/me/requests/{id}:
+    parameters:
+      - in: path
+        name: id
+        type: string
+        required: true
+    get:
+      tags:
+        - origin_ui
+      summary: Read one of the signed-in user's stage requests
+      description: >-
+        `Authentication Required`. The same as `GET /archive/stage/{id}`, for a request of the
+        user signed in to the web UI, who needs `storage.stage` on every file in it among what
+        the origin's issuer would grant them. Anyone else's request answers 404; capabilities
+        are not taken here.
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: "#/definitions/ArchiveStageStatus"
+        "401":
+          description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: The user may not stage every file in the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "404":
+          description: No such request of this user
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+    delete:
+      tags:
+        - origin_ui
+      summary: Cancel one of the signed-in user's stage requests and forget it
+      description: >-
+        `Authentication Required`. The same as `DELETE /archive/stage/{id}`, with the same
+        authorization as reading the request here.
+      responses:
+        "200":
+          description: Deleted
+        "401":
+          description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: The user may not stage every file in the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "404":
+          description: No such request of this user
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "405":
+          description: The server is in read-only mode (`Server.WebReadOnly`)
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+  /origin_ui/archive/me/requests/{id}/cancel:
+    parameters:
+      - in: path
+        name: id
+        type: string
+        required: true
+    post:
+      tags:
+        - origin_ui
+      summary: Cancel files of one of the signed-in user's stage requests
+      description: >-
+        `Authentication Required`. The same as `POST /archive/stage/{id}/cancel`, with the same
+        authorization as reading the request here.
+      parameters:
+        - in: body
+          name: body
+          required: true
+          schema:
+            $ref: "#/definitions/ArchivePaths"
+      responses:
+        "200":
+          description: OK
+        "400":
+          description: >-
+            Malformed request: invalid JSON, no paths, an invalid path, or a path that is
+            not part of the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "401":
+          description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: The user may not stage every file in the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "404":
+          description: No such request of this user
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "405":
+          description: The server is in read-only mode (`Server.WebReadOnly`)
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+  /origin_ui/archive/me/requests/{id}/release:
+    parameters:
+      - in: path
+        name: id
+        type: string
+        required: true
+    post:
+      tags:
+        - origin_ui
+      summary: Release files of one of the signed-in user's stage requests
+      description: >-
+        `Authentication Required`. The same as `POST /archive/release/{id}`, with the same
+        authorization as reading the request here.
+      parameters:
+        - in: body
+          name: body
+          required: true
+          schema:
+            $ref: "#/definitions/ArchivePaths"
+      responses:
+        "200":
+          description: OK
+        "400":
+          description: >-
+            Malformed request: invalid JSON, no paths, an invalid path, or a path that is
+            not part of the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "401":
+          description: Not logged in
+          schema:
+            $ref: "#/definitions/SimpleApiResp"
+        "403":
+          description: The user may not stage every file in the request
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "404":
+          description: No such request of this user
+          schema:
+            $ref: "#/definitions/ArchiveProblem"
+        "405":
+          description: The server is in read-only mode (`Server.WebReadOnly`)
+          schema:
+            $ref: "#/definitions/SimpleApiResp"

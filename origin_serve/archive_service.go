@@ -147,3 +147,16 @@ func RegisterArchiveAdminAPI(rg *gin.RouterGroup, current func() *origin_archive
 	}
 	origin_archive.RegisterAdminRoutes(rg, current, auth...)
 }
+
+// RegisterArchiveUserAPI mounts, on the origin web UI's API, the routes
+// through which users signed in to it see and manage their own staging
+// (origin_archive.RegisterUserRoutes), finding the service as
+// RegisterArchiveAdminAPI does.  auth must establish that the caller is
+// signed in, as web_ui.AuthHandler does, and signin then says who it is and
+// where they may stage.
+func RegisterArchiveUserAPI(rg *gin.RouterGroup, current func() *origin_archive.Service, signin func(*gin.Context) (origin_archive.Signin, error), auth ...gin.HandlerFunc) {
+	if current == nil {
+		current = func() *origin_archive.Service { return nil }
+	}
+	origin_archive.RegisterUserRoutes(rg, current, signin, auth...)
+}

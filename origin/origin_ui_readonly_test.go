@@ -32,9 +32,10 @@ import (
 	"github.com/pelicanplatform/pelican/server_utils"
 )
 
-// The archive's administrative API sits in the origin web UI's API group, so
-// Server.WebReadOnly stops administrators from changing stage requests, as it
-// stops every other change made through the web UI.
+// The archive's administrative and user APIs sit in the origin web UI's API
+// group, so Server.WebReadOnly stops administrators and users from changing
+// stage requests through the web UI, as it stops every other change made
+// there.
 func TestOriginWebUIReadOnlyCoversArchiveAdmin(t *testing.T) {
 	server_utils.ResetTestState()
 	t.Cleanup(server_utils.ResetTestState)
@@ -44,10 +45,14 @@ func TestOriginWebUIReadOnlyCoversArchiveAdmin(t *testing.T) {
 	require.NoError(t, RegisterOriginWebAPI(WebUIRouterGroup(engine.Group("/api/v1.0")), nil))
 
 	adminAPI := "/api/v1.0/origin_ui" + origin_archive.AdminPath
-	changes := []struct{ method, path string }{
-		{http.MethodPost, adminAPI + "/requests/some-id/cancel"},
-		{http.MethodPost, adminAPI + "/requests/some-id/release"},
-		{http.MethodDelete, adminAPI + "/requests/some-id"},
+	userAPI := "/api/v1.0/origin_ui" + origin_archive.UserPath
+	var changes []struct{ method, path string }
+	for _, api := range []string{adminAPI, userAPI} {
+		changes = append(changes, []struct{ method, path string }{
+			{http.MethodPost, api + "/requests/some-id/cancel"},
+			{http.MethodPost, api + "/requests/some-id/release"},
+			{http.MethodDelete, api + "/requests/some-id"},
+		}...)
 	}
 	serve := func(method, path string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
@@ -66,6 +71,8 @@ func TestOriginWebUIReadOnlyCoversArchiveAdmin(t *testing.T) {
 		assert.Equal(t, http.StatusMethodNotAllowed, rec.Code, "%s %s in read-only mode", c.method, c.path)
 		assert.NotEmpty(t, rec.Header().Get("Server"), "%s %s carries the server header", c.method, c.path)
 	}
-	assert.Equal(t, http.StatusNotFound, serve(http.MethodGet, adminAPI+"/usage").Code,
-		"read-only mode leaves reading alone")
+	for _, api := range []string{adminAPI, userAPI} {
+		assert.Equal(t, http.StatusNotFound, serve(http.MethodGet, api+"/usage").Code,
+			"read-only mode leaves reading alone")
+	}
 }

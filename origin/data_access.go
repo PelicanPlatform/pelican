@@ -54,11 +54,13 @@ type DataAccessRes struct {
 	CanWrite bool `json:"canWrite"`
 }
 
-// pathGrants holds the federation paths a caller may read, and may create or
-// modify objects under. A grant on a path covers everything below it.
+// pathGrants holds the federation paths a caller may read, may create or
+// modify objects under, and may stage from archival storage. A grant on a
+// path covers everything below it.
 type pathGrants struct {
 	read  []string
 	write []string
+	stage []string
 }
 
 // add records the storage scopes among scopes, whose paths are relative to
@@ -75,6 +77,8 @@ func (g *pathGrants) add(prefix string, scopes []string) {
 			g.read = append(g.read, federationPath)
 		case token_scopes.Wlcg_Storage_Create.String(), token_scopes.Wlcg_Storage_Modify.String():
 			g.write = append(g.write, federationPath)
+		case token_scopes.Wlcg_Storage_Stage.String():
+			g.stage = append(g.stage, federationPath)
 		}
 	}
 }

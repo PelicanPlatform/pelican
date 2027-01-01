@@ -77,6 +77,9 @@ func RegisterOriginWebAPI(routerGroup *gin.RouterGroup, archiveSvc func() *origi
 	// Administration of archival storage (answers 404 on an origin with no
 	// export that has it).
 	origin_serve.RegisterArchiveAdminAPI(routerGroup, archiveSvc, web_ui.AuthHandler, web_ui.AdminAuthHandler)
+	// Each signed-in user's own staging, with what a token from the origin's
+	// issuer would let them do (also 404 without archival storage).
+	origin_serve.RegisterArchiveUserAPI(routerGroup, archiveSvc, archiveSignin, web_ui.AuthHandler)
 
 	return nil
 }

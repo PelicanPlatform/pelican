@@ -109,6 +109,40 @@ func TestArchiveAdminAPIIsForAdministrators(t *testing.T) {
 	assert.Equal(t, "/archive", usage.Exports[0].Path)
 }
 
+func TestArchiveUserAPIIsForSignedInUsers(t *testing.T) {
+	f := newRecallFixture(t, false, server_utils.OriginExportArchive{})
+
+	setStringParamForTest(t, param.Server_ExternalWebUrl, "https://test-origin.example:8444")
+	setStringParamForTest(t, param.IssuerKeysDirectory, t.TempDir())
+	prevDB := database.ServerDatabase
+	database.ServerDatabase = nil
+	t.Cleanup(func() { database.ServerDatabase = prevDB })
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	var signedIn []string
+	RegisterArchiveUserAPI(r.Group("/api/v1.0/origin_ui"), func() *origin_archive.Service { return f.svc },
+		func(c *gin.Context) (origin_archive.Signin, error) {
+			user, _, _, err := web_ui.GetUserGroups(c)
+			signedIn = append(signedIn, user)
+			return origin_archive.Signin{Grants: stageEverything{}}, err
+		}, web_ui.AuthHandler)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	usage := adminRoute{http.MethodGet, "/api/v1.0/origin_ui" + origin_archive.UserPath + "/usage"}
+	assert.Equal(t, http.StatusUnauthorized, doAdminRequest(t, srv.URL, usage), "anonymous")
+	assert.Empty(t, signedIn, "no one is asked about before the login is checked")
+	assert.Equal(t, http.StatusOK, doAdminRequestWithToken(t, srv.URL, usage, localToken(t, "regular-user")))
+	assert.Equal(t, []string{"regular-user"}, signedIn, "the signin is asked about the web UI's user")
+}
+
+// stageEverything grants storage.stage everywhere.
+type stageEverything struct{}
+
+func (stageEverything) Stages(string) bool       { return true }
+func (stageEverything) StagesWithin(string) bool { return true }
+
 func TestArchiveAdminAPIAbsentWithoutArchives(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
