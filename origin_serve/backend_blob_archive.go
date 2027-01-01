@@ -114,7 +114,7 @@ func (fs *blobFileSystem) openNearline(ctx context.Context, name, key string) (w
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	f := &blobNearlineFile{
+	f := &nearlineFile{
 		name: name,
 		info: &nearlineFileInfo{
 			blobFileInfo: blobFileInfo{
@@ -154,25 +154,27 @@ func (fi *nearlineFileInfo) ContentType(context.Context) (string, error) {
 
 var _ webdav.ContentTyper = (*nearlineFileInfo)(nil)
 
-// blobNearlineFile is an open nearline object: it can be stat'd and its
-// properties read, but every read fails with archive.ErrNearline.
+// nearlineFile is an open nearline object: it can be stat'd and its
+// properties read, but every read fails with archive.ErrNearline.  Its
+// information should supply a content type (webdav.ContentTyper), since
+// webdav would otherwise read the object to guess one.
 //
 // Seek works, tracking an offset, because http.ServeContent seeks while
 // answering a HEAD.
-type blobNearlineFile struct {
+type nearlineFile struct {
 	name     string
-	info     *nearlineFileInfo
+	info     os.FileInfo
 	locality archive.Locality
 
 	mu     sync.Mutex
 	offset int64
 }
 
-func (f *blobNearlineFile) Read([]byte) (int, error) {
+func (f *nearlineFile) Read([]byte) (int, error) {
 	return 0, fmt.Errorf("%s: %w", f.name, archive.ErrNearline)
 }
 
-func (f *blobNearlineFile) Seek(offset int64, whence int) (int64, error) {
+func (f *nearlineFile) Seek(offset int64, whence int) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var abs int64
@@ -182,7 +184,7 @@ func (f *blobNearlineFile) Seek(offset int64, whence int) (int64, error) {
 	case io.SeekCurrent:
 		abs = f.offset + offset
 	case io.SeekEnd:
-		abs = f.info.size + offset
+		abs = f.info.Size() + offset
 	default:
 		return 0, fmt.Errorf("seek %s: invalid whence %d", f.name, whence)
 	}
@@ -193,26 +195,26 @@ func (f *blobNearlineFile) Seek(offset int64, whence int) (int64, error) {
 	return abs, nil
 }
 
-func (f *blobNearlineFile) Close() error { return nil }
+func (f *nearlineFile) Close() error { return nil }
 
-func (f *blobNearlineFile) Write([]byte) (int, error) {
+func (f *nearlineFile) Write([]byte) (int, error) {
 	return 0, fmt.Errorf("write not supported on read file")
 }
 
-func (f *blobNearlineFile) Readdir(int) ([]os.FileInfo, error) {
+func (f *nearlineFile) Readdir(int) ([]os.FileInfo, error) {
 	return nil, fmt.Errorf("readdir not supported on file")
 }
 
-func (f *blobNearlineFile) Stat() (os.FileInfo, error) { return f.info, nil }
+func (f *nearlineFile) Stat() (os.FileInfo, error) { return f.info, nil }
 
 // DeadProps reports the locality property, when the export reports locality.
-func (f *blobNearlineFile) DeadProps() (map[xml.Name]webdav.Property, error) {
+func (f *nearlineFile) DeadProps() (map[xml.Name]webdav.Property, error) {
 	return localityDeadProps(f.locality), nil
 }
 
 // Patch refuses every change: the locality property is computed, and blob
 // objects hold no other properties.
-func (f *blobNearlineFile) Patch(patches []webdav.Proppatch) ([]webdav.Propstat, error) {
+func (f *nearlineFile) Patch(patches []webdav.Proppatch) ([]webdav.Propstat, error) {
 	return forbidPatches(patches), nil
 }
 
@@ -228,7 +230,7 @@ func (f *blobReadFile) Patch(patches []webdav.Proppatch) ([]webdav.Propstat, err
 
 var (
 	_ webdav.DeadPropsHolder = (*blobReadFile)(nil)
-	_ webdav.DeadPropsHolder = (*blobNearlineFile)(nil)
+	_ webdav.DeadPropsHolder = (*nearlineFile)(nil)
 )
 
 // localityDeadProps returns the WebDAV properties that report a locality: one,

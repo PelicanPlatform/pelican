@@ -71,6 +71,11 @@ type RecallSpec struct {
 	// Hints are opaque to the service; keys beginning "pelican." are
 	// Pelican's own.
 	Hints map[string]string
+	// AdmittedSize is the size the object was admitted at: the largest of
+	// those of the files waiting for it, which is what their quotas were
+	// charged.  A backend whose online copies the quotas must account for
+	// may refuse a larger object.
+	AdmittedSize int64
 }
 
 // RecallProgress is where a recall stands.
@@ -140,6 +145,23 @@ type Backend interface {
 	// more, because the pins were released or expired.  It is called only
 	// when Capabilities().ReleaseFreesSpace is true.
 	Release(ctx context.Context, paths []string) error
+}
+
+// StageStatter is a Backend that keeps an object it finds online until
+// the service has recorded the pins on it.  The service looks objects up with
+// StatToStage when it stages them, and with Stat for everything else, such as
+// reporting their locality.
+type StageStatter interface {
+	// StatToStage is Stat, for an object being staged.
+	StatToStage(ctx context.Context, path string) (ObjectInfo, error)
+}
+
+// statToStage looks up an object being staged.
+func statToStage(ctx context.Context, b Backend, path string) (ObjectInfo, error) {
+	if ss, ok := b.(StageStatter); ok {
+		return ss.StatToStage(ctx, path)
+	}
+	return b.Stat(ctx, path)
 }
 
 // ErrUnavailable reports that a backend could not be asked just now.
