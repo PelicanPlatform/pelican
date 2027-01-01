@@ -71,6 +71,8 @@ interface ExportEntry {
   editUrl: string;
   federationPrefix: string;
   capabilities: Capabilities;
+  /** Present when the export has archival storage (its Archive block). */
+  archive?: object;
 }
 
 interface GlobusExportEntry extends ExportEntry {

@@ -19,6 +19,7 @@
 import { expect, Page, test } from '@playwright/test';
 
 import { mockWhoami } from '../mocks/api/v1.0/auth/whoami';
+import { mockArchiveApi } from '../mocks/api/v1.0/origin_ui/archive';
 import {
   mockExportPrefixes,
   mockExports,
@@ -125,14 +126,16 @@ test.describe('Origin navigation', () => {
           'Issuer',
           'Administration',
         ],
+        // No export here has archival storage.
+        withheld: ['Archival Storage'],
       });
     });
   });
 
   // Rows that depend on the origin's exports, which only an admin's rail
   // reads. The origin's layout hands the rail over as a serialized copy, so
-  // this also guards against deciding whether to read the exports by which
-  // rail object is shown: that hid the row from everyone.
+  // these also guard against deciding whether to read the exports by which
+  // rail object is shown: that hid both rows from everyone.
   test.describe('rows that depend on the exports', () => {
     test('offers admins Globus on a Globus origin @mocked', async ({
       page,
@@ -151,6 +154,28 @@ test.describe('Origin navigation', () => {
       await sidebar.expectOffers({
         offered: ['Metrics'],
         withheld: ['Globus'],
+      });
+    });
+
+    test('offers admins Archival Storage @mocked @smoke', async ({ page }) => {
+      await signIn(page, PERSONAS.admin, { servers });
+      await mockExports(page, { archive: true });
+      await mockArchiveApi(page);
+      const sidebar = new SidebarPage(page);
+      await sidebar.goto(HOME);
+      await sidebar.follow('Archival Storage', '/origin/archive/');
+    });
+
+    test('withholds Archival Storage from other users @mocked', async ({
+      page,
+    }) => {
+      await signIn(page, PERSONAS.user, { servers });
+      await mockExports(page, { archive: true });
+      const sidebar = new SidebarPage(page);
+      await sidebar.goto(HOME);
+      await sidebar.expectOffers({
+        offered: ['Object Browser'],
+        withheld: ['Archival Storage'],
       });
     });
   });

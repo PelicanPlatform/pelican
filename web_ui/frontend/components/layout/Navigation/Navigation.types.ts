@@ -48,6 +48,10 @@ export type StaticNavigationBaseItemProps = {
   // has an export that allows public reads (see OriginExportService.hasPublicReads):
   // the page then has something to show a caller who has not signed in.
   publicWithOriginPublicReads?: boolean;
+  // requiresOriginArchive hides the item unless the origin has an export with
+  // archival storage (an Archive block). Only admins learn that, from the
+  // admin-only /origin_ui/exports, so pair it with allowedRoles: ['admin'].
+  requiresOriginArchive?: boolean;
 };
 
 export type StaticNavigationChildItemProps = StaticNavigationBaseItemProps & {

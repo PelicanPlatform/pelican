@@ -3,6 +3,7 @@ import {
   Add,
   AdminPanelSettings,
   Api,
+  Archive,
   Block,
   Bookmarks,
   Cached,
@@ -277,6 +278,17 @@ const NavigationConfig: NavigationConfiguration = {
               requiresLogin: true,
             },
           ],
+        },
+        {
+          // Usage and everyone's stage requests on the exports with archival
+          // storage. The administration API behind it is admin-only and
+          // answers 404 on an origin with no such export, so the rail offers
+          // it only to admins, and only where an export has an Archive block.
+          title: 'Archival Storage',
+          href: '/origin/archive/',
+          icon: <Archive />,
+          allowedRoles: ['admin'],
+          requiresOriginArchive: true,
         },
       ],
     },

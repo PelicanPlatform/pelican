@@ -25,13 +25,37 @@ export interface ExportsOptions {
   type?: 'posix' | 'globus' | 's3' | 'https';
   /** Answer 403 instead, as the server does for a non-admin caller. */
   forbidden?: boolean;
+  /** Include an export with archival storage, which the rail branches on. */
+  archive?: boolean;
 }
+
+/**
+ * An export with archival storage, complete enough for the Origin dashboard to
+ * draw: the rail reads only its `archive` block.
+ */
+const archiveExport = {
+  status: 'Completed',
+  statusDescription: '',
+  editUrl: '',
+  federationPrefix: '/tape',
+  storagePrefix: '/mnt/tape',
+  sentinelLocation: '',
+  capabilities: {
+    PublicRead: false,
+    Read: true,
+    Write: false,
+    Listing: true,
+    FallBackRead: false,
+  },
+  archive: { maxPinnedBytes: 100_000_000_000 },
+};
 
 /**
  * Intercepts GET /api/v1.0/origin_ui/exports.
  *
- * Only one rail entry reads it -- the Origin's Globus row, via
- * `allowedExportTypes` -- but the rail will not draw until the request has
+ * Two rail entries read it -- the Origin's Globus row, via
+ * `allowedExportTypes`, and its Archival Storage row, which needs an export
+ * with an Archive block -- but the rail will not draw until the request has
  * settled for an admin caller, so every Origin navigation test needs it
  * answered one way or the other.
  *
@@ -42,7 +66,7 @@ export interface ExportsOptions {
  */
 export async function mockExports(
   page: Page,
-  { type = 'posix', forbidden = false }: ExportsOptions = {}
+  { type = 'posix', forbidden = false, archive = false }: ExportsOptions = {}
 ) {
   await page.unroute(EXPORTS_URL_PATTERN);
   await page.route(EXPORTS_URL_PATTERN, (route) => {
@@ -64,7 +88,17 @@ export async function mockExports(
     route.fulfill({
       status: 200,
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type, exports: [] }),
+      body: JSON.stringify(
+        archive
+          ? {
+              type,
+              status: 'Completed',
+              statusDescription: '',
+              editUrl: '',
+              exports: [archiveExport],
+            }
+          : { type, exports: [] }
+      ),
     });
   });
 }
