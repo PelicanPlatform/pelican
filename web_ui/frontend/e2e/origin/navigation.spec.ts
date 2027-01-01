@@ -19,7 +19,10 @@
 import { expect, Page, test } from '@playwright/test';
 
 import { mockWhoami } from '../mocks/api/v1.0/auth/whoami';
-import { mockArchiveApi } from '../mocks/api/v1.0/origin_ui/archive';
+import {
+  mockArchiveApi,
+  mockMyArchiveApi,
+} from '../mocks/api/v1.0/origin_ui/archive';
 import {
   mockExportPrefixes,
   mockExports,
@@ -133,7 +136,7 @@ test.describe('Origin navigation', () => {
   });
 
   // Rows that depend on the origin's exports, which only an admin's rail
-  // reads. The origin's layout hands the rail over as a serialized copy, so
+  // reads, or on whether a user may stage from its archival storage. The origin's layout hands the rail over as a serialized copy, so
   // these also guard against deciding whether to read the exports by which
   // rail object is shown: that hid both rows from everyone.
   test.describe('rows that depend on the exports', () => {
@@ -166,18 +169,34 @@ test.describe('Origin navigation', () => {
       await sidebar.follow('Archival Storage', '/origin/archive/');
     });
 
-    test('withholds Archival Storage from other users @mocked', async ({
+    test('offers users who may stage their own Archival Storage @mocked', async ({
       page,
     }) => {
       await signIn(page, PERSONAS.user, { servers });
-      await mockExports(page, { archive: true });
+      await mockMyArchiveApi(page);
       const sidebar = new SidebarPage(page);
       await sidebar.goto(HOME);
-      await sidebar.expectOffers({
-        offered: ['Object Browser'],
-        withheld: ['Archival Storage'],
-      });
+      await sidebar.follow('Archival Storage', '/origin/archive/me/');
     });
+
+    for (const [refuse, why] of [
+      [403, 'who may not stage'],
+      [404, 'on an origin without archival storage'],
+    ] as const) {
+      test(`withholds Archival Storage from users ${why} @mocked`, async ({
+        page,
+      }) => {
+        await signIn(page, PERSONAS.user, { servers });
+        await mockExports(page, { archive: true });
+        await mockMyArchiveApi(page, { refuse });
+        const sidebar = new SidebarPage(page);
+        await sidebar.goto(HOME);
+        await sidebar.expectOffers({
+          offered: ['Object Browser'],
+          withheld: ['Archival Storage'],
+        });
+      });
+    }
   });
 
   test.describe('signed-in user without privileges', () => {

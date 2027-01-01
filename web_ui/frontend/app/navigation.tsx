@@ -290,6 +290,18 @@ const NavigationConfig: NavigationConfiguration = {
           allowedRoles: ['admin'],
           requiresOriginArchive: true,
         },
+        {
+          // A signed-in user's own staging on an origin with archival
+          // storage. The user API behind it answers only for users who may
+          // stage there, so the rail offers it only to them. It never stands
+          // beside the row above, which needs what only admins learn, so the
+          // two can share a title.
+          title: 'Archival Storage',
+          href: '/origin/archive/me/',
+          icon: <Archive />,
+          allowedRoles: ['user'],
+          requiresArchiveStaging: true,
+        },
       ],
     },
     {

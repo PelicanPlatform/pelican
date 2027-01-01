@@ -32,6 +32,7 @@ import ArchiveUsagePanel from '@/components/Archive/ArchiveUsagePanel';
 import ArchiveRequestTable, {
   ArchiveRequestFilter,
 } from '@/components/Archive/ArchiveRequestTable';
+import { archiveRequestPage } from '@/components/Archive/format';
 import {
   ArchiveService,
   ArchiveUser,
@@ -94,6 +95,9 @@ export default function ArchivePage() {
               Stage requests
             </Typography>
             <ArchiveRequestTable
+              api={ArchiveService}
+              requestPage={archiveRequestPage}
+              showOwner
               filter={filter}
               onFilterChange={setFilter}
               user={user}

@@ -261,6 +261,9 @@ curl -H "Authorization: Bearer $TOKEN" 'https://origin.example.org:8443/api/v1.0
 `usage` gives, for each export with archival storage, your pinned bytes and objects, what is not yet admitted against the quotas, the export's limits, and what everyone together has pinned, each object counted once; every user sees that total.
 `requests` lists your requests newest first, with their files counted by state, up to `limit` at a time (100 by default, at most 1000); when there are more, the answer's `next`, passed as `before`, fetches them.
 
+If you can sign in to the Origin's web UI, its **Archival Storage** page shows the same: your usage of each export, and your requests, each of which you can open to follow its files, cancel those still waiting, release them or delete the request.
+The page appears for users who may stage objects somewhere in an export with archival storage: wherever a token from the Origin's issuer would grant them `storage.stage`.
+
 ## Staging by reading
 
 A client that wants a single object can ask for it to be staged as part of reading it, with the `X-Pelican-Recall` header:
@@ -382,7 +385,7 @@ The S3 backend acts only on `pelican.restoreTier` and passes no other hint to S3
 
 ## Administration
 
-The Origin's administrators can see every user's usage and manage anyone's requests with `pelican-server origin archive`:
+The Origin's administrators can see every user's usage and manage anyone's requests on the **Archival Storage** page of the Origin's web UI, or with `pelican-server origin archive`:
 
 ```bash copy
 pelican-server origin archive usage --server https://origin.example.org:8443

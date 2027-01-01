@@ -31,9 +31,20 @@ export const userLabel = (user?: ArchiveUser): string => {
     : name;
 };
 
+/** An amount against an optional limit: "3 GB of 10 GB", or just "3 GB". */
+export const ofLimit = (value: string, limit?: string): string =>
+  limit ? `${value} of ${limit}` : value;
+
 /** Where the administration pages live. */
 export const ARCHIVE_PAGE = '/origin/archive/';
 
-/** The page of one stage request. */
+/** The administration page of one stage request. */
 export const archiveRequestPage = (id: string): string =>
   `/origin/archive/request/?id=${encodeURIComponent(id)}`;
+
+/** Where the signed-in user's own pages live. */
+export const MY_ARCHIVE_PAGE = '/origin/archive/me/';
+
+/** The signed-in user's page of one of their stage requests. */
+export const myArchiveRequestPage = (id: string): string =>
+  `/origin/archive/me/request/?id=${encodeURIComponent(id)}`;

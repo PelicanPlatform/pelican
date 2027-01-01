@@ -39,11 +39,7 @@ import {
   ArchiveUserUsage,
 } from '@/helpers/api/Archive';
 import { toBytesString } from '@/helpers/bytes';
-import { userLabel } from './format';
-
-/** An amount against an optional limit: "3 GB of 10 GB", or just "3 GB". */
-const ofLimit = (value: string, limit?: string): string =>
-  limit ? `${value} of ${limit}` : value;
+import { ofLimit, userLabel } from './format';
 
 const bytes = (n: number) => toBytesString(n);
 

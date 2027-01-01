@@ -19,6 +19,9 @@
 export {
   default as ArchiveService,
   ArchiveApiError,
+  MyArchiveService,
   isNoArchiveError,
+  isNoStagingError,
 } from './service';
+export type { ArchiveRequestsApi } from './service';
 export * from './types';

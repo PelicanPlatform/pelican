@@ -19,25 +19,35 @@
 import { Locator, Page, expect } from '@playwright/test';
 
 /**
- * Page Object Model for the Origin's archival storage pages: the overview
- * (/view/origin/archive/) with usage and everyone's stage requests, and a
- * request's own page (/view/origin/archive/request/?id=).
+ * Page Object Model for the Origin's archival storage pages: the
+ * administrators' overview (/view/origin/archive/) with usage and everyone's
+ * stage requests, the signed-in user's own (/view/origin/archive/me/, with
+ * mine), and a request's page under each (request/?id=).
  */
 export class ArchivePage {
   readonly page: Page;
-  readonly pageUrl = './view/origin/archive/';
+  readonly pageUrl: string;
 
   readonly heading: Locator;
   readonly noArchive: Locator;
+  readonly noStaging: Locator;
+  readonly filesWaiting: Locator;
   readonly requestTable: Locator;
   readonly userFilter: Locator;
 
-  constructor(page: Page) {
+  constructor(page: Page, { mine = false }: { mine?: boolean } = {}) {
     this.page = page;
+    this.pageUrl = mine
+      ? './view/origin/archive/me/'
+      : './view/origin/archive/';
     this.heading = page.getByRole('heading', { name: 'Archival Storage' });
     this.noArchive = page.getByText(
       'This origin has no exports with archival storage.'
     );
+    this.noStaging = page.getByText(
+      'Your account may not stage objects from archival storage on this origin.'
+    );
+    this.filesWaiting = page.getByTestId('archive-files-waiting');
     this.requestTable = page.getByRole('table', { name: 'Stage requests' });
     this.userFilter = page.getByTestId('archive-user-filter');
   }
@@ -87,7 +97,7 @@ export class ArchivePage {
   /** Opens a request's page directly by URL. */
   async gotoRequest(id: string) {
     await this.page.goto(
-      `./view/origin/archive/request/?id=${encodeURIComponent(id)}`
+      `${this.pageUrl}request/?id=${encodeURIComponent(id)}`
     );
     await expect(
       this.page.getByRole('heading', { name: 'Stage request' })

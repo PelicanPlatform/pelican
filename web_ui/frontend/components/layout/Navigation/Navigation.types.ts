@@ -52,6 +52,11 @@ export type StaticNavigationBaseItemProps = {
   // archival storage (an Archive block). Only admins learn that, from the
   // admin-only /origin_ui/exports, so pair it with allowedRoles: ['admin'].
   requiresOriginArchive?: boolean;
+  // requiresArchiveStaging hides the item unless the signed-in user may stage
+  // objects from archival storage on this origin, as the archive's user API
+  // (/origin_ui/archive/me/usage) answers for users who are not admins.
+  // Admins are not asked, so pair it with allowedRoles: ['user'].
+  requiresArchiveStaging?: boolean;
 };
 
 export type StaticNavigationChildItemProps = StaticNavigationBaseItemProps & {

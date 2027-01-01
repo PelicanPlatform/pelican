@@ -16,10 +16,11 @@
  *
  ***************************************************************/
 
-import { Page, Request } from '@playwright/test';
+import { Page, Request, Route } from '@playwright/test';
 
 import {
   ArchiveAdminUsage,
+  ArchiveMyUsage,
   ArchiveRequestList,
   ArchiveRequestStatus,
 } from '@/helpers/api/Archive';
@@ -155,10 +156,99 @@ const problem = (status: number, title: string, detail: string) => ({
   body: JSON.stringify({ title, status, detail }),
 });
 
+/** Alice's usage, as the user API reports it to her. */
+export const mockMyArchiveUsage: ArchiveMyUsage = {
+  exports: [
+    {
+      path: '/tape',
+      limits: {
+        maxPinnedBytes: 100 * GB,
+        maxPinnedBytesPerUser: 20 * GB,
+        maxPinnedObjectsPerUser: 1000,
+      },
+      pinnedBytes: 12 * GB,
+      pinnedObjects: 40,
+      heldBytes: 5 * GB,
+      heldObjects: 3,
+      exportPinnedBytes: 15 * GB,
+    },
+    {
+      path: '/glacier',
+      limits: {},
+      pinnedBytes: 0,
+      pinnedObjects: 0,
+      heldBytes: 0,
+      heldObjects: 0,
+      exportPinnedBytes: 0,
+    },
+  ],
+  filesWaiting: 3,
+  maxFilesWaiting: 100_000,
+};
+
 /** What the mocked API was asked to do, in order. */
 export interface ArchiveApiCalls {
   requests: Request[];
 }
+
+/**
+ * Answers the routes for stage requests under rest, the path after the API's
+ * base, as the origin answers them for requests, the ones the caller can
+ * reach.
+ */
+const serveRequests = (
+  route: Route,
+  rest: string,
+  requests: ArchiveRequestList['requests'],
+  deleted: Set<string>
+) => {
+  const request = route.request();
+  const url = new URL(request.url());
+  const method = request.method();
+  const statuses: Record<string, ArchiveRequestStatus> = {
+    [ALICE_REQUEST]: mockAliceRequestStatus,
+    [OLD_REQUEST]: mockOldRequestStatus,
+  };
+  const reachable = (id: string) =>
+    !deleted.has(id) && requests.some((r) => r.id === id);
+
+  if (method === 'GET' && rest === 'requests') {
+    const active = url.searchParams.get('active');
+    const user = url.searchParams.get('user');
+    return route.fulfill(
+      json({
+        requests: requests.filter(
+          (r) =>
+            !deleted.has(r.id) &&
+            (active === null || (active === 'true') === !r.completedAt) &&
+            (!user || r.owner?.id === user)
+        ),
+      })
+    );
+  }
+
+  const match = rest.match(/^requests\/([^/]+)(?:\/(cancel|release))?$/);
+  if (!match) {
+    return route.fulfill(problem(404, 'Not found', 'No such route'));
+  }
+  const [, id, action] = match;
+  if (!reachable(id) || !statuses[id]) {
+    return route.fulfill(
+      problem(404, 'Not found', `There is no stage request ${id}`)
+    );
+  }
+  if (method === 'GET' && !action) {
+    return route.fulfill(json(statuses[id]));
+  }
+  if (method === 'POST' && action) {
+    return route.fulfill({ status: 200, body: '' });
+  }
+  if (method === 'DELETE' && !action) {
+    deleted.add(id);
+    return route.fulfill({ status: 200, body: '' });
+  }
+  return route.fulfill(problem(405, 'Method not allowed', method));
+};
 
 /**
  * Intercepts the origin's archive administration API as an origin with two
@@ -170,59 +260,81 @@ export interface ArchiveApiCalls {
  *   - POST   requests/{id}/release  -> 200
  *   - DELETE requests/{id}          -> 200, after which GET answers 404
  * The live origin the tests run against has no archival storage, so every
- * populated view has to be mocked; the live 404 is tested separately.
+ * populated view has to be mocked; the live 404 is tested separately. The
+ * user API under me/ is left to mockMyArchiveApi.
  */
 export async function mockArchiveApi(page: Page): Promise<ArchiveApiCalls> {
   const calls: ArchiveApiCalls = { requests: [] };
-  const statuses: Record<string, ArchiveRequestStatus> = {
-    [ALICE_REQUEST]: mockAliceRequestStatus,
-    [OLD_REQUEST]: mockOldRequestStatus,
-  };
   const deleted = new Set<string>();
 
   await page.route(ARCHIVE_URL_PATTERN, (route) => {
     const request = route.request();
+    const rest = new URL(request.url()).pathname.replace(
+      /^.*\/origin_ui\/archive\//,
+      ''
+    );
+    if (rest.startsWith('me/')) {
+      return route.fallback();
+    }
     calls.requests.push(request);
-    const url = new URL(request.url());
-    const rest = url.pathname.replace(/^.*\/origin_ui\/archive\//, '');
-    const method = request.method();
-
-    if (method === 'GET' && rest === 'usage') {
+    if (request.method() === 'GET' && rest === 'usage') {
       return route.fulfill(json(mockArchiveUsage));
     }
-    if (method === 'GET' && rest === 'requests') {
-      const active = url.searchParams.get('active');
-      const user = url.searchParams.get('user');
-      const requests = mockArchiveRequests.filter(
-        (r) =>
-          !deleted.has(r.id) &&
-          (active === null || (active === 'true') === !r.completedAt) &&
-          (!user || r.owner?.id === user)
-      );
-      return route.fulfill(json({ requests }));
-    }
+    return serveRequests(route, rest, mockArchiveRequests, deleted);
+  });
 
-    const match = rest.match(/^requests\/([^/]+)(?:\/(cancel|release))?$/);
-    if (!match) {
-      return route.fulfill(problem(404, 'Not found', 'No such route'));
+  return calls;
+}
+
+/**
+ * Intercepts the archive's user API (me/) as the origin answers it for alice,
+ * signed in and allowed to stage: her usage, and her own requests, without
+ * owners. refuse instead answers every route with 404, as an origin with no
+ * archival storage does, or 403, as it does for a user who may not stage.
+ */
+export async function mockMyArchiveApi(
+  page: Page,
+  { refuse }: { refuse?: 403 | 404 } = {}
+): Promise<ArchiveApiCalls> {
+  const calls: ArchiveApiCalls = { requests: [] };
+  const deleted = new Set<string>();
+  const mine = mockArchiveRequests
+    .filter((r) => r.owner?.id === 'user-alice')
+    .map((r) => ({ ...r, owner: undefined }));
+
+  await page.route(ARCHIVE_URL_PATTERN, (route) => {
+    const request = route.request();
+    const rest = new URL(request.url()).pathname.replace(
+      /^.*\/origin_ui\/archive\//,
+      ''
+    );
+    if (!rest.startsWith('me/')) {
+      return route.fallback();
     }
-    const [, id, action] = match;
-    if (deleted.has(id) || !statuses[id]) {
+    calls.requests.push(request);
+    if (refuse === 404) {
       return route.fulfill(
-        problem(404, 'Not found', `There is no stage request ${id}`)
+        problem(
+          404,
+          'Not found',
+          'This origin has no exports with archival storage'
+        )
       );
     }
-    if (method === 'GET' && !action) {
-      return route.fulfill(json(statuses[id]));
+    if (refuse === 403) {
+      return route.fulfill(
+        problem(
+          403,
+          'Forbidden',
+          'your account may not stage files in any export with archival storage'
+        )
+      );
     }
-    if (method === 'POST' && action) {
-      return route.fulfill({ status: 200, body: '' });
+    const mineRest = rest.slice('me/'.length);
+    if (request.method() === 'GET' && mineRest === 'usage') {
+      return route.fulfill(json(mockMyArchiveUsage));
     }
-    if (method === 'DELETE' && !action) {
-      deleted.add(id);
-      return route.fulfill({ status: 200, body: '' });
-    }
-    return route.fulfill(problem(405, 'Method not allowed', method));
+    return serveRequests(route, mineRest, mine, deleted);
   });
 
   return calls;

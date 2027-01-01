@@ -18,10 +18,12 @@
 
 import { CollectionUserCard } from '@/helpers/api/Collection';
 
-// Types for the origin's archive administration API,
-// /api/v1.0/origin_ui/archive (origin_archive.RegisterAdminRoutes). They
-// mirror the Go types in the archive package: usage.go for usage and request
-// listings, taperest.go for a request's status.
+// Types for the origin's archive APIs in the web UI: administration at
+// /api/v1.0/origin_ui/archive (origin_archive.RegisterAdminRoutes) and each
+// signed-in user's own staging at /api/v1.0/origin_ui/archive/me
+// (origin_archive.RegisterUserRoutes). They mirror the Go types in the
+// archive package: usage.go for usage and request listings, taperest.go for a
+// request's status.
 
 /** The state of one file in a stage request (archive.FileState). */
 export type ArchiveFileState =
@@ -85,6 +87,28 @@ export interface ArchiveAdminUsage {
   exports: ArchiveExportUsage[];
 }
 
+/** One export's usage by the signed-in user. */
+export interface ArchiveMyExportUsage extends ArchiveUsage {
+  path: string;
+  limits: ArchiveExportLimits;
+  /**
+   * What all users together count against maxPinnedBytes; near that limit,
+   * files wait however little the user has pinned.
+   */
+  exportPinnedBytes: number;
+}
+
+/** GET /origin_ui/archive/me/usage */
+export interface ArchiveMyUsage {
+  exports: ArchiveMyExportUsage[];
+  /**
+   * How many of the user's files, on every export, are not yet online,
+   * failed or cancelled; a request taking it past maxFilesWaiting is refused.
+   */
+  filesWaiting: number;
+  maxFilesWaiting: number;
+}
+
 /** A stage request without its files. Times are seconds since the epoch. */
 export interface ArchiveRequestSummary {
   id: string;
@@ -98,7 +122,7 @@ export interface ArchiveRequestSummary {
   owner?: ArchiveUser;
 }
 
-/** GET /origin_ui/archive/requests: a page of requests, newest first. */
+/** GET .../requests: a page of requests, newest first. */
 export interface ArchiveRequestList {
   requests: ArchiveRequestSummary[];
   /** Pass as `before` to fetch the following page. */
@@ -113,7 +137,7 @@ export interface ArchiveFileStatus {
   finishedAt?: number;
 }
 
-/** GET /origin_ui/archive/requests/{id} */
+/** GET .../requests/{id} */
 export interface ArchiveRequestStatus {
   id: string;
   createdAt: number;
@@ -126,7 +150,7 @@ export interface ArchiveRequestStatus {
 export interface ArchiveRequestQuery {
   /** true: unfinished requests only; false: finished ones only. */
   active?: boolean;
-  /** Only this account's requests, by its id. */
+  /** Only this account's requests, by its id (administration only). */
   user?: string;
   /** The `next` of the previous page. */
   before?: string;

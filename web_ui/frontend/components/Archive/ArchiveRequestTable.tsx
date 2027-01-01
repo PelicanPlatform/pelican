@@ -41,11 +41,11 @@ import useSWRInfinite from 'swr/infinite';
 
 import {
   ArchiveRequestList,
-  ArchiveService,
+  ArchiveRequestsApi,
   ArchiveUser,
 } from '@/helpers/api/Archive';
 import { FileStateChips } from './FileStateChips';
-import { archiveRequestPage, formatEpoch, userLabel } from './format';
+import { formatEpoch, userLabel } from './format';
 
 /** Which requests the table lists. */
 export type ArchiveRequestFilter = 'active' | 'finished' | 'all';
@@ -58,26 +58,37 @@ const POLL_INTERVAL_MS = 10_000;
 const PAGE_SIZE = 50;
 
 /**
- * Everyone's stage requests, newest first, a page at a time: unfinished ones
- * by default, optionally only one user's. Each row opens the request's page.
+ * The stage requests that api reaches, newest first, a page at a time:
+ * unfinished ones by default. Each row opens the request's page.
+ *
+ * For administrators, api reaches everyone's requests: each row names its
+ * owner (showOwner), and user, when given, narrows the list to one account's,
+ * shown as a chip that onClearUser removes. A user's own list needs neither.
  */
 const ArchiveRequestTable = ({
+  api,
+  requestPage,
   filter,
   onFilterChange,
+  showOwner = false,
   user,
   onClearUser,
 }: {
+  api: ArchiveRequestsApi;
+  requestPage: (id: string) => string;
   filter: ArchiveRequestFilter;
   onFilterChange: (filter: ArchiveRequestFilter) => void;
+  showOwner?: boolean;
   user?: ArchiveUser;
-  onClearUser: () => void;
+  onClearUser?: () => void;
 }) => {
+  const columns = showOwner ? 6 : 5;
   const { data, error, isLoading, isValidating, size, setSize } =
     useSWRInfinite<ArchiveRequestList>(
       (index, previous: ArchiveRequestList | null) => {
         if (previous && !previous.next) return null;
         return [
-          'Archive.listRequests',
+          `${api.id}.listRequests`,
           filter,
           user?.id ?? '',
           index === 0 ? '' : previous?.next ?? '',
@@ -89,7 +100,7 @@ const ArchiveRequestTable = ({
         string,
         string,
       ]) =>
-        ArchiveService.listRequests({
+        api.listRequests({
           active: activeParam(which),
           user: userId || undefined,
           before: before || undefined,
@@ -144,7 +155,7 @@ const ArchiveRequestTable = ({
           <TableHead>
             <TableRow>
               <TableCell>Request</TableCell>
-              <TableCell>Owner</TableCell>
+              {showOwner && <TableCell>Owner</TableCell>}
               <TableCell>Made</TableCell>
               <TableCell>Started</TableCell>
               <TableCell>Finished</TableCell>
@@ -154,13 +165,13 @@ const ArchiveRequestTable = ({
           <TableBody>
             {isLoading ? (
               <TableRow>
-                <TableCell colSpan={6} align='center'>
+                <TableCell colSpan={columns} align='center'>
                   Loading...
                 </TableCell>
               </TableRow>
             ) : requests.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={6} align='center'>
+                <TableCell colSpan={columns} align='center'>
                   No stage requests.
                 </TableCell>
               </TableRow>
@@ -170,14 +181,14 @@ const ArchiveRequestTable = ({
                   <TableCell>
                     <MuiLink
                       component={Link}
-                      href={archiveRequestPage(r.id)}
+                      href={requestPage(r.id)}
                       fontFamily='monospace'
                       variant='body2'
                     >
                       {r.id.substring(0, 8)}
                     </MuiLink>
                   </TableCell>
-                  <TableCell>{userLabel(r.owner)}</TableCell>
+                  {showOwner && <TableCell>{userLabel(r.owner)}</TableCell>}
                   <TableCell>
                     <Stack direction='row' spacing={1} alignItems='center'>
                       <Typography variant='body2'>
