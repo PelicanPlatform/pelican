@@ -52,7 +52,7 @@ func init() {
 	rootCmd.AddCommand(directorCmd)
 
 	// Tie the directorServe command to the root CLI command
-	directorCmd.AddCommand(directorServeCmd)
+	directorCmd.AddCommand(directorServeCmd, newTrustListCommand())
 
 	// Set up flags for the command
 	directorServeCmd.Flags().AddFlag(portFlag)
