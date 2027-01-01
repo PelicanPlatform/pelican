@@ -1271,6 +1271,39 @@ Origin:
 		}
 	}
 
+	// The director's test objects must not go to an archive: an export that
+	// holds the path it writes them under takes no Archive block while the
+	// director tests the origin.
+	const rootArchiveTemplate = `
+Origin:
+  StorageType: posixv2
+%s%s  Exports:
+    - StoragePrefix: /archive
+      FederationPrefix: %s
+      Capabilities: ["PublicReads", "Writes"]
+      Archive:
+        MaxPinnedBytes: 100MB
+`
+	for _, tc := range []struct {
+		name, directorTest, prefix string
+		fail                       bool
+	}{
+		{"refused at / while the director tests the origin", "", "/", true},
+		{"accepted at / when the director does not test the origin", "  DirectorTest: false\n", "/", false},
+		{"accepted beside the director's test objects", "", "/archive", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ResetTestState()
+			defer ResetTestState()
+			config.SetParameterDefaults(viper.GetViper(), false, false)
+			exports := setup(t, fmt.Sprintf(rootArchiveTemplate, withCache, tc.directorTest, tc.prefix), tc.fail)
+			if !tc.fail {
+				require.Len(t, exports, 1)
+				require.NotNil(t, exports[0].Archive)
+			}
+		})
+	}
+
 	// The refusal above must be for the Archive block and nothing else.
 	t.Run("same xrootd s3 config is valid without it", func(t *testing.T) {
 		ResetTestState()

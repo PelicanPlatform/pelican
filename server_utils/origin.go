@@ -1002,6 +1002,12 @@ func ArchiveIsOriginBuffered(storageType server_structs.OriginStorageType) bool 
 	}
 }
 
+// prefixHolds reports whether the federation prefix prefix holds the path p.
+func prefixHolds(prefix, p string) bool {
+	prefix = strings.TrimSuffix(prefix, "/")
+	return prefix == "" || p == prefix || strings.HasPrefix(p, prefix+"/")
+}
+
 // validateArchive rejects an Archive block on an export whose storage cannot
 // report where an object's data is.  Silently ignoring the block would leave
 // an administrator believing nearline objects were being reported when they
@@ -1014,6 +1020,15 @@ func validateArchive(e *OriginExport, storageType server_structs.OriginStorageTy
 		return errors.Wrapf(ErrInvalidOriginConfig,
 			"export %s has an Archive block, but storage type %q does not support archival storage (supported: %v)",
 			e.FederationPrefix, storageType, archiveStorageTypes)
+	}
+	// The director tests an origin by writing an object under
+	// MonitoringBaseNs and reading it straight back.  In an archive, that
+	// object is nearline once written, and every test would send one more
+	// to the archive.
+	if storageType.SupportsSelfTest() && param.Origin_DirectorTest.GetBool() && prefixHolds(e.FederationPrefix, MonitoringBaseNs) {
+		return errors.Wrapf(ErrInvalidOriginConfig,
+			"export %s has an Archive block and holds %s, where the director writes its test objects; export a narrower prefix or set %s to false",
+			e.FederationPrefix, MonitoringBaseNs, param.Origin_DirectorTest.GetName())
 	}
 	if ArchiveIsOriginBuffered(storageType) {
 		// The storage cache is the online tier, and it must have room for

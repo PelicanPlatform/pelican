@@ -459,6 +459,7 @@ Origin:
   Staging an object without one fails.
   An `ssh` or `posixv2` export always has one, which changes when a file is replaced or its size or modification time changes.
 - A `posixv2` export with an `Archive` block cannot be used with [`Origin.Multiuser`](/parameters#Origin-Multiuser), as no storage cache can.
+- A `posixv2` export with an `Archive` block cannot be exported at `/` while the director tests the origin, because the director's test objects would be archived; export a narrower prefix or set [`Origin.DirectorTest`](/parameters#Origin-DirectorTest) to `false`.
 - When an object changes at the source, the old copy is no longer served, and the object is nearline until it is staged again.
   How soon the Origin notices depends on [`Origin.StorageCacheDefaultMaxAge`](/parameters#Origin-StorageCacheDefaultMaxAge), as for any cached object.
 - Writes go straight to the source, and a newly written object is nearline until it is staged.
