@@ -11413,13 +11413,16 @@ paths:
         the web UI, who needs `storage.stage` somewhere in an export with archival storage
         among what the origin's issuer would grant them. On an origin with no export that has
         an `Archive` block, this and every other `/origin_ui/archive/me` route answers 404.
+        These routes take only the web UI's login cookie: a request that also carries an
+        `Authorization` header, or a token in its query, is refused with 401. Tokens go to
+        the Tape REST API.
       responses:
         "200":
           description: The user's usage of every export with archival storage
           schema:
             $ref: "#/definitions/ArchiveUsageResponse"
         "401":
-          description: Not logged in
+          description: Not logged in; or, as an `ArchiveProblem`, the request carries a token
           schema:
             $ref: "#/definitions/SimpleApiResp"
         "403":
@@ -11457,7 +11460,7 @@ paths:
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "401":
-          description: Not logged in
+          description: Not logged in; or, as an `ArchiveProblem`, the request carries a token
           schema:
             $ref: "#/definitions/SimpleApiResp"
         "403":
@@ -11485,7 +11488,7 @@ paths:
           schema:
             $ref: "#/definitions/ArchiveStageStatus"
         "401":
-          description: Not logged in
+          description: Not logged in; or, as an `ArchiveProblem`, the request carries a token
           schema:
             $ref: "#/definitions/SimpleApiResp"
         "403":
@@ -11507,7 +11510,7 @@ paths:
         "200":
           description: Deleted
         "401":
-          description: Not logged in
+          description: Not logged in; or, as an `ArchiveProblem`, the request carries a token
           schema:
             $ref: "#/definitions/SimpleApiResp"
         "403":
@@ -11551,7 +11554,7 @@ paths:
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "401":
-          description: Not logged in
+          description: Not logged in; or, as an `ArchiveProblem`, the request carries a token
           schema:
             $ref: "#/definitions/SimpleApiResp"
         "403":
@@ -11595,7 +11598,7 @@ paths:
           schema:
             $ref: "#/definitions/ArchiveProblem"
         "401":
-          description: Not logged in
+          description: Not logged in; or, as an `ArchiveProblem`, the request carries a token
           schema:
             $ref: "#/definitions/SimpleApiResp"
         "403":

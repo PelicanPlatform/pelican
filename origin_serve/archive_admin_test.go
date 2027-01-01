@@ -133,8 +133,34 @@ func TestArchiveUserAPIIsForSignedInUsers(t *testing.T) {
 	usage := adminRoute{http.MethodGet, "/api/v1.0/origin_ui" + origin_archive.UserPath + "/usage"}
 	assert.Equal(t, http.StatusUnauthorized, doAdminRequest(t, srv.URL, usage), "anonymous")
 	assert.Empty(t, signedIn, "no one is asked about before the login is checked")
-	assert.Equal(t, http.StatusOK, doAdminRequestWithToken(t, srv.URL, usage, localToken(t, "regular-user")))
+	assert.Equal(t, http.StatusUnauthorized, doAdminRequestWithToken(t, srv.URL, usage, localToken(t, "regular-user")),
+		"a token the web UI would take as a sign-in is not taken here")
+	assert.Empty(t, signedIn)
+
+	req, err := http.NewRequest(usage.method, srv.URL+usage.path, nil)
+	require.NoError(t, err)
+	req.AddCookie(&http.Cookie{Name: "login", Value: loginCookie(t, "regular-user", "regular-user-id")})
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, http.StatusOK, resp.StatusCode, "the web UI's sign-in")
 	assert.Equal(t, []string{"regular-user"}, signedIn, "the signin is asked about the web UI's user")
+}
+
+// loginCookie is the value of the web UI's login cookie for a user, as the
+// web UI sets it when the user signs in.
+func loginCookie(t *testing.T, username, userID string) string {
+	t.Helper()
+	tc := token.NewWLCGToken()
+	tc.Lifetime = time.Minute
+	tc.Issuer = config.GetLocalIssuerUrl()
+	tc.AddAudiences(config.GetLocalIssuerUrl())
+	tc.Subject = username
+	tc.AddScopes(token_scopes.WebUi_Access)
+	tc.Claims = map[string]string{"user_id": userID}
+	tkn, err := tc.CreateToken()
+	require.NoError(t, err)
+	return tkn
 }
 
 // stageEverything grants storage.stage everywhere.

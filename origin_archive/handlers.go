@@ -265,7 +265,11 @@ type Signin struct {
 // the management of each.  It answers as the Tape REST API's usage,
 // requests and request routes do for a staging token of the account, with
 // the account's grants from signin in place of the token's scopes.
-// Capabilities are not taken here.
+//
+// The API is for the web UI, which signs in with its cookie: a request that
+// carries any credential of its own, a token or a capability, is refused with
+// a 401 before auth sees it.  Tokens belong on the Tape REST API, where their
+// scopes decide what they may do.
 //
 // auth must establish that the caller is signed in, aborting otherwise, and
 // signin then says who it is; with no auth, nothing is registered.  While
@@ -275,7 +279,8 @@ func RegisterUserRoutes(r gin.IRouter, current func() *Service, signin func(*gin
 		log.Error("Archive service: not registering the user API, which was given no authorization")
 		return
 	}
-	g, with := mount(r, UserPath, current, append(auth, func(c *gin.Context) {
+	handlers := append([]gin.HandlerFunc{signinOnly}, auth...)
+	g, with := mount(r, UserPath, current, append(handlers, func(c *gin.Context) {
 		si, err := signin(c)
 		if err != nil {
 			fail(c, err)
@@ -291,6 +296,18 @@ func RegisterUserRoutes(r gin.IRouter, current func() *Service, signin func(*gin
 	g.POST("/requests/:id/cancel", with((*Service).stageCancel))
 	g.POST("/requests/:id/release", with((*Service).release))
 	g.DELETE("/requests/:id", with((*Service).stageDelete))
+}
+
+// signinOnly refuses a request that carries a credential of its own: an
+// Authorization header, whatever its scheme, or a token in the query.
+func signinOnly(c *gin.Context) {
+	if c.GetHeader("Authorization") != "" || len(tokens(c)) > 0 {
+		problem(c, http.StatusUnauthorized, "Sign-in required",
+			"this API takes only the web UI's sign-in; send tokens to the Tape REST API")
+		c.Abort()
+		return
+	}
+	c.Next()
 }
 
 // signedIn returns the caller that RegisterUserRoutes' middleware found to

@@ -486,12 +486,26 @@ func TestUserRoutesTakeOnlyTheSignin(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, serve(f.request(t, http.MethodGet, userAPI+"/usage", "alice-jwt", nil)),
 		"a token is no sign-in")
 
-	// A capability names no one, and is not taken here even beside a sign-in.
-	r := f.request(t, http.MethodGet, userAPI+"/requests/"+bobs.RequestID, bobs.Capability, nil)
-	r.Header.Set("X-Test-Signed-In", "yes")
-	r.Header.Set("X-Test-User", "someone-else")
-	r.Header.Set("X-Test-Stage", "/tape")
-	assert.Equal(t, http.StatusNotFound, serve(r))
+	// No credential of the caller's own is taken, even beside a sign-in, and
+	// the sign-in is then not looked at.
+	signedIn := func(r *http.Request) *http.Request {
+		r.Header.Set("X-Test-Signed-In", "yes")
+		r.Header.Set("X-Test-User", "alice")
+		r.Header.Set("X-Test-Stage", "/tape")
+		return r
+	}
+	assert.Equal(t, http.StatusUnauthorized, serve(signedIn(f.request(t, http.MethodGet, userAPI+"/usage", "alice-jwt", nil))),
+		"a token beside a sign-in")
+	assert.Equal(t, http.StatusUnauthorized,
+		serve(signedIn(f.request(t, http.MethodGet, userAPI+"/requests/"+bobs.RequestID, bobs.Capability, nil))),
+		"a capability beside a sign-in")
+	r := signedIn(f.request(t, http.MethodPost, userAPI+"/requests/"+bobs.RequestID+"/cancel", "", nil))
+	r.Header.Set("Authorization", "Basic YWxpY2U6eA==")
+	assert.Equal(t, http.StatusUnauthorized, serve(r), "an Authorization header of any scheme")
+	r = signedIn(f.request(t, http.MethodGet, userAPI+"/usage?access_token=alice-jwt", "", nil))
+	assert.Equal(t, http.StatusUnauthorized, serve(r), "a token in the query")
+	r = signedIn(f.request(t, http.MethodGet, userAPI+"/usage", "", nil))
+	assert.Equal(t, http.StatusOK, serve(r), "the sign-in alone")
 
 	r = f.request(t, http.MethodGet, userAPI+"/usage", "", nil)
 	r.Header.Set("X-Test-Signed-In", "yes")
