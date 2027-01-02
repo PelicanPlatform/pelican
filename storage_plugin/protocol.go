@@ -26,8 +26,10 @@
 // describes the protocol in full; this file holds the pieces both sides must
 // agree on.
 //
-// The package deliberately depends on nothing else in Pelican, so a plugin
-// built with it does not pull in the server's configuration machinery.
+// The package deliberately depends on nothing else in Pelican but the leaf
+// package archive, which holds the archive vocabulary and the Tape REST wire
+// types, so a plugin built with it does not pull in the server's
+// configuration machinery.
 package storage_plugin
 
 import (

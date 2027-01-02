@@ -37,6 +37,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/pelicanplatform/pelican/config"
+	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/storage_plugin"
 )
@@ -213,6 +214,11 @@ func (s *pluginSupervisor) setState(pid int, err error) {
 	if err != nil {
 		s.lastErr = err
 	}
+	if pid != 0 {
+		metrics.OriginStoragePluginUp.Set(1)
+	} else {
+		metrics.OriginStoragePluginUp.Set(0)
+	}
 }
 
 func (s *pluginSupervisor) run(ctx context.Context) {
@@ -235,6 +241,7 @@ func (s *pluginSupervisor) run(ctx context.Context) {
 		}
 		exitErr := fmt.Errorf("the storage plugin exited (%v); restarting in %s", err, backoff)
 		s.setState(0, exitErr)
+		metrics.OriginStoragePluginRestarts.Inc()
 		log.Warning(exitErr)
 
 		select {
