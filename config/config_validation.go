@@ -42,6 +42,14 @@ func findFieldByTag(t reflect.Type, tagKey, tagValue string) (reflect.StructFiel
 	return reflect.StructField{}, false
 }
 
+// internalConfigKeys are keys Pelican itself stores in Viper to carry state
+// between stages of startup.  They are not parameters, so the Config struct
+// has no field for them, and they are not the user's doing; reporting them as
+// unknown configuration would blame the user for Pelican's bookkeeping.
+var internalConfigKeys = map[string]bool{
+	strings.ToLower(runtimeDirCleanupKey): true,
+}
+
 // validateConfigKeys checks keys in the Viper config against fields in the Config struct
 func validateConfigKeys() []string {
 	possibleCfg := param.Config{}
@@ -74,6 +82,9 @@ func validateConfigKeys() []string {
 
 	// Iterate over all keys
 	for _, key := range keys {
+		if internalConfigKeys[strings.ToLower(key)] {
+			continue
+		}
 		parts := strings.Split(key, ".")
 		// Start with the top-level struct
 		currentType := configType

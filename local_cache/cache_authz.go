@@ -57,9 +57,10 @@ type (
 	// (e.g. "token validation failed: token issuer X is not one of the
 	// trusted issuers").
 	// When tokenError is non-empty the scopes only contain public
-	// namespace grants.  The full underlying error is included to
-	// provide actionable deny reasons while avoiding direct exposure
-	// of sensitive token details.
+	// namespace grants.  The reason reaches both the cache's log and the
+	// requester.  It can name the issuer the token claims and the issuer's
+	// key URL, all of which are public; it never includes the token's
+	// contents or other claims.
 	authzResult struct {
 		scopes     acls
 		tokenError string // human-readable reason the token was rejected (empty when OK)
@@ -302,13 +303,21 @@ func calcResourceScopes(rs token_scopes.ResourceScope, basePaths []string, restr
 // Public namespaces always grant read ACLs regardless of the token's
 // validity.  An invalid or untrusted token only prevents private-namespace
 // ACLs from being generated; it is not an error.
-func (ac *authConfig) getAcls(token string) (newAcls acls, tokenTrusted bool, expiration time.Time, err error) {
+//
+// tokenErr says why a token was not trusted; it is nil when the token was
+// trusted or no token was given.
+func (ac *authConfig) getAcls(token string) (newAcls acls, expiration time.Time, tokenErr error) {
 	namespaces := ac.ns.Load()
 	if namespaces == nil {
+		if token != "" {
+			tokenErr = errors.New("the cache has not yet loaded the federation's namespaces")
+		}
 		return
 	}
-	resources, issuer, expiration, tokenErr := ac.getResourceScopes(token)
-	tokenTrusted = (tokenErr == nil)
+	var resources []token_scopes.ResourceScope
+	var issuer string
+	resources, issuer, expiration, tokenErr = ac.getResourceScopes(token)
+	tokenTrusted := (tokenErr == nil)
 	if tokenErr != nil && token != "" {
 		log.Debugln("Token validation failed (public ACLs still granted):", tokenErr)
 	}
@@ -346,24 +355,16 @@ func (ac *authConfig) getAcls(token string) (newAcls acls, tokenTrusted bool, ex
 }
 
 func (ac *authConfig) loader(cache *ttlcache.Cache[string, authzResult], tokenStr string) *ttlcache.Item[string, authzResult] {
-	newAcls, tokenTrusted, expiration, tokenValidationErr := ac.getAcls(tokenStr)
-	if tokenValidationErr != nil && tokenStr == "" {
-		// Non-token-related error (e.g., namespace config issue) should
-		// be logged and result in a nil return.
-		log.Warningln("Failed to compute ACLs:", tokenValidationErr)
-		return nil
-	}
+	newAcls, expiration, tokenValidationErr := ac.getAcls(tokenStr)
+	tokenTrusted := tokenValidationErr == nil
 
 	var tokenError string
 	if !tokenTrusted && tokenStr != "" {
 		// Include a human-readable reason so authorize() can return actionable
-		// deny reasons.  The underlying error is not exposed in full to avoid
-		// sensitive data leakage, but we include enough detail to be useful.
-		if tokenValidationErr != nil {
-			tokenError = fmt.Sprintf("token validation failed: %v", tokenValidationErr)
-		} else {
-			tokenError = "token validation failed"
-		}
+		// deny reasons: it reaches both the cache's log and the requester.
+		// The validation errors name the issuer and the check that failed,
+		// never the token's contents.
+		tokenError = fmt.Sprintf("token validation failed: %v", tokenValidationErr)
 	} else if tokenStr == "" {
 		// No token provided — public ACLs only.
 		tokenError = "no token provided"
