@@ -268,7 +268,7 @@ func TestDownloadRetriesTheVersionItsCallerWasTold(t *testing.T) {
 }
 
 // TestExpectedETagRefusedWhereItDoesNothing checks that a job WithExpectedETag
-// cannot apply to -- an upload, a recursive download (by argument or by
+// or WithExpectedChecksums cannot apply to -- an upload, a recursive download (by argument or by
 // query), a prestage, a third-party copy -- is refused when it is created,
 // rather than accepted and the expectation silently ignored.
 func TestExpectedETagRefusedWhereItDoesNothing(t *testing.T) {
@@ -289,23 +289,27 @@ func TestExpectedETagRefusedWhereItDoesNothing(t *testing.T) {
 	remote := func(rawQuery string) *url.URL {
 		return &url.URL{Scheme: "pelican", Host: host, Path: "/test/object", RawQuery: rawQuery}
 	}
-	opt := WithExpectedETag(`"v1"`)
+	// WithExpectedChecksums is refused in the same places.
+	for _, opt := range []TransferOption{
+		WithExpectedETag(`"v1"`),
+		WithExpectedChecksums("test", ChecksumInfo{Algorithm: AlgCRC32C, Value: []byte{1, 2, 3, 4}}),
+	} {
+		_, err = tc.NewTransferJob(ctx, remote(""), t.TempDir(), true, false, opt)
+		assert.ErrorIs(t, err, errExpectedETagNotApplicable, "upload")
+		_, err = tc.NewTransferJob(ctx, remote(""), t.TempDir(), false, true, opt)
+		assert.ErrorIs(t, err, errExpectedETagNotApplicable, "recursive download")
+		_, err = tc.NewTransferJob(ctx, remote("recursive"), t.TempDir(), false, false, opt)
+		assert.ErrorIs(t, err, errExpectedETagNotApplicable, "download with ?recursive")
+		_, err = tc.NewPrestageJob(ctx, remote(""), opt)
+		assert.ErrorIs(t, err, errExpectedETagNotApplicable, "prestage")
+		_, err = tc.NewCopyJob(ctx, remote(""), remote(""), false, opt)
+		assert.ErrorIs(t, err, errExpectedETagNotApplicable, "third-party copy")
 
-	_, err = tc.NewTransferJob(ctx, remote(""), t.TempDir(), true, false, opt)
-	assert.ErrorIs(t, err, errExpectedETagNotApplicable, "upload")
-	_, err = tc.NewTransferJob(ctx, remote(""), t.TempDir(), false, true, opt)
-	assert.ErrorIs(t, err, errExpectedETagNotApplicable, "recursive download")
-	_, err = tc.NewTransferJob(ctx, remote("recursive"), t.TempDir(), false, false, opt)
-	assert.ErrorIs(t, err, errExpectedETagNotApplicable, "download with ?recursive")
-	_, err = tc.NewPrestageJob(ctx, remote(""), opt)
-	assert.ErrorIs(t, err, errExpectedETagNotApplicable, "prestage")
-	_, err = tc.NewCopyJob(ctx, remote(""), remote(""), false, opt)
-	assert.ErrorIs(t, err, errExpectedETagNotApplicable, "third-party copy")
-
-	// A plain download is not refused for it (it fails later, on the
-	// unreachable federation, for an unrelated reason).
-	_, err = tc.NewTransferJob(ctx, remote(""), t.TempDir(), false, false, opt)
-	assert.NotErrorIs(t, err, errExpectedETagNotApplicable, "single-object download")
+		// A plain download is not refused for it (it fails later, on the
+		// unreachable federation, for an unrelated reason).
+		_, err = tc.NewTransferJob(ctx, remote(""), t.TempDir(), false, false, opt)
+		assert.NotErrorIs(t, err, errExpectedETagNotApplicable, "single-object download")
+	}
 }
 
 // TestTransferJobInheritsClientOptions: a transfer job starts from its
