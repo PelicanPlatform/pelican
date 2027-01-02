@@ -81,7 +81,7 @@ var dateSubdirPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 // characters — newlines, carriage returns, NUL, tab — are rejected. [^/] alone would
 // admit them, since it only excludes the path separator; an accepted "\n" would both
 // reach the downstream evict/token machinery and enable log injection through the
-// %s-formatted path in HandleDirectorEvictRequest's log lines.
+// %s-formatted path in handleDirectorEvictRequest's log lines.
 var directorTestFilePattern = regexp.MustCompile(
 	`^` + regexp.QuoteMeta(server_utils.MonitoringBaseNs) +
 		`/` + regexp.QuoteMeta(server_utils.DirectorTestDir) +
@@ -313,18 +313,28 @@ func cleanupOldFilesInDir(ctx context.Context, dirPath string, keepObjects int) 
 	return nil
 }
 
-// HandleDirectorEvictRequest handles eviction requests from the director. When the director
+// directorEvictHandler handles eviction requests from the director. When the director
 // completes a successful cache health test, it asks the cache to evict the previous test file
-// via this endpoint. The cache then calls its own xrdhttp-pelican evict API using a locally-
-// minted token, matching the self-test authorization pattern (see xrootd/self_monitor.go).
+// via this endpoint, and the handler passes the file to evict once the request is authorized
+// and the path validated.
 //
-// Semantics of "evict": a 2xx from this handler does NOT mean the file has been unlinked from
-// disk. It means the request was authorized, the path passed validation, and xrootd's PFC
-// accepted the file as a purge candidate. PFC performs the physical removal later, during its
-// periodic purge cycle (pfc.diskusage ... purgeinterval ...), and only once the configured
-// disk-usage thresholds are crossed. Under low cache pressure a successfully "evicted" file
-// can remain on disk indefinitely.
-func HandleDirectorEvictRequest(ctx *gin.Context) {
+// For the XRootD cache, evict is evictViaLocalPlugin: the cache calls its own xrdhttp-pelican
+// evict API using a locally-minted token, matching the self-test authorization pattern (see
+// xrootd/self_monitor.go).  There a 2xx from this handler does NOT mean the file has been
+// unlinked from disk. It means the request was authorized, the path passed validation, and
+// xrootd's PFC accepted the file as a purge candidate. PFC performs the physical removal later,
+// during its periodic purge cycle (pfc.diskusage ... purgeinterval ...), and only once the
+// configured disk-usage thresholds are crossed. Under low cache pressure a successfully
+// "evicted" file can remain on disk indefinitely.
+//
+// The V2 cache serves no xrdhttp-pelican plugin, and its own evict API does not trust the
+// server-issued token evictViaLocalPlugin mints, so it supplies an evictor that removes the
+// file directly.
+func directorEvictHandler(evict DirectorTestEvictor) gin.HandlerFunc {
+	return func(ctx *gin.Context) { handleDirectorEvictRequest(ctx, evict) }
+}
+
+func handleDirectorEvictRequest(ctx *gin.Context, evict DirectorTestEvictor) {
 	status, ok, err := token.Verify(ctx, token.AuthOption{
 		Sources: []token.TokenSource{token.Header},
 		Issuers: []token.TokenIssuer{token.FederationIssuer},
@@ -365,7 +375,7 @@ func HandleDirectorEvictRequest(ctx *gin.Context) {
 
 	log.Debugf("Received authorized eviction request from director for test file %s", reqBody.Path)
 
-	if err := evictViaLocalPlugin(ctx.Request.Context(), reqBody.Path); err != nil {
+	if err := evict(ctx.Request.Context(), reqBody.Path); err != nil {
 		log.Warningf("Failed to submit evict request for director test file %s: %v", reqBody.Path, err)
 		ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 			Status: server_structs.RespFailed,
@@ -374,13 +384,13 @@ func HandleDirectorEvictRequest(ctx *gin.Context) {
 		return
 	}
 
-	// Note: the file is now a PFC purge candidate, not necessarily removed from disk.
-	// Physical removal is deferred to PFC's threshold-gated purge cycle (see the doc
-	// comment on evictViaLocalPlugin).
-	log.Debugf("Successfully marked director test file %q as a PFC purge candidate via Evict API", reqBody.Path)
+	// Note: on an XRootD cache the file is now a PFC purge candidate, not necessarily
+	// removed from disk; physical removal is deferred to PFC's threshold-gated purge cycle
+	// (see the doc comment on evictViaLocalPlugin).  The V2 cache removes it outright.
+	log.Debugf("Accepted eviction of director test file %q", reqBody.Path)
 	ctx.JSON(http.StatusOK, server_structs.SimpleApiResp{
 		Status: server_structs.RespOK,
-		Msg:    "Eviction request accepted; file marked as a purge candidate (physical removal deferred to PFC purge cycle)",
+		Msg:    "Eviction request accepted",
 	})
 }
 
@@ -464,7 +474,7 @@ func evictViaLocalPlugin(ctx context.Context, testFilePath string) error {
 //
 // This serves as a backup cleanup mechanism. The primary cleanup is performed by the
 // director, which asks the cache to evict old test files via the cache web API endpoint
-// POST /api/v1.0/cache/evictTestFile (see HandleDirectorEvictRequest). This local cleanup
+// POST /api/v1.0/cache/evictTestFile (see handleDirectorEvictRequest). This local cleanup
 // catches files that the director failed to evict (e.g., due to network issues or director restarts).
 // Note this intentionally does not use the fsnotify-driven server_utils.LaunchWatcherMaintenance,
 // which would re-trigger the sweep on every test-file write.

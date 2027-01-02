@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -370,6 +371,50 @@ func TestPrestageAndEvict(t *testing.T) {
 			require.NoError(t, err)
 			reader.Close()
 			assert.Equal(t, "Hello, World!", string(data))
+		})
+
+		// The director asks the cache to evict each health-test file it is
+		// done with.  The V2 cache once refused every such request, leaving
+		// the director's files to accumulate.
+		t.Run("evict-director-test-file", func(t *testing.T) {
+			now := time.Now().UTC()
+			testFile := path.Join(server_utils.MonitoringBaseNs, server_utils.DirectorTestDir,
+				"director.example.com", now.Format("2006-01-02"),
+				server_utils.DirectorTest.String()+"-"+now.Format(time.RFC3339)+".txt")
+
+			// The director serves its own test files, so the cache can
+			// fetch one as it would during a health test.
+			reader, err := pc.Get(ft.Ctx, testFile, "")
+			require.NoError(t, err)
+			_, err = io.ReadAll(reader)
+			require.NoError(t, err)
+			reader.Close()
+			_, statErr := pc.StatCachedOnly(testFile, "")
+			require.NoError(t, statErr, "the test file should be cached")
+
+			require.NoError(t, pc.EvictDirectorTestFile(testFile))
+			_, statErr = pc.StatCachedOnly(testFile, "")
+			assert.ErrorIs(t, statErr, local_cache.ErrNotCached)
+		})
+
+		t.Run("evict-director-test-file-refuses-other-paths", func(t *testing.T) {
+			reader, err := pc.Get(ft.Ctx, "/test/hello_world.txt", "")
+			require.NoError(t, err)
+			_, err = io.ReadAll(reader)
+			require.NoError(t, err)
+			reader.Close()
+
+			testDir := path.Join(server_utils.MonitoringBaseNs, server_utils.DirectorTestDir)
+			for _, p := range []string{
+				"/test/hello_world.txt",
+				testDir + "/../../../test/hello_world.txt",
+				testDir,
+				server_utils.MonitoringBaseNs + "/selfTest/self-test-x.txt",
+			} {
+				assert.Error(t, pc.EvictDirectorTestFile(p), "must refuse %q", p)
+			}
+			_, statErr := pc.StatCachedOnly("/test/hello_world.txt", "")
+			assert.NoError(t, statErr, "a refused eviction must leave the object cached")
 		})
 	})
 
