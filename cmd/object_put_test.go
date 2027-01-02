@@ -450,6 +450,20 @@ func TestGetChecksumOptions(t *testing.T) {
 	}
 }
 
+// TestVerifyFileChecksumSHA256 checks the `--checksums sha-256:MANIFEST`
+// path, whose manifests carry hex digests as sha256sum writes them.
+func TestVerifyFileChecksumSHA256(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "abc")
+	require.NoError(t, os.WriteFile(path, []byte("abc"), 0644))
+
+	alg := client.ChecksumFromHttpDigest("sha-256")
+	require.Equal(t, client.AlgSHA256, alg)
+	assert.NoError(t, verifyFileChecksum(path,
+		"BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD", alg))
+	assert.ErrorContains(t, verifyFileChecksum(path,
+		"ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb", alg), "checksum mismatch")
+}
+
 // TestPutMainBindPFlags ensures that `--checksum-algorithm` is correctly bound to `Client.DefaultChecksumAlgo` config
 func TestPutMainBindPFlags(t *testing.T) {
 	server_utils.ResetTestState() // This reset pflags bind by viper

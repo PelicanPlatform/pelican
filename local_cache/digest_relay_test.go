@@ -143,6 +143,28 @@ func TestStatChecksumsToCache(t *testing.T) {
 	})
 }
 
+// TestEveryClientChecksumTypeReachesCache checks that every algorithm the
+// transfer client knows, SHA-256 included, survives the conversion into the
+// cache schema under the same RFC 3230 name, from both a transfer result and
+// an origin stat.
+func TestEveryClientChecksumTypeReachesCache(t *testing.T) {
+	for _, alg := range client.KnownChecksumTypes() {
+		name := client.HttpDigestFromChecksum(alg)
+		value := []byte{0xde, 0xad, 0xbe, 0xef}
+
+		out := clientChecksumsToCache(&client.TransferResults{
+			ServerChecksums: []client.ChecksumInfo{{Algorithm: alg, Value: value}},
+		})
+		require.Len(t, out, 1, "client algorithm %s was dropped", name)
+		assert.Equal(t, name, ChecksumAlgorithmName(out[0].Type))
+		assert.Equal(t, value, out[0].Value)
+
+		out = statChecksumsToCache(map[string]string{name: "deadbeef"})
+		require.Len(t, out, 1, "stat algorithm %s was dropped", name)
+		assert.Equal(t, name, ChecksumAlgorithmName(out[0].Type))
+	}
+}
+
 // TestFormatDigestHeaderRoundTrip ties the two halves together: checksums that
 // the cache persisted (via clientChecksumsToCache) format into a valid RFC 3230
 // header that mirrors what the POSIXv2 origin emits (crc32c as hex).
