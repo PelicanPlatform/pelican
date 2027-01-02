@@ -617,6 +617,58 @@ func (e *CacheThrottleError) Is(target error) bool {
 	return target == ErrTooManyRequests
 }
 
+func (e *CacheThrottleError) retryAfterHint() time.Duration {
+	return e.RetryAfter
+}
+
+// retryAfterError attaches to the error for a server's error response the
+// Retry-After the response carried.  It changes neither the message nor the
+// classification of the error it carries, which it unwraps to.
+type retryAfterError struct {
+	err   error
+	after time.Duration
+}
+
+func (e *retryAfterError) Error() string {
+	return e.err.Error()
+}
+
+func (e *retryAfterError) Unwrap() error {
+	return e.err
+}
+
+func (e *retryAfterError) retryAfterHint() time.Duration {
+	return e.after
+}
+
+// withRetryAfter returns err carrying the Retry-After in header, or err itself
+// if header has none.
+func withRetryAfter(err error, header http.Header) error {
+	if after := parseRetryAfter(header.Get("Retry-After")); after > 0 {
+		return &retryAfterError{err: err, after: after}
+	}
+	return err
+}
+
+// RetryAfterHint returns how long the server that caused err asked to be left
+// alone, from the Retry-After of its error response, if it said.  A cache uses
+// it to pass an upstream's hint on to its own client.
+func RetryAfterHint(err error) (time.Duration, bool) {
+	var hinted interface{ retryAfterHint() time.Duration }
+	if errors.As(err, &hinted) {
+		after := hinted.retryAfterHint()
+		return after, after > 0
+	}
+	return 0, false
+}
+
+// responseStatusError returns the classified error for an error response's
+// status, carrying the response's Retry-After.
+func responseStatusError(resp *http.Response) error {
+	sce := StatusCodeError(resp.StatusCode)
+	return wrapErrorByStatusCode(resp.StatusCode, withRetryAfter(&sce, resp.Header))
+}
+
 // newThrottleErrorFromResponse builds the structured throttle error for an
 // HTTP 429 from any request flavor (GET, PUT, HEAD, COPY): the reason is
 // parsed (and validated) from the already-read response body, the backoff

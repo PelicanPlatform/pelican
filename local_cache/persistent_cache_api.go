@@ -272,6 +272,13 @@ func (pc *PersistentCache) handleError(w http.ResponseWriter, getErr error, obje
 	// not fall back to content-sniffing.
 	writeJSON := func(status int, errCode, detail string) {
 		w.Header().Set("Content-Type", "application/json")
+		// An upstream that said when to come back said it for this client
+		// too.  (The cache's own 429s set their own Retry-After.)
+		if status == http.StatusServiceUnavailable {
+			if after, ok := client.RetryAfterHint(getErr); ok {
+				w.Header().Set("Retry-After", strconv.FormatInt(int64((after+time.Second-1)/time.Second), 10))
+			}
+		}
 		w.WriteHeader(status)
 		resp, _ := json.Marshal(map[string]string{
 			"error":  errCode,
