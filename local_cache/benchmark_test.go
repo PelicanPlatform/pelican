@@ -63,6 +63,7 @@ func newBenchEnv(b *testing.B) *benchEnv {
 	egrp, _ := errgroup.WithContext(ctx)
 	storage, err := NewStorageManager(db, []string{dir}, 0, egrp)
 	require.NoError(b, err)
+	b.Cleanup(storage.Close)
 
 	return &benchEnv{dir: dir, db: db, storage: storage}
 }
@@ -590,6 +591,7 @@ func newMultiDirBenchEnv(b *testing.B, numDirs int) *benchEnv {
 	egrp, _ := errgroup.WithContext(ctx)
 	storage, err := NewStorageManager(db, dirs, 0, egrp)
 	require.NoError(b, err)
+	b.Cleanup(storage.Close)
 
 	return &benchEnv{dir: dirs[0], db: db, storage: storage}
 }

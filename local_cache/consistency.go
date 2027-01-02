@@ -21,6 +21,8 @@ package local_cache
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"hash"
@@ -403,10 +405,10 @@ func (cc *ConsistencyChecker) dataScanLoop(ctx context.Context) error {
 // of a hex-encoded hash.  Used to estimate scan progress: bucket 0x00
 // means 1/256 complete, 0xff means 256/256 complete.
 func hashBucket(h InstanceHash) int {
-	if len(h) < 2 {
+	if len(h.hex) < 2 {
 		return 0
 	}
-	b, err := hex.DecodeString(string(h[:2]))
+	b, err := hex.DecodeString(h.hex[:2])
 	if err != nil || len(b) == 0 {
 		return 0
 	}
@@ -436,7 +438,7 @@ func (cc *ConsistencyChecker) RunMetadataScan(ctx context.Context, progressCh ch
 	// stream on fileChan, which the merge-join algorithm requires.
 	type fileInfo struct {
 		instanceHash InstanceHash
-		path         string
+		path         walkedFile
 		modTime      time.Time
 		size         int64
 		chunkIndex   int       // 0 for base file, 1+ for chunk suffix files (-2, -3, etc.)
@@ -456,8 +458,18 @@ func (cc *ConsistencyChecker) RunMetadataScan(ctx context.Context, progressCh ch
 		ch := make(chan fileInfo, 64)
 		go func() {
 			defer close(ch)
-			fsys := os.DirFS(objectsDir)
-			_ = fs.WalkDir(fsys, ".", func(relPath string, d fs.DirEntry, err error) error {
+			root, err := cc.storage.storageRootFor(storageID)
+			if err != nil {
+				// A directory a read-only manager could not open: missing
+				// is benign, as for a missing root below; anything else
+				// means the listing is incomplete.
+				if !errors.Is(err, fs.ErrNotExist) {
+					sl.WithError(err).WithField("path", objectsDir).Warn("Walk error")
+					hadWalkError.Store(true)
+				}
+				return
+			}
+			_ = fs.WalkDir(root.FS(), ".", func(relPath string, d fs.DirEntry, err error) error {
 				if err != nil {
 					// A missing root directory is benign (e.g. inline-only
 					// storage has no objects/ dir yet).  Only flag actual
@@ -486,7 +498,10 @@ func (cc *ConsistencyChecker) RunMetadataScan(ctx context.Context, progressCh ch
 					return nil // not a cache object
 				}
 
-				info, err := d.Info()
+				// Stat through the root: d.Info() would lstat the entry by
+				// its absolute path, which after the directory is renamed or
+				// mounted over names something else.
+				info, err := root.Lstat(filepath.FromSlash(relPath))
 				if err != nil {
 					sl.WithError(err).WithField("path", objectsDir+"/"+relPath).Warn("Unable to stat file")
 					hadWalkError.Store(true)
@@ -504,11 +519,15 @@ func (cc *ConsistencyChecker) RunMetadataScan(ctx context.Context, progressCh ch
 				select {
 				case ch <- fileInfo{
 					instanceHash: instanceHash,
-					path:         filepath.Join(objectsDir, relPath),
-					modTime:      info.ModTime(),
-					size:         info.Size(),
-					chunkIndex:   chunkIndex,
-					storageID:    storageID,
+					path: walkedFile{
+						root: root,
+						rel:  filepath.FromSlash(relPath),
+						full: filepath.Join(objectsDir, filepath.FromSlash(relPath)),
+					},
+					modTime:    info.ModTime(),
+					size:       info.Size(),
+					chunkIndex: chunkIndex,
+					storageID:  storageID,
 				}:
 				case <-ctx.Done():
 					return ctx.Err()
@@ -547,7 +566,7 @@ func (cc *ConsistencyChecker) RunMetadataScan(ctx context.Context, progressCh ch
 				if !ok[i] {
 					continue
 				}
-				if minIdx == -1 || heads[i].instanceHash < heads[minIdx].instanceHash {
+				if minIdx == -1 || heads[i].instanceHash.Compare(heads[minIdx].instanceHash) < 0 {
 					minIdx = i
 				}
 			}
@@ -568,7 +587,7 @@ func (cc *ConsistencyChecker) RunMetadataScan(ctx context.Context, progressCh ch
 	type deleteAction struct {
 		instanceHash InstanceHash
 		isFile       bool
-		path         string
+		path         walkedFile
 		size         int64
 		chunkIndex   int       // For file deletions: which chunk (0 = base file, 1+ = chunk suffix)
 		storageID    StorageID // For file deletions: the directory holding the file
@@ -598,20 +617,20 @@ func (cc *ConsistencyChecker) RunMetadataScan(ctx context.Context, progressCh ch
 	// individually, right after their base file (a "-N" suffix sorts before
 	// any hex digit), so deleting a base file never has to go looking for
 	// its chunks -- which would list a whole directory per deletion.
-	removeOrphan := func(hash InstanceHash, storageID StorageID, chunkIndex int, path string, size int64) {
+	removeOrphan := func(hash InstanceHash, storageID StorageID, chunkIndex int, path walkedFile, size int64) {
 		if cc.fileStillWanted(hash, storageID, chunkIndex) {
 			return
 		}
-		info, err := os.Stat(path)
+		info, err := path.root.Stat(path.rel)
 		if err != nil || info.ModTime().After(scanStartTime) ||
 			(cc.minAgeForCleanup > 0 && time.Since(info.ModTime()) < cc.minAgeForCleanup) {
 			return
 		}
-		sl.WithField("path", path).Warn("Orphaned file")
+		sl.WithField("path", path.full).Warn("Orphaned file")
 		orphanedFiles++
 		orphanedBytes += size
-		if err := os.Remove(path); err != nil {
-			sl.WithError(err).WithField("path", path).Warn("Failed to remove orphaned file")
+		if err := path.root.Remove(path.rel); err != nil {
+			sl.WithError(err).WithField("path", path.full).Warn("Failed to remove orphaned file")
 		}
 	}
 
@@ -638,7 +657,7 @@ func (cc *ConsistencyChecker) RunMetadataScan(ctx context.Context, progressCh ch
 	scanTruncated := false
 
 	// Track where to resume DB scan after each transaction restart
-	lastDBKey := InstanceHash("")
+	var lastDBKey InstanceHash
 	transactionStartTime := time.Now()
 	const transactionTimeout = 5 * time.Second
 
@@ -691,7 +710,7 @@ func (cc *ConsistencyChecker) RunMetadataScan(ctx context.Context, progressCh ch
 			objectCountDuringScan[StorageUsageKey{StorageID: meta.StorageID, NamespaceID: meta.NamespaceID}]++
 
 			// Process all files that are less than current DB entry (orphaned files)
-			for fileOk && currentFile.instanceHash < instanceHash {
+			for fileOk && currentFile.instanceHash.Compare(instanceHash) < 0 {
 				if len(deletions) < maxDeletionsPerTx {
 					deletions = append(deletions, deleteAction{
 						instanceHash: currentFile.instanceHash,
@@ -1256,11 +1275,16 @@ func (cc *ConsistencyChecker) RunDataScan(ctx context.Context, progressCh chan<-
 	objectsVerified := int64(0)
 	lastProgressSend := scanStartTime
 
-	// Generate random 4-byte hex starting point (16 bits = 4 hex chars)
-	// This randomizes where we start scanning through the database
+	// Pick a random starting point (16 bits = the first 4 hex digits, the
+	// rest zero) so successive scans do not always begin at the same
+	// objects.  It is a seek position, not an object: no real hash will
+	// equal it (that would take a 240-bit coincidence), so nothing is
+	// skipped by ScanMetadataFrom passing over its start key.
 	rng := rand.New(rand.NewSource(scanStartTime.UnixNano()))
-	randomStart := fmt.Sprintf("%04x", rng.Intn(1<<16))
-	startBucket := hashBucket(InstanceHash(randomStart))
+	var startDigest [sha256.Size]byte
+	binary.BigEndian.PutUint16(startDigest[:2], uint16(rng.Intn(1<<16)))
+	randomStart := InstanceHashFromSHA256(startDigest)
+	startBucket := hashBucket(randomStart)
 
 	// Channel for streaming objects from DB scan
 	objectChan := make(chan scanItem, 1000)
@@ -1282,7 +1306,7 @@ func (cc *ConsistencyChecker) RunDataScan(ctx context.Context, progressCh chan<-
 
 		const transactionTimeout = 5 * time.Second
 
-		startKey := InstanceHash(randomStart)
+		startKey := randomStart
 		lastKey := startKey
 
 		for {
@@ -1308,7 +1332,7 @@ func (cc *ConsistencyChecker) RunDataScan(ctx context.Context, progressCh chan<-
 				}
 
 				// If we've wrapped around and reached our starting point, we're done
-				if wrappedAround.Load() && instanceHash >= startKey {
+				if wrappedAround.Load() && instanceHash.Compare(startKey) >= 0 {
 					return errScanDone
 				}
 
@@ -1349,8 +1373,8 @@ func (cc *ConsistencyChecker) RunDataScan(ctx context.Context, progressCh chan<-
 				}
 				// Wrap around to beginning
 				wrappedAround.Store(true)
-				lastKey = ""
-				sl.WithField("startKey", string(startKey)).Debug("Data scan wrapping around from end to beginning")
+				lastKey = InstanceHash{}
+				sl.WithField("startKey", startKey.String()).Debug("Data scan wrapping around from end to beginning")
 			}
 		}
 	}()
@@ -1917,8 +1941,7 @@ func (cc *ConsistencyChecker) VerifyObject(instanceHash InstanceHash) (bool, err
 				continue
 			}
 			storageID := meta.GetChunkStorageID(chunkIdx)
-			chunkPath := cc.storage.getChunkPath(storageID, instanceHash, chunkIdx)
-			if _, err := os.Stat(chunkPath); os.IsNotExist(err) {
+			if _, err := cc.storage.statChunkFile(storageID, instanceHash, chunkIdx); errors.Is(err, fs.ErrNotExist) {
 				return false, nil
 			}
 		}
@@ -2027,12 +2050,20 @@ func (cc *ConsistencyChecker) allChunkFilesExist(meta *CacheMetadata, instanceHa
 			continue
 		}
 		storageID := meta.GetChunkStorageID(chunkIdx)
-		chunkPath := cc.storage.getChunkPath(storageID, instanceHash, chunkIdx)
-		if _, err := os.Stat(chunkPath); os.IsNotExist(err) {
+		if _, err := cc.storage.statChunkFile(storageID, instanceHash, chunkIdx); errors.Is(err, fs.ErrNotExist) {
 			return false
 		}
 	}
 	return true
+}
+
+// walkedFile names a file found by the metadata scan's directory walk: its
+// storage root and its path relative to that root, through which it is
+// re-checked and removed, and its full path, for messages.
+type walkedFile struct {
+	root *os.Root
+	rel  string
+	full string
 }
 
 // fileStillWanted reports whether an object's current metadata expects one of

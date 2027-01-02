@@ -564,7 +564,7 @@ func TestWebDAVProxiedReadEndsWithItsReader(t *testing.T) {
 	t.Cleanup(release)
 	b := newFakeDCacheBackend(t, f, "pelican", true)
 	target := &tierTarget{backend: b}
-	hash := InstanceHash("abcd000000000000000000000000000000000000000000000000000000000001")
+	hash := mustInstanceHash("abcd000000000000000000000000000000000000000000000000000000000001")
 	data := bytes.Repeat([]byte("0123456789abcdef"), size/16)
 	info, err := target.uploadObject(context.Background(), hash, "", size, bytes.NewReader(data))
 	require.NoError(t, err)

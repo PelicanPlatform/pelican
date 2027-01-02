@@ -88,6 +88,7 @@ Cold targets report the same tiering metrics as other targets, along with:
 - `pelican_cache_tiering_demotions_total` and `pelican_cache_tiering_demoted_bytes_total`: objects moved to a cold target on eviction, and their size, by target and method (`upload`, or `retained_copy` for an object returned to its kept copy).
 - `pelican_cache_tiering_promotions_total`: objects copied back to local storage, by target and result (`started`, `completed`, `failed`, `declined` when the object was served from the target instead, or `error`).
 - `pelican_cache_tiering_promoted_bytes_total`: bytes copied back from each cold target.
+- `pelican_cache_storage_used_bytes`, `pelican_cache_storage_limit_bytes` and `pelican_cache_storage_{high,low}_watermark_bytes`: how full each cold target is, against the limits eviction works to, labelled `backend="cold"` (local directories are `posix`).
 
 Copies back from a cold target are not background fills, so `pelican_cache_fills_started_total` and `pelican_cache_fill_bytes_total` count none of them.
 An object dropped because its copy on a cold target turned out bad partway through a copy back counts in `pelican_cache_objects_condemned_total` with `source="cold_copy"`, and in `pelican_cache_tiering_changed_objects_total` with `detected_by="read"`.

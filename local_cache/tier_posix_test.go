@@ -410,17 +410,18 @@ func (env *posixTierEnv) readName(t *testing.T, name string) ([]byte, error) {
 }
 
 // linkedTo returns the object whose file the names-view entry name is a hard
-// link to, or "" if it is missing or is not a link to any object's file.
+// link to, or the zero hash if it is missing or is not a link to any
+// object's file.
 func (env *posixTierEnv) linkedTo(t *testing.T, name string) InstanceHash {
 	t.Helper()
 	info, err := os.Lstat(filepath.Join(env.dir, filepath.FromSlash(name)))
 	if err != nil || !info.Mode().IsRegular() {
-		return ""
+		return InstanceHash{}
 	}
 	var found InstanceHash
 	objects := filepath.Join(env.dir, posixObjectsDir)
 	require.NoError(t, filepath.WalkDir(objects, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || found != "" {
+		if err != nil || d.IsDir() || !found.IsZero() {
 			return err
 		}
 		objectInfo, err := os.Lstat(p)

@@ -66,7 +66,7 @@ func newTornBlockEnv(t *testing.T, contentLength int64) *tornBlockEnv {
 		diskID = id
 	}
 
-	env := &tornBlockEnv{db: db, storage: storage, hash: InstanceHash(fmt.Sprintf("%064d", 7))}
+	env := &tornBlockEnv{db: db, storage: storage, hash: testInstanceHash(7)}
 	env.data = make([]byte, tornObjectBlocks*BlockDataSize-17) // last block short
 	for i := range env.data {
 		env.data[i] = byte(i % 253)

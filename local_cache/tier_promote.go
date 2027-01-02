@@ -71,7 +71,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"os"
 	"sync"
 	"time"
 
@@ -282,7 +281,7 @@ func (pc *PersistentCache) finishPromotionForWholeRead(res *objectResolution, wh
 // returns its new metadata.  Concurrent callers for one object share one
 // promotion.
 func (p *tierPromoter) promote(hash InstanceHash, target *tierTarget, whole bool) (*CacheMetadata, error) {
-	v, err, _ := p.flips.Do(string(hash), func() (any, error) {
+	v, err, _ := p.flips.Do(hash.String(), func() (any, error) {
 		return p.flip(hash, target)
 	})
 	if err != nil {
@@ -400,15 +399,14 @@ func (p *tierPromoter) createLocal(hash InstanceHash, target *tierTarget, sid St
 		return nil, errors.Wrap(errPromotionDeclined, "its previous local copy has not been released yet")
 	}
 
-	path := p.storage.getObjectPathForDir(sid, hash)
-	file, err := createFile(path)
+	file, err := p.storage.createChunkFile(sid, hash, 0)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create the local file")
 	}
 	err = file.Truncate(fileSize)
 	file.Close()
 	if err != nil {
-		_ = os.Remove(path)
+		_ = p.storage.removeChunkFile(sid, hash, 0)
 		return nil, errors.Wrap(err, "failed to allocate the local file")
 	}
 
@@ -419,7 +417,7 @@ func (p *tierPromoter) createLocal(hash InstanceHash, target *tierTarget, sid St
 	promoted, err := p.db.PromoteObject(hash, target.id, sid, localNS, wrapped)
 	p.storage.invalidateObjectCaches(hash, 1)
 	if err != nil {
-		_ = os.Remove(path)
+		_ = p.storage.removeChunkFile(sid, hash, 0)
 		return nil, errors.Wrap(err, "failed to record the promotion")
 	}
 	return promoted, nil

@@ -20,7 +20,6 @@ package local_cache
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -55,7 +54,7 @@ func TestMetadataScanRestartStillZeroesEmptyBuckets(t *testing.T) {
 	}
 
 	// One real object, so the scan has an entry to stop at.
-	hash := InstanceHash("ffff111111111111111111111111111111111111111111111111111111111111")
+	hash := mustInstanceHash("ffff111111111111111111111111111111111111111111111111111111111111")
 	contentLen := int64(BlockDataSize)
 	require.NoError(t, db.SetMetadata(hash, &CacheMetadata{
 		ContentLength: contentLen, StorageID: diskID, NamespaceID: 1, Completed: time.Now().Add(-time.Hour)}))
@@ -69,7 +68,7 @@ func TestMetadataScanRestartStillZeroesEmptyBuckets(t *testing.T) {
 	// More orphan files sorting before it than one transaction may delete,
 	// so the scan restarts its transaction at that entry.
 	for i := 0; i < 1001; i++ {
-		h := InstanceHash(fmt.Sprintf("0000%060x", i))
+		h := testInstanceHash(i)
 		op := filepath.Join(tmpDir, objectsSubDir, GetInstanceStoragePath(h))
 		require.NoError(t, os.MkdirAll(filepath.Dir(op), 0755))
 		require.NoError(t, os.WriteFile(op, []byte("x"), 0644))

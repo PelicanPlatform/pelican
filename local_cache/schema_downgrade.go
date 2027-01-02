@@ -510,15 +510,28 @@ func (d *schemaDowngrader) removeFiles(unlinked map[InstanceHash]*CacheMetadata)
 	if err := d.cdb.db.Sync(); err != nil {
 		return errors.Wrap(err, "failed to write the database to disk")
 	}
+	// Reach the files through a root per directory, as the cache does (see
+	// storage_root.go).  A directory that cannot be opened -- an unmounted
+	// disk -- leaves its files for the consistency scan.
+	roots, err := openStorageRoots(d.dirs, false)
+	if err != nil {
+		return err
+	}
+	defer closeStorageRoots(roots)
 	for hash, meta := range unlinked {
-		dir, ok := d.dirs[meta.StorageID]
+		r, ok := roots[meta.StorageID]
 		if !ok {
 			log.Warnf("Object %s was on storage %d, which this cache has no directory for", hash, meta.StorageID)
 			continue
 		}
 		// A promoted object is always a single file.
-		path := filepath.Join(dir, GetInstanceStoragePath(hash))
-		if err := removeFileWithRetry(path); err != nil && !os.IsNotExist(err) {
+		rel := chunkRelPath(hash, 0)
+		path := filepath.Join(d.dirs[meta.StorageID], rel)
+		err := r.err
+		if r.root != nil {
+			err = removeInRoot(r.root, rel)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Warnf("Failed to delete %s: %v", path, err)
 			d.report.FilesLeft = append(d.report.FilesLeft, path)
 		}

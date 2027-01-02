@@ -142,7 +142,7 @@ func TestColdTierPromotionKeepsTheFileOfARefetch(t *testing.T) {
 	require.NotNil(t, meta, "the new instance survives")
 	assert.Equal(t, env.diskID, meta.StorageID)
 	assert.Nil(t, meta.ColdCopy, "the new instance is not a promotion")
-	info, err := os.Stat(env.pc.storage.getObjectPathForDir(env.diskID, hash))
+	info, err := os.Stat(env.pc.storage.chunkFilePath(env.diskID, hash, 0))
 	require.NoError(t, err, "the promotion removed the new instance's file")
 	assert.Equal(t, CalculateFileSize(int64(len(data))), info.Size())
 	assert.Zero(t, env.pc.storage.fences.size())
