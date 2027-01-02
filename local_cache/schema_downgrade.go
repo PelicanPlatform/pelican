@@ -341,7 +341,9 @@ func (d *schemaDowngrader) flattenUsage() error {
 	}
 	for _, key := range keys {
 		// GetUsage adds the deltas up only for a counter in use.
-		d.cdb.getUsageMergeOp(key.StorageID, key.NamespaceID)
+		if _, err := d.cdb.getUsageMergeOp(key.StorageID, key.NamespaceID); err != nil {
+			return err
+		}
 		usage, err := d.cdb.GetUsage(key.StorageID, key.NamespaceID)
 		if err != nil {
 			return err

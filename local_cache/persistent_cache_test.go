@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/RoaringBitmap/roaring"
+	"github.com/dgraph-io/badger/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -829,6 +830,58 @@ func TestSetUsageFollowedByAddUsage(t *testing.T) {
 	usage, err = db.GetUsage(storageID, namespaceID)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1500), usage, "SetUsage followed by AddUsage should not duplicate old compacted value")
+}
+
+// TestAddUsageAfterClose checks that usage charged once the database is
+// closing is refused rather than counted by a new MergeOperator, whose
+// compaction goroutine would read the closed database and panic the
+// process.
+func TestAddUsageAfterClose(t *testing.T) {
+	InitIssuerKeyForTests(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	db, err := NewCacheDB(ctx, t.TempDir())
+	require.NoError(t, err)
+
+	require.NoError(t, db.AddUsage(StorageIDFirstDisk, NamespaceID(1), 1000))
+	require.NoError(t, db.Close())
+
+	// Both a counter that was in use and a new one are refused.
+	for _, ns := range []NamespaceID{1, 2} {
+		err := db.AddUsage(StorageIDFirstDisk, ns, 500)
+		assert.ErrorIs(t, err, badger.ErrDBClosed, "namespace %d", ns)
+	}
+	db.usageMu.RLock()
+	defer db.usageMu.RUnlock()
+	assert.Empty(t, db.usageMergeOps, "no MergeOperator outlives Close")
+}
+
+// TestObjectCountAfterClose checks the same for the per-bucket object
+// counts: a count adjusted once the database is closing starts no
+// MergeOperator.
+func TestObjectCountAfterClose(t *testing.T) {
+	InitIssuerKeyForTests(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	db, err := NewCacheDB(ctx, t.TempDir(), WithObjectCounts())
+	require.NoError(t, err)
+
+	db.applyObjectCountDeltas(objectCountDeltas{{StorageID: StorageIDFirstDisk, NamespaceID: 1}: 1})
+	require.NoError(t, db.Close())
+
+	// Both a count that was in use and a new one are refused.
+	for _, ns := range []NamespaceID{1, 2} {
+		_, err := db.getObjectCountMergeOp(StorageIDFirstDisk, ns)
+		assert.ErrorIs(t, err, badger.ErrDBClosed, "namespace %d", ns)
+	}
+	db.applyObjectCountDeltas(objectCountDeltas{{StorageID: StorageIDFirstDisk, NamespaceID: 2}: 1})
+	db.usageMu.RLock()
+	defer db.usageMu.RUnlock()
+	assert.Empty(t, db.countMergeOps, "no MergeOperator outlives Close")
 }
 
 func TestEncryptionManager(t *testing.T) {
