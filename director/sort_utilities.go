@@ -449,20 +449,80 @@ func logServerLocationDiscrepancy(sAd server_structs.ServerAd) {
 		sAd.Name, distKm, locationDiscrepancyThresholdKm)
 }
 
-// Given a client IP address, retrieve the associated geolocation coordinate
-// including provenance metadata (coordinate source, accuracy radius, etc.)
+// clientLocationAppliedKey is the gin context key under which
+// getClientCoordinate records the canonical form of a location hint it sorted
+// for; see setClientLocationAppliedHeader.
+const clientLocationAppliedKey = "clientLocationApplied"
+
+// setClientLocationAppliedHeader echoes, in the response's
+// X-Pelican-Client-Location-Applied header, the location hint a sort for this
+// request used.  It sets nothing when no sort used one: the request had no
+// hint, Director.EnableClientLocationHint is off, or the sort does not use the
+// client's location.  Called once the sorts are done, from the request's own
+// goroutine, since they may run concurrently.
+func setClientLocationAppliedHeader(ginCtx *gin.Context) {
+	if ginCtx == nil {
+		return
+	}
+	if applied := ginCtx.GetString(clientLocationAppliedKey); applied != "" {
+		ginCtx.Header(string(server_structs.XPelicanClientLocationAppliedHeaderName), applied)
+	}
+}
+
+// clientLocationHint returns the location named by the request's
+// X-Pelican-Client-Location header. ok is false, with no error, when the
+// request carries no such header or Director.EnableClientLocationHint is off;
+// a header that does not parse is an error.
+func clientLocationHint(ginCtx *gin.Context) (loc server_structs.XPelClientLocation, ok bool, err error) {
+	if ginCtx == nil || ginCtx.Request == nil || !param.Director_EnableClientLocationHint.GetBool() {
+		return
+	}
+	if len(ginCtx.Request.Header.Values(loc.GetName())) == 0 {
+		return
+	}
+	if err = loc.ParseRawHeader(&ginCtx.Request.Header); err != nil {
+		return server_structs.XPelClientLocation{}, false, err
+	}
+	return loc, true, nil
+}
+
+// Given the address a client request came from, retrieve the geolocation
+// coordinate servers are sorted for, including provenance metadata (coordinate
+// source, accuracy radius, etc.)
 // This method does not return an error because it will always return a coordinate,
 // so any GeoIP/MaxMind errors generated during the lookup process are handled internally.
 //
 // Coordinates are determined in order of precedence:
-// 1. Client-provided override (from X-Pelican-Coordinate header)
-// 2. Configured GeoIP Overrides
-// 3. MaxMind Lookups
-// 4. Random, Geo-Bounded Assignments (when (1), (2) are not available)
+//  1. A location hint (from the X-Pelican-Client-Location header): coordinates
+//     are used as is; an IP address replaces addr in the steps below
+//  2. Client-provided override (from X-Pelican-Coordinate header), unless a
+//     location hint was given
+//  3. Configured GeoIP Overrides
+//  4. MaxMind Lookups
+//  5. Random, Geo-Bounded Assignments (when (1)-(4) are not available)
+//
+// The MaxMind failure metric is labeled with addr's network even when a hint
+// supplies the address that was looked up, so its cardinality stays bounded by
+// the addresses requests really come from.
 func getClientCoordinate(ctx context.Context, addr netip.Addr, ginCtx *gin.Context) (coord server_structs.Coordinate) {
-	// Check for a client-provided coordinate in the X-Pelican-Coordinate header.
-	// This takes highest precedence — if present and well-formed, use it immediately.
-	if ginCtx != nil {
+	// The address whose location the sort uses
+	geoAddr := addr
+	// A malformed hint was refused before the sort began (see
+	// validateIncomingRequest); any other caller falls back to addr.
+	if hint, ok, _ := clientLocationHint(ginCtx); ok {
+		ginCtx.Set(clientLocationAppliedKey, hint.String())
+		if hint.Coordinate != nil {
+			coord = *hint.Coordinate
+			log.Tracef("Using coordinate from %s header (request from %s): lat=%f long=%f",
+				hint.GetName(), addr.String(), coord.Lat, coord.Long)
+			return
+		}
+		geoAddr = hint.Addr
+		log.Tracef("Locating %s from %s header in place of request address %s",
+			geoAddr.String(), hint.GetName(), addr.String())
+	} else if ginCtx != nil {
+		// Check for a client-provided coordinate in the X-Pelican-Coordinate header.
+		// If present and well-formed, use it immediately.
 		var pelicanCoord server_structs.XPelCoordinate
 		if err := pelicanCoord.ParseRawHeader(&ginCtx.Request.Header); err == nil {
 			coord = pelicanCoord.Coordinate
@@ -472,15 +532,15 @@ func getClientCoordinate(ctx context.Context, addr netip.Addr, ginCtx *gin.Conte
 		}
 	}
 
-	if overrideCoord, exists := checkOverrides(addr); exists {
+	if overrideCoord, exists := checkOverrides(geoAddr); exists {
 		// All coordinate provenance fields should have been handled on GeoOverride unmarshal or cache insertion
 		coord = overrideCoord
 		log.Tracef("Overriding Geolocation of detected client IP (%s) (lat:long %f:%f) based on configured overrides",
-			addr.String(), coord.Lat, coord.Long)
+			geoAddr.String(), coord.Lat, coord.Long)
 		return
 	}
 
-	handleClientGeoIPFailure := func(addr netip.Addr) {
+	handleClientGeoIPFailure := func() {
 		network, ok := utils.ApplyIPMask(addr.String())
 		if !ok {
 			log.Warningf("Failed to apply IP mask to address %s", addr.String())
@@ -495,21 +555,21 @@ func getClientCoordinate(ctx context.Context, addr netip.Addr, ginCtx *gin.Conte
 	}
 
 	// Check the random assignment cache
-	if cached := clientIpRandAssignmentCache.Get(addr); cached != nil {
+	if cached := clientIpRandAssignmentCache.Get(geoAddr); cached != nil {
 		// Even though this is a cached random assignment, we still want to increment the
 		// Prometheus metric for GeoIP failures because this would presumably cause another
 		// failure were it not cached.
-		handleClientGeoIPFailure(addr)
+		handleClientGeoIPFailure()
 
 		// Similarly, provenance fields should have been handled on cache insertion
 		coord = cached.Value()
 		log.Tracef("Grabbing coordinate of detected client IP (%s) from random assignment cache (lat:long %f:%f). This assignment will be cached for %v",
-			addr.String(), coord.Lat, coord.Long, time.Until(cached.ExpiresAt()))
+			geoAddr.String(), coord.Lat, coord.Long, time.Until(cached.ExpiresAt()))
 		return
 	}
 
 	// Now try MaxMind
-	mmCoord, err := getMaxMindCoordinate(addr)
+	mmCoord, err := getMaxMindCoordinate(geoAddr)
 	if err == nil {
 		coord = mmCoord
 		return
@@ -518,16 +578,16 @@ func getClientCoordinate(ctx context.Context, addr netip.Addr, ginCtx *gin.Conte
 	// Getting here means we tried and failed to find a coordinate via all other
 	// sources of truth and we're using a fallback random assignment.
 	// Increment the Prometheus metric that tracks GeoIP errors for client IPs
-	handleClientGeoIPFailure(addr)
+	handleClientGeoIPFailure()
 
-	log.Tracef("Assigning random location in the contiguous US to lat/long %f, %f to unresolvable client IP %s. This assignment will be cached for 20 minutes.", coord.Lat, coord.Long, addr.String())
+	log.Tracef("Assigning random location in the contiguous US to lat/long %f, %f to unresolvable client IP %s. This assignment will be cached for 20 minutes.", coord.Lat, coord.Long, geoAddr.String())
 	coord.Lat, coord.Long = assignRandBoundedCoord(usLatMin, usLatMax, usLongMin, usLongMax)
 	coord.AccuracyRadius = 0
 	coord.Source = server_structs.CoordinateSourceRandom
 	// Set the coord's TTL cache field to true so cached value is accurate, but reset it on return
 	// because this value wasn't cached when we generated it.
 	coord.FromTTLCache = true
-	clientIpRandAssignmentCache.Set(addr, coord, 20*time.Minute)
+	clientIpRandAssignmentCache.Set(geoAddr, coord, 20*time.Minute)
 
 	coord.FromTTLCache = false
 	return

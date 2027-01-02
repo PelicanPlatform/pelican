@@ -28,6 +28,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"testing"
 
@@ -635,5 +636,68 @@ func TestQueryDirectorGeoLocationHeader(t *testing.T) {
 		_, _, err := queryDirector(context.Background(), http.MethodGet, pUrl, "", false)
 		require.NoError(t, err)
 		assert.Empty(t, receivedCoordHeader, "X-Pelican-Coordinate should not be sent when GeoLocation is invalid")
+	})
+}
+
+// TestQueryDirectorClientLocationHeader verifies that a context made by
+// WithDirectorClientLocation sends the X-Pelican-Client-Location header, and
+// that no header is sent without one.
+func TestQueryDirectorClientLocationHeader(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	t.Cleanup(server_utils.ResetTestState)
+
+	test_utils.InitClient(t, map[param.Param]any{
+		param.Client_DirectorRetries: 1,
+	})
+
+	var received []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = r.Header.Values("X-Pelican-Client-Location")
+		http.Redirect(w, r, "http://cache.example.com:8443/foo/bar", http.StatusTemporaryRedirect)
+	}))
+	defer ts.Close()
+
+	pUrl := &pelican_url.PelicanURL{
+		FedInfo: pelican_url.FederationDiscovery{DirectorEndpoint: ts.URL},
+		Path:    "/foo/bar",
+	}
+
+	for _, tc := range []struct {
+		name string
+		loc  server_structs.XPelClientLocation
+		want []string
+	}{
+		{"ip", server_structs.XPelClientLocation{Addr: netip.MustParseAddr("203.0.113.7")}, []string{"ip=203.0.113.7"}},
+		{"ipv6", server_structs.XPelClientLocation{Addr: netip.MustParseAddr("2001:db8::7")}, []string{"ip=2001:db8::7"}},
+		{"coordinates", server_structs.XPelClientLocation{Coordinate: &server_structs.Coordinate{Lat: 43.07, Long: -89.4}}, []string{"lat=43.07,long=-89.4"}},
+		{"zero-value-sends-nothing", server_structs.XPelClientLocation{}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			received = nil
+			ctx := WithDirectorClientLocation(context.Background(), tc.loc)
+			_, _, err := queryDirector(ctx, http.MethodGet, pUrl, "", false)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, received)
+		})
+	}
+
+	t.Run("no-location-sends-nothing", func(t *testing.T) {
+		received = []string{"sentinel"}
+		_, _, err := queryDirector(context.Background(), http.MethodGet, pUrl, "", false)
+		require.NoError(t, err)
+		assert.Empty(t, received)
+	})
+
+	t.Run("sent-value-parses-back", func(t *testing.T) {
+		loc := server_structs.XPelClientLocation{Coordinate: &server_structs.Coordinate{Lat: -33.8688, Long: 151.2093}}
+		_, _, err := queryDirector(WithDirectorClientLocation(context.Background(), loc), http.MethodGet, pUrl, "", false)
+		require.NoError(t, err)
+		require.Len(t, received, 1)
+		parsed, err := server_structs.ParseClientLocation(received[0])
+		require.NoError(t, err)
+		require.NotNil(t, parsed.Coordinate)
+		assert.Equal(t, loc.Coordinate.Lat, parsed.Coordinate.Lat)
+		assert.Equal(t, loc.Coordinate.Long, parsed.Coordinate.Long)
 	})
 }

@@ -138,6 +138,7 @@ type Config struct {
 		DbLocation string `mapstructure:"dblocation" yaml:"DbLocation"`
 		DefaultResponse string `mapstructure:"defaultresponse" yaml:"DefaultResponse"`
 		EnableBroker bool `mapstructure:"enablebroker" yaml:"EnableBroker"`
+		EnableClientLocationHint bool `mapstructure:"enableclientlocationhint" yaml:"EnableClientLocationHint"`
 		EnableFederationMetadataHosting bool `mapstructure:"enablefederationmetadatahosting" yaml:"EnableFederationMetadataHosting"`
 		EnableOIDC bool `mapstructure:"enableoidc" yaml:"EnableOIDC"`
 		EnableStat bool `mapstructure:"enablestat" yaml:"EnableStat"`
@@ -758,6 +759,7 @@ type configWithType struct {
 		DbLocation struct { Type string; Value string }
 		DefaultResponse struct { Type string; Value string }
 		EnableBroker struct { Type string; Value bool }
+		EnableClientLocationHint struct { Type string; Value bool }
 		EnableFederationMetadataHosting struct { Type string; Value bool }
 		EnableOIDC struct { Type string; Value bool }
 		EnableStat struct { Type string; Value bool }
