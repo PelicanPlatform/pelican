@@ -1,7 +1,6 @@
 import { FormControl, InputLabel, MenuItem, Select } from '@mui/material';
-import React, { useMemo } from 'react';
+import React, { useId, useMemo } from 'react';
 
-import { createId } from '@/components/configuration/util';
 import FormHelperText from '@mui/material/FormHelperText';
 import type { BaseCustomRegistrationFieldProps } from './index';
 
@@ -14,7 +13,7 @@ const BooleanField = ({
   value,
   disabled,
 }: BaseCustomRegistrationFieldProps<boolean>) => {
-  const id = useMemo(() => createId(name), [name]);
+  const id = useId();
   const labelId = useMemo(() => `${id}-label`, [id]);
 
   return (

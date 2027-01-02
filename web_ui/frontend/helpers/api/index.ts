@@ -41,6 +41,7 @@ export * from './types';
 import { secureFetch } from '@/helpers/login';
 import { getErrorMessage } from '@/helpers/util';
 import { RegistryNamespace } from '@/index';
+import type { RegistrationStatus } from '@/components/Namespace';
 import { API_V1_BASE_URL } from '@/helpers/api/constants';
 import { DowntimePost, DowntimeRegistryPost } from '@/types';
 
@@ -221,12 +222,18 @@ export const NAMESPACE_KEY = 'getNamespaces';
 
 /**
  * Get namespaces
+ * @param status Only get the ones with this registration status
  */
-export const getNamespaces = async (): Promise<Response> => {
+export const getNamespaces = async (
+  status?: RegistrationStatus
+): Promise<Response> => {
   const url = new URL(
     `${API_V1_BASE_URL}/registry_ui/namespaces`,
     window.location.origin
   );
+  if (status) {
+    url.searchParams.append('status', status);
+  }
 
   return await fetchApi(async () => await fetch(url));
 };
@@ -248,6 +255,17 @@ export const getNamespace = async (
     url.searchParams.append('access_token', accessToken);
   }
   return await fetchApi(async () => await fetch(url));
+};
+
+/**
+ * Gets the public keys of a namespace registration as a JWK Set
+ * @param id Namespace ID
+ */
+export const getNamespacePubkey = async (id: number): Promise<Response> => {
+  return await fetchApi(
+    async () =>
+      await fetch(`${API_V1_BASE_URL}/registry_ui/namespaces/${id}/pubkey`)
+  );
 };
 
 /**

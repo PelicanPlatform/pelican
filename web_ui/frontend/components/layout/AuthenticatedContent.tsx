@@ -7,6 +7,7 @@ import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { hasScope, User } from '@/index';
+import LoginPanel from '@/app/(login)/components/LoginPanel';
 
 const Circle = ({ children }: { children: React.ReactNode }) => {
   return (
@@ -61,7 +62,7 @@ interface AuthenticatedContentProps {
 
 /**
  * AuthenticatedContent is a component that will show the children if the user is authenticated.
- * @param promptLogin If true then the user will be prompted to login if they are not authenticated
+ * @param promptLogin If true then a login form is shown in place of the children if the user is not authenticated
  * @param redirect If true then the user will be redirected to the login page if they are not authenticated
  * @param trustThenValidate If true then the user will be shown the content if they are not authenticated but will be validated after
  * @param preloadChildren If true then the children will be preloaded even if the user is not authenticated. This is useful for pages that require authentication but want to show a skeleton while loading.
@@ -92,7 +93,8 @@ const AuthenticatedContent = ({
     refreshInterval: 1000 * 60,
     revalidateOnMount: true,
   });
-  const [pageUrl, setPageUrl] = useState<string>('');
+  const [pagePath, setPagePath] = useState<string>('');
+  const pageUrl = encodeURIComponent(pagePath);
 
   // Distinguish "not logged in" (redirecting to /login is correct) from
   // "logged in but role mismatch" (redirecting to /login would just send the
@@ -120,10 +122,7 @@ const AuthenticatedContent = ({
 
   useEffect(() => {
     // Keep pathname as is since backend handles the redirect after logging in and needs the full path
-    const path = window.location.pathname + window.location.search;
-    const pathUrlEncoded = encodeURIComponent(path);
-
-    setPageUrl(pathUrlEncoded);
+    setPagePath(window.location.pathname + window.location.search);
   }, []);
 
   // Only redirect to login when the user isn't logged in at all. A wrong-role
@@ -231,22 +230,16 @@ const AuthenticatedContent = ({
     );
   }
 
-  // Not logged in and asked to prompt for login: render an inline login CTA.
+  // Not logged in and asked to prompt for login: render the login form in
+  // place. Logging in refreshes the cached user, which swaps in the children.
   if (!loggedIn && promptLogin) {
     return (
-      <Circle>
-        <Typography variant={'h4'} align={'center'}>
-          Unauthorized
-        </Typography>
-        <Typography variant={'subtitle1'} align={'center'}>
-          Login required
-        </Typography>
-        <Box pt={4}>
-          <Link href={`/login/?returnURL=${pageUrl}`}>
-            <Button variant={'contained'}>Login</Button>
-          </Link>
-        </Box>
-      </Circle>
+      <Box display={'flex'} justifyContent={'center'} width={'100%'}>
+        <LoginPanel
+          description={'Log in to continue to this page'}
+          returnUrl={pagePath}
+        />
+      </Box>
     );
   }
 

@@ -76,6 +76,16 @@ export const namespaceToOrigin = (data: RegistryNamespace) => {
   return data;
 };
 
+/**
+ * Where finishing a registration form leads
+ * @param toUrl The page that sent the user here. Only web addresses are
+ *   followed, because navigating to a javascript: URL would run it.
+ */
+export const completionUrl = (toUrl?: URL): string =>
+  toUrl && ['http:', 'https:'].includes(toUrl.protocol)
+    ? toUrl.toString()
+    : '/view/registry/';
+
 export const submitNamespaceForm = async (
   data: Partial<RegistryNamespace>,
   toUrl: URL | undefined,
@@ -85,6 +95,6 @@ export const submitNamespaceForm = async (
 
   // Clear the form on successful submit
   if (response != undefined) {
-    window.location.href = toUrl ? toUrl.toString() : '/view/registry/';
+    window.location.href = completionUrl(toUrl);
   }
 };

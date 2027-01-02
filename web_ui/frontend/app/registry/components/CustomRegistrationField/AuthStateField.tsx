@@ -14,9 +14,8 @@ import {
   Typography,
 } from '@mui/material';
 import { Add, Delete } from '@mui/icons-material';
-import React, { useMemo, useRef } from 'react';
+import React, { useId, useRef } from 'react';
 
-import { createId } from '@/components/configuration/util';
 import type {
   Capabilities,
   NamespaceAuthState,
@@ -166,7 +165,7 @@ const AuthStateField = ({
   value,
   disabled,
 }: BaseCustomRegistrationFieldProps<NamespaceAuthState>) => {
-  const id = useMemo(() => createId(name), [name]);
+  const id = useId();
 
   // The API returns null for a registration without one
   const enabled = value !== undefined && value !== null;
