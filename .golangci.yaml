@@ -53,6 +53,11 @@ linters:
         - pattern: ^gorm\.DB\.Transaction$
           pkg: ^gorm\.io/gorm$
           msg: use dbutils.WriteTx or dbutils.ReadTx (database/utils), which say whether the transaction writes
+        # A JWK may omit "alg", and jwt.WithKeySet then verifies nothing
+        # signed with that key.  token.WithKeySet infers the algorithm.
+        - pattern: ^jwt\.WithKeySet$
+          pkg: ^github\.com/lestrrat-go/jwx/v2/jwt$
+          msg: use token.WithKeySet, which accepts issuer keys that do not name their algorithm
   exclusions:
     generated: lax
     presets:
