@@ -202,6 +202,8 @@ func SetParameterDefaults(v *viper.Viper, isRoot bool, isOSDF bool) {
 	v.SetDefault(param.Client_MaximumDownloadSpeed.GetName(), 0)
 	// Client.MinimumDownloadSpeed
 	v.SetDefault(param.Client_MinimumDownloadSpeed.GetName(), 102400)
+	// Client.SkipExistingUploads
+	v.SetDefault(param.Client_SkipExistingUploads.GetName(), false)
 	// Client.SlowTransferRampupTime
 	v.SetDefault(param.Client_SlowTransferRampupTime.GetName(), "100s")
 	// Client.SlowTransferWindow
