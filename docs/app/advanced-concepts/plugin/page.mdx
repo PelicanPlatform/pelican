@@ -92,3 +92,30 @@ A couple of things to note about this methodology for configuring the Plugin:
 * Environment variables set using the `environment` option will persist into the job execution environment.
   If additional Pelican transfers are run within the job's executable script,
   the environment variables will affect those transfers unless unset by the executable script.
+
+## Caches Chosen by the Access Point
+
+An access point can choose the caches a job's transfers use before the job starts,
+by asking the Director on the EP's behalf (see the `X-Pelican-Client-Location` request header),
+and hand its choice to the Plugin in two job ad attributes.
+
+`PelicanPreferredCaches` lists caches in the syntax of [`Client.PreferredCaches`](/parameters#Client-PreferredCaches):
+a ClassAd list of strings, or one string whose entries are separated by commas or whitespace, optionally ending in `+`.
+The caches the EP owner configured in `Client.PreferredCaches` come first, as they are typically the site's own;
+the job ad's caches follow, less any the configuration already names.
+The combined list ends in `+`, falling back to the Director, if either list does.
+An entry that does not parse, or a `+` that is not last, is skipped; the other entries still apply.
+
+`PelicanCachePins` gives the TLS keys those caches present, so the Plugin can reach them even when the EP's certificate authorities are out of date.
+Each entry names a cache's host and port and one or more pins, and a string holds entries separated by `;`:
+
+```
+PelicanCachePins = "cache.example.org:8443=sha256/<base64>; other.example.org:8443=sha256/<base64>,sha256/<base64>"
+```
+
+A pin is `sha256/` followed by the base64 SHA-256 digest of a DER-encoded SubjectPublicKeyInfo, the value HPKP's `pin-sha256` carried.
+Give more than one pin to roll a key over.
+The Plugin trusts a pinned cache when the certificate it presents is valid for the cache's host name and its chain contains a pinned key, whatever the chain's issuer or validity dates.
+A pin applies only to connections to exactly that host and port, including after a redirect to it;
+every other connection, to the Director, the registry, origins, token issuers or other caches, is verified as usual.
+An entry that does not parse is skipped, leaving that cache verified as usual; the other entries still apply.
