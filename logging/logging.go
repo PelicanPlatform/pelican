@@ -274,6 +274,9 @@ func FlushLogs(pushToFile bool) {
 		// Flush buffered logs
 		if len(hook.entries) > 0 {
 			for _, entry := range hook.entries {
+				if !log.IsLevelEnabled(entry.Level) {
+					continue
+				}
 				formatted, err := entry.String()
 				if err == nil {
 					_, _ = log.StandardLogger().Out.Write([]byte(formatted))

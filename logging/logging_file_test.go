@@ -24,6 +24,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,6 +83,58 @@ func TestFlushLogsToFileAndSyncMode(t *testing.T) {
 	assert.Contains(t, got, "before-flush buffered line", "buffered pre-flush lines should reach the file")
 	assert.Contains(t, got, "after-flush async line", "async lines should reach the file")
 	assert.Contains(t, got, "post-shutdown direct line", "post-shutdown lines should be written directly to the file")
+}
+
+func TestFlushLogsHonorsCurrentLevel(t *testing.T) {
+	cases := []struct {
+		name             string
+		bufferLevel      log.Level
+		flushLevel       log.Level
+		wantBufferedInfo int
+		wantDirectInfo   int
+	}{
+		{"level lowered to warn", log.InfoLevel, log.WarnLevel, 0, 0},
+		{"info remains enabled", log.InfoLevel, log.InfoLevel, 1, 1},
+		{"only new info entries are accepted", log.WarnLevel, log.InfoLevel, 0, 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ResetLogFlush()
+			require.NoError(t, param.Reset())
+			previousLevel := log.GetLevel()
+			t.Cleanup(func() {
+				CloseLogger()
+				ResetLogFlush()
+				log.SetLevel(previousLevel)
+				assert.NoError(t, param.Reset())
+			})
+
+			logPath := filepath.Join(t.TempDir(), "pelican.log")
+			require.NoError(t, param.Logging_LogLocation.Set(logPath))
+
+			SetupLogBuffering()
+			log.SetLevel(tc.bufferLevel)
+			log.Warn("buffered warning")
+			log.Info("buffered info")
+
+			log.SetLevel(tc.flushLevel)
+			FlushLogs(true)
+			FlushLogs(true)
+
+			log.Warn("direct warning")
+			log.Info("direct info")
+			CloseLogger()
+
+			data, err := os.ReadFile(logPath)
+			require.NoError(t, err)
+			content := string(data)
+			assert.Equal(t, 1, strings.Count(content, "buffered warning"))
+			assert.Equal(t, tc.wantBufferedInfo, strings.Count(content, "buffered info"))
+			assert.Equal(t, 1, strings.Count(content, "direct warning"))
+			assert.Equal(t, tc.wantDirectInfo, strings.Count(content, "direct info"))
+		})
+	}
 }
 
 // TestBuildRotateConfigRejectsBadSize verifies a malformed MaxSize is reported
