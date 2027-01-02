@@ -164,6 +164,14 @@ func statToStage(ctx context.Context, b Backend, path string) (ObjectInfo, error
 	return b.Stat(ctx, path)
 }
 
+// ProgressNotifier is a Backend that learns of the progress of recalls as it
+// happens, as from an event stream.  The service gives it a function to call
+// then, which has the service check the export's recalls at once rather than
+// at its next poll.
+type ProgressNotifier interface {
+	SetProgressNotifier(notify func())
+}
+
 // ErrUnavailable reports that a backend could not be asked just now.
 var ErrUnavailable = errors.New("archival storage is unavailable")
 

@@ -154,8 +154,9 @@ func (fi *nearlineFileInfo) ContentType(context.Context) (string, error) {
 
 var _ webdav.ContentTyper = (*nearlineFileInfo)(nil)
 
-// nearlineFile is an open nearline object: it can be stat'd and its
-// properties read, but every read fails with archive.ErrNearline.  Its
+// nearlineFile is an open nearline object, or any object opened only for its
+// metadata: it can be stat'd and its properties read, but every read fails
+// with archive.ErrNearline.  Its
 // information should supply a content type (webdav.ContentTyper), since
 // webdav would otherwise read the object to guess one.
 //

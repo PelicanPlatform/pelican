@@ -73,9 +73,9 @@ func TestArchiveErrorsAreClassified(t *testing.T) {
 				archive.WriteProblem(w, archive.Problem{Title: "Refused", Status: tc.status})
 			}))
 			t.Cleanup(svr.Close)
-			status, err := ac.call(ctx, http.MethodGet, svr.URL+"/stage/1", "", nil, nil)
+			_, err := ac.tape(svr.URL, "").Status(ctx, "1")
 			require.Error(t, err)
-			assert.Equal(t, tc.status, status)
+			assert.Equal(t, tc.status, answeredStatus(err))
 			var pe *error_codes.PelicanError
 			require.True(t, errors.As(err, &pe), "%v carries no PelicanError", err)
 			assert.Equal(t, tc.retryable, IsRetryable(err), "%v", err)
@@ -87,9 +87,9 @@ func TestArchiveErrorsAreClassified(t *testing.T) {
 		svr := httptest.NewServer(http.NotFoundHandler())
 		where := svr.URL
 		svr.Close()
-		status, err := ac.call(ctx, http.MethodGet, where+"/stage/1", "", nil, nil)
+		_, err := ac.tape(where, "").Status(ctx, "1")
 		require.Error(t, err)
-		assert.Zero(t, status)
+		assert.Zero(t, answeredStatus(err))
 		var pe *error_codes.PelicanError
 		require.True(t, errors.As(err, &pe), "%v carries no PelicanError", err)
 		assert.True(t, IsRetryable(err))
@@ -104,17 +104,27 @@ func TestArchiveErrorsAreClassified(t *testing.T) {
 			}
 		}))
 		t.Cleanup(svr.Close)
-		_, err := ac.call(ctx, http.MethodPost, svr.URL+"/stage", "", archive.PathsRequest{}, nil)
+		_, err := ac.tape(svr.URL, "").Stage(ctx, archive.StageRequest{})
 		require.Error(t, err)
 		assert.True(t, IsRetryable(err))
 		assert.False(t, unsent(err), "the origin may have acted on what it was sent")
 	})
 
 	t.Run("unusable", func(t *testing.T) {
-		_, err := ac.call(ctx, http.MethodGet, "ftp://origin.example/stage/1", "", nil, nil)
+		_, err := ac.tape("ftp://origin.example", "").Status(ctx, "1")
 		require.Error(t, err)
 		assert.False(t, IsRetryable(err))
 	})
+}
+
+// answeredStatus is the status of the answer that an archive call's error
+// reports, or zero if there was none.
+func answeredStatus(err error) int {
+	var refusal *archive.TapeRESTError
+	if errors.As(err, &refusal) {
+		return refusal.Status
+	}
+	return 0
 }
 
 // flaky answers the first call to each path with a 503, as an origin does
