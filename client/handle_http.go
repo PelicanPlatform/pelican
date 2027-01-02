@@ -4973,9 +4973,8 @@ func downloadHTTP(ctx context.Context, te *TransferEngine, callback TransferCall
 		if nearlineErr := nearlineErrorFromResponse(resp); nearlineErr != nil {
 			return 0, 0, -1, serverVersion, "", nearlineErr
 		}
-		sce := StatusCodeError(resp.StatusCode)
 		// Wrap StatusCodeError with appropriate PelicanError based on status code
-		wrappedErr := wrapStatusCodeError(&sce)
+		wrappedErr := responseStatusError(resp)
 		httpErr := &HttpErrResp{resp.StatusCode, fmt.Sprintf("request failed (HTTP status %d): %s",
 			resp.StatusCode, strings.TrimSpace(bodyStr)), wrappedErr}
 		return 0, 0, -1, serverVersion, "", httpErr
@@ -5353,9 +5352,8 @@ Loop:
 		}
 		var wrappedErr error
 		if err == nil {
-			sce := StatusCodeError(resp.StatusCode)
 			// Wrap StatusCodeError with appropriate PelicanError based on status code
-			wrappedErr = wrapStatusCodeError(&sce)
+			wrappedErr = responseStatusError(resp)
 		} else {
 			// If err is already set, use it as-is (might be from trailer status)
 			wrappedErr = err
@@ -7068,6 +7066,9 @@ func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp ser
 			idleConnRetries := 0
 
 			var info FileInfo
+			// The WebDAV client keeps the response to itself, so this keeps
+			// the status and headers of the one it last received.
+			answer := &responseRecorder{}
 			for {
 				// Local to this goroutine: every stat host runs one of these
 				// concurrently, and the proxy decision below is per-host.
@@ -7079,7 +7080,9 @@ func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp ser
 					log.Debugln("Performing request", endpoint.String())
 					transport = config.GetTransport()
 				}
-				client.SetTransport(boundPropfindBody(transport))
+				answer.next = boundPropfindBody(transport)
+				answer.status, answer.header = 0, nil
+				client.SetTransport(answer)
 
 				fsinfo, err := client.Stat(endpoint.Path)
 				if err == nil {
@@ -7136,6 +7139,15 @@ func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp ser
 					// the collections URL.
 					log.Debugf("Stat of %s at %s returned 409 (directory on cache?); falling back", dest.String(), endpoint.String())
 					err = errors.Wrapf(errStatOnCollectionAtCache, "stat of %s at endpoint %s", dest.String(), endpoint.String())
+					resultsChan <- statResults{FileInfo{}, err}
+					return
+				} else if answer.status >= http.StatusBadRequest {
+					// Any other refusal -- including a 401 or 403, which the
+					// token's Verify reports without its status -- is
+					// classified by the status the endpoint answered, as a
+					// download's is, and keeps its Retry-After, so a cache
+					// answering a HEAD can pass both on.
+					err = statStatusError(answer.status, answer.header, err, dest.String(), endpoint.String())
 					resultsChan <- statResults{FileInfo{}, err}
 					return
 				}
@@ -7220,6 +7232,36 @@ func statHttpImpl(ctx context.Context, dest *pelican_url.PelicanURL, dirResp ser
 		err = nil
 	}
 	return
+}
+
+// responseRecorder is a transport that keeps the status and headers of the
+// last response it passed on, for a client (the WebDAV one) that does not
+// return the response to its caller.  It is used by one goroutine at a time.
+type responseRecorder struct {
+	next   http.RoundTripper
+	status int
+	header http.Header
+}
+
+func (r *responseRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := r.next.RoundTrip(req)
+	if resp != nil {
+		r.status, r.header = resp.StatusCode, resp.Header
+	}
+	return resp, err
+}
+
+// statStatusError returns the error for a stat that endpoint refused with
+// status, classified as a download refused with it would be; webdavErr is the
+// WebDAV client's account of the refusal.
+func statStatusError(status int, header http.Header, webdavErr error, object, endpoint string) error {
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return error_codes.NewAuthorizationError(errors.Wrapf(&PermissionDeniedError{},
+			"stat of %s refused at endpoint %s (%v)", object, endpoint, webdavErr))
+	}
+	sce := StatusCodeError(status)
+	return wrapErrorByStatusCode(status, withRetryAfter(
+		errors.Wrapf(&sce, "stat of %s failed at endpoint %s", object, endpoint), header))
 }
 
 // propfindObject asks a single endpoint, directly, whether objectUrl is a
@@ -7533,7 +7575,7 @@ func objectCached(ctx context.Context, objectUrl *url.URL, token *tokenGenerator
 		err = &HttpErrResp{
 			Code: headResponse.StatusCode,
 			Str:  fmt.Sprintf("request failed (%d)", headResponse.StatusCode),
-			Err:  &sce,
+			Err:  withRetryAfter(&sce, headResponse.Header),
 		}
 	}
 	// Early return -- all the info we wanted was in the GET response. A server
@@ -7603,7 +7645,7 @@ func objectCached(ctx context.Context, objectUrl *url.URL, token *tokenGenerator
 		err = &HttpErrResp{
 			Code: headResponse.StatusCode,
 			Str:  fmt.Sprintf("request failed (HTTP status %d)", headResponse.StatusCode),
-			Err:  &sce,
+			Err:  withRetryAfter(&sce, headResponse.Header),
 		}
 	}
 	return

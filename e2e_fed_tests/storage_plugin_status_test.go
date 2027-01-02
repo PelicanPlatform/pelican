@@ -104,6 +104,7 @@ func TestStoragePluginFailureStatus(t *testing.T) {
 		require.NoError(t, <-pluginDone)
 	})
 
+	require.NoError(t, param.Cache_EnableV2.Set(true))
 	ft := fed_test_utils.NewFedTest(t, fmt.Sprintf(`
 Origin:
   StorageType: plugin
@@ -161,4 +162,19 @@ Origin:
 	assert.Equal(t, "30", resp.Header.Get("Retry-After"))
 	resp = do(http.MethodGet, directorURL+"gated.txt")
 	assert.Equal(t, http.StatusForbidden, resp.StatusCode, "a read redirected by the director")
+
+	// Through the cache, which must pass the origin's answer on: the status,
+	// and for a rate limit the origin's Retry-After rather than none.
+	cacheURL := param.Cache_Url.GetString() + "/test/"
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		resp = do(method, cacheURL+"limited.txt")
+		assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, "%s of a rate-limited object through the cache", method)
+		assert.Equal(t, "30", resp.Header.Get("Retry-After"), "%s of a rate-limited object through the cache", method)
+
+		resp = do(method, cacheURL+"gated.txt")
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode, "%s of a refused object through the cache", method)
+
+		resp = do(method, cacheURL+"missing.txt")
+		assert.Equal(t, http.StatusNotFound, resp.StatusCode, "%s of a missing object through the cache", method)
+	}
 }
