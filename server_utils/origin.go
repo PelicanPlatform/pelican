@@ -976,9 +976,36 @@ func NamespaceAdsFromExports(exports []OriginExport) ([]server_structs.Namespace
 
 // archiveStorageTypes are the storage types that can serve an export with an
 // Archive block: those whose backend can tell an online object from a
-// nearline one.
+// nearline one, and those the origin's storage cache can buffer.
 var archiveStorageTypes = []server_structs.OriginStorageType{
 	server_structs.OriginStorageS3v2,
+	server_structs.OriginStorageHTTPSv2,
+	server_structs.OriginStorageGlobusv2,
+	server_structs.OriginStoragePosixv2,
+	server_structs.OriginStorageSSH,
+}
+
+// ArchiveIsOriginBuffered reports whether an export of the storage type with
+// an Archive block keeps its online copies itself, in the origin's storage
+// cache, rather than relying on its storage's own online tier.  Such a
+// source can always produce an object's bytes, but slowly, distantly or at a
+// cost -- a remote server, a file system reached over SSH, or a network file
+// system mounted on the origin -- so the origin copies an object only when
+// it is staged.
+func ArchiveIsOriginBuffered(storageType server_structs.OriginStorageType) bool {
+	switch storageType {
+	case server_structs.OriginStorageHTTPSv2, server_structs.OriginStorageGlobusv2,
+		server_structs.OriginStoragePosixv2, server_structs.OriginStorageSSH:
+		return true
+	default:
+		return false
+	}
+}
+
+// prefixHolds reports whether the federation prefix prefix holds the path p.
+func prefixHolds(prefix, p string) bool {
+	prefix = strings.TrimSuffix(prefix, "/")
+	return prefix == "" || p == prefix || strings.HasPrefix(p, prefix+"/")
 }
 
 // validateArchive rejects an Archive block on an export whose storage cannot
@@ -993,6 +1020,33 @@ func validateArchive(e *OriginExport, storageType server_structs.OriginStorageTy
 		return errors.Wrapf(ErrInvalidOriginConfig,
 			"export %s has an Archive block, but storage type %q does not support archival storage (supported: %v)",
 			e.FederationPrefix, storageType, archiveStorageTypes)
+	}
+	// The director tests an origin by writing an object under
+	// MonitoringBaseNs and reading it straight back.  In an archive, that
+	// object is nearline once written, and every test would send one more
+	// to the archive.
+	if storageType.SupportsSelfTest() && param.Origin_DirectorTest.GetBool() && prefixHolds(e.FederationPrefix, MonitoringBaseNs) {
+		return errors.Wrapf(ErrInvalidOriginConfig,
+			"export %s has an Archive block and holds %s, where the director writes its test objects; export a narrower prefix or set %s to false",
+			e.FederationPrefix, MonitoringBaseNs, param.Origin_DirectorTest.GetName())
+	}
+	if ArchiveIsOriginBuffered(storageType) {
+		// The storage cache is the online tier, and it must have room for
+		// everything pinned.
+		// The size's default, 0, sizes the cache to its filesystem, which
+		// cannot be checked against the pins.
+		size, err := utils.ParseBytes(param.Origin_StorageCacheSize.GetString())
+		if param.Origin_StorageCacheLocation.GetString() == "" || err != nil || size == 0 {
+			return errors.Wrapf(ErrInvalidOriginConfig,
+				"export %s has an Archive block, so its storage type %q needs the origin storage cache as its online tier; set Origin.StorageCacheLocation and a non-zero Origin.StorageCacheSize",
+				e.FederationPrefix, storageType)
+		}
+		if e.Archive.MaxPinnedBytes == 0 {
+			return errors.Wrapf(ErrInvalidOriginConfig,
+				"export %s has an Archive block with storage type %q, which needs Archive.MaxPinnedBytes, so that its pins cannot fill the storage cache",
+				e.FederationPrefix, storageType)
+		}
+		return nil
 	}
 	// An s3v2 origin can also reach Google Cloud Storage and Azure through
 	// Origin.ObjectProviderURL; only S3 archive classes are recognized.

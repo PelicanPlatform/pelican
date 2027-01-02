@@ -44,6 +44,7 @@ import (
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/database"
 	"github.com/pelicanplatform/pelican/identity"
+	"github.com/pelicanplatform/pelican/local_cache"
 	"github.com/pelicanplatform/pelican/metrics"
 	"github.com/pelicanplatform/pelican/origin_archive"
 	"github.com/pelicanplatform/pelican/param"
@@ -824,9 +825,8 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 	// exports so the configured size bound applies to the whole tree.
 	var storageCacheMgr *storageCache
 	if loc := param.Origin_StorageCacheLocation.GetString(); loc != "" {
-		switch storageType {
-		case server_structs.OriginStorageS3v2, server_structs.OriginStorageHTTPSv2, server_structs.OriginStorageGlobusv2,
-			server_structs.OriginStoragePlugin:
+		switch {
+		case storageType.SupportsStorageCache():
 			// With token passthrough the upstream, not Pelican, decides what
 			// each client may read, and it decides per credential.  A shared
 			// cache has no credential dimension: one user's copy would be
@@ -837,6 +837,15 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 				return fmt.Errorf("Origin.StorageCacheLocation cannot be used with Origin.HttpAuthTokenPassthrough: " +
 					"the cache is shared across clients, but passthrough makes the upstream authorize each client's " +
 					"token individually; unset one of the two")
+			}
+			// In multiuser mode the operating system decides what each
+			// user may read, by the file's owner and mode; the cache would
+			// serve one user's copy to every other user the origin's own
+			// namespace check lets through.
+			if storageType == server_structs.OriginStoragePosixv2 && param.Origin_Multiuser.GetBool() {
+				return fmt.Errorf("Origin.StorageCacheLocation cannot be used with Origin.Multiuser: " +
+					"the cache is shared across users, but multiuser mode lets the file system decide what " +
+					"each user may read; unset one of the two")
 			}
 			if egrp == nil {
 				return fmt.Errorf("the origin storage cache needs a server error group")
@@ -874,6 +883,11 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 	}
 
 	var archiveExports []*origin_archive.Export
+	// The online tiers of origin-buffered archive exports, which learn
+	// what is pinned once the archive service is running, and the bytes
+	// all of them may pin.
+	var onlineTiers []*cacheOnlineTier
+	var bufferedPinnedBytes uint64
 	for _, export := range exports {
 		var backend server_utils.OriginBackend
 
@@ -1205,12 +1219,36 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 		// from the previous one.
 		if storageCacheMgr != nil {
 			backendID := storageCacheBackendID(storageType, export)
-			layer, err := storageCacheMgr.newLayer(export.FederationPrefix, backendID, backend.FileSystem())
+			buffered := export.Archive != nil && server_utils.ArchiveIsOriginBuffered(storageType)
+			upstream := backend.FileSystem()
+			if storageType == server_structs.OriginStoragePosixv2 {
+				upstream = posixVersionReads{upstream}
+			}
+			var layer *storageCacheFS
+			var tier *cacheOnlineTier
+			var err error
+			if buffered {
+				layer, tier, err = storageCacheMgr.newTierLayer(export.FederationPrefix, backendID, upstream)
+			} else {
+				layer, err = storageCacheMgr.newLayer(export.FederationPrefix, backendID, upstream)
+			}
 			if err != nil {
 				return err
 			}
 			backend = newCachedBackend(backend, layer)
 			log.Infof("Storage cache layered over backend for %s", export.FederationPrefix)
+			if buffered {
+				ae, err := newBufferedArchiveExport(ctx, egrp, export, tier)
+				if err != nil {
+					return err
+				}
+				archiveExports = append(archiveExports, ae)
+				onlineTiers = append(onlineTiers, tier)
+				bufferedPinnedBytes += uint64(export.Archive.MaxPinnedBytes)
+				log.Infof("Storage cache is the online tier of the archive behind %s", export.FederationPrefix)
+			}
+		} else if export.Archive != nil && server_utils.ArchiveIsOriginBuffered(storageType) {
+			return fmt.Errorf("export %s has an Archive block, which needs the origin storage cache (Origin.StorageCacheLocation) as its online tier", export.FederationPrefix)
 		}
 
 		// Create a WebDAV handler
@@ -1241,10 +1279,32 @@ func initializeHandlers(ctx context.Context, egrp *errgroup.Group, exports []ser
 		metadataCtl.Start(ctx)
 	}
 
+	if storageCacheMgr != nil {
+		storageCacheMgr.knowTiers()
+	}
+
+	// Pins in an online tier cannot be evicted, so the storage cache must be
+	// able to hold everything the exports may pin below the level eviction
+	// brings it down to; otherwise every pass would evict all else, and
+	// still not get there.
+	// An online tier exists only in the storage cache.
+	if len(onlineTiers) > 0 {
+		if storageCacheMgr.maxSize == 0 {
+			return fmt.Errorf("the archive exports keep their pinned copies in the storage cache, which needs a size (Origin.StorageCacheSize)")
+		}
+		if pinnable := storageCacheMgr.maxSize / 100 * local_cache.SourcedCacheLowWaterPercentage; bufferedPinnedBytes > pinnable {
+			return fmt.Errorf("the archive exports may pin %d bytes in all (Archive.MaxPinnedBytes), more than the %d%% of Origin.StorageCacheSize (%d bytes) that the storage cache can keep pinned",
+				bufferedPinnedBytes, local_cache.SourcedCacheLowWaterPercentage, pinnable)
+		}
+	}
+
 	if len(archiveExports) > 0 {
 		svc, err := newArchiveService(archiveExports)
 		if err != nil {
 			return err
+		}
+		for _, tier := range onlineTiers {
+			tier.setPinned(svc.Pinned)
 		}
 		svc.Start(ctx)
 		*archiveOut = svc
@@ -2383,6 +2443,12 @@ func storageCacheBackendID(storageType server_structs.OriginStorageType, export 
 			how = "command\x00" + strings.Join(argv, "\x00")
 		}
 		return fmt.Sprintf("%s\x00%s\x00%s", storageType, export.StoragePrefix, how)
+	}
+	if storageType == server_structs.OriginStorageSSH {
+		// The same path on another host, or as another account, is other
+		// storage.
+		return fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s", storageType, export.StoragePrefix,
+			param.Origin_SSH_Host.GetString(), param.Origin_SSH_Port.GetInt(), param.Origin_SSH_User.GetString())
 	}
 	return fmt.Sprintf("%s\x00%s\x00%s\x00%s", storageType, export.StoragePrefix,
 		param.Origin_S3ServiceUrl.GetString()+param.Origin_HttpServiceUrl.GetString(),

@@ -35,6 +35,7 @@ import (
 	"github.com/pkg/errors"
 	"golang.org/x/net/webdav"
 
+	"github.com/pelicanplatform/pelican/local_cache"
 	"github.com/pelicanplatform/pelican/param"
 	"github.com/pelicanplatform/pelican/server_utils"
 )
@@ -448,6 +449,7 @@ func (fs *SSHFileSystem) parseStatResponse(body io.Reader, name string) (os.File
 		mode:    mode,
 		modTime: modTime,
 		isDir:   isDir,
+		etag:    prop.ETag,
 	}, nil
 }
 
@@ -486,6 +488,21 @@ type sshFileInfo struct {
 	mode    os.FileMode
 	modTime time.Time
 	isDir   bool
+	// etag is the entity tag the helper reported for the file, quoted as
+	// on the wire; empty when it reported none.
+	etag string
+}
+
+// ETag implements webdav.ETager, so that the origin shows clients the
+// helper's entity tag for a file rather than one it derives from the
+// modification time the PROPFIND reports, which has only a second's
+// resolution, and so that the origin storage cache can name a version of
+// the file by it.
+func (fi *sshFileInfo) ETag(context.Context) (string, error) {
+	if fi.etag == "" {
+		return "", webdav.ErrNotImplemented
+	}
+	return fi.etag, nil
 }
 
 func (fi *sshFileInfo) Name() string       { return fi.name }
@@ -794,6 +811,7 @@ func (f *sshFile) Readdir(count int) ([]os.FileInfo, error) {
 			mode:    mode,
 			modTime: modTime,
 			isDir:   isDir,
+			etag:    prop.ETag,
 		})
 
 		if count > 0 && len(infos) >= count {
@@ -889,6 +907,80 @@ func (fs *SSHFileSystem) CheckAvailability() error {
 	}
 
 	return nil
+}
+
+// ShowsEntityTag tells the origin storage cache that the files this file
+// system opens carry the helper's entity tag (see sshFileInfo.ETag).
+func (fs *SSHFileSystem) ShowsEntityTag() bool { return true }
+
+// ReadVersionRange writes bytes start through end of version etag of name to
+// w, for the origin storage cache, with a ranged GET conditional on the
+// entity tag.  The helper checks the tag against the file it opened and
+// sends that file, so a file replaced while it is read is either refused or
+// sent whole as the version asked for.  A version the helper no longer has
+// fails with an error wrapping local_cache.ErrSourceVersionChanged.
+func (fs *SSHFileSystem) ReadVersionRange(ctx context.Context, name string, w io.Writer, start, end int64, etag string) error {
+	url, err := fs.makeHelperURL(name)
+	if err != nil {
+		return err
+	}
+	stall := newStallGuard(ctx, fs.stallTimeout)
+	defer stall.release()
+	req, err := http.NewRequestWithContext(stall.ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return errors.Wrap(err, "failed to create GET request")
+	}
+	quoted := etag
+	if !strings.HasPrefix(quoted, `"`) {
+		quoted = `"` + quoted + `"`
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	req.Header.Set("If-Match", quoted)
+	setPelicanHeaders(ctx, req)
+
+	stall.arm()
+	resp, err := fs.httpClient.Do(req)
+	stall.disarm()
+	if err != nil {
+		return errors.Wrap(stall.cause(err), "GET request failed")
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		var gotStart int64
+		if _, err := fmt.Sscanf(resp.Header.Get("Content-Range"), "bytes %d-", &gotStart); err != nil || gotStart != start {
+			return fmt.Errorf("range read of %s from the SSH helper returned Content-Range %q for bytes %d-%d",
+				name, resp.Header.Get("Content-Range"), start, end)
+		}
+	case http.StatusOK:
+		if start != 0 {
+			return fmt.Errorf("range read of %s from the SSH helper: the helper ignored the range", name)
+		}
+	case http.StatusPreconditionFailed, http.StatusNotFound:
+		return fmt.Errorf("range read of %s from the SSH helper: %w", name, local_cache.ErrSourceVersionChanged)
+	default:
+		return fmt.Errorf("range read of %s from the SSH helper failed with status %d", name, resp.StatusCode)
+	}
+	if got := strings.Trim(resp.Header.Get("ETag"), `"`); got != "" && got != strings.Trim(etag, `"`) {
+		return fmt.Errorf("range read of %s from the SSH helper: %w", name, local_cache.ErrSourceVersionChanged)
+	}
+	body := &stalledReader{r: resp.Body, stall: stall}
+	if _, err := io.CopyN(w, body, end-start+1); err != nil {
+		return stall.cause(err)
+	}
+	return nil
+}
+
+// stalledReader times each read with a stall guard.
+type stalledReader struct {
+	r     io.Reader
+	stall *stallGuard
+}
+
+func (s *stalledReader) Read(p []byte) (int, error) {
+	s.stall.arm()
+	defer s.stall.disarm()
+	return s.r.Read(p)
 }
 
 // GetSSHBackend returns an OriginBackend for the SSH storage type.

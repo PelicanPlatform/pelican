@@ -1197,6 +1197,113 @@ Origin:
 		})
 	}
 
+	// An httpsv2 or globusv2 export with an Archive block is origin-buffered:
+	// the storage cache is its online tier, which must exist, and must be
+	// bounded, and the export's pins must be bounded too.
+	const bufferedTemplate = `
+Origin:
+  StorageType: httpsv2
+  HttpServiceUrl: "https://example.com/data"
+%s  Exports:
+    - StoragePrefix: /archive
+      FederationPrefix: /archive
+      Capabilities: ["PublicReads"]
+      Archive:
+%s`
+	const withCache = "  StorageCacheLocation: /tmp/pelican-test-cache\n  StorageCacheSize: 1GB\n"
+	for _, tc := range []struct {
+		name, cache, archive string
+		fail                 bool
+	}{
+		{"accepted on httpsv2 with the storage cache", withCache, "        MaxPinnedBytes: 100MB\n", false},
+		{"refused on httpsv2 without the storage cache", "", "        MaxPinnedBytes: 100MB\n", true},
+		{"refused on httpsv2 without a cache size", "  StorageCacheLocation: /tmp/pelican-test-cache\n", "        MaxPinnedBytes: 100MB\n", true},
+		{"refused on httpsv2 with a zero cache size", "  StorageCacheLocation: /tmp/pelican-test-cache\n  StorageCacheSize: 0\n", "        MaxPinnedBytes: 100MB\n", true},
+		{"refused on httpsv2 with an unparsable cache size", "  StorageCacheLocation: /tmp/pelican-test-cache\n  StorageCacheSize: lots\n", "        MaxPinnedBytes: 100MB\n", true},
+		{"refused on httpsv2 without MaxPinnedBytes", withCache, "        DefaultPinLifetime: 1h\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ResetTestState()
+			defer ResetTestState()
+			// With the defaults a running origin has, in which an unset
+			// Origin.StorageCacheSize reads as 0.
+			config.SetParameterDefaults(viper.GetViper(), false, false)
+			exports := setup(t, fmt.Sprintf(bufferedTemplate, tc.cache, tc.archive), tc.fail)
+			if !tc.fail {
+				require.Len(t, exports, 1)
+				require.NotNil(t, exports[0].Archive)
+				assert.EqualValues(t, 100<<20, exports[0].Archive.MaxPinnedBytes)
+			}
+		})
+	}
+
+	// A posixv2 or ssh export is origin-buffered in the same way: a network
+	// file system, or one reached over SSH, is the archive.
+	const otherBufferedTemplate = `
+Origin:
+  StorageType: %s
+%s  Exports:
+    - StoragePrefix: /archive
+      FederationPrefix: /archive
+      Capabilities: ["PublicReads"]
+      Archive:
+        MaxPinnedBytes: 100MB
+`
+	for _, storageType := range []string{"posixv2", "ssh"} {
+		for _, tc := range []struct {
+			name, cache string
+			fail        bool
+		}{
+			{"accepted on " + storageType + " with the storage cache", withCache, false},
+			{"refused on " + storageType + " without the storage cache", "", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ResetTestState()
+				defer ResetTestState()
+				config.SetParameterDefaults(viper.GetViper(), false, false)
+				exports := setup(t, fmt.Sprintf(otherBufferedTemplate, storageType, tc.cache), tc.fail)
+				if !tc.fail {
+					require.Len(t, exports, 1)
+					require.NotNil(t, exports[0].Archive)
+					assert.True(t, ArchiveIsOriginBuffered(server_structs.OriginStorageType(storageType)))
+				}
+			})
+		}
+	}
+
+	// The director's test objects must not go to an archive: an export that
+	// holds the path it writes them under takes no Archive block while the
+	// director tests the origin.
+	const rootArchiveTemplate = `
+Origin:
+  StorageType: posixv2
+%s%s  Exports:
+    - StoragePrefix: /archive
+      FederationPrefix: %s
+      Capabilities: ["PublicReads", "Writes"]
+      Archive:
+        MaxPinnedBytes: 100MB
+`
+	for _, tc := range []struct {
+		name, directorTest, prefix string
+		fail                       bool
+	}{
+		{"refused at / while the director tests the origin", "", "/", true},
+		{"accepted at / when the director does not test the origin", "  DirectorTest: false\n", "/", false},
+		{"accepted beside the director's test objects", "", "/archive", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ResetTestState()
+			defer ResetTestState()
+			config.SetParameterDefaults(viper.GetViper(), false, false)
+			exports := setup(t, fmt.Sprintf(rootArchiveTemplate, withCache, tc.directorTest, tc.prefix), tc.fail)
+			if !tc.fail {
+				require.Len(t, exports, 1)
+				require.NotNil(t, exports[0].Archive)
+			}
+		})
+	}
+
 	// The refusal above must be for the Archive block and nothing else.
 	t.Run("same xrootd s3 config is valid without it", func(t *testing.T) {
 		ResetTestState()

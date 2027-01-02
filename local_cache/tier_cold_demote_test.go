@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/RoaringBitmap/roaring"
 	"github.com/dgraph-io/badger/v4"
@@ -286,7 +287,7 @@ func TestColdTierRetriedPassQueuesNoSecondBatch(t *testing.T) {
 	demoter := &conflictingDemoter{t: t, db: env.db, minSize: 1024}
 	env.eviction.demoter = demoter
 
-	_, count, _, conflicts, err := env.eviction.evictFromNamespace(log.WithField("test", t.Name()), env.diskID, nsID, 0, 10*1024, true)
+	_, count, _, _, conflicts, err := env.eviction.evictFromNamespace(log.WithField("test", t.Name()), env.diskID, nsID, 0, 10*1024, true, time.Now())
 	require.NoError(t, err)
 	require.Equal(t, 1, conflicts, "the first attempt should fail to commit")
 	assert.Equal(t, 2, count)

@@ -615,7 +615,7 @@ func (em *EvictionManager) checkAndEvict() {
 					if budget <= 0 {
 						continue
 					}
-					bytes, count, skipped, conflicts, err := em.evictFromNamespace(rl, sid, target.bucket, 0, budget, demote)
+					bytes, count, skipped, _, conflicts, err := em.evictFromNamespace(rl, sid, target.bucket, 0, budget, demote, startTime)
 					if target.lotOverage >= 0 {
 						lotBudgets.settle(target.lot, budget, int64(bytes))
 					}
@@ -656,7 +656,7 @@ func (em *EvictionManager) checkAndEvict() {
 					"needToFree":  utils.HumanBytes(overhead),
 				}).Debug("Evicting from namespace")
 
-				bytes, count, skipped, conflicts, err := em.evictFromNamespace(rl, targetKey.StorageID, targetKey.NamespaceID, 0, overhead, demote)
+				bytes, count, skipped, retained, conflicts, err := em.evictFromNamespace(rl, targetKey.StorageID, targetKey.NamespaceID, 0, overhead, demote, startTime)
 				totalConflicts.Add(int64(conflicts))
 				if err != nil {
 					rl.WithFields(log.Fields{
@@ -680,7 +680,11 @@ func (em *EvictionManager) checkAndEvict() {
 				// stalls once no target has room.  When every namespace is
 				// excluded, findGreediestNamespaceInDir reports no usage and
 				// the loop exits above.
-				if count == 0 {
+				//
+				// A pass that moved retained objects out of the way did make
+				// progress: the next one walks the objects behind them.  It
+				// ends, since the walk never reaches what it has moved.
+				if count == 0 && retained == 0 {
 					rl.WithFields(log.Fields{
 						"storageID":   targetKey.StorageID,
 						"namespaceID": targetKey.NamespaceID,
@@ -783,7 +787,9 @@ func passDemoteHook(offer func(InstanceHash, *CacheMetadata) demoteVerdict) func
 //
 // Returns total bytes freed, number of objects evicted, number spared, number
 // of conflicts, and any non-retryable error.
-func (em *EvictionManager) evictFromNamespace(rl *log.Entry, storageID StorageID, namespaceID NamespaceID, maxObjects int, maxBytes int64, demote bool) (totalFreed uint64, totalCount int, skipped int, conflicts int, err error) {
+//
+// passStart is when the caller's pass began; see StorageManager.evictByLRU.
+func (em *EvictionManager) evictFromNamespace(rl *log.Entry, storageID StorageID, namespaceID NamespaceID, maxObjects int, maxBytes int64, demote bool, passStart time.Time) (totalFreed uint64, totalCount int, skipped int, retained int, conflicts int, err error) {
 	var demoteHook func(InstanceHash, *CacheMetadata) demoteVerdict
 	if demote && em.demoter != nil {
 		demoteHook = passDemoteHook(em.demoter.offerDemotion)
@@ -803,9 +809,9 @@ func (em *EvictionManager) evictFromNamespace(rl *log.Entry, storageID StorageID
 
 		var res EvictResult
 		var freed uint64
-		res, freed, err = em.storage.evictByLRU(storageID, namespaceID, effMaxObjects, maxBytes, demoteHook)
+		res, freed, err = em.storage.evictByLRU(storageID, namespaceID, effMaxObjects, maxBytes, demoteHook, passStart)
 		evicted := res.Evicted
-		skipped = res.Skipped
+		skipped, retained = res.Skipped, res.Retained
 
 		if err != nil && errors.Is(err, badger.ErrConflict) {
 			conflicts++
@@ -828,7 +834,7 @@ func (em *EvictionManager) evictFromNamespace(rl *log.Entry, storageID StorageID
 			continue
 		}
 		if err != nil {
-			return 0, 0, skipped, conflicts, err
+			return 0, 0, skipped, retained, conflicts, err
 		}
 
 		em.noteEvicted(evicted)
@@ -849,11 +855,11 @@ func (em *EvictionManager) evictFromNamespace(rl *log.Entry, storageID StorageID
 				"bytes":       utils.HumanBytes(uint64(res.QueuedBytes)),
 			}).Debug("Queued objects for demotion to a cold tiering target")
 		}
-		return freed + uint64(res.QueuedBytes), len(evicted) + res.Queued, skipped, conflicts, nil
+		return freed + uint64(res.QueuedBytes), len(evicted) + res.Queued, skipped, retained, conflicts, nil
 	}
 
 	// All retries exhausted
-	return 0, 0, skipped, conflicts, err
+	return 0, 0, skipped, retained, conflicts, err
 }
 
 // noteEvicted adjusts the per-directory in-memory atomic counters after
@@ -1147,7 +1153,7 @@ func (em *EvictionManager) forcePurgeToTargets(label string, targets map[Storage
 				}
 
 				overhead := dirUsage - dirTarget
-				bytes, count, skipped, _, err := em.evictFromNamespace(rl, targetKey.StorageID, targetKey.NamespaceID, 0, overhead, false)
+				bytes, count, skipped, retained, _, err := em.evictFromNamespace(rl, targetKey.StorageID, targetKey.NamespaceID, 0, overhead, false, startTime)
 				if err != nil {
 					rl.WithFields(log.Fields{
 						"storageID":   targetKey.StorageID,
@@ -1163,8 +1169,9 @@ func (em *EvictionManager) forcePurgeToTargets(label string, targets map[Storage
 				// chosen again on the next iteration, so exclude it and try the
 				// next-greediest one.  Once every namespace is excluded the
 				// loop exits via the targetUsage check above, at which point
-				// the purge really could not reach its target.
-				if count == 0 {
+				// the purge really could not reach its target.  Moving
+				// retained objects out of the way is progress, as there.
+				if count == 0 && retained == 0 {
 					if skipped > 0 {
 						rl.WithFields(log.Fields{
 							"storageID":   sid,

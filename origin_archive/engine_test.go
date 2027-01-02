@@ -529,6 +529,7 @@ func TestRecallLifecycle(t *testing.T) {
 	require.Len(t, batches, 1)
 	assert.Equal(t, []RecallSpec{{
 		Path: "/cold", PinLifetimeSeconds: 7200, Hints: map[string]string{"site.color": "blue"},
+		AdmittedSize: 10,
 	}}, batches[0])
 	st, err := f.engine.Status(s.ID)
 	require.NoError(t, err)
